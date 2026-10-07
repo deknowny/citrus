@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Citrus</title>
+<style>
+:root {
+  --bg: #f6f7f4; --panel: #ffffff; --ink: #1d2320; --muted: #66706a; --line: #e2e6e1;
+  --accent: #e8a317; --ok: #2f8f5b; --bad: #c8463d; --wait: #3f74c9; --reuse: #7a6fb5; --soft: #f0f2ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121513; --panel: #1a1e1c; --ink: #e7ece8; --muted: #93a098; --line: #2a302d;
+    --accent: #f2b53a; --ok: #4fbf82; --bad: #ef6b61; --wait: #6c9df0; --reuse: #a79ce0; --soft: #222724; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+h1 { font-size: 18px; margin: 0; display: flex; align-items: center; gap: 8px; }
+h1 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent); }
+h1 small { color: var(--muted); font-weight: 400; font-size: 13px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { background: var(--soft); border-radius: 999px; padding: 3px 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.chip b { color: var(--ink); font-weight: 600; }
+main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 16px; padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; padding: 12px 16px 32px; } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; }
+section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+.empty { color: var(--muted); font-size: 13px; }
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+.row { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.title { font-weight: 600; }
+.meta { color: var(--muted); font-size: 12px; }
+.badge { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; text-transform: uppercase; letter-spacing: .04em; }
+.s-passed, .s-recovered { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.s-failed { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+.s-running, .s-queued, .s-waiting { background: color-mix(in srgb, var(--wait) 18%, transparent); color: var(--wait); }
+.s-reused { background: color-mix(in srgb, var(--reuse) 18%, transparent); color: var(--reuse); }
+.s-unknown, .s-cancelled, .s-abandoned, .s-not_run, .s-pending { background: var(--soft); color: var(--muted); }
+.targets, .steps { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.pill { font-size: 12px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--soft); }
+.pill.passed, .pill.recovered { border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+.pill.failed { border-color: var(--bad); color: var(--bad); }
+.pill.running { border-color: var(--wait); color: var(--wait); }
+.pill.reused { border-color: color-mix(in srgb, var(--reuse) 50%, transparent); color: var(--reuse); }
+.steps .pill + .pill::before { content: "→ "; color: var(--muted); }
+pre { background: var(--soft); border-radius: 8px; padding: 8px 10px; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 7px 6px; border-top: 1px solid var(--line); vertical-align: top; font-size: 13px; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: var(--soft); }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: var(--soft); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+.err { color: var(--bad); }
+.scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot"></span>Citrus <small id="repo"></small></h1>
+  <div class="chips" id="chips"></div>
+  <span class="meta" id="updated"></span>
+</header>
+<main>
+  <div>
+    <section><h2>Running now</h2><div id="now"></div></section>
+    <section><h2>Releases &amp; applies</h2><div id="releases"></div></section>
+    <section><h2>Recent checks</h2><div class="scroll"><table id="runs"></table></div></section>
+  </div>
+  <div>
+    <section><h2>Builders</h2><div id="resources"></div></section>
+    <section><h2>Notes from tasks</h2><div id="notes"></div></section>
+    <section><h2>Environments</h2><div id="environments"></div></section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const age = s => s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s/60)}m` : s < 86400 ? `${Math.floor(s/3600)}h${String(Math.floor(s%3600/60)).padStart(2,"0")}m` : `${Math.floor(s/86400)}d`;
+const leaf = p => String(p || "").split("/").filter(Boolean).pop() || p;
+const badge = s => `<span class="badge s-${esc(s)}">${esc(s)}</span>`;
+const active = s => ["queued","waiting","running"].includes(s);
+const open = new Set();
+
+function runCard(entry, now) {
+  const r = entry.run;
+  const pills = entry.targets.map(t => `<span class="pill ${esc(t.result)}" title="${esc(t.reason)}">${esc(t.target)}</span>`).join("");
+  return `<div class="card"><div class="row"><span class="title">${esc(leaf(r.worktree))}</span>${badge(r.state)}
+    <span class="meta">${esc(r.agent)} · ${esc(r.mode)} · ${age(now - r.started)}</span></div>
+    ${r.note ? `<div class="meta">${esc(r.note)}</div>` : ""}<div class="targets">${pills}</div></div>`;
+}
+
+function releaseCard(entry, now) {
+  const r = entry.release;
+  const steps = entry.steps.map(s => `<span class="pill ${esc(s.state)}" title="${esc(s.state)}">${esc(s.name)}</span>`).join("");
+  const error = entry.steps.find(s => s.first_error);
+  return `<div class="card"><div class="row"><span class="title">${esc(r.kind)} ${esc(r.unit)}</span>
+    <span class="meta">${esc(r.version || "")}</span>${badge(r.state)}
+    <span class="meta">${esc(r.agent)} · ${esc(String(r.commit).slice(0,10))} · ${age(now - r.started)} ago</span></div>
+    ${r.note ? `<div class="meta">${esc(r.note)}</div>` : ""}<div class="steps">${steps}</div>
+    ${error && r.state !== "passed" ? `<pre>${esc(error.first_error)}</pre>` : ""}</div>`;
+}
+
+function render(state) {
+  const now = state.now;
+  $("repo").textContent = state.repository || "";
+  const st = state.stats, outcomes = Object.fromEntries((st.outcomes || []).map(o => [o[0], o[1]]));
+  const total = Object.values(outcomes).reduce((a, b) => a + b, 0), reused = outcomes.reused || 0;
+  const runs = (st.runs_by_state || []).reduce((a, b) => a + b[1], 0);
+  $("chips").innerHTML = [
+    `<span class="chip">24h <b>${runs}</b> runs</span>`,
+    `<span class="chip"><b>${outcomes.passed || 0}</b> passed · <b>${outcomes.failed || 0}</b> failed</span>`,
+    `<span class="chip">reused <b>${total ? Math.round(reused * 100 / total) : 0}%</b></span>`,
+    `<span class="chip">saved <b>${age(st.saved_seconds || 0)}</b></span>`,
+    `<span class="chip">joined <b>${st.joined_runs || 0}</b></span>`,
+  ].join("");
+  $("updated").textContent = "updated " + new Date().toLocaleTimeString();
+
+  const live = state.runs.filter(e => active(e.run.state)).map(e => runCard(e, now));
+  const liveReleases = state.releases.filter(e => active(e.release.state)).map(e => releaseCard(e, now));
+  $("now").innerHTML = [...liveReleases, ...live].join("") || `<div class="empty">Nothing is running.</div>`;
+  $("releases").innerHTML = state.releases.slice(0, 8).map(e => releaseCard(e, now)).join("") || `<div class="empty">No releases recorded yet.</div>`;
+
+  $("runs").innerHTML = state.runs.filter(e => !active(e.run.state)).slice(0, 25).map(e => {
+    const r = e.run, count = k => e.targets.filter(t => t.result === k).length;
+    const failed = e.targets.filter(t => t.first_error);
+    const detail = open.has(r.id) && failed.length ? `<tr><td colspan="5">${failed.map(t => `<div class="title">${esc(t.target)}</div><pre>${esc(t.first_error)}</pre>`).join("")}</td></tr>` : "";
+    return `<tr class="${failed.length ? "click" : ""}" data-id="${esc(r.id)}"><td class="num">${age(now - (r.ended || r.started))} ago</td>
+      <td>${esc(leaf(r.worktree))}<div class="meta">${esc(r.agent)} · ${esc(r.mode)}</div></td><td>${badge(r.state)}</td>
+      <td class="num"><span title="passed">✓${count("passed")}</span> <span title="reused">≡${count("reused")}</span> <span title="failed" class="${count("failed") ? "err" : ""}">✗${count("failed")}</span></td>
+      <td class="num">${r.ended ? age(r.ended - r.started) : ""}</td></tr>${detail}`;
+  }).join("") || `<tr><td class="empty">No checks yet.</td></tr>`;
+
+  const items = state.resources && state.resources.items || [];
+  $("resources").innerHTML = items.length ? items.map(i => `<div class="card"><div class="row"><span class="title">${esc(String(i.host || i.name || "").split("@").pop())}</span>${badge(i.state === "free" ? "passed" : i.state === "busy" ? "running" : (i.state || "unknown")).replace(/>\w+</, `>${esc(i.state || "?")}<`)}</div>
+      <div class="meta">${[i.operation, i.owner].filter(v => v && v !== "none").map(esc).join(" · ")}${i.elapsed_seconds && i.elapsed_seconds !== "unknown" ? " · " + age(+i.elapsed_seconds) : ""}</div></div>`).join("")
+      + `<div class="meta">snapshot ${age(state.resources.age)} ago</div>` : `<div class="empty">No resource command configured.</div>`;
+
+  $("notes").innerHTML = state.notes.map(n => `<div class="card"><div class="title">${esc(leaf(n.worktree))}</div><div>${esc(n.note)}</div><div class="meta">${esc(n.agent)} · ${age(n.age)} ago</div></div>`).join("") || `<div class="empty">No notes. Agents leave them with <code>citrus note</code>.</div>`;
+
+  const envs = $("environments");
+  if (envs.dataset.names !== state.environments.join(",")) {
+    envs.dataset.names = state.environments.join(",");
+    envs.innerHTML = state.environments.map(e => `<div class="card"><div class="row"><span class="title">${esc(e)}</span><button data-env="${esc(e)}">diff</button></div><div id="diff-${esc(e)}"></div></div>`).join("") || `<div class="empty">No environments declared.</div>`;
+  }
+}
+
+document.addEventListener("click", async ev => {
+  const row = ev.target.closest("tr.click");
+  if (row) { const id = row.dataset.id; open.has(id) ? open.delete(id) : open.add(id); refresh(); }
+  const env = ev.target.dataset && ev.target.dataset.env;
+  if (env) {
+    const box = $("diff-" + env); box.innerHTML = `<div class="meta">observing…</div>`;
+    const data = await (await fetch("/api/diff/" + encodeURIComponent(env))).json();
+    if (data.error) { box.innerHTML = `<pre class="err">${esc(data.error)}</pre>`; return; }
+    const d = data.diff;
+    box.innerHTML = `<div class="meta">running ${esc(d.running_release || "?")} · ${esc((d.running_commit || "commit unknown").slice(0,10))} → HEAD ${esc(d.head.slice(0,10))}</div>`
+      + d.workloads.map(w => `<div class="row"><span>${esc(w.workload)}</span>${badge(w.change === "unchanged" ? "passed" : w.change === "changed" ? "running" : "unknown").replace(/>\w+</, `>${esc(w.change)}<`)}<span class="meta">${esc(w.detail)}</span></div>${w.changed_inputs.length ? `<div class="meta">${w.changed_inputs.slice(0,5).map(esc).join(", ")}${w.changed_inputs.length > 5 ? " …" : ""}</div>` : ""}`).join("")
+      + (d.actions.length ? `<pre>${d.actions.map(esc).join("\n")}</pre>` : `<div class="meta">nothing to apply</div>`);
+  }
+});
+
+async function refresh() {
+  try { render(await (await fetch("/api/state")).json()); }
+  catch (e) { $("updated").textContent = "disconnected"; }
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+</script>
+</body>
+</html>

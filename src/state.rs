@@ -693,6 +693,18 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Latest runs across all worktrees.
+    pub fn recent_all(&self, limit: i64) -> Result<Vec<Run>> {
+        let mut statement = self.conn.prepare(&format!("{RUN_SELECT} ORDER BY started DESC, id DESC LIMIT ?1"))?;
+        Ok(statement.query_map(params![limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Latest releases and applies across units and environments.
+    pub fn recent_releases(&self, limit: i64) -> Result<Vec<Release>> {
+        let mut statement = self.conn.prepare(&format!("{RELEASE_SELECT} ORDER BY started DESC, id DESC LIMIT ?1"))?;
+        Ok(statement.query_map(params![limit], release_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn recent(&self, worktree: &str, limit: i64) -> Result<Vec<Run>> {
         let mut statement = self.conn.prepare(&format!(
             "{RUN_SELECT} WHERE worktree = ?1 ORDER BY started DESC, id DESC LIMIT ?2"
