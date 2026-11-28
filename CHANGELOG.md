@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Pool agents: the executor's environment (the pool's database URL with its
+  password among it) reaches `docker run` through `--env-file` — a 0600 file
+  in the agent's `tmp/`, removed once the container exists (`--cidfile`) and
+  on every error — instead of `-e KEY=VALUE`, which showed it to everyone in
+  `ps` and /proc. A slot stays locked for as long as anything uses it: the
+  hourly cache trim leaves the targets of claimed slots alone (it dropped the
+  incremental data of a running build), an executor still running when the
+  agent gives up on its batch is stopped (with its container and test stacks)
+  before the slot is free, the Docker client of a containerized executor holds
+  the slot's lock too (a container outliving a killed agent keeps its slot),
+  and a claim on a lock file `remove_idle` already unlinked does not count.
 - A run for the pool (`--remote`, and the queue's and release gates' runs) whose
   pending check no live agent can take, natively or in the run's image, runs on
   this machine and says which check made it stay: a repository with Mac-only

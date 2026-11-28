@@ -11,7 +11,8 @@
 //!   all of them is above the total cap,
 //! * keeps Docker's build cache and unused images within bounds.
 //!
-//! Only caches go; sources, results and production data are never touched.
+//! Only caches go; sources, results and production data are never touched,
+//! and a slot's build directories only while no batch holds the slot.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -169,22 +170,47 @@ pub fn targets(cache: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Applies the limits; returns the bytes freed.
+/// The slot directory (`<cache>/slots/<repo>/<index>`) a target of `targets`
+/// belongs to, if it is a slot's.
+fn slot_of(cache: &Path, target: &Path) -> Option<PathBuf> {
+    target.strip_prefix(cache.join("slots")).ok()?;
+    let slot = target.parent()?.parent()?;
+    Some(slot.to_path_buf())
+}
+
+/// What may be deleted in `target` now: a slot's target only while its slot
+/// is free, held (`Some(Some(lock))`) until the deletion is over. A batch
+/// builds in a claimed slot; deleting under it fails the build ("failed to
+/// move dependency graph … No such file or directory"). `None`: leave it.
+fn may_delete(cache: &Path, target: &Path) -> Option<Option<std::fs::File>> {
+    match slot_of(cache, target) {
+        Some(slot) => crate::slots::hold(&slot).ok().flatten().map(Some),
+        None => Some(None),
+    }
+}
+
+/// Applies the limits; returns the bytes freed. Targets of slots a batch
+/// holds are left alone (they count towards the total all the same).
 pub fn prune(cache: &Path, limits: Limits) -> u64 {
     let mut freed = 0;
+    let mut total: u64 = 0;
     let mut sizes: Vec<(PathBuf, u64)> = Vec::new();
     for target in targets(cache) {
+        let Some(_hold) = may_delete(cache, &target) else {
+            total += size(&target);
+            continue;
+        };
         freed += trim_target(&target);
         let mut bytes = size(&target);
         if bytes > limits.per_target {
             freed += drop_incremental(&target);
             bytes = size(&target);
         }
+        total += bytes;
         sizes.push((target, bytes));
     }
     // Over the total: the least recently used targets go first (a slot's
     // directory changes whenever a check builds in it).
-    let mut total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
     sizes.sort_by_key(|(path, _)| {
         path.metadata()
             .and_then(|meta| meta.modified())
@@ -194,7 +220,10 @@ pub fn prune(cache: &Path, limits: Limits) -> u64 {
         if total <= limits.total {
             break;
         }
-        // A target a build holds open is not empty after: it is simply rebuilt.
+        // A batch may have claimed the slot since: ask again.
+        let Some(_hold) = may_delete(cache, &path) else {
+            continue;
+        };
         if std::fs::remove_dir_all(&path).is_ok() {
             let _ = std::fs::create_dir_all(&path);
             freed += bytes;
@@ -295,6 +324,42 @@ mod tests {
         assert!(!a.join("debug/deps/liba.rlib").exists());
         assert!(a.exists(), "the directory itself stays for the next build");
         assert!(b.join("debug/deps/libb.rlib").exists());
+    }
+
+    /// The incident of 28.11: the hourly trim dropped the incremental data of
+    /// a slot a batch was building in, and the build failed.
+    #[test]
+    fn a_slot_a_batch_holds_is_not_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("slots/repo");
+        let busy = crate::slots::claim(&root, 2, "misc.unit").unwrap();
+        assert_eq!(busy.index, 0);
+        let a = busy.cache("cargo-target");
+        let b = root.join("1/cache/cargo-target");
+        file(
+            &a.join("debug/incremental/misc/s-working/dep-graph.part.bin"),
+            200_000,
+        );
+        file(&a.join("debug/deps/libold.rlib"), 200_000);
+        file(&b.join("debug/incremental/c/s/data"), 200_000);
+        file(&b.join("debug/deps/libb.rlib"), 200_000);
+        age(&a.join("debug/deps/libold.rlib"), 4 * 24 * 3600);
+        age(&a.join("debug/incremental/misc/s-working"), 7 * 3600);
+        // Above every cap: everything would go.
+        let limits = Limits {
+            per_target: 100_000,
+            total: 100_000,
+        };
+        prune(dir.path(), limits);
+        assert!(
+            a.join("debug/incremental/misc/s-working/dep-graph.part.bin")
+                .exists()
+        );
+        assert!(a.join("debug/deps/libold.rlib").exists());
+        // The free slot is trimmed as before.
+        assert!(!b.join("debug/incremental").exists());
+        assert!(!b.join("debug/deps/libb.rlib").exists());
+        drop(busy);
     }
 
     #[test]
