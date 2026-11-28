@@ -926,6 +926,185 @@ fn tracked_work_carries_the_turn_from_claim_to_close() {
 }
 
 #[test]
+fn budget_proposes_approved_work_and_records_the_leads_answer() {
+    let project = Project::new("");
+    let sent = project.root().join("sent.txt");
+    let config = project.root().join("budget.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "packs": [
+                {"name": "b", "usage": ["sh", "-c", "echo '{\"left\": 40}'"], "reserve": 3,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "sun", "time": "07:00", "zone": "UTC"},
+                 "env": {"CITRUS_TEST_NO_SUCH_VARIABLE": "x"}},
+                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
+            ],
+            "agent": {"program": "citrus-test-no-such-agent", "arg": "-p"},
+            "notify": ["sh", "-c", format!("cat >> {}", sent.display())],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let (created, code) = project.json(&[
+        "work",
+        "new",
+        "Ship it",
+        "--id",
+        "ship",
+        "--approve",
+        "--priority",
+        "owner",
+        "--kind",
+        "text",
+        "--estimate",
+        "4",
+    ]);
+    assert_eq!(code, 0, "{created}");
+    assert!(created["task"]["approved"].is_i64(), "{created}");
+    assert_eq!(created["task"]["priority"], "owner");
+    assert_eq!(
+        project.json(&["work", "new", "Polish", "--id", "polish"]).1,
+        0
+    );
+    assert_ne!(
+        project
+            .json(&["work", "plan", "polish", "--priority", "urgent"])
+            .1,
+        0
+    );
+    let (planned, code) = project.json(&[
+        "work",
+        "plan",
+        "polish",
+        "--approve",
+        "--priority",
+        "later",
+        "--kind",
+        "text",
+    ]);
+    assert_eq!(code, 0, "{planned}");
+    assert_eq!(planned["task"]["priority"], "later", "{planned}");
+    // Not approved: never proposed.
+    assert_eq!(project.json(&["work", "new", "Idea", "--id", "idea"]).1, 0);
+
+    let (dry, code) = project.json(&["budget", "tick", "--dry-run", "--config", config]);
+    assert_eq!(code, 0, "{dry}");
+    let packs = dry["budget"]["packs"].as_array().unwrap();
+    assert_eq!(packs.len(), 2, "{dry}");
+    assert!(packs.iter().all(|pack| pack["decision"] == "take"), "{dry}");
+    let proposed: Vec<&str> = dry["budget"]["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|proposal| proposal["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(proposed, ["t-ship", "t-polish"], "{dry}");
+    assert!(!sent.exists(), "a dry run sends nothing");
+
+    let (ticked, code) = project.json(&["budget", "tick", "--config", config]);
+    assert_eq!(code, 0, "{ticked}");
+    let ids: Vec<String> = ticked["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| pair[0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 2, "{ticked}");
+    let message = fs::read_to_string(&sent).unwrap();
+    assert!(
+        message.contains(&ids[0]) && message.contains("forecast"),
+        "{message}"
+    );
+    // The same proposals are not sent again.
+    let (again, _) = project.json(&["budget", "tick", "--config", config]);
+    assert!(again["sent"].as_array().unwrap().is_empty(), "{again}");
+    assert_eq!(again["open"].as_array().unwrap().len(), 2, "{again}");
+
+    // The lead accepts one for lead2 and rejects the other.
+    let ship = &ids[0];
+    let polish = &ids[1];
+    assert_ne!(
+        project.json(&["budget", "accept", ship, "--as", "agent"]).1,
+        0
+    );
+    assert_eq!(
+        project
+            .citrus(&["budget", "accept", ship, "--as", "lead2"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let (task, _) = project.json(&["work", "show", "ship"]);
+    assert_eq!(task["task"]["turn"], "lead2", "{task}");
+    assert!(!task["task"]["pack"].as_str().unwrap().is_empty(), "{task}");
+    assert_ne!(
+        project.json(&["budget", "accept", ship]).1,
+        0,
+        "decided already"
+    );
+    let rejected = project.citrus(&[
+        "budget",
+        "edit",
+        polish,
+        "--reject",
+        "--estimate",
+        "9",
+        "not today",
+    ]);
+    assert_eq!(
+        rejected.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    let (task, _) = project.json(&["work", "show", "polish"]);
+    assert_eq!(task["task"]["estimate"], 9.0, "{task}");
+    // Both answered: the next tick proposes neither.
+    let (after, _) = project.json(&["budget", "tick", "--dry-run", "--config", config]);
+    assert!(
+        after["budget"]["proposals"].as_array().unwrap().is_empty(),
+        "{after}"
+    );
+
+    // A run's cost is recorded from the agent's JSON result.
+    let result = project.root().join("result.json");
+    fs::write(
+        &result,
+        r#"{"type":"result","total_cost_usd":2.5,"usage":{"input_tokens":7,"output_tokens":3}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        project
+            .json(&[
+                "budget", "record", "r-1", "--task", "ship", "--pack", "a", "--pid", "999999"
+            ])
+            .1,
+        0
+    );
+    let (ended, code) = project.json(&[
+        "budget",
+        "record",
+        "r-1",
+        "--result",
+        result.to_str().unwrap(),
+        "--exit",
+        "0",
+    ]);
+    assert_eq!(code, 0, "{ended}");
+    assert_eq!(ended["run"]["usd"], 2.5, "{ended}");
+    let (shown, code) = project.json(&["budget", "--config", config]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown["budget"]["errors"].as_array().unwrap().is_empty(),
+        "{shown}"
+    );
+}
+
+#[test]
 fn task_and_tasks_keep_describing_worktrees() {
     let project = Project::new("");
     // Words that name `work` commands are a title here, as before.

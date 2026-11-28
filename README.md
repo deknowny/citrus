@@ -56,6 +56,7 @@ their results shared, reusable and short.
 | `citrus queue add [--release <unit>]` | Queue the committed branch: it lands on the base in a checked batch, then releases the unit |
 | `citrus tasks` / `citrus task <title>` / `citrus agree <key>` | Every worktree as a task — branch, unmerged commits, runs, what it does and what blocks it — and the agreements between tasks |
 | `citrus work new/claim/report/verify/close` / `citrus works --stuck` | Tracked work: one piece of work from its card through the queue to a verified release, whose turn it is, and what nobody moves ([docs/tasks.md](docs/tasks.md)) |
+| `citrus budget` / `budget tick` / `budget accept\|edit <id>` | Admission control under weekly usage limits: forecast each pack at its reset and propose approved work that fits, started work first, by priority, within machine limits ([docs/budget.md](docs/budget.md)) |
 | `citrus version reserve <start> --scope …` / `check` / `source` / `list` | Release versions held by one committed source; a retry gets the same one, another source the next free one ([docs/releases.md](docs/releases.md#versions)) |
 | `citrus diff <env>` / `citrus apply <env> --approve` | What an environment runs versus what HEAD builds; build what is missing by input key and roll it out by digest ([docs/design/declarative.md](docs/design/declarative.md)) |
 | `citrus release start <unit> --approve` | Release a unit from HEAD: version → build → deploy → postcheck with gates, an environment lock, recovery of interrupted steps and rollback ([docs/releases.md](docs/releases.md)) |

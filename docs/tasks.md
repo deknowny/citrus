@@ -75,3 +75,10 @@ entries release (`queue add --release`).
 
 The turn's holder is the lead while the turn is Citrus's. `--stuck` only
 reports; delivering the lines (a watcher every few minutes) is the project's.
+
+## Budget queue
+
+`work new --approve --priority … --kind … --estimate …` and `work plan <task>`
+(`--approve`, `--unapprove`, `--priority`, `--kind`, `--estimate <percent>|auto`,
+`--pack <name>|any`) place a task in the queue `citrus budget` starts work from
+under usage limits ([budget.md](budget.md)). `works` shows them in brackets.
