@@ -1177,7 +1177,8 @@ pub fn evaluate(
             .iter()
             .filter(|run| run.pack == pack.name && !run.stopped)
             .collect();
-        let running_cost: f64 = active.iter().map(|run| run.remaining).sum();
+        // An empty f64 sum is -0.0, printed as "-0.0%".
+        let running_cost: f64 = active.iter().map(|run| run.remaining).sum::<f64>() + 0.0;
         let background_cost = bg.until(&reset_rule.zone, now, reset);
         let forecast = forecast(usage.left, running_cost, background_cost);
         let raw = decide(forecast, pack.reserve, config.margin);
@@ -1316,6 +1317,15 @@ pub fn message(evaluation: &Evaluation, ids: &[(String, Proposal)]) -> String {
     lines.join("\n") + "\n"
 }
 
+/// `9h50m` under a day, `68h` above: a reset is read in hours.
+fn in_hours(hours: f64) -> String {
+    if hours >= 24.0 {
+        format!("{hours:.0}h")
+    } else {
+        crate::report::age((hours * 3600.0) as i64)
+    }
+}
+
 pub fn pack_line(pack: &PackState) -> String {
     format!(
         "pack {} ({}): left {:.1}%, reset {} (in {}), running {} (~{:.1}%), background ~{:.1}% ({}), forecast {:.1}%, reserve {:.1}% → {}{}",
@@ -1323,7 +1333,7 @@ pub fn pack_line(pack: &PackState) -> String {
         pack.title,
         pack.left,
         pack.reset_local,
-        crate::report::age((pack.hours_left * 3600.0) as i64),
+        in_hours(pack.hours_left),
         pack.agents,
         pack.running,
         pack.background,
@@ -1678,6 +1688,12 @@ mod tests {
         task.kind = "text".into();
         task.estimate = None;
         assert_eq!(estimate(&task, &history, &config), (5.0, 1.5, "default"));
+    }
+
+    #[test]
+    fn resets_read_in_hours() {
+        assert_eq!(in_hours(68.4), "68h");
+        assert_eq!(in_hours(9.5), "9h30m");
     }
 
     #[test]
