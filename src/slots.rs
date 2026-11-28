@@ -21,14 +21,28 @@ const WAIT: Duration = Duration::from_secs(30 * 60);
 pub const IDLE_DAYS: u64 = 14;
 
 /// A claimed slot; the claim ends when it is dropped.
+///
+/// The claim is a `flock` on `<root>/<index>.lock`: everything that deletes
+/// inside a slot (idle slots, cache trims of this agent or of the machine's
+/// own scripts) takes the same lock first and leaves a held slot alone. So the
+/// lock must be held for as long as anything uses the slot's directory: the
+/// agent keeps it until the batch's executor and containers are gone, and the
+/// Docker client of a containerized executor holds it too (`lock_fd`), so a
+/// container still running after the agent died keeps its slot.
 #[derive(Debug)]
 pub struct Slot {
     pub index: usize,
     dir: PathBuf,
-    _lock: File,
+    lock: File,
 }
 
 impl Slot {
+    /// The descriptor holding the claim, for a child that should hold it too
+    /// (it stays `O_CLOEXEC` here; see `pool::execute`).
+    pub fn lock_fd(&self) -> std::os::fd::RawFd {
+        self.lock.as_raw_fd()
+    }
+
     /// The tree: the same path every time this slot is used.
     pub fn tree(&self) -> PathBuf {
         self.dir.join("tree")
@@ -63,7 +77,11 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
     // SAFETY: flock on a descriptor this process owns.
     let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if status == 0 {
-        return Ok(Some(file));
+        // `remove_idle` unlinks the lock file of a slot it deleted while it
+        // holds it: whoever opened that file before the unlink would now lock
+        // a file nobody else sees, beside a holder of the new one. Only a lock
+        // on the file the path names now counts.
+        return Ok(same_file(&file, path).then_some(file));
     }
     let error = std::io::Error::last_os_error();
     if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -71,6 +89,29 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
     } else {
         Err(error).with_context(|| format!("flock {}", path.display()))
     }
+}
+
+/// Whether `file` is (still) the file at `path`.
+fn same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+/// The lock of the slot whose directory is `slot` (`<root>/<index>`), taken
+/// without waiting: `None` while a batch (or anyone else) holds it. Whoever
+/// deletes inside a slot holds this first.
+pub fn hold(slot: &Path) -> Result<Option<File>> {
+    let (Some(root), Some(index)) = (slot.parent(), slot.file_name()) else {
+        bail!("{} is not a slot directory", slot.display());
+    };
+    let index = index.to_string_lossy();
+    if index.parse::<usize>().is_err() {
+        bail!("{} is not a slot directory", slot.display());
+    }
+    try_lock(&root.join(format!("{index}.lock")))
 }
 
 /// A free slot of `root` (`<agent cache>/slots/<repository>`), of `count`: the one
@@ -91,11 +132,7 @@ pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
             std::fs::create_dir_all(&dir)?;
             if let Some(lock) = try_lock(&root.join(format!("{index}.lock")))? {
                 let _ = std::fs::write(dir.join("last-work"), work);
-                return Ok(Slot {
-                    index,
-                    dir,
-                    _lock: lock,
-                });
+                return Ok(Slot { index, dir, lock });
             }
         }
         if started.elapsed() > WAIT {
@@ -133,6 +170,8 @@ pub fn remove_idle(root: &Path, days: u64) -> Vec<usize> {
         let Ok(Some(_lock)) = try_lock(&entry.path()) else {
             continue;
         };
+        // The lock file goes while it is held: a claim that opened it before
+        // sees it is no longer the file at the path (`try_lock`).
         if std::fs::remove_dir_all(root.join(index.to_string())).is_ok() {
             let _ = std::fs::remove_file(entry.path());
             removed.push(index);
@@ -285,6 +324,44 @@ mod tests {
         assert!(!other.exists());
         assert!(dir.path().join("0").exists(), "a held slot stays");
         drop(held);
+    }
+
+    #[test]
+    fn a_held_slot_cannot_be_held_by_a_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = claim(dir.path(), 2, "a").unwrap();
+        // Another open of the same lock file, as a cache trim does it.
+        assert!(hold(&dir.path().join("0")).unwrap().is_none());
+        assert!(hold(&dir.path().join("1")).unwrap().is_some());
+        drop(slot);
+        let trim = hold(&dir.path().join("0")).unwrap();
+        assert!(trim.is_some());
+        // And a batch does not get a slot a trim holds.
+        assert_eq!(claim(dir.path(), 2, "a").unwrap().index, 1);
+        assert!(hold(&dir.path().join("cache")).is_err());
+    }
+
+    #[test]
+    fn a_lock_file_unlinked_under_its_holder_is_not_a_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0.lock");
+        // A claim opens the file, then `remove_idle` unlinks it and lets go.
+        let early = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let now = try_lock(&path).unwrap().expect("the new file is free");
+        // SAFETY: flock on a descriptor this test owns.
+        let locked = unsafe { libc::flock(early.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked, 0, "the unlinked file is lockable");
+        assert!(
+            !same_file(&early, &path),
+            "but it is not the slot's lock any more"
+        );
+        drop(now);
     }
 
     #[test]

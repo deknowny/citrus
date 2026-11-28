@@ -1855,6 +1855,147 @@ fn overlay(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The environment of a containerized executor, in a file only the agent can
+/// read: `docker run -e KEY=VALUE` would put the pool's database URL, password
+/// and all, into the Docker client's argv, which every user of the machine
+/// sees in `ps` and /proc. The client reads the file before it creates the
+/// container (`--cidfile` says when that happened); the file goes then, or
+/// when this is dropped, whichever comes first.
+struct EnvFile {
+    path: PathBuf,
+    cidfile: PathBuf,
+}
+
+impl EnvFile {
+    /// Writes `env` to `<dir>/<name>.env` (0600, in a 0700 directory) and
+    /// points `command` (a `docker run`) at it.
+    fn pass(
+        command: &mut Command,
+        dir: &Path,
+        name: &str,
+        env: &[(String, String)],
+    ) -> Result<EnvFile> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut text = String::new();
+        for (key, value) in env {
+            if key.contains(['=', '\n']) || value.contains('\n') {
+                bail!("{key} cannot be passed in an env file");
+            }
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        let envfile = EnvFile {
+            path: dir.join(format!("{name}.env")),
+            cidfile: dir.join(format!("{name}.cid")),
+        };
+        // What a killed agent left under this name.
+        let _ = std::fs::remove_file(&envfile.path);
+        let _ = std::fs::remove_file(&envfile.cidfile);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&envfile.path)
+            .with_context(|| format!("create {}", envfile.path.display()))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        command
+            .arg("--env-file")
+            .arg(&envfile.path)
+            .arg("--cidfile")
+            .arg(&envfile.cidfile);
+        Ok(envfile)
+    }
+
+    /// Whether the container exists: the client has read the file.
+    fn read(&self) -> bool {
+        std::fs::metadata(&self.cidfile).is_ok_and(|meta| meta.len() > 0)
+    }
+}
+
+impl Drop for EnvFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.cidfile);
+    }
+}
+
+/// A batch's executor. Until it is dropped nothing of the batch may run any
+/// more: dropping it (an error of the agent half way, a panic) stops the
+/// executor, its container and the containers its checks started, and waits
+/// for them, so the slot the batch holds is free only when nothing uses it.
+struct Executor {
+    child: std::process::Child,
+    /// The executor's container (`docker run --name`), when it runs in one.
+    container: Option<String>,
+    batch: String,
+    /// The executor ended by itself and was waited for.
+    ended: bool,
+}
+
+impl Executor {
+    fn wait(&mut self) -> Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.ended = true;
+        Ok(status)
+    }
+
+    /// Stops the container (the Docker client then ends) and the executor.
+    fn kill(&mut self) {
+        if let Some(name) = &self.container {
+            let _ = Command::new("docker")
+                .args(["kill", name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.kill();
+            let _ = self.child.wait();
+            // `docker kill` only signals; `rm -f` returns once it is gone.
+            if let Some(name) = &self.container {
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", name])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        // Test stacks of the batch mount its tree: they go before the slot.
+        remove_batch(&self.batch);
+    }
+}
+
+/// Lets the child keep `fd` open across exec (Rust opens everything
+/// `O_CLOEXEC`). Only the child's copy changes.
+fn inherit_fd(command: &mut Command, fd: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: fcntl is async-signal-safe; it runs in the forked child on a
+    // descriptor the parent keeps open until the child has started.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn shell_quote(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -2391,6 +2532,7 @@ fn execute(
     let desktop = in_container && std::env::consts::OS != "linux";
     let tree_volume = desktop.then(|| format!("{name}-tree"));
     let mut command;
+    let mut envfile: Option<EnvFile> = None;
     if in_container {
         emit(
             client,
@@ -2479,14 +2621,23 @@ fn execute(
             .args(["-v", "/var/run/docker.sock:/var/run/docker.sock"])
             .arg("-w")
             .arg(&tree);
-        for (key, value) in &env {
-            let value = if key == "CITRUS_POOL_CACHE" {
-                "/citrus-cache"
-            } else {
-                value
-            };
-            command.arg("-e").arg(format!("{key}={value}"));
-        }
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(key, value)| {
+                let value = if key == "CITRUS_POOL_CACHE" {
+                    "/citrus-cache".to_owned()
+                } else {
+                    value.clone()
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        envfile = Some(EnvFile::pass(
+            &mut command,
+            &machine.cache.join("tmp"),
+            &name,
+            &env,
+        )?);
         // The tree belongs to the agent's user, not the container's.
         command.args([
             "-e",
@@ -2521,7 +2672,8 @@ fn execute(
         command.env_remove("CITRUS_POOL");
     }
     // One pipe for stdout and stderr keeps the lines in order.
-    let mut child = Command::new("sh")
+    let mut wrapper = Command::new("sh");
+    wrapper
         .arg("-c")
         .arg("exec \"$@\" 2>&1")
         .arg("citrus-agent")
@@ -2535,11 +2687,23 @@ fn execute(
         .env_remove("CITRUS_POOL")
         .current_dir(command.get_current_dir().unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start the executor")?;
+        .stdout(Stdio::piped());
+    // The Docker client lives exactly as long as the container: holding the
+    // slot's lock too, it keeps the slot claimed while the container uses it
+    // even if this agent dies first (the kernel lets go of the agent's lock
+    // then). A native executor does not get it: a daemon a build starts
+    // (sccache) would keep it, and the slot, forever.
+    if in_container {
+        inherit_fd(&mut wrapper, slot.lock_fd());
+    }
+    let mut executor = Executor {
+        child: wrapper.spawn().context("start the executor")?,
+        container: in_container.then(|| name.clone()),
+        batch: batch.to_owned(),
+        ended: false,
+    };
     let (sender, receiver) = mpsc::channel::<String>();
-    let stdout = child.stdout.take().context("no stdout")?;
+    let stdout = executor.child.stdout.take().context("no stdout")?;
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
@@ -2555,6 +2719,10 @@ fn execute(
     let mut cancelled = false;
     let mut stopped = false;
     loop {
+        // The client has read the environment once the container exists.
+        if envfile.as_ref().is_some_and(EnvFile::read) {
+            envfile = None;
+        }
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
                 if let Some(rest) = line.strip_prefix("CITRUS_TARGET ") {
@@ -2607,14 +2775,7 @@ fn execute(
         if !cancelled && STOP.load(Ordering::SeqCst) {
             cancelled = true;
             stopped = true;
-            if in_container {
-                let _ = Command::new("docker")
-                    .args(["kill", &name])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = child.kill();
+            executor.kill();
         }
         if !cancelled && looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
@@ -2623,19 +2784,24 @@ fn execute(
                 .get(0);
             if state == "cancelled" {
                 cancelled = true;
-                if in_container {
-                    let _ = Command::new("docker")
-                        .args(["kill", &name])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                let _ = child.kill();
+                executor.kill();
             }
         }
     }
     let _ = reader.join();
-    let status = child.wait()?;
+    // A killed executor is gone only when its container is: `Executor::drop`
+    // waits for that.
+    let status = if cancelled {
+        let status = executor.child.wait()?;
+        drop(envfile);
+        drop(executor);
+        status
+    } else {
+        drop(envfile);
+        let status = executor.wait()?;
+        drop(executor);
+        status
+    };
     if let Some(volume) = &tree_volume {
         let _ = Command::new("docker")
             .args(["volume", "rm", "-f", volume])
@@ -2707,6 +2873,35 @@ fn remove_leftovers(keep: &BTreeSet<String>) {
     if std::env::var_os("CITRUS_TEST_POOL").is_some() {
         return;
     }
+    let active: BTreeSet<String> = ACTIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .chain(keep)
+        .cloned()
+        .collect();
+    let removed = remove_containers(|name, run, batch| match batch {
+        Some(batch) => !active.contains(batch),
+        None if name.starts_with("citrus-r-") => !active.iter().any(|batch| batch.starts_with(run)),
+        None => false,
+    });
+    if !removed.is_empty() {
+        eprintln!(
+            "citrus agent: removed {} containers no running batch owns: {}",
+            removed.len(),
+            removed.join(", ")
+        );
+    }
+}
+
+/// The test stacks `batch` started (and left): they go with the batch.
+fn remove_batch(batch: &str) {
+    remove_containers(|_, _, named| named == Some(batch));
+}
+
+/// Removes the containers (and their Compose volumes and networks) of pool
+/// batches `leftover(name, run, batch)` picks; returns their names.
+fn remove_containers(leftover: impl Fn(&str, &str, Option<&str>) -> bool) -> Vec<String> {
     let Ok(output) = Command::new("docker")
         .args([
             "ps",
@@ -2717,18 +2912,11 @@ fn remove_leftovers(keep: &BTreeSet<String>) {
         .stderr(Stdio::null())
         .output()
     else {
-        return;
+        return Vec::new();
     };
     if !output.status.success() {
-        return;
+        return Vec::new();
     }
-    let active: BTreeSet<String> = ACTIVE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .chain(keep)
-        .cloned()
-        .collect();
     let mut projects = BTreeSet::new();
     let mut removed = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -2743,14 +2931,7 @@ fn remove_leftovers(keep: &BTreeSet<String>) {
         };
         // Only what pool batches start: executors `citrus-<run>-…` and test
         // stacks named after a batch.
-        let leftover = match &batch {
-            Some(batch) => !active.contains(batch),
-            None if name.starts_with("citrus-r-") => {
-                !active.iter().any(|batch| batch.starts_with(&run))
-            }
-            None => false,
-        };
-        if !leftover {
+        if !leftover(name, &run, batch.as_deref()) {
             continue;
         }
         let _ = Command::new("docker")
@@ -2782,13 +2963,7 @@ fn remove_leftovers(keep: &BTreeSet<String>) {
             }
         }
     }
-    if !removed.is_empty() {
-        eprintln!(
-            "citrus agent: removed {} containers no running batch owns: {}",
-            removed.len(),
-            removed.join(", ")
-        );
-    }
+    removed
 }
 
 /// Free space the cache disk must keep before a batch starts.
@@ -3084,6 +3259,113 @@ mod tests {
         );
         assert_eq!(pool_names("garvis-test"), None);
         assert_eq!(pool_names("postgres"), None);
+    }
+
+    #[test]
+    fn the_pool_password_is_in_a_private_file_not_in_argv() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp");
+        let url = "postgres://citrus:s3cret@pool.example:5432/citrus?sslmode=require";
+        let env = vec![
+            ("CITRUS_AGENT_POOL".to_owned(), url.to_owned()),
+            ("CITRUS_STATE".to_owned(), url.to_owned()),
+            ("CITRUS_POOL_RUN".to_owned(), "r-1".to_owned()),
+        ];
+        let mut command = Command::new("docker");
+        command.args(["run", "--rm"]);
+        let envfile = EnvFile::pass(&mut command, &tmp, "citrus-r-1-abc", &env).unwrap();
+        command.arg("image");
+        let argv: Vec<String> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv.iter().all(|arg| !arg.contains("s3cret")), "{argv:?}");
+        assert!(!argv.iter().any(|arg| arg == "-e"), "{argv:?}");
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--env-file" && pair[1] == envfile.path.to_string_lossy())
+        );
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&envfile.path), 0o600);
+        assert_eq!(mode(&tmp), 0o700);
+        assert_eq!(
+            std::fs::read_to_string(&envfile.path).unwrap(),
+            format!("CITRUS_AGENT_POOL={url}\nCITRUS_STATE={url}\nCITRUS_POOL_RUN=r-1\n")
+        );
+        // Until the container exists the client may still read it.
+        assert!(!envfile.read());
+        std::fs::write(&envfile.cidfile, "0123abcd").unwrap();
+        assert!(envfile.read());
+        let (path, cidfile) = (envfile.path.clone(), envfile.cidfile.clone());
+        drop(envfile);
+        assert!(!path.exists() && !cidfile.exists());
+        // A file a killed agent left is replaced, and a value that cannot be
+        // written fails before anything is started.
+        std::fs::write(&path, "old").unwrap();
+        let again = EnvFile::pass(&mut Command::new("docker"), &tmp, "citrus-r-1-abc", &env);
+        assert!(again.is_ok());
+        drop(again);
+        assert!(!path.exists());
+        let bad = vec![("A".to_owned(), "two\nlines".to_owned())];
+        assert!(EnvFile::pass(&mut Command::new("docker"), &tmp, "x", &bad).is_err());
+        assert!(!tmp.join("x.env").exists());
+    }
+
+    /// The agent dies (or lets go of the slot) while the Docker client of its
+    /// batch still runs: the client holds the slot's lock until it ends, so a
+    /// cache trim cannot take the slot under the container.
+    #[test]
+    fn the_docker_client_keeps_the_slot_claimed_after_the_agent_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = crate::slots::claim(dir.path(), 1, "a").unwrap();
+        let mut client = Command::new("sleep");
+        client.arg("30");
+        inherit_fd(&mut client, slot.lock_fd());
+        let mut client = client.spawn().unwrap();
+        // A child without it does not hold the slot.
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        drop(slot);
+        assert!(
+            crate::slots::hold(&dir.path().join("0")).unwrap().is_none(),
+            "the client still holds the slot"
+        );
+        client.kill().unwrap();
+        client.wait().unwrap();
+        // Another test's child may hold a copy of every descriptor for the
+        // moment between its fork and exec.
+        let free = (0..100).any(|_| {
+            let free = crate::slots::hold(&dir.path().join("0")).unwrap().is_some();
+            if !free {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            free
+        });
+        assert!(free, "the slot is free once the client is gone");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// An error of the agent half way through a batch (a lost connection to
+    /// the pool) used to leave the executor running while the slot was given
+    /// back: the executor goes first now.
+    #[test]
+    fn a_dropped_executor_is_stopped_before_its_slot_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = crate::slots::claim(dir.path(), 1, "a").unwrap();
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let executor = Executor {
+            child,
+            container: None,
+            batch: "r-20261128-192848-b9e2-000000-1".into(),
+            ended: false,
+        };
+        // Dropped in the order `execute` declares them: executor, then slot.
+        drop(executor);
+        // SAFETY: signal 0 only asks whether the process exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the executor is gone");
+        drop(slot);
     }
 
     #[test]
