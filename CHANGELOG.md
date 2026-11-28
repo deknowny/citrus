@@ -13,6 +13,19 @@
   before the slot is free, the Docker client of a containerized executor holds
   the slot's lock too (a container outliving a killed agent keeps its slot),
   and a claim on a lock file `remove_idle` already unlinked does not count.
+- `citrus budget` (docs/budget.md): admission control for agent work under
+  weekly usage limits. Every tick (`budget tick`) reads each pack's left
+  percent, forecasts it at the pack's reset (running tasks' remaining cost,
+  background by hour of day from history, reserve), decides take/hold/stop
+  with a 30-minute hysteresis and proposes approved work: started work first,
+  then by priority; small tasks to the pack resetting first, large ones to the
+  other, none that does not fit before the reset or a machine limit. The lead
+  answers with `budget accept|edit <id>`; the answer stays on the task.
+  `budget record` keeps agent runs and their cost (`claude -p --output-format
+  json`) as history for estimates. Pauses stop an agent (SIGSTOP), never kill
+  it; carried out without asking only with `auto`.
+- `citrus work new|plan`: `--approve`, `--priority owner|prod|plan|later`,
+  `--kind`, `--estimate`, `--pack` — a task's place in the budget queue.
 - A run for the pool (`--remote`, and the queue's and release gates' runs) whose
   pending check no live agent can take, natively or in the run's image, runs on
   this machine and says which check made it stay: a repository with Mac-only

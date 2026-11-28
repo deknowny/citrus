@@ -7,6 +7,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // A CLI: stdout is the interface.
 
 mod apply;
+mod budget;
 mod config;
 mod depinfo;
 mod deploy;
@@ -35,6 +36,7 @@ mod resources;
 mod slots;
 mod state;
 mod tasks;
+mod tz;
 mod versions;
 mod work;
 
@@ -197,6 +199,16 @@ enum Command {
     Work {
         #[command(subcommand)]
         action: WorkAction,
+    },
+    /// Admission control under weekly usage limits: what is left of each
+    /// pack, the forecast at its reset, and which approved work to start,
+    /// resume or pause (docs/budget.md).
+    Budget {
+        #[command(subcommand)]
+        action: Option<BudgetAction>,
+        /// The configuration (default CITRUS_BUDGET, ~/.config/citrus/budget.json).
+        #[arg(long, global = true)]
+        config: Option<std::path::PathBuf>,
     },
     /// Tracked work as stored: step, whose turn, who holds it.
     Works {
@@ -608,6 +620,37 @@ enum WorkAction {
         /// The assignment in full.
         #[arg(long)]
         about: Option<String>,
+        /// Approved for the budget queue (`citrus budget`).
+        #[arg(long)]
+        approve: bool,
+        /// owner, prod, plan or later.
+        #[arg(long)]
+        priority: Option<String>,
+        /// What kind of work: ios-build, server, text…
+        #[arg(long)]
+        kind: Option<String>,
+        /// Its cost in percent of a pack (default: from history of its kind).
+        #[arg(long)]
+        estimate: Option<f64>,
+    },
+    /// Queue fields of a task: approval, priority, kind, cost, pack.
+    Plan {
+        task: String,
+        #[arg(long, conflicts_with = "unapprove")]
+        approve: bool,
+        #[arg(long)]
+        unapprove: bool,
+        /// owner, prod, plan or later.
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Percent of a pack, or `auto` (from history).
+        #[arg(long)]
+        estimate: Option<String>,
+        /// The pack it must run on, or `any`.
+        #[arg(long)]
+        pack: Option<String>,
     },
     /// Take a task: the turn is the claimant's while it reports within the lease.
     Claim {
@@ -668,6 +711,67 @@ enum WorkAction {
     },
     /// A task with its links and latest events.
     Show { task: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum BudgetAction {
+    /// Read the packs, record them, propose work to the lead (launchd, every 15 min).
+    Tick {
+        /// Record and send nothing: print what would be proposed.
+        #[arg(long)]
+        dry_run: bool,
+        /// Pause and resume agents without asking (overrides the configuration).
+        #[arg(long)]
+        auto: bool,
+    },
+    /// Accept a proposal: the task becomes the turn of `--as` on its pack.
+    Accept {
+        id: String,
+        /// lead or lead2.
+        #[arg(long = "as", value_name = "WHO", default_value = "lead")]
+        who: String,
+    },
+    /// Change a proposal's task (cost, pack, priority, kind) and accept it, or reject it.
+    Edit {
+        id: String,
+        #[arg(long = "as", value_name = "WHO", default_value = "lead")]
+        who: String,
+        #[arg(long)]
+        pack: Option<String>,
+        #[arg(long)]
+        estimate: Option<f64>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Do not do it (the task stays quiet for `reject_quiet`).
+        #[arg(long)]
+        reject: bool,
+        /// Why, in a line.
+        #[arg(value_name = "TEXT")]
+        note: Vec<String>,
+    },
+    /// Record an agent run: its start (task, pack, pid) or its end (cost).
+    Record {
+        /// An id the launcher picks for the run.
+        run: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        pack: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        pid: Option<i64>,
+        /// The run ended now.
+        #[arg(long)]
+        end: bool,
+        /// The agent's `--output-format json` (or stream-json) result.
+        #[arg(long)]
+        result: Option<std::path::PathBuf>,
+        #[arg(long)]
+        exit: Option<i64>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1179,6 +1283,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             Ok(0)
         }
         Command::Work { action } => work_action(&mut context, action, json),
+        Command::Budget { action, config } => {
+            budget_command(&context, action, config.as_deref(), json)
+        }
         Command::Works {
             all,
             turn,
@@ -2983,8 +3090,24 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             turn,
             units,
             about,
+            approve,
+            priority,
+            kind,
+            estimate,
         } => {
             let title = title.join(" ");
+            if let Some(priority) = &priority {
+                budget::check_priority(priority)?;
+            }
+            if let Some(kind) = &kind {
+                work::check_name("a kind", kind)?;
+            }
+            if let Some(estimate) = estimate {
+                anyhow::ensure!(
+                    (0.0..=100.0).contains(&estimate),
+                    "an estimate is a percent"
+                );
+            }
             work::check_title(&title)?;
             work::check_turn(&turn)?;
             if let Some(card) = &card {
@@ -3008,6 +3131,12 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 created: at,
                 updated: at,
                 closed: None,
+                approved: approve.then_some(at),
+                priority: priority.unwrap_or_default(),
+                kind: kind.unwrap_or_default(),
+                estimate,
+                pack: String::new(),
+                paused: None,
             };
             let event = about.unwrap_or_else(|| format!("opened: {}", task.title));
             if !context.store.work_insert(&task, &event)? {
@@ -3191,9 +3320,389 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 Ok(text.map_or_else(|| "closed".to_owned(), |text| format!("closed: {text}")))
             })?
         }
+        WorkAction::Plan {
+            task,
+            approve,
+            unapprove,
+            priority,
+            kind,
+            estimate,
+            pack,
+        } => {
+            if let Some(priority) = &priority {
+                budget::check_priority(priority)?;
+            }
+            if let Some(kind) = &kind {
+                work::check_name("a kind", kind)?;
+            }
+            let estimate = match estimate.as_deref() {
+                None => None,
+                Some("auto") => Some(None),
+                Some(text) => {
+                    let value: f64 = text
+                        .parse()
+                        .with_context(|| format!("an estimate is a percent or auto: {text}"))?;
+                    anyhow::ensure!((0.0..=100.0).contains(&value), "an estimate is a percent");
+                    Some(Some(value))
+                }
+            };
+            if let Some(pack) = &pack
+                && pack != "any"
+            {
+                work::check_name("a pack", pack)?;
+            }
+            anyhow::ensure!(
+                approve
+                    || unapprove
+                    || priority.is_some()
+                    || kind.is_some()
+                    || estimate.is_some()
+                    || pack.is_some(),
+                "plan what: --approve, --unapprove, --priority, --kind, --estimate or --pack"
+            );
+            let id = context.store.work_resolve(&task)?.id;
+            context.store.work_modify(&id, &agent, |task| {
+                ensure_open(task)?;
+                let mut changed = Vec::new();
+                if approve {
+                    task.approved = Some(now() as i64);
+                    changed.push("approved".to_owned());
+                }
+                if unapprove {
+                    task.approved = None;
+                    changed.push("not approved".to_owned());
+                }
+                if let Some(priority) = priority {
+                    changed.push(format!("priority {priority}"));
+                    task.priority = priority;
+                }
+                if let Some(kind) = kind {
+                    changed.push(format!("kind {kind}"));
+                    task.kind = kind;
+                }
+                if let Some(estimate) = estimate {
+                    changed.push(match estimate {
+                        Some(value) => format!("estimate {value}%"),
+                        None => "estimate from history".to_owned(),
+                    });
+                    task.estimate = estimate;
+                }
+                if let Some(pack) = pack {
+                    task.pack = if pack == "any" { String::new() } else { pack };
+                    changed.push(format!(
+                        "pack {}",
+                        if task.pack.is_empty() {
+                            "any"
+                        } else {
+                            &task.pack
+                        }
+                    ));
+                }
+                Ok(format!("plan: {}", changed.join(", ")))
+            })?
+        }
         WorkAction::Show { task } => context.store.work_resolve(&task)?,
     };
     show_work(context, store_task, json)
+}
+
+/// `citrus budget`: show, tick, accept, edit, record.
+fn budget_command(
+    context: &Context,
+    action: Option<BudgetAction>,
+    config: Option<&std::path::Path>,
+    json: bool,
+) -> Result<i32> {
+    let store = &context.store;
+    let agent = exec::agent();
+    let check_who = |who: &str| -> Result<()> {
+        anyhow::ensure!(
+            matches!(who, "lead" | "lead2"),
+            "--as lead or lead2, not {who}"
+        );
+        Ok(())
+    };
+    let open_proposal = |id: &str| -> Result<state::BudgetProposal> {
+        let proposal = store
+            .budget_proposal(id)?
+            .with_context(|| format!("no proposal {id}"))?;
+        anyhow::ensure!(
+            proposal.state == "proposed",
+            "{id} is {} already (by {})",
+            proposal.state,
+            proposal.decided_by
+        );
+        Ok(proposal)
+    };
+    match action {
+        Some(BudgetAction::Record {
+            run,
+            task,
+            pack,
+            kind,
+            pid,
+            end,
+            result,
+            exit,
+        }) => {
+            work::check_name("a run", &run)?;
+            let task = match task {
+                Some(task) => Some(store.work_resolve(&task)?),
+                None => None,
+            };
+            let (usd, tokens) = match &result {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("read {}", path.display()))?;
+                    budget::result_usage(&text)?
+                }
+                None => (None, None),
+            };
+            let at = now() as i64;
+            let record = state::BudgetRun {
+                id: run.clone(),
+                task: task
+                    .as_ref()
+                    .map(|task| task.id.clone())
+                    .unwrap_or_default(),
+                pack: pack.unwrap_or_default(),
+                kind: kind
+                    .or_else(|| task.as_ref().map(|task| task.kind.clone()))
+                    .unwrap_or_default(),
+                pid,
+                started: at,
+                ended: (end || result.is_some()).then_some(at),
+                usd,
+                tokens,
+                exit,
+            };
+            store.budget_run_upsert(&record)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"schema": SCHEMA, "run": record}))?
+                );
+            } else {
+                println!(
+                    "run {run} recorded{}",
+                    usd.map(|usd| format!(": ${usd:.2}")).unwrap_or_default()
+                );
+            }
+            return Ok(0);
+        }
+        Some(BudgetAction::Accept { id, who }) => {
+            check_who(&who)?;
+            let proposal = open_proposal(&id)?;
+            let task = budget::apply(
+                store,
+                &proposal,
+                &who,
+                &agent,
+                &format!("accepted by {who}"),
+            )?;
+            store.budget_decide(&id, "accepted", &who, "")?;
+            println!("{id} accepted: {}", work::describe(&task));
+            return Ok(0);
+        }
+        Some(BudgetAction::Edit {
+            id,
+            who,
+            pack,
+            estimate,
+            priority,
+            kind,
+            reject,
+            note,
+        }) => {
+            check_who(&who)?;
+            let note = note.join(" ");
+            work::check_text(&note)?;
+            let mut proposal = open_proposal(&id)?;
+            if let Some(priority) = &priority {
+                budget::check_priority(priority)?;
+            }
+            if let Some(kind) = &kind {
+                work::check_name("a kind", kind)?;
+            }
+            if let Some(pack) = &pack {
+                work::check_name("a pack", pack)?;
+            }
+            // The answer stays on the task: the next tick estimates with it.
+            store.work_modify(&proposal.task, &agent, |task| {
+                ensure_open(task)?;
+                let mut changed = Vec::new();
+                if let Some(estimate) = estimate {
+                    task.estimate = Some(estimate);
+                    changed.push(format!("estimate {estimate}%"));
+                }
+                if let Some(priority) = priority {
+                    changed.push(format!("priority {priority}"));
+                    task.priority = priority;
+                }
+                if let Some(kind) = kind {
+                    changed.push(format!("kind {kind}"));
+                    task.kind = kind;
+                }
+                if let Some(pack) = &pack {
+                    task.pack = pack.clone();
+                    changed.push(format!("pack {pack}"));
+                }
+                Ok(format!(
+                    "budget {id} {} by {who}{}{}",
+                    if reject { "rejected" } else { "edited" },
+                    if changed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", changed.join(", "))
+                    },
+                    if note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {note}")
+                    }
+                ))
+            })?;
+            if reject {
+                store.budget_decide(&id, "rejected", &who, &note)?;
+                println!("{id} rejected");
+                return Ok(0);
+            }
+            if let Some(pack) = pack {
+                proposal.pack = pack;
+            }
+            if let Some(estimate) = estimate {
+                proposal.estimate = estimate;
+            }
+            let task = budget::apply(store, &proposal, &who, &agent, &format!("edited by {who}"))?;
+            store.budget_decide(&id, "accepted", &who, &note)?;
+            println!("{id} accepted with changes: {}", work::describe(&task));
+            return Ok(0);
+        }
+        _ => {}
+    }
+    let (mut config, _) = budget::Config::load(config)?;
+    let (evaluation, fresh, text) = match action {
+        Some(BudgetAction::Tick { dry_run, auto }) => {
+            config.auto |= auto;
+            let (evaluation, fresh, text) = budget::tick(store, &config, dry_run)?;
+            (evaluation, Some(fresh), text)
+        }
+        _ => {
+            let (evaluation, _) = budget::evaluate(store, &config, now() as i64)?;
+            (evaluation, None, None)
+        }
+    };
+    let open: Vec<state::BudgetProposal> = store
+        .budget_proposals(now() as i64 - 86400)?
+        .into_iter()
+        .filter(|proposal| proposal.state == "proposed")
+        .collect();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": SCHEMA, "budget": evaluation, "sent": fresh, "message": text, "open": open,
+            }))?
+        );
+        return Ok(if evaluation.errors.is_empty() { 0 } else { 1 });
+    }
+    for pack in &evaluation.packs {
+        println!("{}", budget::pack_line(pack));
+    }
+    for error in &evaluation.errors {
+        println!("! {error}");
+    }
+    if !evaluation.limits.is_empty() {
+        let limits: Vec<String> = evaluation
+            .limits
+            .iter()
+            .map(|(name, used, max)| format!("{name} {used}/{max}"))
+            .collect();
+        println!("machine: {}", limits.join(", "));
+    }
+    for run in &evaluation.running {
+        println!(
+            "  running pid {} on {}{}: {} ago, ~{:.1}% left{}",
+            run.pid,
+            run.pack,
+            if run.task.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", run.task)
+            },
+            report::age(run.elapsed),
+            run.remaining,
+            if run.stopped { " (paused)" } else { "" }
+        );
+    }
+    if evaluation.candidates.is_empty() {
+        println!("queue: no approved work (citrus work plan <task> --approve)");
+    }
+    for candidate in &evaluation.candidates {
+        println!(
+            "  queue {} {}{} ~{:.1}% ({}) {:.1}h{}{} · “{}”",
+            candidate.task,
+            budget::PRIORITIES[candidate.priority.min(3)],
+            if candidate.kind.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", candidate.kind)
+            },
+            candidate.estimate,
+            candidate.source,
+            candidate.hours,
+            if candidate.paused {
+                " paused"
+            } else if candidate.started {
+                " started"
+            } else {
+                ""
+            },
+            if candidate.pack.is_empty() {
+                String::new()
+            } else {
+                format!(" pack {}", candidate.pack)
+            },
+            candidate.title
+        );
+    }
+    match &fresh {
+        Some(fresh) => match &text {
+            Some(text) => print!(
+                "{}{text}",
+                if config.notify.is_empty() {
+                    ""
+                } else {
+                    "sent:\n"
+                }
+            ),
+            None if fresh.is_empty() => println!("nothing new to propose"),
+            None => {}
+        },
+        None => {
+            if evaluation.proposals.is_empty() {
+                println!("nothing to propose");
+            }
+            for proposal in &evaluation.proposals {
+                println!(
+                    "would {} {} on {}: {}",
+                    proposal.action, proposal.task, proposal.pack, proposal.why
+                );
+            }
+        }
+    }
+    for proposal in &open {
+        println!(
+            "open {}: {} {} on {} ({} ago) — {}",
+            proposal.id,
+            proposal.action,
+            proposal.task,
+            proposal.pack,
+            report::age(now() as i64 - proposal.at),
+            proposal.text
+        );
+    }
+    Ok(if evaluation.errors.is_empty() { 0 } else { 1 })
 }
 
 /// A task with its links, latest events and what is stuck; an open one is

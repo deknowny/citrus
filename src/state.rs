@@ -161,7 +161,13 @@ CREATE TABLE IF NOT EXISTS work_tasks (
     agent TEXT NOT NULL,
     created BIGINT NOT NULL,
     updated BIGINT NOT NULL,
-    closed BIGINT
+    closed BIGINT,
+    approved BIGINT,
+    priority TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    estimate DOUBLE PRECISION,
+    pack TEXT NOT NULL DEFAULT '',
+    paused BIGINT
 );
 CREATE TABLE IF NOT EXISTS work_links (
     task TEXT NOT NULL,
@@ -183,6 +189,44 @@ CREATE INDEX IF NOT EXISTS work_events_task ON work_events (task, seq);
 CREATE INDEX IF NOT EXISTS work_links_value ON work_links (kind, value);
 CREATE INDEX IF NOT EXISTS releases_unit ON releases (unit, started);
 CREATE INDEX IF NOT EXISTS releases_environment_commit ON releases (environment, commit_id);
+CREATE TABLE IF NOT EXISTS budget_ticks (
+    pack TEXT NOT NULL,
+    at BIGINT NOT NULL,
+    left_pct DOUBLE PRECISION NOT NULL,
+    reset BIGINT NOT NULL,
+    agents BIGINT NOT NULL,
+    forecast DOUBLE PRECISION NOT NULL,
+    raw TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    PRIMARY KEY (pack, at)
+);
+CREATE TABLE IF NOT EXISTS budget_runs (
+    id TEXT PRIMARY KEY,
+    task TEXT NOT NULL DEFAULT '',
+    pack TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    pid BIGINT,
+    started BIGINT NOT NULL,
+    ended BIGINT,
+    usd DOUBLE PRECISION,
+    tokens BIGINT,
+    exit BIGINT
+);
+CREATE TABLE IF NOT EXISTS budget_proposals (
+    id TEXT PRIMARY KEY,
+    at BIGINT NOT NULL,
+    action TEXT NOT NULL,
+    task TEXT NOT NULL,
+    pack TEXT NOT NULL,
+    estimate DOUBLE PRECISION NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at BIGINT,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS budget_runs_started ON budget_runs (started);
+CREATE INDEX IF NOT EXISTS budget_proposals_task ON budget_proposals (task, at);
 ";
 
 #[derive(Debug, Clone, Serialize)]
@@ -543,7 +587,7 @@ impl Store {
                 // The newest object of SCHEMA: a schema without it is set up
                 // again (every statement there is idempotent).
                 "select exists (select 1 from pg_indexes
-                 where schemaname = $1 and indexname = 'releases_environment_commit')",
+                 where schemaname = $1 and indexname = 'budget_proposals_task')",
                 &[&schema],
             )?
             .get(0);
@@ -567,6 +611,12 @@ impl Store {
              set local lock_timeout = '30s';
              {SCHEMA}
              alter table runs add column if not exists linked_log text;
+             alter table work_tasks add column if not exists approved bigint;
+             alter table work_tasks add column if not exists priority text not null default '';
+             alter table work_tasks add column if not exists kind text not null default '';
+             alter table work_tasks add column if not exists estimate double precision;
+             alter table work_tasks add column if not exists pack text not null default '';
+             alter table work_tasks add column if not exists paused bigint;
              commit;"
         ));
         client.execute("select pg_advisory_unlock(hashtext($1))", &[&schema])?;
@@ -1613,6 +1663,19 @@ pub struct WorkTask {
     /// Its last event.
     pub updated: i64,
     pub closed: Option<i64>,
+    /// When the lead approved it for the budget queue (`citrus budget`).
+    pub approved: Option<i64>,
+    /// owner, prod, plan or later; empty counts as plan.
+    pub priority: String,
+    /// What kind of work it is (ios-build, server, text…): its cost and the
+    /// machine limits it falls under.
+    pub kind: String,
+    /// Its cost in percent of a pack, when given; otherwise from history.
+    pub estimate: Option<f64>,
+    /// The pack it must run on, when set.
+    pub pack: String,
+    /// Paused by the budget (its agent stopped, not killed) since.
+    pub paused: Option<i64>,
 }
 
 /// A branch, queue entry, release or worktree a tracked task is made of.
@@ -1632,7 +1695,9 @@ pub struct WorkEvent {
     pub text: String,
 }
 
-const WORK_SELECT: &str = "SELECT id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed FROM work_tasks";
+const WORK_SELECT: &str =
+    "SELECT id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed,
+    approved, priority, kind, estimate, pack, paused FROM work_tasks";
 
 fn work_row(row: &Row) -> Result<WorkTask> {
     Ok(WorkTask {
@@ -1648,6 +1713,12 @@ fn work_row(row: &Row) -> Result<WorkTask> {
         created: row.get(9)?,
         updated: row.get(10)?,
         closed: row.get(11)?,
+        approved: row.get(12)?,
+        priority: row.get(13)?,
+        kind: row.get(14)?,
+        estimate: row.get(15)?,
+        pack: row.get(16)?,
+        paused: row.get(17)?,
     })
 }
 
@@ -1656,10 +1727,13 @@ impl Store {
     pub fn work_insert(&self, task: &WorkTask, text: &str) -> Result<bool> {
         self.conn.transaction(|tx| {
             let inserted = tx_execute(tx,
-                "INSERT INTO work_tasks (id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO work_tasks (id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed,
+                     approved, priority, kind, estimate, pack, paused)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT (id) DO NOTHING",
                 params![task.id, task.title, task.card, task.step, task.turn, task.claimed_by, task.lease, task.units,
-                        task.agent, task.created, task.updated, task.closed],
+                        task.agent, task.created, task.updated, task.closed, task.approved, task.priority, task.kind,
+                        task.estimate, task.pack, task.paused],
             )? == 1;
             if inserted {
                 tx_execute(tx,
@@ -1689,9 +1763,11 @@ impl Store {
             task.updated = now() as i64;
             tx_execute(tx,
                 "UPDATE work_tasks SET title = ?2, card = ?3, step = ?4, turn = ?5, claimed_by = ?6, lease = ?7,
-                     units = ?8, updated = ?9, closed = ?10 WHERE id = ?1",
+                     units = ?8, updated = ?9, closed = ?10, approved = ?11, priority = ?12, kind = ?13,
+                     estimate = ?14, pack = ?15, paused = ?16 WHERE id = ?1",
                 params![task.id, task.title, task.card, task.step, task.turn, task.claimed_by, task.lease,
-                        task.units, task.updated, task.closed],
+                        task.units, task.updated, task.closed, task.approved, task.priority, task.kind,
+                        task.estimate, task.pack, task.paused],
             )?;
             tx_execute(tx,
                 "INSERT INTO work_events (task, at, agent, step, turn, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1849,6 +1925,212 @@ impl Store {
             params![environment, commit, since],
             release_row,
         )
+    }
+}
+
+/// One pack's reading every budget tick (`citrus budget tick`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BudgetTick {
+    pub pack: String,
+    pub at: i64,
+    /// Percent of the pack left.
+    pub left: f64,
+    /// When the pack resets (unix seconds).
+    pub reset: i64,
+    /// Agents running on the pack.
+    pub agents: i64,
+    pub forecast: f64,
+    /// The decision the numbers gave, and the one taken (hysteresis).
+    pub raw: String,
+    pub decision: String,
+}
+
+/// One agent run on a pack: who started it for which task, what it cost.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BudgetRun {
+    pub id: String,
+    pub task: String,
+    pub pack: String,
+    pub kind: String,
+    pub pid: Option<i64>,
+    pub started: i64,
+    pub ended: Option<i64>,
+    /// What the agent reported it cost (`total_cost_usd`).
+    pub usd: Option<f64>,
+    pub tokens: Option<i64>,
+    pub exit: Option<i64>,
+}
+
+/// A suggestion to the lead: take, resume or pause a task on a pack.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BudgetProposal {
+    pub id: String,
+    pub at: i64,
+    /// take, resume or pause.
+    pub action: String,
+    pub task: String,
+    pub pack: String,
+    pub estimate: f64,
+    pub text: String,
+    /// proposed, accepted, rejected, auto, expired.
+    pub state: String,
+    pub decided_by: String,
+    pub decided_at: Option<i64>,
+    pub note: String,
+}
+
+const BUDGET_RUN_SELECT: &str =
+    "SELECT id, task, pack, kind, pid, started, ended, usd, tokens, exit FROM budget_runs";
+const PROPOSAL_SELECT: &str =
+    "SELECT id, at, action, task, pack, estimate, text, state, decided_by, decided_at, note
+     FROM budget_proposals";
+
+fn budget_run_row(row: &Row) -> Result<BudgetRun> {
+    Ok(BudgetRun {
+        id: row.get(0)?,
+        task: row.get(1)?,
+        pack: row.get(2)?,
+        kind: row.get(3)?,
+        pid: row.get(4)?,
+        started: row.get(5)?,
+        ended: row.get(6)?,
+        usd: row.get(7)?,
+        tokens: row.get(8)?,
+        exit: row.get(9)?,
+    })
+}
+
+fn proposal_row(row: &Row) -> Result<BudgetProposal> {
+    Ok(BudgetProposal {
+        id: row.get(0)?,
+        at: row.get(1)?,
+        action: row.get(2)?,
+        task: row.get(3)?,
+        pack: row.get(4)?,
+        estimate: row.get(5)?,
+        text: row.get(6)?,
+        state: row.get(7)?,
+        decided_by: row.get(8)?,
+        decided_at: row.get(9)?,
+        note: row.get(10)?,
+    })
+}
+
+impl Store {
+    pub fn budget_tick_insert(&self, tick: &BudgetTick) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO budget_ticks (pack, at, left_pct, reset, agents, forecast, raw, decision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT DO NOTHING",
+            params![
+                tick.pack,
+                tick.at,
+                tick.left,
+                tick.reset,
+                tick.agents,
+                tick.forecast,
+                tick.raw,
+                tick.decision
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Ticks since `since`, oldest first.
+    pub fn budget_ticks(&self, since: i64) -> Result<Vec<BudgetTick>> {
+        self.conn.query_map(
+            "SELECT pack, at, left_pct, reset, agents, forecast, raw, decision FROM budget_ticks
+             WHERE at >= ?1 ORDER BY at, pack",
+            params![since],
+            |row| {
+                Ok(BudgetTick {
+                    pack: row.get(0)?,
+                    at: row.get(1)?,
+                    left: row.get(2)?,
+                    reset: row.get(3)?,
+                    agents: row.get(4)?,
+                    forecast: row.get(5)?,
+                    raw: row.get(6)?,
+                    decision: row.get(7)?,
+                })
+            },
+        )
+    }
+
+    /// Record a run's start, or what is known of it later: the fields given
+    /// (non-empty, Some) replace the stored ones.
+    pub fn budget_run_upsert(&self, run: &BudgetRun) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO budget_runs (id, task, pack, kind, pid, started, ended, usd, tokens, exit)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (id) DO UPDATE SET
+                 task = CASE WHEN EXCLUDED.task <> '' THEN EXCLUDED.task ELSE budget_runs.task END,
+                 pack = CASE WHEN EXCLUDED.pack <> '' THEN EXCLUDED.pack ELSE budget_runs.pack END,
+                 kind = CASE WHEN EXCLUDED.kind <> '' THEN EXCLUDED.kind ELSE budget_runs.kind END,
+                 pid = COALESCE(EXCLUDED.pid, budget_runs.pid),
+                 ended = COALESCE(EXCLUDED.ended, budget_runs.ended),
+                 usd = COALESCE(EXCLUDED.usd, budget_runs.usd),
+                 tokens = COALESCE(EXCLUDED.tokens, budget_runs.tokens),
+                 exit = COALESCE(EXCLUDED.exit, budget_runs.exit)",
+            params![
+                run.id,
+                run.task,
+                run.pack,
+                run.kind,
+                run.pid,
+                run.started,
+                run.ended,
+                run.usd,
+                run.tokens,
+                run.exit
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Runs started since `since` and those still open, oldest first.
+    pub fn budget_runs(&self, since: i64) -> Result<Vec<BudgetRun>> {
+        self.conn.query_map(
+            &format!(
+                "{BUDGET_RUN_SELECT} WHERE started >= ?1 OR ended IS NULL ORDER BY started, id"
+            ),
+            params![since],
+            budget_run_row,
+        )
+    }
+
+    pub fn budget_proposal_insert(&self, proposal: &BudgetProposal) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT INTO budget_proposals (id, at, action, task, pack, estimate, text, state, decided_by, decided_at, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING",
+            params![proposal.id, proposal.at, proposal.action, proposal.task, proposal.pack, proposal.estimate,
+                    proposal.text, proposal.state, proposal.decided_by, proposal.decided_at, proposal.note],
+        )? == 1)
+    }
+
+    /// Proposals made since `since`, newest first.
+    pub fn budget_proposals(&self, since: i64) -> Result<Vec<BudgetProposal>> {
+        self.conn.query_map(
+            &format!("{PROPOSAL_SELECT} WHERE at >= ?1 ORDER BY at DESC, id"),
+            params![since],
+            proposal_row,
+        )
+    }
+
+    pub fn budget_proposal(&self, id: &str) -> Result<Option<BudgetProposal>> {
+        self.conn.query_row(
+            &format!("{PROPOSAL_SELECT} WHERE id = ?1"),
+            params![id],
+            proposal_row,
+        )
+    }
+
+    /// Decide a proposal still open; false when it was decided already.
+    pub fn budget_decide(&self, id: &str, state: &str, by: &str, note: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE budget_proposals SET state = ?2, decided_by = ?3, decided_at = ?4, note = ?5
+             WHERE id = ?1 AND state = 'proposed'",
+            params![id, state, by, now() as i64, note],
+        )? == 1)
     }
 }
 

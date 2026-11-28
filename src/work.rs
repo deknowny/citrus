@@ -643,6 +643,28 @@ pub fn describe(task: &WorkTask) -> String {
     if !task.card.is_empty() {
         line.push_str(&format!(" · {}", task.card));
     }
+    let mut queue = Vec::new();
+    if task.approved.is_some() {
+        queue.push("approved".to_owned());
+    }
+    if !task.priority.is_empty() {
+        queue.push(task.priority.clone());
+    }
+    if !task.kind.is_empty() {
+        queue.push(task.kind.clone());
+    }
+    if let Some(estimate) = task.estimate {
+        queue.push(format!("~{estimate}%"));
+    }
+    if !task.pack.is_empty() {
+        queue.push(format!("pack {}", task.pack));
+    }
+    if task.paused.is_some() {
+        queue.push("paused".into());
+    }
+    if !queue.is_empty() {
+        line.push_str(&format!(" · [{}]", queue.join(" ")));
+    }
     line.push_str(&format!(
         " · “{}” · {} ago",
         task.title,
@@ -753,14 +775,14 @@ mod tests {
         let exists = |client: &mut postgres::Client| -> bool {
             client
                 .query_one(
-                    "select exists (select 1 from pg_indexes where schemaname = $1 and indexname = 'releases_environment_commit')",
+                    "select exists (select 1 from pg_indexes where schemaname = $1 and indexname = 'budget_proposals_task')",
                     &[&schema],
                 )
                 .unwrap()
                 .get(0)
         };
         client
-            .batch_execute(&format!("drop index {schema}.releases_environment_commit"))
+            .batch_execute(&format!("drop index {schema}.budget_proposals_task"))
             .unwrap();
         assert!(!exists(&mut client));
         drop(crate::state::Store::open_schema(&url, &schema).unwrap());
@@ -793,6 +815,12 @@ mod tests {
             created: 1,
             updated: 1,
             closed: None,
+            approved: None,
+            priority: String::new(),
+            kind: String::new(),
+            estimate: None,
+            pack: String::new(),
+            paused: None,
         };
         assert!(store.work_insert(&task, "opened").unwrap());
         // A refresh reads it…
