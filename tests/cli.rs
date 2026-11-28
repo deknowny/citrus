@@ -1398,6 +1398,13 @@ fn versions_belong_to_one_source_and_skip_taken_ones() {
     let (release, code) = project.json(&["release", "start", "app", "--approve"]);
     assert_eq!(code, 0, "{release}");
     assert_eq!(release["release"]["version"], "1.0.0-app");
+    // The worker reserves it in its `version` step, after `start` returned.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while text(&["version", "source", "1.0.0-app"]).0 != head()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     assert_eq!(text(&["version", "source", "1.0.0-app"]).0, head());
 }
 
