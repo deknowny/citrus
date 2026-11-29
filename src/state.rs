@@ -520,6 +520,8 @@ struct Cache {
 pub struct Store {
     conn: Conn,
     cache: RefCell<Cache>,
+    /// The schema it reads and writes.
+    pub schema: String,
 }
 
 /// The database holding Citrus's state: CITRUS_STATE, ~/.config/citrus/state,
@@ -551,7 +553,6 @@ pub fn database_url() -> Result<String> {
 /// The schema of a repository: one per origin (every clone and machine
 /// shares it), else per Git directory; CITRUS_STATE_SCHEMA overrides it.
 fn schema_for(dir: &Path) -> String {
-    use sha2::{Digest, Sha256};
     if let Ok(name) = std::env::var("CITRUS_STATE_SCHEMA")
         && !name.is_empty()
     {
@@ -567,7 +568,12 @@ fn schema_for(dir: &Path) -> String {
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|url| !url.is_empty());
-    let identity = origin.unwrap_or_else(|| repo.display().to_string());
+    schema_of(&origin.unwrap_or_else(|| repo.display().to_string()))
+}
+
+/// The schema of the repositories whose origin (or Git directory) is `identity`.
+pub fn schema_of(identity: &str) -> String {
+    use sha2::{Digest, Sha256};
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     format!("citrus_{}", &digest[..16])
 }
@@ -599,6 +605,7 @@ impl Store {
                     prepared: RefCell::default(),
                 },
                 cache: RefCell::default(),
+                schema: schema.to_owned(),
             });
         }
         // Several processes may set the schema up at once: one does, and the
@@ -628,6 +635,7 @@ impl Store {
                 prepared: RefCell::default(),
             },
             cache: RefCell::default(),
+            schema: schema.to_owned(),
         })
     }
 

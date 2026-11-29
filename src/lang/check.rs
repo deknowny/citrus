@@ -597,6 +597,7 @@ const CONFIG: &[&str] = &[
     "prepare",
     "command",
     "lane",
+    "work_board",
     "citrus",
     "tool",
     "pin",

@@ -2771,7 +2771,7 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             let base = given.unwrap_or(base);
             // The task first: a closed or unknown one queues nothing.
             let tracked = task
-                .map(|task| context.store.work_resolve(&task))
+                .map(|task| context.board()?.work_resolve(&task))
                 .transpose()?;
             if let Some(tracked) = &tracked {
                 ensure_open(tracked)?;
@@ -2791,7 +2791,10 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
                                 previous.state.as_str(),
                                 "queued" | "cancelled" | "failed" | "conflict"
                             );
-                        for tracked in context.store.work_linked("queue", &previous.id)? {
+                        for tracked in context
+                            .board()?
+                            .work_linked("queue", &context.work_value(&previous.id)?)?
+                        {
                             if retry
                                 && work::step_rank(&tracked.step) <= work::step_rank("in-queue")
                             {
@@ -2959,7 +2962,7 @@ fn tasks_command(context: &Context, all: bool, base: Option<String>, json: bool)
 /// `citrus works`: tracked work as stored (nothing is brought up to date).
 fn works_command(context: &Context, all: bool, turn: Option<&str>, json: bool) -> Result<i32> {
     let works: Vec<state::WorkTask> = context
-        .store
+        .board()?
         .work_tasks(all)?
         .into_iter()
         .filter(|task| turn.is_none_or(|turn| task.turn == turn && task.closed.is_none()))
@@ -2991,7 +2994,7 @@ fn stuck_command(
     let mut found = Vec::new();
     let mut errors = Vec::new();
     let ancestry = work::Ancestry::default();
-    for task in context.store.work_tasks(false)? {
+    for task in context.board()?.work_tasks(false)? {
         let id = task.id.clone();
         let result = work::refresh(context, task, &ancestry)
             .and_then(|(task, progress)| work::stuck(context, &task, &progress, limits));
@@ -3039,10 +3042,20 @@ fn stuck_command(
 /// Follow `entry` from task `id`: the entry, its branch and worktree, its
 /// units; the turn is Citrus's while the entry waits.
 fn link_queue_entry(context: &Context, id: &str, entry: &state::QueueEntry) -> Result<()> {
-    let store = &context.store;
+    let store = context.board()?;
     // The link first (asking again changes nothing), then the step: an
     // interrupted call leaves the entry linked, and the next read moves it.
-    store.work_link(id, "queue", &entry.id)?;
+    // An entry of another repository than the board's names its schema, and
+    // where its merges are on this machine.
+    let value = context.work_value(&entry.id)?;
+    if value != entry.id {
+        store.work_link(
+            id,
+            "repo",
+            &work::repo_link(&context.store.schema, &context.repo.common),
+        )?;
+    }
+    store.work_link(id, "queue", &value)?;
     store.work_modify(id, &exec::agent(), |task| {
         anyhow::ensure!(task.closed.is_none(), "{} is closed", task.id);
         work::add_units(
@@ -3139,9 +3152,9 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 paused: None,
             };
             let event = about.unwrap_or_else(|| format!("opened: {}", task.title));
-            if !context.store.work_insert(&task, &event)? {
+            if !context.board()?.work_insert(&task, &event)? {
                 let existing = context
-                    .store
+                    .board()?
                     .work_task(&task.id)?
                     .context("the task disappeared")?;
                 anyhow::ensure!(
@@ -3158,8 +3171,8 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
         WorkAction::Claim { task, who, lease } => {
             work::check_name("a claimant", &who)?;
             let lease = work::parse_duration(&lease)?;
-            let id = context.store.work_resolve(&task)?.id;
-            let claimed = context.store.work_modify(&id, &agent, |task| {
+            let id = context.board()?.work_resolve(&task)?.id;
+            let claimed = context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 if !task.claimed_by.is_empty() && task.claimed_by != who {
                     eprintln!(
@@ -3187,9 +3200,9 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 .unwrap_or_default()
                 .to_owned();
             if !matches!(branch.as_str(), "" | "(detached)" | "HEAD") && branch != base_branch {
-                context.store.work_link(&id, "branch", &branch)?;
+                context.board()?.work_link(&id, "branch", &branch)?;
                 context
-                    .store
+                    .board()?
                     .work_link(&id, "worktree", &context.worktree())?;
             }
             claimed
@@ -3203,8 +3216,8 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             let text = note.join(" ");
             work::check_text(&text)?;
             work::check_turn(&turn)?;
-            let id = context.store.work_resolve(&task)?.id;
-            context.store.work_modify(&id, &agent, |task| {
+            let id = context.board()?.work_resolve(&task)?.id;
+            context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 task.turn = turn;
                 if done {
@@ -3222,7 +3235,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             units,
             card,
         } => {
-            let found = context.store.work_resolve(&task)?;
+            let found = context.board()?.work_resolve(&task)?;
             ensure_open(&found)?;
             let id = found.id;
             let units = release_units(context, &units)?;
@@ -3258,16 +3271,18 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 link_queue_entry(context, &id, entry)?;
             }
             for name in &branch {
-                context.store.work_link(&id, "branch", name)?;
+                context.board()?.work_link(&id, "branch", name)?;
             }
             for found in &releases {
-                context.store.work_link(&id, "release", &found.id)?;
+                context
+                    .board()?
+                    .work_link(&id, "release", &context.work_value(&found.id)?)?;
             }
             let mut linked: Vec<String> =
                 branch.iter().map(|name| format!("branch {name}")).collect();
             linked.extend(entries.iter().map(|entry| format!("queue {}", entry.id)));
             linked.extend(releases.iter().map(|found| format!("release {}", found.id)));
-            context.store.work_modify(&id, &agent, |task| {
+            context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 if !units.is_empty() {
                     work::add_units(task, units.iter().cloned());
@@ -3285,10 +3300,10 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             work::check_text(&text)?;
             anyhow::ensure!(!text.trim().is_empty(), "say what was checked");
             // What the links prove first: a release that just passed counts.
-            let found = context.store.work_resolve(&task)?;
+            let found = context.board()?.work_resolve(&task)?;
             let (found, _) = work::refresh(context, found, &work::Ancestry::default())?;
             let id = found.id;
-            let verified = context.store.work_modify(&id, &agent, |task| {
+            let verified = context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 anyhow::ensure!(
                     force || task.step == "released",
@@ -3303,7 +3318,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     if force { " (forced)" } else { "" }
                 ))
             })?;
-            context.store.work_link(&id, "verified", &agent)?;
+            context.board()?.work_link(&id, "verified", &agent)?;
             verified
         }
         WorkAction::Close { task, note } => {
@@ -3311,8 +3326,8 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             if let Some(text) = &text {
                 work::check_text(text)?;
             }
-            let id = context.store.work_resolve(&task)?.id;
-            context.store.work_modify(&id, &agent, |task| {
+            let id = context.board()?.work_resolve(&task)?.id;
+            context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 task.step = "closed".into();
                 task.claimed_by.clear();
@@ -3360,8 +3375,8 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     || pack.is_some(),
                 "plan what: --approve, --unapprove, --priority, --kind, --estimate or --pack"
             );
-            let id = context.store.work_resolve(&task)?.id;
-            context.store.work_modify(&id, &agent, |task| {
+            let id = context.board()?.work_resolve(&task)?.id;
+            context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 let mut changed = Vec::new();
                 if approve {
@@ -3401,7 +3416,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 Ok(format!("plan: {}", changed.join(", ")))
             })?
         }
-        WorkAction::Show { task } => context.store.work_resolve(&task)?,
+        WorkAction::Show { task } => context.board()?.work_resolve(&task)?,
     };
     show_work(context, store_task, json)
 }
@@ -3710,7 +3725,7 @@ fn budget_command(
 fn show_work(context: &Context, task: state::WorkTask, json: bool) -> Result<i32> {
     let (task, progress) = work::refresh(context, task, &work::Ancestry::default())?;
     let links = &progress.links;
-    let events = context.store.work_events(&task.id, 10)?;
+    let events = context.board()?.work_events(&task.id, 10)?;
     let stuck = work::stuck(context, &task, &progress, work::Limits::default())?;
     if json {
         println!(

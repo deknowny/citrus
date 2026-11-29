@@ -334,6 +334,10 @@ pub struct Project {
     pub commands: Vec<(String, String, String)>,
     /// Lanes of scarce machine resources (`#![lane(…)]`).
     pub lanes: Vec<crate::lanes::Policy>,
+    /// The schema of the repository whose board holds this one's tasks
+    /// (`#![work_board(origin = "…")]`): its queue entries and releases move
+    /// tasks there.
+    pub work_board: Option<String>,
     pub groups: Vec<Group>,
     /// Named conditions reported with the plan (`label "scope:main" { when = … }`).
     pub labels: Vec<(String, Cond)>,

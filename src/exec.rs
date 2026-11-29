@@ -44,6 +44,9 @@ pub struct Context {
     pub manifest: Manifest,
     /// The compiled `citrus.ci`, when the repository has one.
     pub project: Option<crate::model::Project>,
+    /// The board of another repository's schema (`#![work_board]`), opened
+    /// when a work command first needs it.
+    pub board: std::cell::OnceCell<Store>,
 }
 
 impl Context {
@@ -153,7 +156,35 @@ impl Context {
             store,
             manifest,
             project,
+            board: std::cell::OnceCell::new(),
         })
+    }
+
+    /// The store tracked work lives in: the board `#![work_board]` names,
+    /// else this repository's own.
+    pub fn board(&self) -> Result<&Store> {
+        let Some(schema) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.work_board.as_ref())
+            .filter(|schema| **schema != self.store.schema)
+        else {
+            return Ok(&self.store);
+        };
+        if let Some(board) = self.board.get() {
+            return Ok(board);
+        }
+        let board = Store::open_schema(&crate::state::database_url()?, schema)?;
+        Ok(self.board.get_or_init(|| board))
+    }
+
+    /// How a work link names a queue entry or release of this repository:
+    /// with its schema and Git directory when the board is another's.
+    pub fn work_value(&self, id: &str) -> Result<String> {
+        if std::ptr::eq(self.board()?, &self.store) {
+            return Ok(id.to_owned());
+        }
+        Ok(crate::work::foreign(id, &self.store.schema))
     }
 
     pub fn worktree(&self) -> String {
