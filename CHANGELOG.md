@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `#![work_board(origin = "…")]`: a repository whose tracked work lives on
+  another one's board (a fork beside its monorepo). Its `work` commands and
+  `works` use the board; its queue entries and releases are linked there with
+  their schema and Git directory (`q-…@citrus_…`), and reading the task follows
+  them in that schema, so a fork's merges and releases move the monorepo's
+  task (docs/tasks.md).
 - Pool agents: the executor's environment (the pool's database URL with its
   password among it) reaches `docker run` through `--env-file` — a 0600 file
   in the agent's `tmp/`, removed once the container exists (`--cidfile`) and

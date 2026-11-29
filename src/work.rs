@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate::exec::Context;
 use crate::manifest::now;
-use crate::state::{Release, WorkLink, WorkTask};
+use crate::state::{Release, Store, WorkLink, WorkTask};
 
 pub const STEPS: [&str; 7] = [
     "open", "claimed", "in-queue", "merged", "released", "verified", "closed",
@@ -173,13 +173,63 @@ pub struct Progress {
 }
 
 /// Answers of `git merge-base --is-ancestor` within one command: many tasks
-/// ask about the same merges and releases.
-pub type Ancestry = RefCell<HashMap<(String, String), bool>>;
+/// ask about the same merges and releases (keyed by schema, merge, commit).
+pub type Ancestry = RefCell<HashMap<(String, String, String), bool>>;
+
+/// A queue entry or release of another repository's schema, as a task on
+/// this board links it: `q-…@citrus_…`.
+pub fn foreign(id: &str, schema: &str) -> String {
+    format!("{id}@{schema}")
+}
+
+/// The id a link names and the schema it lives in, when not the board's.
+pub fn split_link(value: &str) -> (&str, Option<&str>) {
+    match value.rsplit_once('@') {
+        Some((id, schema)) if schema.starts_with("citrus_") && !id.is_empty() => (id, Some(schema)),
+        _ => (value, None),
+    }
+}
+
+/// `citrus_… <git dir>`: where the merges of a schema's queue can be asked
+/// about on this machine.
+pub fn repo_link(schema: &str, git_dir: &std::path::Path) -> String {
+    format!("{schema} {}", git_dir.display())
+}
+
+/// The stores a task's links live in: the board, this repository's own and
+/// those of other repositories feeding the board (`#![work_board]`).
+struct Stores<'a> {
+    board: &'a Store,
+    own: &'a Store,
+    foreign: HashMap<String, Store>,
+    /// Git directories of schemas, from `repo` links.
+    repos: HashMap<String, String>,
+}
+
+impl Stores<'_> {
+    fn of(&self, schema: Option<&str>) -> &Store {
+        match schema {
+            None => self.board,
+            Some(schema) if schema == self.board.schema => self.board,
+            Some(schema) if schema == self.own.schema => self.own,
+            Some(schema) => self.foreign.get(schema).unwrap_or(self.board),
+        }
+    }
+
+    /// How the board links an id of `store`.
+    fn value(&self, store: &Store, id: &str) -> String {
+        if std::ptr::eq(store, self.board) || store.schema == self.board.schema {
+            id.to_owned()
+        } else {
+            foreign(id, &store.schema)
+        }
+    }
+}
 
 /// A release proves its result when one of its steps verifies it, or when it
 /// applied a deployed environment (an apply ends with `verify`).
-pub fn verifies(context: &Context, release: &Release) -> Result<bool> {
-    let steps = context.store.release_steps(&release.id)?;
+pub fn verifies(store: &Store, release: &Release) -> Result<bool> {
+    let steps = store.release_steps(&release.id)?;
     if steps
         .iter()
         .any(|step| step.state == "passed" && verify_step(&step.name))
@@ -187,8 +237,7 @@ pub fn verifies(context: &Context, release: &Release) -> Result<bool> {
         return Ok(true);
     }
     if release.kind == "release" && !release.environment.is_empty() {
-        return Ok(context
-            .store
+        return Ok(store
             .passed_apply(&release.environment, &release.commit, release.started)?
             .is_some());
     }
@@ -210,22 +259,46 @@ fn covers(release: &Release) -> bool {
 }
 
 /// What the task's links prove; links the releases its merges led to.
+/// Entries and releases of other repositories (`#![work_board]`) are read in
+/// their own schemas.
 pub fn progress(context: &Context, task: &WorkTask, ancestry: &Ancestry) -> Result<Progress> {
-    let store = &context.store;
+    let board = context.board()?;
     let mut progress = Progress {
         due: units_of(task),
         ..Progress::default()
     };
-    let mut links = store.work_links(&task.id)?;
-    let link_release = |links: &mut Vec<WorkLink>, id: &str| -> Result<()> {
+    let mut links = board.work_links(&task.id)?;
+    let mut stores = Stores {
+        board,
+        own: &context.store,
+        foreign: HashMap::new(),
+        repos: HashMap::new(),
+    };
+    for link in &links {
+        if link.kind == "repo"
+            && let Some((schema, dir)) = link.value.split_once(' ')
+        {
+            stores.repos.insert(schema.to_owned(), dir.to_owned());
+        }
+        if let (_, Some(schema)) = split_link(&link.value)
+            && schema != board.schema
+            && schema != context.store.schema
+            && !stores.foreign.contains_key(schema)
+        {
+            let store = Store::open_schema(&crate::state::database_url()?, schema)?;
+            stores.foreign.insert(schema.to_owned(), store);
+        }
+    }
+    let stores = stores;
+    let link_release = |links: &mut Vec<WorkLink>, value: String| -> Result<()> {
         if !links
             .iter()
-            .any(|link| link.kind == "release" && link.value == id)
+            .any(|link| link.kind == "release" && link.value == value)
         {
-            store.work_link(&task.id, "release", id)?;
+            board.work_link(&task.id, "release", &value)?;
             links.push(WorkLink {
                 kind: "release".into(),
-                value: id.to_owned(),
+                value,
                 added: now() as i64,
             });
         }
@@ -236,25 +309,32 @@ pub fn progress(context: &Context, task: &WorkTask, ancestry: &Ancestry) -> Resu
         .filter(|link| link.kind == "queue")
         .map(|link| link.value.clone())
         .collect();
+    // The schema of each merge and of each due unit an entry asked for.
+    let mut merged_in: Vec<String> = Vec::new();
+    let mut unit_in: HashMap<String, String> = HashMap::new();
     let mut entries = 0;
     let mut failed_entries = Vec::new();
-    for id in &queue {
+    for value in &queue {
+        let (id, schema) = split_link(value);
+        let store = stores.of(schema);
         let Some(entry) = store.queue_entry(id)? else {
             continue;
         };
         entries += 1;
         for (unit, _) in entry.release_units() {
             if !progress.due.contains(&unit) {
-                progress.due.push(unit);
+                progress.due.push(unit.clone());
             }
+            unit_in.entry(unit).or_insert_with(|| store.schema.clone());
         }
         if entry.landed() && !entry.merged.is_empty() {
             progress
                 .merged
                 .push((entry.merged.clone(), entry.ended.unwrap_or(entry.updated)));
+            merged_in.push(store.schema.clone());
             for (_, id) in entry.started() {
                 if !id.starts_with("error:") {
-                    link_release(&mut links, &id)?;
+                    link_release(&mut links, stores.value(store, &id))?;
                 }
             }
         } else if matches!(entry.state.as_str(), "queued" | "checking") {
@@ -270,12 +350,15 @@ pub fn progress(context: &Context, task: &WorkTask, ancestry: &Ancestry) -> Resu
         progress.queue_failed = failed_entries;
     }
     // A due unit released later (by hand, from a newer base) still counts:
-    // a release whose commit carries every merge of the task.
+    // a release whose commit carries every merge of the task in its repository.
     if !progress.merged.is_empty() && !progress.due.is_empty() {
         let linked: Vec<Release> = links
             .iter()
             .filter(|link| link.kind == "release")
-            .filter_map(|link| store.release(&link.value).ok().flatten())
+            .filter_map(|link| {
+                let (id, schema) = split_link(&link.value);
+                stores.of(schema).release(id).ok().flatten()
+            })
             .collect();
         for unit in &progress.due {
             if linked
@@ -284,27 +367,46 @@ pub fn progress(context: &Context, task: &WorkTask, ancestry: &Ancestry) -> Resu
             {
                 continue;
             }
-            for release in store.releases_of(unit, 20)? {
-                if release.kind == "release"
-                    && covers(&release)
-                    && carries(context, ancestry, &release.commit, &progress.merged)
-                {
-                    link_release(&mut links, &release.id)?;
-                    break;
+            // The repository an entry asked the unit of, else each that merged.
+            let mut schemas: Vec<&str> = merged_in.iter().map(String::as_str).collect();
+            if let Some(schema) = unit_in.get(unit) {
+                schemas.retain(|known| *known == schema.as_str());
+            }
+            schemas.sort_unstable();
+            schemas.dedup();
+            'found: for schema in schemas {
+                let store = stores.of(Some(schema));
+                let merges: Vec<(String, i64)> = progress
+                    .merged
+                    .iter()
+                    .zip(&merged_in)
+                    .filter(|(_, merged)| *merged == schema)
+                    .map(|(merge, _)| merge.clone())
+                    .collect();
+                for release in store.releases_of(unit, 20)? {
+                    if release.kind == "release"
+                        && covers(&release)
+                        && carries(context, &stores, schema, ancestry, &release.commit, &merges)
+                    {
+                        link_release(&mut links, stores.value(store, &release.id))?;
+                        break 'found;
+                    }
                 }
             }
         }
     }
     let mut failed = Vec::new();
     for link in links.iter().filter(|link| link.kind == "release") {
-        let Some(release) = store.release(&link.value)? else {
+        let (id, schema) = split_link(&link.value);
+        let store = stores.of(schema);
+        let Some(release) = store.release(id)? else {
             continue;
         };
         if release.state == "passed" {
             let ended = release.ended.unwrap_or(release.started);
             progress.released.insert(release.unit.clone());
             progress.released_at = progress.released_at.max(Some(ended));
-            if verifies(context, &release)? {
+            if verifies(store, &release)? {
                 progress.verified.insert(release.unit.clone());
             }
         } else if release.finished() {
@@ -420,29 +522,49 @@ pub fn refresh(
     if next.step == task.step && next.turn == task.turn && next.claimed_by == task.claimed_by {
         return Ok((task, progress));
     }
-    if context.store.work_advance(&task, &next, &text)? {
-        let stored = context.store.work_task(&task.id)?.unwrap_or(next);
+    let board = context.board()?;
+    if board.work_advance(&task, &next, &text)? {
+        let stored = board.work_task(&task.id)?.unwrap_or(next);
         return Ok((stored, progress));
     }
     // Moved meanwhile (or closed): what is stored wins.
-    let stored = context.store.work_task(&task.id)?.unwrap_or(task);
+    let stored = board.work_task(&task.id)?.unwrap_or(task);
     Ok((stored, progress))
 }
 
-/// Whether `commit` carries every one of `merged`.
-fn carries(context: &Context, ancestry: &Ancestry, commit: &str, merged: &[(String, i64)]) -> bool {
+/// Whether `commit` carries every one of `merged`, asked in the repository
+/// of `schema`: this one's, or the Git directory a `repo` link names (a
+/// repository not on this machine answers no).
+fn carries(
+    context: &Context,
+    stores: &Stores,
+    schema: &str,
+    ancestry: &Ancestry,
+    commit: &str,
+    merged: &[(String, i64)],
+) -> bool {
     merged.iter().all(|(merge, _)| {
         if merge == commit {
             return true;
         }
-        let key = (merge.clone(), commit.to_owned());
+        let key = (schema.to_owned(), merge.clone(), commit.to_owned());
         if let Some(known) = ancestry.borrow().get(&key) {
             return *known;
         }
-        let carried = context
-            .repo
-            .git(&["merge-base", "--is-ancestor", merge, commit])
-            .is_ok();
+        let args = ["merge-base", "--is-ancestor", merge.as_str(), commit];
+        let carried = if schema == context.store.schema {
+            context.repo.git(&args).is_ok()
+        } else {
+            stores.repos.get(schema).is_some_and(|dir| {
+                std::path::Path::new(dir).is_dir()
+                    && crate::repo::git()
+                        .arg("--git-dir")
+                        .arg(dir)
+                        .args(args)
+                        .output()
+                        .is_ok_and(|output| output.status.success())
+            })
+        };
         ancestry.borrow_mut().insert(key, carried);
         carried
     })
@@ -709,6 +831,20 @@ mod tests {
         assert!(check_title("one line").is_ok());
         assert!(check_title("two\nlines").is_err());
         assert!(check_title("  ").is_err());
+    }
+
+    #[test]
+    fn foreign_links_name_their_schema() {
+        let value = foreign("q-20261129-1", "citrus_0123456789abcdef");
+        assert_eq!(value, "q-20261129-1@citrus_0123456789abcdef");
+        assert_eq!(
+            split_link(&value),
+            ("q-20261129-1", Some("citrus_0123456789abcdef"))
+        );
+        // The board's own ids, and an @ that is not a schema, stay whole.
+        assert_eq!(split_link("q-1"), ("q-1", None));
+        assert_eq!(split_link("someone@host"), ("someone@host", None));
+        assert_eq!(split_link("@citrus_x"), ("@citrus_x", None));
     }
 
     #[test]

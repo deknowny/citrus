@@ -5707,6 +5707,112 @@ fn tracked_work_follows_its_queue_entry_to_the_release() {
     assert!(stuck["stuck"].as_array().unwrap().is_empty(), "{stuck}");
 }
 
+/// A fork whose tasks live on another repository's board (`#![work_board]`).
+fn fork_of(board_origin: &Path) -> Project {
+    let fork = release_project();
+    let config = fs::read_to_string(fork.root().join("citrus.ci")).unwrap();
+    fork.write(
+        "citrus.ci",
+        &format!(
+            "{config}\n#![work_board(origin = \"{}\")]\n",
+            board_origin.display()
+        ),
+    );
+    fork.git(&["add", "-A"]);
+    fork.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "board",
+    ]);
+    with_origin(&fork);
+    fork
+}
+
+#[test]
+fn a_forks_queue_and_releases_move_the_boards_task() {
+    let board = Project::new("");
+    let board_origin = with_origin(&board);
+    let fork = fork_of(&board_origin);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let (created, code) = board.json(&["work", "new", "Fork change", "--id", "fork-change"]);
+    assert_eq!(code, 0, "{created}");
+    board.json(&["work", "new", "Fork by hand", "--id", "fork-hand"]);
+
+    // The fork sees the board's tasks and claims them there.
+    let branch = branch_with(&fork, "fq", "src/fq.txt", "forked\n");
+    let at = |args: &[&str]| citrus_at(&branch, queue_dir.path(), args);
+    let (claimed, code) = at(&["work", "claim", "fork-change", "--as", "agent-f"]);
+    assert_eq!(code, 0, "{claimed}");
+    let (done, code) = at(&[
+        "queue",
+        "add",
+        "--task",
+        "fork-change",
+        "--release",
+        "app",
+        "--wait-release",
+    ]);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["queue"]["state"], "released", "{done}");
+    let entry = done["queue"]["id"].as_str().unwrap().to_owned();
+
+    // The board reads the fork's entry and release in the fork's schema.
+    let (shown, code) = board.json(&["work", "show", "t-fork-change"]);
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(shown["task"]["step"], "released", "{shown}");
+    assert_eq!(shown["task"]["units"], "app", "{shown}");
+    assert_eq!(
+        shown["progress"]["merged"][0][0], done["queue"]["merged"],
+        "{shown}"
+    );
+    let links = shown["links"].as_array().unwrap();
+    let queue_link = links
+        .iter()
+        .find(|link| link["kind"] == "queue")
+        .unwrap_or_else(|| panic!("{shown}"));
+    let value = queue_link["value"].as_str().unwrap();
+    assert!(value.starts_with(&format!("{entry}@citrus_")), "{shown}");
+    assert!(links.iter().any(|link| link["kind"] == "repo"), "{shown}");
+    // The fork shows the same task, as the board stores it.
+    let (seen, _) = at(&["work", "show", "fork-change"]);
+    assert_eq!(seen["task"]["step"], "released", "{seen}");
+    let (listed, _) = at(&["works"]);
+    assert!(
+        listed["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == "t-fork-hand"),
+        "{listed}"
+    );
+
+    // Merged in the fork and released there by hand later: the release that
+    // carries the merge (asked in the fork's Git directory) counts.
+    let hand = branch_with(&fork, "fh", "src/fh.txt", "by hand\n");
+    let (merged, code) = citrus_at(
+        &hand,
+        queue_dir.path(),
+        &["queue", "add", "--task", "fork-hand", "--wait"],
+    );
+    assert_eq!(code, 0, "{merged}");
+    citrus_at(
+        &hand,
+        queue_dir.path(),
+        &["work", "link", "fork-hand", "--unit", "app"],
+    );
+    let (shown, _) = board.json(&["work", "show", "t-fork-hand"]);
+    assert_eq!(shown["task"]["step"], "merged", "{shown}");
+    fork.git(&["pull", "-q", "origin", "main"]);
+    let (release, code) = fork.json(&["release", "start", "app", "--approve", "--unchecked"]);
+    assert_eq!(code, 0, "{release}");
+    let (shown, _) = board.json(&["work", "show", "t-fork-hand"]);
+    assert_eq!(shown["task"]["step"], "released", "{shown}");
+}
+
 #[test]
 fn a_merged_task_whose_unit_is_not_released_is_stuck() {
     let project = release_project();

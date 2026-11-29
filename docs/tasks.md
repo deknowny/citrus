@@ -60,6 +60,25 @@ and the task is not past `in-queue`; otherwise Citrus names the task and
 The units a task must reach are those named by `--unit` and those its queue
 entries release (`queue add --release`).
 
+## Several repositories, one board
+
+A repository whose tasks live on another one's board (a fork kept beside a
+monorepo) names it in its `citrus.ci`:
+
+```
+#![work_board(origin = "git@github.com:owner/monorepo.git")]
+```
+
+`origin` is the board repository's `remote.origin.url` exactly as its clones
+have it (or `schema = "citrus_…"`). The `work` commands and `works` there read
+and write the board's tasks; `queue add --task` and `work link --queue/--release`
+link the entry or release with its schema (`q-…@citrus_…`) and the Git
+directory it came from (a `repo` link). Reading the task from either
+repository follows the entries and releases in their own schemas, so a merge
+or release in the fork moves the board's task. A unit released later by hand
+counts when its release carries the merge, asked in that Git directory — on
+a machine without it, only the releases the queue started count.
+
 ## Stuck
 
 `citrus works --stuck` names, for open work:
