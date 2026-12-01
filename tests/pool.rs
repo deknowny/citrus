@@ -399,8 +399,13 @@ check inside {
         .output()
         .unwrap();
     let run = json(&output);
-    assert_eq!(output.status.code(), Some(0), "{run}");
-    assert_eq!(result(&run, "inside")["result"], "passed", "{run}");
+    let id = run["run"]["id"].as_str().unwrap_or_default().to_owned();
+    let log = citrus(&project, &pool, &cache, &["log", &id, "--full", "--text"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stdout);
+    assert_eq!(output.status.code(), Some(0), "{run}\n{log}");
+    assert_eq!(result(&run, "inside")["result"], "passed", "{run}\n{log}");
     assert!(worker.wait().unwrap().success());
 }
 
