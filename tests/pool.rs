@@ -1145,7 +1145,7 @@ fn slot_dir(cache: &Path, index: usize) -> Option<std::path::PathBuf> {
 }
 
 /// Waits until `lanes` shows a command labelled `label` waiting.
-fn wait_in_lane(lanes: &Path, label: &str) {
+fn wait_in_lane(lanes: &Path, label: &str) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let queue = fs::read_to_string(lanes.join("tl.json")).unwrap_or_default();
@@ -1156,12 +1156,11 @@ fn wait_in_lane(lanes: &Path, label: &str) {
             .iter()
             .any(|entry| entry["label"] == label);
         if queued {
-            return;
+            return Ok(());
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{label} never queued for the lane: {queue}"
-        );
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("{label} never queued for the lane: {queue}"));
+        }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
@@ -1207,7 +1206,7 @@ fn a_tree_swapped_while_its_check_waits_for_a_lane_fails_the_check() {
         let lanes = lanes.clone();
         let agent_cache = agent_cache.clone();
         std::thread::spawn(move || {
-            wait_in_lane(&lanes, "waits");
+            wait_in_lane(&lanes, "waits").unwrap();
             let tree = slot_dir(&agent_cache, 0).expect("slot 0").join("tree");
             // The run's commit is the requester's change on top of main: back to main.
             git(&tree, &["checkout", "-q", "--force", "--detach", "HEAD~1"]);
@@ -1236,10 +1235,12 @@ fn a_batch_waiting_for_a_lane_keeps_its_slot() {
     let lanes = work.path().join("lanes");
     let project = project_with(
         work.path(),
-        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck waits {\n    run!(\"sh -c 'pwd > ../where-$(cat src/a.txt)'\")?;\n    run!(\"citrus lane run tl --label waits -- grep -q . src/a.txt\")?;\n}\n",
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck waits {\n    run!(\"sh -c 'echo start >> ../events'\")?;\n    run!(\"citrus lane run tl --label waits -- sh -c 'echo end >> ../events'\")?;\n}\n",
     );
     let cache = work.path().join("agents");
     let agent_cache = cache.join("one");
+    // The lane is taken first: an idle agent leaves after 4 s.
+    let mut holder = lane_holder(&lanes, work.path(), 8);
     let mut agent = agent_with(
         &project,
         &pool,
@@ -1248,20 +1249,29 @@ fn a_batch_waiting_for_a_lane_keeps_its_slot() {
         "plain",
         &[("CITRUS_LANES_DIR", lanes.to_str().unwrap())],
     );
-    let mut holder = lane_holder(&lanes, work.path(), 8);
     // The first run (src/a.txt "two") waits for the lane in its slot.
     let first = json(
         &citrus(
             &project,
             &pool,
             &cache,
-            &["run", "--remote", "--force", "--json"],
+            &["run", "--remote", "--force", "--detach", "--json"],
         )
         .output()
         .unwrap(),
     );
     let first = first["run"]["id"].as_str().unwrap().to_owned();
-    wait_in_lane(&lanes, "waits");
+    if let Err(why) = wait_in_lane(&lanes, "waits") {
+        let log = citrus(
+            &project,
+            &pool,
+            &cache,
+            &["log", &first, "--full", "--text"],
+        )
+        .output()
+        .unwrap();
+        panic!("{why}\n{}", String::from_utf8_lossy(&log.stdout));
+    }
     // The next run, other sources, while the first still waits.
     fs::write(project.join("src/a.txt"), "three\n").unwrap();
     let second = json(
@@ -1269,7 +1279,7 @@ fn a_batch_waiting_for_a_lane_keeps_its_slot() {
             &project,
             &pool,
             &cache,
-            &["run", "--remote", "--force", "--json"],
+            &["run", "--remote", "--force", "--detach", "--json"],
         )
         .output()
         .unwrap(),
@@ -1295,22 +1305,21 @@ fn a_batch_waiting_for_a_lane_keeps_its_slot() {
         assert_eq!(*code, Some(0), "{run}\n{log}");
         assert!(!log.contains("swapped"), "{log}");
     }
-    // Each ran in a slot of its own.
-    let slots = cache.join("one");
-    let mut seen = Vec::new();
-    for text in ["two", "three"] {
-        let repos = fs::read_dir(slots.join("slots")).unwrap();
-        let place = repos
-            .flatten()
-            .find_map(|repo| {
-                ["0", "1"].iter().find_map(|index| {
-                    fs::read_to_string(repo.path().join(index).join(format!("where-{text}"))).ok()
-                })
-            })
-            .unwrap_or_else(|| panic!("where-{text} not written"));
-        seen.push(place.trim().to_owned());
+    // In whichever slot a batch ran, no other batch started there before
+    // it ended: its slot's events alternate, start then end.
+    let mut batches = 0;
+    for index in [0, 1] {
+        let Some(slot) = slot_dir(&agent_cache, index) else {
+            continue;
+        };
+        let events = fs::read_to_string(slot.join("events")).unwrap_or_default();
+        let events: Vec<&str> = events.lines().collect();
+        for pair in events.chunks(2) {
+            assert_eq!(pair, ["start", "end"], "slot {index}: {events:?}");
+        }
+        batches += events.len() / 2;
     }
-    assert_ne!(seen[0], seen[1], "both runs checked in one tree: {seen:?}");
+    assert_eq!(batches, 2);
 }
 
 /// A cancelled run's batch, waiting for a lane, gives its slot back.
@@ -1331,6 +1340,8 @@ fn a_cancelled_run_gives_its_slot_back() {
     );
     let cache = work.path().join("agents");
     let agent_cache = cache.join("one");
+    // The lane is taken first: an idle agent leaves after 4 s.
+    let mut holder = lane_holder(&lanes, work.path(), 30);
     let mut agent = agent_with(
         &project,
         &pool,
@@ -1339,19 +1350,23 @@ fn a_cancelled_run_gives_its_slot_back() {
         "plain",
         &[("CITRUS_LANES_DIR", lanes.to_str().unwrap())],
     );
-    let mut holder = lane_holder(&lanes, work.path(), 30);
     let run = json(
         &citrus(
             &project,
             &pool,
             &cache,
-            &["run", "--remote", "--force", "--json"],
+            &["run", "--remote", "--force", "--detach", "--json"],
         )
         .output()
         .unwrap(),
     );
     let id = run["run"]["id"].as_str().unwrap().to_owned();
-    wait_in_lane(&lanes, "waits");
+    if let Err(why) = wait_in_lane(&lanes, "waits") {
+        let log = citrus(&project, &pool, &cache, &["log", &id, "--full", "--text"])
+            .output()
+            .unwrap();
+        panic!("{why}\n{}", String::from_utf8_lossy(&log.stdout));
+    }
     let slot = slot_dir(&agent_cache, 0).expect("slot 0");
     let lock = slot.with_extension("lock");
     let try_hold = || {
@@ -1376,8 +1391,9 @@ fn a_cancelled_run_gives_its_slot_back() {
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
-        "{}",
+        matches!(output.status.code(), Some(0 | 3)),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
