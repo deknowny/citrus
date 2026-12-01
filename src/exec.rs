@@ -863,12 +863,7 @@ impl Context {
                         step.label,
                         entry.source.as_deref().unwrap_or("citrus.ci")
                     );
-                    code = i64::from(crate::model::execute_env(
-                        step,
-                        &self.repo.root,
-                        false,
-                        &extra,
-                    )?);
+                    code = i64::from(guarded_step(step, &self.repo.root, &extra)?);
                     if code != 0 {
                         break;
                     }
@@ -1592,12 +1587,41 @@ pub fn exec_steps(file: &std::path::Path) -> Result<i32> {
     let spec: Spec = serde_json::from_str(&fs::read_to_string(file)?)?;
     for step in &spec.steps {
         println!("── {}  ({})", step.label, spec.source);
-        let code = crate::model::execute_env(step, &spec.root, false, &spec.env)?;
+        let code = guarded_step(step, &spec.root, &spec.env)?;
         if code != 0 {
             return Ok(code);
         }
     }
     Ok(0)
+}
+
+/// The exit code a step gets when its slot's tree is not the run's (see `slots::Guard`).
+pub const SWAPPED: i32 = 86;
+
+/// One step of a check. In a pool batch's slot tree the tree must be the
+/// run's commit before the step and still after it; otherwise the step fails
+/// with the reason instead of checking someone else's sources.
+fn guarded_step(
+    step: &crate::model::Step,
+    root: &std::path::Path,
+    env: &[(String, String)],
+) -> Result<i32> {
+    let guard = crate::slots::Guard::of(root);
+    if let Some(guard) = &guard
+        && let Err(why) = guard.verify(false)
+    {
+        println!("error: {why}");
+        return Ok(SWAPPED);
+    }
+    let code = crate::model::execute_env(step, root, false, env)?;
+    if let Some(guard) = &guard {
+        if let Err(why) = guard.verify(false) {
+            println!("error: {why}");
+            return Ok(SWAPPED);
+        }
+        guard.record();
+    }
+    Ok(code)
 }
 
 /// `CITRUS_BEGIN target=<name>`: the check's own commands start now (after

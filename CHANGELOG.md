@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A pool batch's slot tree is guarded until its last check ends. Before and
+  after every step of a native batch's checks, and in `citrus lane run` once
+  the lane is held, the tree's HEAD must be the run's commit and, after a lane
+  wait, no tracked file may differ from it beyond what the batch's own steps
+  changed; otherwise the step fails with "the slot's tree was swapped" (exit
+  86). A check that waited 1.7 h for the Xcode lane passed on a tree a build
+  by hand had checked out meanwhile. `citrus lane run` in a slot's tree
+  outside a pool batch refuses to start unless the caller holds the slot's
+  lock (`/usr/bin/lockf -k <slot>.lock …`, `flock` on Linux), and names the run
+  that holds it (`<slot>/holder`). A batch that finds no free slot for 30
+  minutes goes back to the queue instead of failing; a claim refreshes the
+  lock file's time, which the disk-short trim reads as the slot's last use.
+
 - Pool agents watch for hung checks themselves, and only running time counts:
   a check's clock starts when its commands do (`CITRUS_BEGIN`, after the
   checkout's turn) and stops while it waits for a lane (`citrus lane run`

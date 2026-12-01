@@ -68,6 +68,24 @@ start.
   A batch claims a free slot, `git checkout`s its commit there (unchanged files
   keep their times, so Cargo rebuilds exactly what changed) and `git clean -fdx`es
   what the previous run left. Slots idle for two weeks are deleted.
+- **A slot is the batch's until its last check ends.** The claim is a `flock`
+  on `<cache>/slots/<repo>/<index>.lock`, held from the checkout until the
+  batch's executor (and its containers) are gone — waiting for a lane or for
+  the pool included; a cancelled, stopped or failed batch lets go of it. The
+  slot's `holder` file names the agent and the run meanwhile. A batch that
+  finds every slot held for 30 minutes goes back to the queue.
+- **Work by hand in a slot's tree takes the slot's lock** for the whole job:
+  `/usr/bin/lockf -k <cache>/slots/<repo>/<index>.lock <command>` on macOS,
+  `flock <…>.lock <command>` on Linux (both `flock`, the lock the agent takes).
+  A batch then does not get that slot. `citrus lane run` in a slot's tree
+  outside a pool batch refuses to start without that lock, and names the run
+  that holds it. A native batch also checks its tree itself: before and after
+  every step of its checks, and in `citrus lane run` once the lane is held,
+  HEAD must be the run's commit (`CITRUS_SLOT_COMMIT`), and after a lane wait
+  no tracked file may differ from it that the batch's own steps did not
+  change. Otherwise the step fails with "the slot's tree was swapped" instead
+  of checking someone else's sources (a check that waited 1.7 h for the Xcode
+  lane passed on a tree a build by hand had checked out, 2026-12-01).
 - **The executor is the requester's Citrus version.** Agents keep a cache of
   Citrus binaries by commit (built or downloaded as `bin/citrus` does) and run
   the job with the matching one; for a container, the Linux build of it.

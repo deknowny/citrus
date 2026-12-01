@@ -649,6 +649,15 @@ pub fn run(request: &Request) -> Result<i32> {
         let error = Command::new(&argv[0]).args(&argv[1..]).exec();
         bail!("run {}: {error}", argv[0]);
     }
+    let here = std::env::current_dir().unwrap_or_default();
+    // A pool batch's own command checks its slot's tree once it holds the
+    // lane; anyone else in a slot's tree must hold the slot's lock, or a batch
+    // checks out its commit under them (and theirs under a waiting batch).
+    let guard = crate::slots::Guard::of(&here);
+    let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
+    if !in_batch && let Some(why) = crate::slots::unheld(&here) {
+        bail!("{why}");
+    }
     let policy = policy(request.lane);
     // Inside an old script that holds the legacy lock the resource is already
     // held: run in place. Waiting for the lane here deadlocks (the lane's
@@ -854,6 +863,15 @@ pub fn run(request: &Request) -> Result<i32> {
             now() - enqueued
         );
     }
+    // Hours may have passed in the queue: the tree must still be the run's.
+    if let Some(guard) = &guard
+        && let Err(why) = guard.verify(true)
+    {
+        eprintln!("citrus lane {}: {why}", request.lane);
+        drop(legacy);
+        leave("failed", Some(started), Some(crate::exec::SWAPPED));
+        return Ok(crate::exec::SWAPPED);
+    }
     let mut lanes = held.clone();
     lanes.push(request.lane.to_owned());
     // The command and everything it starts form one process group: when the
@@ -941,6 +959,19 @@ pub fn run(request: &Request) -> Result<i32> {
         use std::os::unix::process::ExitStatusExt;
         128 + status.signal().unwrap_or(0)
     });
+    let code = match &guard {
+        Some(guard) => match guard.verify(false) {
+            Ok(()) => {
+                guard.record();
+                code
+            }
+            Err(why) => {
+                eprintln!("citrus lane {}: {why}", request.lane);
+                crate::exec::SWAPPED
+            }
+        },
+        None => code,
+    };
     leave(
         if code == 0 { "passed" } else { "failed" },
         Some(started),

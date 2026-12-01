@@ -1605,7 +1605,8 @@ fn work(
             .cloned()
             .collect();
         if let Err(error) = &outcome
-            && error.downcast_ref::<Stopped>().is_some()
+            && (error.downcast_ref::<Stopped>().is_some()
+                || error.downcast_ref::<crate::slots::NoSlot>().is_some())
         {
             // Another agent takes them; nothing ran to completion here.
             client.execute(
@@ -2627,8 +2628,21 @@ fn execute(
             machine.name
         )],
     )?;
+    slot.name_holder(&run.id);
     let (mirror, tree) = checkout(machine, run, &slot)?;
     let in_container = run.image.is_some() && machine.docker;
+    // The tree must stay the run's commit until the batch's last check ends:
+    // the executor checks that before and after each step, and `citrus lane
+    // run` once it holds a lane (after a wait of hours, 2026-12-01).
+    let own = slot.dir().join("own");
+    let _ = std::fs::remove_file(&own);
+    // The commit as Git names it after the checkout (a full id).
+    let head = git_at(&tree, &["rev-parse", "HEAD"])?;
+    let guard = (!in_container).then(|| crate::slots::Guard::new(&tree, &head, Some(&own)));
+    if let Some(guard) = &guard {
+        // What the checkout's machine files changed is the batch's own.
+        guard.record();
+    }
     let platform = if in_container {
         docker_platform()
     } else {
@@ -2836,6 +2850,12 @@ fn execute(
         command.env("CARGO_TARGET_DIR", target);
         for (key, value) in &env {
             command.env(key, value);
+        }
+        if guard.is_some() {
+            command
+                .env(crate::slots::ENV_COMMIT, &head)
+                .env(crate::slots::ENV_TREE, &tree)
+                .env(crate::slots::ENV_OWN, &own);
         }
         // Checks call `citrus` like anywhere else: this run's build first.
         if let Some(dir) = exe.parent() {

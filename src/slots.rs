@@ -52,6 +52,240 @@ impl Slot {
     pub fn cache(&self, name: &str) -> PathBuf {
         self.dir.join("cache").join(name)
     }
+
+    /// The slot's directory (`<root>/<index>`).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Names who holds the slot (`<pid> <run>` in `<slot>/holder`) for
+    /// `citrus lane run` in its tree: the lock alone does not say whether the
+    /// caller or a pool batch holds it. It goes when the claim does.
+    pub fn name_holder(&self, run: &str) {
+        let _ = std::fs::write(
+            self.dir.join(HOLDER),
+            format!("{} {run}\n", std::process::id()),
+        );
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join(HOLDER));
+    }
+}
+
+const HOLDER: &str = "holder";
+
+/// What the agent gives a native batch's executor: the commit its slot's tree
+/// must stay at, the tree, and a file of the tracked files the batch itself
+/// changed (`Guard`).
+pub const ENV_COMMIT: &str = "CITRUS_SLOT_COMMIT";
+pub const ENV_TREE: &str = "CITRUS_SLOT_TREE";
+pub const ENV_OWN: &str = "CITRUS_SLOT_OWN";
+
+/// A batch's watch over its slot's tree: before and after each step of its
+/// checks (and once a lane is held, after a wait of hours) the tree must still
+/// be the run's commit. Someone who checked out another commit there while the
+/// batch waited for a lane made its checks pass on a tree that was not the
+/// run's (2026-12-01); now they fail and say so.
+#[derive(Debug, Clone)]
+pub struct Guard {
+    tree: PathBuf,
+    commit: String,
+    own: Option<PathBuf>,
+}
+
+impl Guard {
+    pub fn new(tree: &Path, commit: &str, own: Option<&Path>) -> Guard {
+        Guard {
+            tree: tree.to_path_buf(),
+            commit: commit.to_owned(),
+            own: own.map(Path::to_path_buf),
+        }
+    }
+
+    /// The guard of the batch this process runs for, when it runs in its slot's tree.
+    pub fn from_env() -> Option<Guard> {
+        let commit = std::env::var(ENV_COMMIT).ok().filter(|v| !v.is_empty())?;
+        let tree = std::env::var_os(ENV_TREE).filter(|v| !v.is_empty())?;
+        let own = std::env::var_os(ENV_OWN).filter(|v| !v.is_empty());
+        Some(Guard::new(
+            Path::new(&tree),
+            &commit,
+            own.as_deref().map(Path::new),
+        ))
+    }
+
+    /// The guard of this process's batch when `dir` is in its slot's tree.
+    pub fn of(dir: &Path) -> Option<Guard> {
+        let guard = Guard::from_env()?;
+        let tree = guard.tree.canonicalize().ok()?;
+        dir.canonicalize()
+            .ok()
+            .is_some_and(|dir| dir.starts_with(&tree))
+            .then_some(guard)
+    }
+
+    fn git(&self, args: &[&str]) -> std::result::Result<String, String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.tree)
+            .args(args)
+            // Reads only: no index refresh under a build that is running.
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("git: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("git {} failed", args.join(" ")));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Tracked files that differ from HEAD.
+    fn dirty(&self) -> std::result::Result<std::collections::BTreeSet<String>, String> {
+        Ok(self
+            .git(&["diff", "--name-only", "--no-renames", "HEAD", "--"])?
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn owned(&self) -> std::collections::BTreeSet<String> {
+        self.own
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The tree is still the run's: HEAD is its commit and, with `tracked`,
+    /// no tracked file differs from it that the batch did not change itself
+    /// (`record`). The error says what was found.
+    pub fn verify(&self, tracked: bool) -> std::result::Result<(), String> {
+        let head = self
+            .git(&["rev-parse", "HEAD"])
+            .map_err(|error| self.swapped(&format!("its HEAD cannot be read ({error})")))?;
+        let head = head.trim();
+        if head != self.commit {
+            return Err(self.swapped(&format!(
+                "HEAD is {}, the run checks {}",
+                short(head),
+                short(&self.commit)
+            )));
+        }
+        if tracked {
+            let own = self.owned();
+            let foreign: Vec<String> = self
+                .dirty()
+                .map_err(|error| self.swapped(&format!("its files cannot be read ({error})")))?
+                .into_iter()
+                .filter(|path| !own.contains(path))
+                .collect();
+            if !foreign.is_empty() {
+                let shown: Vec<&str> = foreign.iter().take(5).map(String::as_str).collect();
+                return Err(self.swapped(&format!(
+                    "tracked files changed by something other than this run: {}{}",
+                    shown.join(", "),
+                    if foreign.len() > shown.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The tracked files that differ from HEAD now are the batch's own doing
+    /// (its checkout's machine files, what its own steps rewrote).
+    pub fn record(&self) {
+        let (Some(path), Ok(dirty)) = (&self.own, self.dirty()) else {
+            return;
+        };
+        let mut all = self.owned();
+        all.extend(dirty);
+        let text: String = all.into_iter().map(|path| path + "\n").collect();
+        let _ = std::fs::write(path, text);
+    }
+
+    fn swapped(&self, what: &str) -> String {
+        let lock = slot_of(&self.tree).map_or_else(
+            || "<slot>.lock".to_owned(),
+            |(_, lock)| lock.display().to_string(),
+        );
+        format!(
+            "the slot's tree was swapped under this run: {what}. Its checks did not check the run's sources. \
+             Work in a slot's tree takes the slot's lock first: /usr/bin/lockf -k {lock} <command> (flock {lock} <command> on Linux)"
+        )
+    }
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+/// The slot whose tree `dir` is in (`…/slots/<repo>/<index>/tree[/…]`): its
+/// directory and its lock file.
+pub fn slot_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let parts: Vec<_> = dir.components().collect();
+    let at = parts.windows(4).rposition(|window| {
+        window[0].as_os_str() == "slots"
+            && window[2]
+                .as_os_str()
+                .to_string_lossy()
+                .parse::<usize>()
+                .is_ok()
+            && window[3].as_os_str() == "tree"
+    })?;
+    let slot: PathBuf = parts[..at + 3].iter().collect();
+    let index = parts[at + 2].as_os_str().to_string_lossy().into_owned();
+    let lock = slot.parent()?.join(format!("{index}.lock"));
+    Some((slot, lock))
+}
+
+/// Why work started by hand in `dir` (`citrus lane run` outside a pool batch)
+/// may not go on: `dir` is a slot's tree and the caller does not hold the
+/// slot's lock — nobody does (take it), or a pool batch does (it checks a run
+/// there). `None` outside slot trees and for a caller under the lock.
+pub fn unheld(dir: &Path) -> Option<String> {
+    let (slot, lock) = slot_of(dir)?;
+    match try_lock(&lock) {
+        Ok(Some(_free)) => Some(format!(
+            "{} is a Citrus pool slot's tree: a pool batch may check out another commit there at any moment. \
+             Take the slot's lock for the whole job: /usr/bin/lockf -k {lock} <command> (flock {lock} <command> on Linux)",
+            slot.join("tree").display(),
+            lock = lock.display()
+        )),
+        Ok(None) => {
+            let holder = std::fs::read_to_string(slot.join(HOLDER)).unwrap_or_default();
+            let mut words = holder.split_whitespace();
+            let pid: i64 = words.next().and_then(|pid| pid.parse().ok()).unwrap_or(0);
+            let run = words.next().unwrap_or("?");
+            (pid > 0 && alive(pid)).then(|| {
+                format!(
+                    "{} is a Citrus pool slot's tree and pool run {run} is checking its sources there; \
+                     wait for it under the slot's lock: /usr/bin/lockf -k {lock} <command> (flock {lock} <command> on Linux)",
+                    slot.join("tree").display(),
+                    lock = lock.display()
+                )
+            })
+        }
+        Err(_) => None,
+    }
+}
+
+fn alive(pid: i64) -> bool {
+    // SAFETY: signal 0 only checks for existence.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// How many checks two comma-separated lists share.
@@ -114,10 +348,27 @@ pub fn hold(slot: &Path) -> Result<Option<File>> {
     try_lock(&root.join(format!("{index}.lock")))
 }
 
+/// Every slot stayed held (by batches, or by hand under its lock) for the
+/// whole wait: the batch goes back to the queue rather than failing.
+#[derive(Debug)]
+pub struct NoSlot(pub String);
+
+impl std::fmt::Display for NoSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoSlot {}
+
 /// A free slot of `root` (`<agent cache>/slots/<repository>`), of `count`: the one
 /// whose last batch shared most checks with `work` (a comma-separated list; its
 /// build directories are warm for them), else the lowest free.
 pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
+    claim_within(root, count, work, WAIT)
+}
+
+fn claim_within(root: &Path, count: usize, work: &str, wait: Duration) -> Result<Slot> {
     std::fs::create_dir_all(root)?;
     let started = Instant::now();
     loop {
@@ -132,11 +383,19 @@ pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
             std::fs::create_dir_all(&dir)?;
             if let Some(lock) = try_lock(&root.join(format!("{index}.lock")))? {
                 let _ = std::fs::write(dir.join("last-work"), work);
+                // `remove_idle` reads idleness from the lock file's time: a
+                // slot in use every hour is not idle for a day.
+                let _ = lock.set_modified(std::time::SystemTime::now());
                 return Ok(Slot { index, dir, lock });
             }
         }
-        if started.elapsed() > WAIT {
-            bail!("no free slot in {} after {:?}", root.display(), WAIT);
+        if started.elapsed() > wait {
+            return Err(NoSlot(format!(
+                "no free slot in {} after {:?}",
+                root.display(),
+                wait
+            ))
+            .into());
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -250,8 +509,144 @@ pub fn target_dirs(environment: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// One at a time: a process another test spawns holds a copy of every
+    /// open lock until it execs, and a slot dropped meanwhile stays locked.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// A slot tree at `<root>/slots/repo/0/tree` with two commits; HEAD at the first.
+    fn slot_tree(root: &Path) -> (PathBuf, String, String) {
+        let tree = root.join("slots/repo/0/tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        git(&tree, &["init", "-q"]);
+        std::fs::write(tree.join("a.txt"), "one\n").unwrap();
+        std::fs::write(tree.join("lock.txt"), "x\n").unwrap();
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-qm", "one"]);
+        let first = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").unwrap();
+        git(&tree, &["commit", "-qam", "two"]);
+        let second = git(&tree, &["rev-parse", "HEAD"]);
+        git(&tree, &["checkout", "-q", "--detach", &first]);
+        (tree, first, second)
+    }
+
+    #[test]
+    fn a_swapped_slot_tree_fails_the_guard() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, first, second) = slot_tree(dir.path());
+        let own = dir.path().join("slots/repo/0/own");
+        let guard = Guard::new(&tree, &first, Some(&own));
+        guard.record();
+        assert_eq!(guard.verify(true), Ok(()));
+        // The run's own step rewrites a tracked file (Bazel's lock file): still its tree.
+        std::fs::write(tree.join("lock.txt"), "y\n").unwrap();
+        guard.record();
+        assert_eq!(guard.verify(true), Ok(()));
+        // Someone edits another tracked file while the batch waits.
+        std::fs::write(tree.join("a.txt"), "edited\n").unwrap();
+        let why = guard.verify(true).unwrap_err();
+        assert!(why.contains("swapped") && why.contains("a.txt"), "{why}");
+        assert_eq!(guard.verify(false), Ok(()), "HEAD alone is still the run's");
+        git(&tree, &["checkout", "-q", "--", "a.txt"]);
+        // Someone checks out another commit in the tree.
+        git(&tree, &["checkout", "-q", "--force", "--detach", &second]);
+        let why = guard.verify(false).unwrap_err();
+        assert!(why.contains("the slot's tree was swapped"), "{why}");
+        assert!(
+            why.contains(&second[..12]) && why.contains(&first[..12]),
+            "{why}"
+        );
+        assert!(
+            why.contains(&dir.path().join("slots/repo/0.lock").display().to_string()),
+            "names the lock to take: {why}"
+        );
+    }
+
+    #[test]
+    fn the_guard_covers_only_its_slots_tree() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, first, _) = slot_tree(dir.path());
+        let guard = Guard::new(&tree, &first, None);
+        assert!(guard.verify(false).is_ok());
+        assert_eq!(
+            slot_of(&tree.join("sub/dir")),
+            Some((
+                dir.path().join("slots/repo/0"),
+                dir.path().join("slots/repo/0.lock")
+            ))
+        );
+        assert_eq!(slot_of(&dir.path().join("slots/repo/0")), None);
+        assert_eq!(slot_of(&dir.path().join("work/tree")), None);
+    }
+
+    #[test]
+    fn work_by_hand_in_a_slot_tree_needs_its_lock() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("slots/repo");
+        let tree = root.join("0/tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        assert!(unheld(&dir.path().join("elsewhere")).is_none());
+        // Nobody holds it: take the lock.
+        let why = unheld(&tree).expect("refused");
+        assert!(why.contains("lockf -k") && why.contains("0.lock"), "{why}");
+        // A pool batch holds it and names itself: refused, the run named.
+        let slot = claim(&root, 1, "a").unwrap();
+        slot.name_holder("r-1");
+        let why = unheld(&tree).expect("refused");
+        assert!(why.contains("r-1"), "{why}");
+        drop(slot);
+        assert!(
+            !root.join("0/holder").exists(),
+            "the holder goes with the claim"
+        );
+        // The caller holds it (`lockf -k 0.lock …`): allowed, and a batch waits.
+        let by_hand = try_lock(&root.join("0.lock")).unwrap().unwrap();
+        assert!(unheld(&tree).is_none());
+        let error = claim_within(&root, 1, "a", Duration::from_millis(300)).unwrap_err();
+        assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
+        drop(by_hand);
+        assert_eq!(claim(&root, 1, "a").unwrap().index, 0);
+    }
+
+    #[test]
+    fn a_slot_held_by_a_waiting_batch_is_not_given_to_the_next() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        // The first batch holds slot 0 for as long as it lives, waiting for a lane or not.
+        let waiting = claim(dir.path(), 2, "build-ios").unwrap();
+        let next = claim(dir.path(), 2, "build-ios").unwrap();
+        assert_eq!((waiting.index, next.index), (0, 1));
+        // With both held, a third batch gets none (and goes back to the queue).
+        let error =
+            claim_within(dir.path(), 2, "build-ios", Duration::from_millis(300)).unwrap_err();
+        assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
+        drop(next);
+        assert_eq!(claim(dir.path(), 2, "build-ios").unwrap().index, 1);
+    }
+
     #[test]
     fn a_slots_volumes_are_its_own() {
+        let _serial = serial();
         let listing = "citrus-slot-abc-1-cargo-target\ncitrus-slot-abc-10-cargo-target\n\
                        citrus-slot-abc-1-cargo-target-clyerbot\ncitrus-slot-xyz-1-cargo-target\n\
                        citrus-cache-abc\n";
@@ -267,6 +662,7 @@ mod tests {
 
     #[test]
     fn slots_are_claimed_lowest_first_and_given_back_on_drop() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let first = claim(dir.path(), 2, "a").unwrap();
         let second = claim(dir.path(), 2, "b").unwrap();
@@ -284,6 +680,7 @@ mod tests {
 
     #[test]
     fn a_batch_prefers_the_slot_that_last_ran_the_same_work() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let a = claim(dir.path(), 3, "backend").unwrap();
         let b = claim(dir.path(), 3, "platform").unwrap();
@@ -309,6 +706,7 @@ mod tests {
 
     #[test]
     fn only_idle_unheld_slots_are_removed() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let held = claim(dir.path(), 2, "a").unwrap();
         drop(claim(dir.path(), 2, "b").unwrap_or_else(|_| unreachable!()));
@@ -328,6 +726,7 @@ mod tests {
 
     #[test]
     fn a_held_slot_cannot_be_held_by_a_trim() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let slot = claim(dir.path(), 2, "a").unwrap();
         // Another open of the same lock file, as a cache trim does it.
@@ -343,6 +742,7 @@ mod tests {
 
     #[test]
     fn a_lock_file_unlinked_under_its_holder_is_not_a_claim() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("0.lock");
         // A claim opens the file, then `remove_idle` unlinks it and lets go.
@@ -366,6 +766,7 @@ mod tests {
 
     #[test]
     fn cargo_targets_are_found_in_an_images_environment() {
+        let _serial = serial();
         let environment = "PATH=/usr/bin\nCARGO_TARGET_DIR=/citrus-cache/cargo-target\n\
             CLYER_TARGET=/citrus-cache/cargo-target-clyerbot\nCARGO_HOME=/citrus-cache/cargo-home\n\
             SCCACHE_DIR=/citrus-cache/sccache\nOTHER=/citrus-cache/cargo-target/debug\n";
