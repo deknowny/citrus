@@ -111,6 +111,10 @@ pub struct Entry {
     /// Why a started entry is not running its command yet (legacy lock).
     #[serde(default)]
     pub note: String,
+    /// The Citrus check this command serves (`CITRUS_CHECK`), if any: a pool
+    /// agent tells a check waiting for the lane from one running in it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -421,6 +425,51 @@ pub fn entries(lane: &str) -> Result<Vec<Entry>> {
     Ok(queue.entries.clone())
 }
 
+/// A command in a lane, started from under some directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Use {
+    /// The check it serves (`CITRUS_CHECK`), else its label.
+    pub check: String,
+    /// It waits for its turn (or for the legacy lock) rather than runs.
+    pub waiting: bool,
+    /// The lane's time limit (0: none): the lane stops it then on its own.
+    pub ttl: u64,
+}
+
+/// What commands of this machine started under `dir` (a pool slot's tree) do
+/// in the lanes now: a pool agent stops a check as hung only while it runs,
+/// not while it waits for a lane.
+pub fn uses_under(dir: &Path) -> Vec<Use> {
+    // The working directory a command records is the physical path.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let here = host();
+    let mut uses = Vec::new();
+    for lane in lanes() {
+        let Ok(entries) = entries(&lane) else {
+            continue;
+        };
+        let ttl = policy(&lane).ttl;
+        for entry in entries {
+            if entry.host != here
+                || entry.cwd.is_empty()
+                || !Path::new(&entry.cwd).starts_with(&dir)
+            {
+                continue;
+            }
+            uses.push(Use {
+                check: if entry.check.is_empty() {
+                    entry.label.clone()
+                } else {
+                    entry.check.clone()
+                },
+                waiting: entry.started.is_none() || entry.note.starts_with(LEGACY_WAIT),
+                ttl,
+            });
+        }
+    }
+    uses
+}
+
 /// Every lane with a queue file or a policy.
 pub fn lanes() -> Vec<String> {
     let mut names: Vec<String> = policies().into_keys().collect();
@@ -627,6 +676,10 @@ pub fn run(request: &Request) -> Result<i32> {
     );
     let label: String = label.chars().take(120).collect();
     let id = new_id();
+    let check = std::env::var("CITRUS_CHECK").unwrap_or_default();
+    let cwd = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let enqueued = now();
     // SAFETY: the handler only stores to an atomic.
     unsafe {
@@ -643,13 +696,12 @@ pub fn run(request: &Request) -> Result<i32> {
             host: host(),
             pid: i64::from(std::process::id()),
             child: 0,
-            cwd: std::env::current_dir()
-                .map(|dir| dir.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            cwd: cwd.clone(),
             enqueued,
             started: None,
             beat: enqueued,
             note: String::new(),
+            check: check.clone(),
         });
         queue.save()?;
     }
@@ -688,11 +740,12 @@ pub fn run(request: &Request) -> Result<i32> {
                 host: host(),
                 pid: i64::from(std::process::id()),
                 child: 0,
-                cwd: String::new(),
+                cwd: cwd.clone(),
                 enqueued,
                 started: None,
                 beat: now(),
                 note: String::new(),
+                check: check.clone(),
             });
         }
         let go = queue.may_start(&id, capacity);
@@ -858,11 +911,12 @@ pub fn run(request: &Request) -> Result<i32> {
                         host: host(),
                         pid: i64::from(std::process::id()),
                         child: child_pid,
-                        cwd: String::new(),
+                        cwd: cwd.clone(),
                         enqueued,
                         started: Some(started),
                         beat: now(),
                         note: String::new(),
+                        check: check.clone(),
                     });
                 }
                 let _ = queue.save();
@@ -1368,6 +1422,7 @@ mod tests {
             started: started.then_some(enqueued),
             beat: now(),
             note: String::new(),
+            check: String::new(),
         }
     }
 

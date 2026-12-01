@@ -92,6 +92,17 @@ fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
 }
 
 fn agent(dir: &Path, pool: &str, cache: &Path, name: &str, labels: &str) -> Child {
+    agent_with(dir, pool, cache, name, labels, &[])
+}
+
+fn agent_with(
+    dir: &Path,
+    pool: &str,
+    cache: &Path,
+    name: &str,
+    labels: &str,
+    env: &[(&str, &str)],
+) -> Child {
     let child = citrus(
         dir,
         pool,
@@ -109,6 +120,7 @@ fn agent(dir: &Path, pool: &str, cache: &Path, name: &str, labels: &str) -> Chil
             "4",
         ],
     )
+    .envs(env.iter().copied())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .spawn()
@@ -940,4 +952,185 @@ check generate {
         "{run}"
     );
     assert!(agent.wait().unwrap().success());
+}
+
+/// A project of one commit with `config`, pushed to its own origin, and a
+/// change on top: what the pool tests run.
+fn project_with(work: &Path, config: &str) -> std::path::PathBuf {
+    let project = work.join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("citrus.ci"), config).unwrap();
+    fs::write(project.join("src/a.txt"), "one\n").unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(&project, &["add", "-A"]);
+    git(
+        &project,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    git(work, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+    let origin = work.join("origin.git");
+    git(
+        &project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&project, &["push", "-q", "-u", "origin", "main"]);
+    fs::write(project.join("src/a.txt"), "two\n").unwrap();
+    project
+}
+
+/// One pool run of `project` with an agent of its own (`env` its environment),
+/// to the end: its result and its log.
+fn pool_run(
+    project: &Path,
+    pool: &str,
+    cache: &Path,
+    env: &[(&str, &str)],
+) -> (Option<i32>, Value, String) {
+    let mut agent = agent_with(project, pool, &cache.join("one"), "one", "plain", env);
+    let output = citrus(
+        project,
+        pool,
+        cache,
+        &["run", "--remote", "--force", "--json"],
+    )
+    .output()
+    .unwrap();
+    let run = json(&output);
+    let id = run["run"]["id"].as_str().unwrap().to_owned();
+    let output = citrus(project, pool, cache, &["wait", &id, "--json"])
+        .output()
+        .unwrap();
+    let run = json(&output);
+    let log = citrus(project, pool, cache, &["log", &id, "--full", "--text"])
+        .output()
+        .unwrap();
+    let _ = agent.wait();
+    (
+        output.status.code(),
+        run,
+        String::from_utf8_lossy(&log.stdout).into_owned(),
+    )
+}
+
+/// Time a check waits for a lane is not running time: a check whose passes
+/// take 2 s waits 12 s for a lane another command holds (a cold build ahead of
+/// it), far past its hung limit (8 s at this scale, as 30 min is in earnest),
+/// and passes. 01.12: four runs were stopped as hung while they waited.
+#[test]
+fn a_check_waiting_for_a_lane_is_not_hung() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let lanes = work.path().join("lanes");
+    let project = project_with(
+        work.path(),
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck waits {\n    run!(\"citrus lane run tl --label waits -- sleep 2\")?;\n}\n",
+    );
+    let cache = work.path().join("agents");
+    let env = [
+        ("CITRUS_LANES_DIR", lanes.to_str().unwrap()),
+        ("CITRUS_HUNG_SCALE", "0.002"),
+    ];
+    // Its usual time first: 2 s.
+    let (code, run, log) = pool_run(&project, &pool, &cache, &env);
+    assert_eq!(code, Some(0), "{run}\n{log}");
+    // Another command holds the lane for 12 s.
+    let mut holder = citrus_command()
+        .args([
+            "lane",
+            "run",
+            "tl",
+            "--label",
+            "cold-build",
+            "--",
+            "sleep",
+            "12",
+        ])
+        .env("CITRUS_LANES_DIR", &lanes)
+        .current_dir(work.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let (code, run, log) = pool_run(&project, &pool, &cache, &env);
+    let _ = holder.wait();
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(10),
+        "the check did not wait for the lane: {log}"
+    );
+    assert_eq!(code, Some(0), "{run}\n{log}");
+    assert_eq!(result(&run, "waits")["result"], "passed", "{run}\n{log}");
+    assert!(!log.contains("hung"), "{log}");
+}
+
+/// A hung check is stopped (its commands too, in the lane they hold), its
+/// batch tries once more, and the second hung fails it.
+#[test]
+fn a_hung_check_tries_once_more_then_fails() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let lanes = work.path().join("lanes");
+    let tries = work.path().join("tries");
+    let stuck = work.path().join("stuck");
+    let project = project_with(
+        work.path(),
+        &format!(
+            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck stuck {{\n    run!(\"citrus lane run tl --label stuck -- sh -c 'echo $$ >> {tries}; if test -f {stuck}; then exec sleep 120; fi; sleep 2'\")?;\n}}\n",
+            tries = tries.display(),
+            stuck = stuck.display()
+        ),
+    );
+    let cache = work.path().join("agents");
+    let env = [
+        ("CITRUS_LANES_DIR", lanes.to_str().unwrap()),
+        ("CITRUS_HUNG_SCALE", "0.002"),
+    ];
+    let (code, run, log) = pool_run(&project, &pool, &cache, &env);
+    assert_eq!(code, Some(0), "{run}\n{log}");
+    fs::write(&stuck, "").unwrap();
+    let (code, run, log) = pool_run(&project, &pool, &cache, &env);
+    assert_eq!(code, Some(1), "{run}\n{log}");
+    assert_eq!(result(&run, "stuck")["result"], "failed", "{run}\n{log}");
+    assert!(log.contains("back in the queue, once"), "{log}");
+    assert!(log.contains("second try"), "{log}");
+    let pids: Vec<i32> = fs::read_to_string(&tries)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    // One pass, then exactly two tries.
+    assert_eq!(pids.len(), 3, "{pids:?}\n{log}");
+    // The stopped tries ended: the lane is not held by them.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    for pid in &pids[1..] {
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(*pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "try {pid} still runs after its batch was stopped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
 }

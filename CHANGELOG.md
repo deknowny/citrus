@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Pool agents watch for hung checks themselves, and only running time counts:
+  a check's clock starts when its commands do (`CITRUS_BEGIN`, after the
+  checkout's turn) and stops while it waits for a lane (`citrus lane run`
+  records the check it serves, `CITRUS_CHECK`). Waiting behind a cold build in
+  the Mac's Xcode lane stopped four runs as hung. The limit also counts the
+  longest pass of the last 30 days (`citrus.durations.longest`), a 30-minute
+  floor and the time limit of a lane the check holds. A hung batch goes back
+  to the queue once per run (`citrus.jobs.hung`); the second hung fails it.
+  Killing a native executor cancels the local run it started: its worker (in
+  a session of its own) kept a stopped run's build, and the lane it held,
+  going.
+
 - `#![work_board(origin = "…")]`: a repository whose tracked work lives on
   another one's board (a fork beside its monorepo). Its `work` commands and
   `works` use the board; its queue entries and releases are linked there with
