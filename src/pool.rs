@@ -41,6 +41,22 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// The agent stopped the batch: `checks` ran far past their usual time.
+#[derive(Debug)]
+struct Hung {
+    checks: Vec<String>,
+    /// What the run's log says about each.
+    lines: Vec<String>,
+}
+
+impl std::fmt::Display for Hung {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} hung", self.checks.join(", "))
+    }
+}
+
+impl std::error::Error for Hung {}
+
 /// The pool this person uses: `CITRUS_POOL`, else the first line of
 /// `~/.config/citrus/pool`. Per person, not per repository.
 pub fn url() -> Option<String> {
@@ -186,7 +202,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -290,6 +306,18 @@ fn migrate(client: &mut Client) -> Result<()> {
             join citrus.runs r on r.id = j.run
             where j.result = 'passed' and j.seconds is not null and j.finished > now() - interval '3 days'
             group by 1, 2 on conflict do nothing;
+        -- The longest pass of the last 30 days (a cold cache): a check is
+        -- hung only well past it. And how often the agent stopped a check as
+        -- hung: a run tries its hung batch once more, then fails it.
+        alter table citrus.durations add column if not exists longest real not null default 0;
+        alter table citrus.durations add column if not exists longest_at timestamptz;
+        alter table citrus.jobs add column if not exists hung integer not null default 0;
+        update citrus.durations d set longest = m.seconds, longest_at = now()
+            from (select r.repo, j.check_name, max(j.seconds)::real as seconds from citrus.jobs j
+                  join citrus.runs r on r.id = j.run
+                  where j.result = 'passed' and j.seconds is not null
+                  group by 1, 2) m
+            where d.repo = m.repo and d.check_name = m.check_name and d.longest_at is null;
         create table if not exists citrus.meta (version integer not null);
         delete from citrus.meta;
         insert into citrus.meta (version) values (SCHEMA_VERSION);
@@ -328,41 +356,91 @@ fn requeue_stale(client: &mut Client) -> Result<Vec<(String, String, String)>> {
         .collect())
 }
 
-/// A check runs this many times its usual duration, and at least this much
-/// longer, before it counts as hung.
+/// A check runs this many times its usual (smoothed) duration, at least this
+/// much longer, and half again its longest pass of the last 30 days before it
+/// counts as hung; never before the floor. The clock runs only while the
+/// check's own commands run: not while its batch waits for the checkout, nor
+/// while it waits for a lane (`citrus lane run`). A check holding a lane with
+/// a time limit is left to the lane until a margin past that limit.
 const HUNG_FACTOR: f64 = 4.0;
 const HUNG_MARGIN_SECONDS: f64 = 1200.0;
+const HUNG_LONGEST_FACTOR: f64 = 1.5;
+const HUNG_FLOOR_SECONDS: f64 = 1800.0;
+const HUNG_LANE_MARGIN_SECONDS: f64 = 300.0;
 
-/// Stop run `id` when one of its claimed checks runs far past its smoothed
-/// duration (citrus.durations): a hung check holds a pool slot for hours
-/// otherwise. Checks without a duration yet are never stopped.
-fn stop_hung(client: &mut Client, id: &str) -> Result<Vec<(String, f64, f64)>> {
-    let rows = client.query(
-        "select j.check_name, extract(epoch from now() - j.claimed)::float8, d.seconds::float8
-         from citrus.jobs j
-         join citrus.runs r on r.id = j.run
-         join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
-         where j.run = $1 and j.state = 'claimed' and j.claimed is not null and d.seconds > 0
-           and extract(epoch from now() - j.claimed)::float8 > greatest(d.seconds::float8 * $2::float8, d.seconds::float8 + $3::float8)",
-        &[&id, &HUNG_FACTOR, &HUNG_MARGIN_SECONDS],
-    )?;
-    let hung: Vec<(String, f64, f64)> = rows
-        .iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
-        .collect();
-    if !hung.is_empty() {
-        client.execute(
-            "update citrus.runs set state = 'cancelled', closed = now() where id = $1 and state = 'open'",
-            &[&id],
-        )?;
-        client.execute(
-            "update citrus.jobs set state = 'done', result = 'cancelled', finished = now()
-             where run = $1 and state = 'queued'",
-            &[&id],
-        )?;
-        notify(client, "citrus_jobs", id)?;
+/// How long a check may run before it counts as hung: `typical` its smoothed
+/// duration, `longest` its longest recent pass, `lane_ttl` the time limit of a
+/// lane it holds (0: none). `scale` shrinks the fixed margins (tests only).
+fn hung_limit(typical: f64, longest: f64, lane_ttl: u64, scale: f64) -> f64 {
+    let mut limit = (typical * HUNG_FACTOR)
+        .max(typical + HUNG_MARGIN_SECONDS * scale)
+        .max(longest * HUNG_LONGEST_FACTOR)
+        .max(HUNG_FLOOR_SECONDS * scale);
+    if lane_ttl > 0 {
+        limit = limit.max(lane_ttl as f64 * scale + HUNG_LANE_MARGIN_SECONDS * scale);
     }
-    Ok(hung)
+    limit
+}
+
+/// `CITRUS_HUNG_SCALE`: the hung watch's fixed times, scaled (tests).
+fn hung_scale() -> f64 {
+    std::env::var("CITRUS_HUNG_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|scale| *scale > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// The usual and the longest duration of `checks` (those with no pass yet are
+/// never stopped as hung).
+fn hung_norms(
+    client: &mut Client,
+    run: &RunRow,
+    checks: &[String],
+) -> Result<BTreeMap<String, (f64, f64)>> {
+    Ok(client
+        .query(
+            "select check_name, seconds::float8, longest::float8 from citrus.durations
+             where repo = $1 and check_name = any($2) and seconds > 0",
+            &[&run.repo, &checks],
+        )?
+        .iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2))))
+        .collect())
+}
+
+/// One check's clock in a batch: it runs from `CITRUS_BEGIN` while the check
+/// does not wait for a lane.
+#[derive(Default)]
+struct Clock {
+    ran: f64,
+    waited: f64,
+    since: Option<Instant>,
+    waiting: bool,
+    lane_ttl: u64,
+}
+
+impl Clock {
+    fn begin() -> Clock {
+        Clock {
+            since: Some(Instant::now()),
+            ..Clock::default()
+        }
+    }
+
+    /// Moves the clock to now; `waiting` says what the check does from now on.
+    fn tick(&mut self, waiting: bool) {
+        if let Some(since) = self.since {
+            let spent = since.elapsed().as_secs_f64();
+            if self.waiting {
+                self.waited += spent;
+            } else {
+                self.ran += spent;
+            }
+        }
+        self.since = Some(Instant::now());
+        self.waiting = waiting;
+    }
 }
 
 /// Postgres may abort one side of a lock conflict (deadlock, serialization):
@@ -691,7 +769,6 @@ fn follow(
     // transactions in [cursor, xmin) are final and read once, in order.
     let mut cursor = "0".to_owned();
     let mut checked = Instant::now() - Duration::from_secs(60);
-    let mut stopped_hung = false;
     loop {
         let horizon: String = client
             .query_one("select pg_snapshot_xmin(pg_current_snapshot())::text", &[])?
@@ -711,19 +788,6 @@ fn follow(
                     on_line(format!(
                         "CITRUS_STAGE {check} back in the queue: agent {agent} stopped answering"
                     ))?;
-                }
-            }
-            if !stopped_hung {
-                let hung = stop_hung(client, id)?;
-                if !hung.is_empty() {
-                    stopped_hung = true;
-                    for (check, seconds, typical) in hung {
-                        on_line(format!(
-                            "error: {check} hung: it ran {:.0} min, its passes take about {:.0} min; the run was stopped",
-                            seconds / 60.0,
-                            typical / 60.0
-                        ))?;
-                    }
                 }
             }
         }
@@ -1564,6 +1628,66 @@ fn work(
             notify(&mut client, "citrus_jobs", &run.id)?;
             return Ok(());
         }
+        if let Err(error) = &outcome
+            && let Some(hung) = error.downcast_ref::<Hung>()
+        {
+            // Once per run the batch goes back to the queue (a stuck
+            // simulator, a lost lock); a second hung check fails honestly.
+            let again: bool = client
+                .query_one(
+                    "select not exists (select 1 from citrus.jobs where run = $1 and hung > 0)",
+                    &[&run.id],
+                )?
+                .get(0);
+            client.execute(
+                "update citrus.jobs set hung = hung + 1 where run = $1 and check_name = any($2)",
+                &[&run.id, &hung.checks],
+            )?;
+            if again {
+                client.execute(
+                    "update citrus.jobs set state = 'queued', agent = null, claimed = null
+                     where run = $1 and agent = $2 and state = 'claimed' and check_name = any($3)",
+                    &[&run.id, &machine.name, &rest],
+                )?;
+                let mut lines: Vec<String> = hung
+                    .lines
+                    .iter()
+                    .map(|line| format!("CITRUS_STAGE {line}"))
+                    .collect();
+                lines.push(format!(
+                    "CITRUS_STAGE {} stopped them; {} back in the queue, once",
+                    machine.name,
+                    rest.join(", ")
+                ));
+                emit(&mut client, &run.id, &machine.name, &lines)?;
+                notify(&mut client, "citrus_jobs", &run.id)?;
+                return Ok(());
+            }
+            let mut lines: Vec<String> = hung
+                .lines
+                .iter()
+                .map(|line| {
+                    format!("error: {line}; it hung on its second try too, the run was stopped")
+                })
+                .collect();
+            for check in &rest {
+                lines.push(format!("CITRUS_TARGET target={check} status=FAIL exit=124"));
+            }
+            emit(&mut client, &run.id, &machine.name, &lines)?;
+            settle(&mut client, &run.id, &rest, &BTreeMap::new())?;
+            // As before: the rest of the run does not start.
+            client.execute(
+                "update citrus.runs set state = 'cancelled', closed = now() where id = $1 and state = 'open'",
+                &[&run.id],
+            )?;
+            client.execute(
+                "update citrus.jobs set state = 'done', result = 'cancelled', finished = now()
+                 where run = $1 and state = 'queued'",
+                &[&run.id],
+            )?;
+            notify(&mut client, "citrus_jobs", &run.id)?;
+            return Ok(());
+        }
         if let Err(error) = outcome {
             // The checks fail with the reason; the agent stays.
             let line = format!("citrus agent {}: {error:#}", machine.name);
@@ -1731,11 +1855,20 @@ fn settle(
         // A passed check's time moves its smoothed duration (a failure often
         // stops early and says nothing about how long the check takes).
         if let ("passed", Some(seconds)) = (result, seconds) {
+            // The longest pass stays for 30 days, then the next pass replaces it.
             let _ = client.execute(
-                "insert into citrus.durations (repo, check_name, seconds)
-                 select r.repo, $2, $3 from citrus.runs r where r.id = $1
+                "insert into citrus.durations (repo, check_name, seconds, longest, longest_at)
+                 select r.repo, $2, $3, $3, now() from citrus.runs r where r.id = $1
                  on conflict (repo, check_name)
-                 do update set seconds = citrus.durations.seconds * 0.7 + excluded.seconds * 0.3",
+                 do update set seconds = citrus.durations.seconds * 0.7 + excluded.seconds * 0.3,
+                     longest = case when excluded.seconds >= citrus.durations.longest
+                         or citrus.durations.longest_at is null
+                         or citrus.durations.longest_at < now() - interval '30 days'
+                         then excluded.seconds else citrus.durations.longest end,
+                     longest_at = case when excluded.seconds >= citrus.durations.longest
+                         or citrus.durations.longest_at is null
+                         or citrus.durations.longest_at < now() - interval '30 days'
+                         then now() else citrus.durations.longest_at end",
                 &[&run, check, &seconds],
             );
         }
@@ -1937,6 +2070,27 @@ struct Executor {
     batch: String,
     /// The executor ended by itself and was waited for.
     ended: bool,
+    /// A native executor's `citrus run --local` starts its worker in a session
+    /// of its own, which outlives the executor: how to cancel that run
+    /// (`citrus cancel <run>` in the tree, with the executor's state), once
+    /// its id is known.
+    local: Option<LocalRun>,
+}
+
+struct LocalRun {
+    exe: PathBuf,
+    tree: PathBuf,
+    env: Vec<(String, String)>,
+    id: Option<String>,
+}
+
+/// The local run a native executor started: its first line names it
+/// (`citrus: <run> local — …`).
+fn local_run_id(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("citrus: ")?;
+    let mut words = rest.split_whitespace();
+    let id = words.next()?;
+    (id.starts_with("r-") && words.next() == Some("local")).then(|| id.to_owned())
 }
 
 impl Executor {
@@ -1947,7 +2101,28 @@ impl Executor {
     }
 
     /// Stops the container (the Docker client then ends) and the executor.
+    /// A native executor's local run is cancelled first: its worker, the
+    /// checks it runs and the lanes they hold end with it (killing only the
+    /// executor left a cold build holding the Mac's Xcode lane for an hour).
     fn kill(&mut self) {
+        if let Some(LocalRun {
+            exe,
+            tree,
+            env,
+            id: Some(id),
+        }) = self.local.take()
+        {
+            let _ = Command::new(&exe)
+                .args(["cancel", &id])
+                .current_dir(&tree)
+                .envs(env)
+                .env_remove("CITRUS_POOL")
+                .env_remove("CITRUS_PROTOCOL")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         if let Some(name) = &self.container {
             let _ = Command::new("docker")
                 .args(["kill", name])
@@ -2701,7 +2876,21 @@ fn execute(
         container: in_container.then(|| name.clone()),
         batch: batch.to_owned(),
         ended: false,
+        local: (!in_container).then(|| LocalRun {
+            exe: exe.clone(),
+            tree: tree.clone(),
+            env: env.clone(),
+            id: None,
+        }),
     };
+    // The hung watch: a check's clock starts when its commands do and stops
+    // while it waits for a lane.
+    let norms = hung_norms(client, run, checks)?;
+    let scale = hung_scale();
+    let mut clocks: BTreeMap<String, Clock> = BTreeMap::new();
+    let mut watched = Instant::now();
+    let mut hung: Vec<String> = Vec::new();
+    let mut hung_lines: Vec<String> = Vec::new();
     let (sender, receiver) = mpsc::channel::<String>();
     let stdout = executor.child.stdout.take().context("no stdout")?;
     let reader = std::thread::spawn(move || {
@@ -2725,6 +2914,31 @@ fn execute(
         }
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
+                if let Some(target) = line.strip_prefix("CITRUS_BEGIN target=") {
+                    let target = target.trim();
+                    if checks.iter().any(|check| check == target) {
+                        clocks.entry(target.to_owned()).or_insert_with(Clock::begin);
+                    }
+                    continue;
+                }
+                if let Some(local) = executor.local.as_mut()
+                    && local.id.is_none()
+                {
+                    local.id = local_run_id(&line);
+                }
+                // What a stopped batch's executor says about its checks is
+                // not their result: the agent reports them.
+                if !hung.is_empty()
+                    && line
+                        .strip_prefix("CITRUS_TARGET target=")
+                        .is_some_and(|rest| {
+                            checks
+                                .iter()
+                                .any(|check| rest.split_whitespace().next() == Some(check.as_str()))
+                        })
+                {
+                    continue;
+                }
                 if let Some(rest) = line.strip_prefix("CITRUS_TARGET ") {
                     let field = |name: &str| {
                         rest.split_whitespace()
@@ -2777,6 +2991,53 @@ fn execute(
             stopped = true;
             executor.kill();
         }
+        if !cancelled && watched.elapsed() >= Duration::from_secs(2) {
+            watched = Instant::now();
+            let uses = if in_container {
+                Vec::new()
+            } else {
+                crate::lanes::uses_under(&tree)
+            };
+            for (check, clock) in clocks.iter_mut() {
+                if released.contains(check) {
+                    continue;
+                }
+                // A lane command that names no check of the batch (an older
+                // executor, a label of its own) counts for every check.
+                let mine: Vec<&crate::lanes::Use> = uses
+                    .iter()
+                    .filter(|used| used.check == *check || !checks.contains(&used.check))
+                    .collect();
+                let waiting = !mine.is_empty() && mine.iter().all(|used| used.waiting);
+                clock.tick(waiting);
+                if let Some(ttl) = mine
+                    .iter()
+                    .filter(|used| !used.waiting)
+                    .map(|used| used.ttl)
+                    .max()
+                {
+                    clock.lane_ttl = clock.lane_ttl.max(ttl);
+                }
+                let Some((typical, longest)) = norms.get(check) else {
+                    continue;
+                };
+                let limit = hung_limit(*typical, *longest, clock.lane_ttl, scale);
+                if !waiting && clock.ran > limit {
+                    hung.push(check.clone());
+                    hung_lines.push(format!(
+                        "{check} hung: it ran {:.0} min (not counting {:.0} min waiting for a lane), its passes take about {:.0} min, the longest {:.0} min",
+                        clock.ran / 60.0,
+                        clock.waited / 60.0,
+                        typical / 60.0,
+                        longest / 60.0
+                    ));
+                }
+            }
+            if !hung.is_empty() {
+                cancelled = true;
+                executor.kill();
+            }
+        }
         if !cancelled && looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
             let state: String = client
@@ -2812,6 +3073,14 @@ fn execute(
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
         return Err(Stopped.into());
+    }
+    if !hung.is_empty() {
+        emit(client, &run.id, &machine.name, &pending)?;
+        return Err(Hung {
+            checks: hung,
+            lines: hung_lines,
+        }
+        .into());
     }
     let code = status.code().unwrap_or(-1);
     let rest: Vec<String> = checks
@@ -3360,12 +3629,106 @@ mod tests {
             container: None,
             batch: "r-20261128-192848-b9e2-000000-1".into(),
             ended: false,
+            local: None,
         };
         // Dropped in the order `execute` declares them: executor, then slot.
         drop(executor);
         // SAFETY: signal 0 only asks whether the process exists.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the executor is gone");
         drop(slot);
+    }
+
+    /// Killing a native executor cancels the local run it started: that run's
+    /// worker lives in a session of its own and kept a cancelled pool run's
+    /// build (and the lane it held) going.
+    #[test]
+    fn a_killed_native_executor_cancels_its_local_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("citrus");
+        let said = dir.path().join("said");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho \"$@ $CITRUS_STATE_SCHEMA\" > {}\n",
+                said.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let mut executor = Executor {
+            child: Command::new("sleep").arg("30").spawn().unwrap(),
+            container: None,
+            batch: "r-20261201-000000-0000-000000-1".into(),
+            ended: false,
+            local: Some(LocalRun {
+                exe,
+                tree: dir.path().to_path_buf(),
+                env: vec![("CITRUS_STATE_SCHEMA".into(), "batch_x".into())],
+                id: local_run_id(
+                    "citrus: r-20261201-002756-f0b0 local — Ctrl-C leaves it running; `citrus wait r-20261201-002756-f0b0` to follow",
+                ),
+            }),
+        };
+        executor.kill();
+        drop(executor);
+        assert_eq!(
+            std::fs::read_to_string(&said).unwrap().trim(),
+            "cancel r-20261201-002756-f0b0 batch_x"
+        );
+    }
+
+    #[test]
+    fn the_local_run_is_named_by_the_executors_first_line() {
+        assert_eq!(
+            local_run_id("citrus: r-20261201-002756-f0b0 local — Ctrl-C leaves it running"),
+            Some("r-20261201-002756-f0b0".into())
+        );
+        assert_eq!(
+            local_run_id("citrus: r-20261201-002756-f0b0 remote — …"),
+            None
+        );
+        assert_eq!(local_run_id("CITRUS_STAGE citrus: r-1 local"), None);
+    }
+
+    /// A warm build of 2 min whose cold pass took 80 min is not hung at 25
+    /// min, nor at 100; at 121 it is. A check with only warm passes is hung
+    /// past the floor of 30 min; a lane's time limit holds it off longer.
+    #[test]
+    fn the_hung_limit_counts_the_longest_pass_and_the_lane() {
+        let minutes = |value: f64| value * 60.0;
+        let cold = hung_limit(minutes(2.0), minutes(80.0), 0, 1.0);
+        assert_eq!(cold, minutes(120.0));
+        assert_eq!(
+            hung_limit(minutes(2.0), minutes(3.0), 0, 1.0),
+            minutes(30.0)
+        );
+        assert_eq!(
+            hung_limit(minutes(10.0), minutes(12.0), 0, 1.0),
+            minutes(40.0)
+        );
+        assert_eq!(
+            hung_limit(minutes(2.0), minutes(3.0), 5400, 1.0),
+            minutes(95.0)
+        );
+        assert_eq!(
+            hung_limit(minutes(30.0), minutes(30.0), 0, 1.0),
+            minutes(120.0)
+        );
+    }
+
+    /// Time waiting for a lane is not running time.
+    #[test]
+    fn a_clock_does_not_run_while_its_check_waits() {
+        let mut clock = Clock::begin();
+        clock.tick(true);
+        clock.since = Some(Instant::now() - Duration::from_secs(1800));
+        clock.tick(false);
+        assert!(clock.ran < 1.0, "{}", clock.ran);
+        assert!(clock.waited >= 1800.0, "{}", clock.waited);
+        clock.since = Some(Instant::now() - Duration::from_secs(60));
+        clock.tick(false);
+        assert!(clock.ran >= 60.0 && clock.ran < 61.0, "{}", clock.ran);
     }
 
     #[test]

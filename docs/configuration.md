@@ -128,5 +128,11 @@ the release's own.
 
 A run whose check is already being checked by an earlier unfinished run with
 the same fingerprint waits for that result (`joined`) instead of checking it
-again. A pool check running four times its usual duration and twenty minutes
-past it is stopped as hung.
+again. The agent stops a pool check as hung once it has run four times its
+usual duration, twenty minutes past it and half again its longest pass of the
+last 30 days (a cold cache), and never before 30 minutes; a check holding a
+lane with a time limit is left to the lane until five minutes past it. Its
+clock runs only while its own commands run: waiting for the checkout's turn
+or for a lane (`citrus lane run`) does not count. A hung batch goes back to
+the queue once per run; a second hung check fails. A stopped batch's local run
+is cancelled with it, so its commands and the lanes they hold end too.

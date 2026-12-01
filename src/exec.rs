@@ -811,6 +811,7 @@ impl Context {
             current.result = "running".into();
             self.store.update_target(&run.id, &current)?;
             println!("CITRUS_TARGET target={} status=START", target.target);
+            say_begin(&target.target);
             let started = now();
             let declared = self.manifest.targets.get(&target.target);
             if let Some(entry) = declared {
@@ -851,10 +852,11 @@ impl Context {
                         .and_then(|()| crate::observe::environment(&dir, &log));
                     (log.clone(), ready)
                 });
-                let extra = match &watch {
+                let mut extra = match &watch {
                     Some((_, Ok(env))) => env.clone(),
                     _ => Vec::new(),
                 };
+                extra.push(("CITRUS_CHECK".to_owned(), target.target.clone()));
                 for step in steps {
                     println!(
                         "── {}  ({})",
@@ -1087,6 +1089,8 @@ impl Context {
                         env = found;
                     }
                 }
+                // What it runs (`citrus lane run`) says which check it serves.
+                env.push(("CITRUS_CHECK".to_owned(), target.target.clone()));
                 let spec = tmp.join(format!("steps-{stem}.json"));
                 fs::write(
                     &spec,
@@ -1108,6 +1112,7 @@ impl Context {
                     .stderr(output)
                     .spawn()
                     .context("start a check process")?;
+                say_begin(&target.target);
                 running.push(Running {
                     target: current,
                     child,
@@ -1593,6 +1598,16 @@ pub fn exec_steps(file: &std::path::Path) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `CITRUS_BEGIN target=<name>`: the check's own commands start now (after
+/// the checkout's turn, before its output, which a parallel run prints whole
+/// when it ends). Only a Citrus driving this run (a pool agent) reads it and
+/// does not pass it on: its clock for a hung check starts here.
+fn say_begin(target: &str) {
+    if std::env::var("CITRUS_PROTOCOL").is_ok_and(|value| value == "1") {
+        println!("CITRUS_BEGIN target={target}");
+    }
 }
 
 pub fn segment(lines: &[String], target: &str, prefixes: &[String]) -> Vec<String> {
