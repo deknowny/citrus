@@ -1948,7 +1948,9 @@ fn checkout(
             ],
         )?;
     }
-    overlay(&machine_files(&run.repo), &tree)?;
+    let files = machine_files(&run.repo);
+    overlay(&files, &tree)?;
+    exclude_overlaid(&files, &tree)?;
     Ok((mirror, tree))
 }
 
@@ -1987,6 +1989,81 @@ fn overlay(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const OVERLAY_BEGIN: &str = "# citrus: machine files (overlaid by the pool, not inputs)";
+const OVERLAY_END: &str = "# citrus: end of machine files";
+
+/// The machine files are not the run's inputs: untracked in the tree, they would join the files a
+/// declared target reads (`git ls-files --others --exclude-standard`), and its fingerprint after the
+/// run would differ from the one planned in the submitter's checkout, so no receipt is written.
+/// They go into the tree's `info/exclude` (shared by the mirror's worktrees, which all get the same
+/// files) as one block that is replaced on every checkout. A tracked file the machine overrides
+/// stays listed: excludes never hide tracked files.
+fn exclude_overlaid(from: &Path, tree: &Path) -> Result<()> {
+    let mut paths = Vec::new();
+    collect_files(from, Path::new(""), &mut paths);
+    paths.sort();
+    let exclude = git_at(tree, &["rev-parse", "--git-path", "info/exclude"])?;
+    let exclude = tree.join(exclude);
+    let current = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut inside = false;
+    for line in current.lines() {
+        if line == OVERLAY_BEGIN {
+            inside = true;
+        } else if line == OVERLAY_END {
+            inside = false;
+        } else if !inside {
+            kept.push(line.to_owned());
+        }
+    }
+    if !paths.is_empty() {
+        kept.push(OVERLAY_BEGIN.to_owned());
+        kept.extend(paths.iter().map(|path| format!("/{}", ignore_escape(path))));
+        kept.push(OVERLAY_END.to_owned());
+    }
+    let mut text = kept.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    if text != current {
+        if let Some(dir) = exclude.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&exclude, text).with_context(|| format!("write {}", exclude.display()))?;
+    }
+    Ok(())
+}
+
+fn collect_files(dir: &Path, prefix: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let source = entry.path();
+        let relative = prefix.join(entry.file_name());
+        if source.is_dir() {
+            collect_files(&source, &relative, out);
+        } else {
+            out.push(relative.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// A path as a literal gitignore pattern.
+fn ignore_escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | '!' | '#') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    if out.ends_with(' ') {
+        out.insert(out.len() - 1, '\\');
+    }
+    out
 }
 
 /// The environment of a containerized executor, in a file only the agent can
@@ -3501,6 +3578,39 @@ mod tests {
             &["run".into()],
         );
         assert_eq!(argv[2], "/opt/citrus-1 ports a.env && exec \"$@\"");
+    }
+
+    /// Files the pool overlays are not untracked inputs of the run; a tracked one stays listed.
+    #[test]
+    fn overlaid_machine_files_are_excluded_from_the_tree_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let files = root.path().join("files");
+        std::fs::create_dir_all(&tree).unwrap();
+        git_at(&tree, &["init", "-q"]).unwrap();
+        std::fs::write(tree.join("tracked.txt"), "repo").unwrap();
+        std::fs::write(tree.join("own-untracked.txt"), "x").unwrap();
+        git_at(&tree, &["add", "tracked.txt"]).unwrap();
+        std::fs::create_dir_all(files.join("store/abc[1]")).unwrap();
+        std::fs::write(files.join("store/abc[1]/lib.a"), "bin").unwrap();
+        std::fs::write(files.join("tracked.txt"), "machine").unwrap();
+        for _ in 0..2 {
+            overlay(&files, &tree).unwrap();
+            exclude_overlaid(&files, &tree).unwrap();
+        }
+        let listed = git_at(
+            &tree,
+            &["ls-files", "--cached", "--others", "--exclude-standard"],
+        )
+        .unwrap();
+        let listed: Vec<&str> = listed.lines().collect();
+        assert_eq!(listed, ["own-untracked.txt", "tracked.txt"]);
+        let exclude = std::fs::read_to_string(tree.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.matches(OVERLAY_BEGIN).count(), 1);
+        std::fs::remove_dir_all(files.join("store")).unwrap();
+        exclude_overlaid(&files, &tree).unwrap();
+        let exclude = std::fs::read_to_string(tree.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/tracked.txt") && !exclude.contains("lib.a"));
     }
 
     #[test]
