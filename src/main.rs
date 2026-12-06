@@ -35,6 +35,7 @@ mod report;
 mod resources;
 mod slots;
 mod state;
+mod swiftbuild;
 mod tasks;
 mod tz;
 mod versions;
@@ -397,6 +398,11 @@ enum Command {
         #[command(subcommand)]
         action: LaneAction,
     },
+    /// Swift modules compiled with swiftc directly, cached by input hash (the iOS builder's first stage).
+    Swift {
+        #[command(subcommand)]
+        action: SwiftAction,
+    },
     /// The Citrus build this repository runs (`#![pin(…)]`)
     #[command(name = "self")]
     Myself {
@@ -527,6 +533,33 @@ enum ReleaseAction {
         unit: String,
         #[arg(long, default_value_t = 10)]
         limit: i64,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SwiftAction {
+    /// Build the modules of GRAPH (JSON: toolchain and modules) and their dependencies:
+    /// an emit-module step and an objects step per module, each reused from the store
+    /// when its inputs, flags and dependencies' interfaces are unchanged.
+    Build {
+        graph: std::path::PathBuf,
+        /// Modules to build (name or label); every module of the graph when none.
+        targets: Vec<String>,
+        /// The directory the graph's paths are relative to.
+        #[arg(long, default_value = ".")]
+        root: std::path::PathBuf,
+        /// Where each module's `module/` and `objects/` go.
+        #[arg(long, default_value = "citrus-out/swift")]
+        out: std::path::PathBuf,
+        /// The store (default $CITRUS_SWIFT_CACHE or ~/.cache/citrus/swift).
+        #[arg(long)]
+        cache: Option<std::path::PathBuf>,
+        /// Compiler processes at once (default: CPUs - 2).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Show what would be built or reused without compiling.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -848,6 +881,50 @@ enum PoolAction {
     },
 }
 
+fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
+    match action {
+        SwiftAction::Build {
+            graph,
+            targets,
+            root,
+            out,
+            cache,
+            jobs,
+            dry_run,
+        } => {
+            let jobs = jobs.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(2).max(1))
+                    .unwrap_or(1)
+            });
+            let report = swiftbuild::build(&swiftbuild::Options {
+                graph: graph.clone(),
+                root: root.clone(),
+                targets: targets.clone(),
+                out: out.clone(),
+                cache: cache.clone().unwrap_or_else(swiftbuild::default_cache),
+                jobs,
+                dry_run: *dry_run,
+            })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"schema": SCHEMA, "swift": report}))?
+                );
+            } else {
+                println!(
+                    "{} modules · {} steps reused · {} built · {} failed · {:.1}s",
+                    report.modules, report.hits, report.built, report.failed, report.seconds
+                );
+                if let Some(error) = &report.error {
+                    println!("{error}");
+                }
+            }
+            Ok(if report.error.is_some() { 1 } else { 0 })
+        }
+    }
+}
+
 fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
     match action {
         LaneAction::Run {
@@ -1167,6 +1244,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
+        Some(Command::Swift { action }) => return swift_command(action, json),
         Some(Command::Myself { action }) => {
             match action {
                 SelfAction::Pin { commit } => println!("{}", pin::pin(commit)?),
@@ -1618,6 +1696,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Agent { .. }
         | Command::Pool { .. }
         | Command::Lane { .. }
+        | Command::Swift { .. }
         | Command::Myself { .. } => {
             unreachable!("handled before the configuration")
         }

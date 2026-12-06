@@ -1,0 +1,998 @@
+//! `citrus swift build`: Swift modules compiled with `swiftc` directly, each
+//! step cached by the hash of what it reads.
+//!
+//! The first stage of a Citrus builder for an iOS app that Bazel builds today
+//! (the Telenok fork). It reads a module graph (JSON: modules, their sources,
+//! dependencies and flags; an exporter on the project's side writes it) and
+//! builds the closure of the requested modules in two steps per module:
+//!
+//! - **module**: `swiftc -emit-module`, the `.swiftmodule` dependents import;
+//! - **objects**: `swiftc -c`, the object files the link needs.
+//!
+//! A dependent's module step waits only for its dependencies' module steps,
+//! not for their objects, so the long chain of large modules is pipelined.
+//! Each step's key is the SHA-256 of the toolchain, the flags, the sources'
+//! paths and contents, the extra inputs and, for every dependency, the hash of
+//! its emitted `.swiftmodule` (its interface). A change that leaves a module's
+//! interface as it was (a function body) rebuilds that module and nothing
+//! above it. Results live in a content-addressed store (`--cache`, default
+//! `~/.cache/citrus/swift`) shared by every checkout of the machine and are
+//! copied into `--out` (APFS clones on macOS).
+//!
+//! Not yet: incremental compilation inside a module, C/Objective-C modules,
+//! resources, linking, bundling and signing, a shared remote store. The
+//! design and the stages to replacing Bazel are in the Telenok fork's
+//! documentation (garvis `docs/telenok/citrus-ios-builder.md`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Bumped when the meaning of a key changes: old entries are never reused.
+const KEY_VERSION: &str = "citrus-swift/1";
+
+/// The module graph an exporter writes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Graph {
+    pub toolchain: Toolchain,
+    pub modules: Vec<Module>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Toolchain {
+    /// The compiler command: `["/…/swiftc"]` (an absolute path: `xcrun` may be
+    /// a lane shim that would wait for the lane this build already holds).
+    pub swiftc: Vec<String>,
+    /// Flags of every step (`-target`, `-sdk`, `-Onone`/`-Osize`, `-g`…).
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Flags of the module step only, such as
+    /// `-experimental-skip-non-inlinable-function-bodies-without-types`.
+    #[serde(default)]
+    pub module_flags: Vec<String>,
+    /// What else identifies the toolchain (Xcode build, SDK version). The
+    /// compiler's `--version` is always part of the key.
+    #[serde(default)]
+    pub identity: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Module {
+    /// The module name (`-module-name`); also its directory in `--out`.
+    pub name: String,
+    /// The build system's name for it (`//submodules/TlkRing:TlkRing`);
+    /// dependencies name modules by label or by name.
+    #[serde(default)]
+    pub label: String,
+    /// Swift sources, relative to the graph's root.
+    pub srcs: Vec<String>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Other files the compiler reads (headers, module maps), relative to the root.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// Whole-module objects (`-wmo`, one object file): the release build.
+    #[serde(default)]
+    pub wmo: bool,
+}
+
+pub struct Options {
+    pub graph: PathBuf,
+    pub root: PathBuf,
+    pub targets: Vec<String>,
+    pub out: PathBuf,
+    pub cache: PathBuf,
+    pub jobs: usize,
+    pub dry_run: bool,
+}
+
+/// One step's result.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepReport {
+    pub module: String,
+    pub step: &'static str,
+    /// `hit` (from the store), `built`, `planned` (dry run) or `failed`.
+    pub outcome: &'static str,
+    pub key: String,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub modules: usize,
+    pub hits: usize,
+    pub built: usize,
+    pub failed: usize,
+    pub seconds: f64,
+    pub steps: Vec<StepReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The default store: `$CITRUS_SWIFT_CACHE` or `~/.cache/citrus/swift`.
+pub fn default_cache() -> PathBuf {
+    if let Some(path) = std::env::var_os("CITRUS_SWIFT_CACHE") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/citrus/swift")
+}
+
+pub fn load(path: &Path) -> Result<Graph> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// The requested modules and everything they depend on, dependencies first.
+/// Every module when `targets` is empty.
+pub fn closure(graph: &Graph, targets: &[String]) -> Result<Vec<usize>> {
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for (i, module) in graph.modules.iter().enumerate() {
+        if index.insert(module.name.as_str(), i).is_some() {
+            bail!("module {} is declared twice", module.name);
+        }
+        if !module.label.is_empty() && index.insert(module.label.as_str(), i).is_some() {
+            bail!("label {} is declared twice", module.label);
+        }
+    }
+    let resolve = |name: &str, from: &str| -> Result<usize> {
+        index
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow!("{from} depends on {name}, which the graph does not declare"))
+    };
+    let roots: Vec<usize> = if targets.is_empty() {
+        (0..graph.modules.len()).collect()
+    } else {
+        targets
+            .iter()
+            .map(|t| resolve(t, "the command line"))
+            .collect::<Result<_>>()?
+    };
+    // Depth-first post-order; `on_path` finds cycles.
+    let mut order = Vec::new();
+    let mut done = vec![false; graph.modules.len()];
+    let mut on_path = vec![false; graph.modules.len()];
+    fn visit(
+        graph: &Graph,
+        i: usize,
+        resolve: &dyn Fn(&str, &str) -> Result<usize>,
+        done: &mut [bool],
+        on_path: &mut [bool],
+        path: &mut Vec<usize>,
+        order: &mut Vec<usize>,
+    ) -> Result<()> {
+        if done[i] {
+            return Ok(());
+        }
+        if on_path[i] {
+            let start = path.iter().position(|&p| p == i).unwrap_or(0);
+            let cycle: Vec<&str> = path[start..]
+                .iter()
+                .chain(std::iter::once(&i))
+                .map(|&p| graph.modules[p].name.as_str())
+                .collect();
+            bail!("dependency cycle: {}", cycle.join(" -> "));
+        }
+        on_path[i] = true;
+        path.push(i);
+        for dep in &graph.modules[i].deps {
+            let d = resolve(dep, &graph.modules[i].name)?;
+            visit(graph, d, resolve, done, on_path, path, order)?;
+        }
+        path.pop();
+        on_path[i] = false;
+        done[i] = true;
+        order.push(i);
+        Ok(())
+    }
+    let mut path = Vec::new();
+    for root in roots {
+        visit(
+            graph,
+            root,
+            &resolve,
+            &mut done,
+            &mut on_path,
+            &mut path,
+            &mut order,
+        )?;
+    }
+    Ok(order)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Feeds a length-prefixed field, so that no two field lists hash alike.
+fn field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// The compiler's identity: its `--version` plus the graph's `identity`.
+fn toolchain_identity(toolchain: &Toolchain) -> Result<String> {
+    let (program, args) = toolchain
+        .swiftc
+        .split_first()
+        .ok_or_else(|| anyhow!("toolchain.swiftc is empty"))?;
+    let output = Command::new(program)
+        .args(args)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running {program} --version"))?;
+    if !output.status.success() {
+        bail!(
+            "{program} --version failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout).trim(),
+        toolchain.identity
+    ))
+}
+
+/// The key of a module's steps: everything the compiler reads but the
+/// dependencies' interfaces, which `module_key` adds.
+fn inputs_digest(root: &Path, module: &Module, flags: &[String]) -> Result<Sha256> {
+    let mut hasher = Sha256::new();
+    field(&mut hasher, KEY_VERSION.as_bytes());
+    field(&mut hasher, module.name.as_bytes());
+    field(&mut hasher, if module.wmo { b"wmo" } else { b"files" });
+    for flag in flags.iter().chain(&module.flags) {
+        field(&mut hasher, flag.as_bytes());
+    }
+    field(&mut hasher, b"srcs");
+    for src in &module.srcs {
+        let bytes = std::fs::read(root.join(src))
+            .with_context(|| format!("{}: reading {src}", module.name))?;
+        field(&mut hasher, src.as_bytes());
+        field(&mut hasher, sha256_hex(&bytes).as_bytes());
+    }
+    field(&mut hasher, b"inputs");
+    let mut inputs: Vec<&String> = module.inputs.iter().collect();
+    inputs.sort();
+    for input in inputs {
+        let bytes = std::fs::read(root.join(input))
+            .with_context(|| format!("{}: reading {input}", module.name))?;
+        field(&mut hasher, input.as_bytes());
+        field(&mut hasher, sha256_hex(&bytes).as_bytes());
+    }
+    Ok(hasher)
+}
+
+/// The content-addressed store: `<cache>/v1/<key>/` holds a finished step's files.
+struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    fn entry(&self, key: &str) -> PathBuf {
+        self.dir.join("v1").join(&key[..2]).join(key)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.entry(key).join(".done").is_file()
+    }
+
+    /// A fresh directory the step writes into before `commit`.
+    fn scratch(&self, key: &str) -> Result<PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = self
+            .dir
+            .join("tmp")
+            .join(format!("{key}.{}.{n}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Moves a finished scratch directory into the store. Another process
+    /// that stored the same key first wins; both results are the same step.
+    fn commit(&self, key: &str, scratch: &Path) -> Result<()> {
+        std::fs::write(scratch.join(".done"), key)?;
+        let entry = self.entry(key);
+        std::fs::create_dir_all(entry.parent().expect("an entry has a parent"))?;
+        if std::fs::rename(scratch, &entry).is_err() {
+            if self.has(key) {
+                std::fs::remove_dir_all(scratch)?;
+            } else {
+                bail!("could not store {} in {}", key, entry.display());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copies a directory tree (`std::fs::copy` clones files on APFS).
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".done" {
+            continue;
+        }
+        let target = to.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying to {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `to` with a copy of `from`.
+fn materialize(from: &Path, to: &Path) -> Result<()> {
+    if to.exists() {
+        std::fs::remove_dir_all(to)?;
+    }
+    copy_tree(from, to)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    Module,
+    Objects,
+}
+
+impl Step {
+    fn name(self) -> &'static str {
+        match self {
+            Step::Module => "module",
+            Step::Objects => "objects",
+        }
+    }
+}
+
+/// Shared state of a build.
+struct Build<'a> {
+    graph: &'a Graph,
+    root: PathBuf,
+    out: PathBuf,
+    store: Store,
+    identity: String,
+    dry_run: bool,
+    /// For each module: the hash of its `.swiftmodule` once its module step is done.
+    interfaces: Mutex<HashMap<usize, String>>,
+    /// Module keys, computed by the module step and reused by the objects step.
+    keys: Mutex<HashMap<usize, String>>,
+}
+
+impl Build<'_> {
+    fn module_dir(&self, i: usize) -> PathBuf {
+        self.out.join(&self.graph.modules[i].name)
+    }
+
+    fn dep_indices(&self, i: usize, index: &HashMap<&str, usize>) -> Vec<usize> {
+        self.graph.modules[i]
+            .deps
+            .iter()
+            .filter_map(|d| index.get(d.as_str()).copied())
+            .collect()
+    }
+
+    fn base_command(&self, deps: &[usize]) -> Command {
+        let toolchain = &self.graph.toolchain;
+        let mut command = Command::new(&toolchain.swiftc[0]);
+        command.args(&toolchain.swiftc[1..]);
+        command.args(&toolchain.flags);
+        // The checkout's path stays out of the outputs: one store serves every worktree.
+        command
+            .arg("-file-prefix-map")
+            .arg(format!("{}=.", self.root.display()));
+        for &d in deps {
+            command.arg("-I").arg(self.module_dir(d).join("module"));
+        }
+        command
+    }
+
+    fn run_compiler(&self, mut command: Command, i: usize, step: Step) -> Result<()> {
+        let output = command
+            .output()
+            .with_context(|| format!("{}: starting the compiler", self.graph.modules[i].name))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: Vec<&str> = stderr.lines().rev().take(30).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            bail!(
+                "{} ({} step): swiftc failed ({})\n{}",
+                self.graph.modules[i].name,
+                step.name(),
+                output.status,
+                tail.join("\n")
+            );
+        }
+        Ok(())
+    }
+
+    fn run_step(&self, i: usize, step: Step, index: &HashMap<&str, usize>) -> Result<StepReport> {
+        let started = Instant::now();
+        let module = &self.graph.modules[i];
+        let deps = self.dep_indices(i, index);
+        let toolchain = &self.graph.toolchain;
+        let key = match step {
+            Step::Module => {
+                let mut hasher = inputs_digest(&self.root, module, &toolchain.flags)?;
+                field(&mut hasher, self.identity.as_bytes());
+                field(&mut hasher, b"module-flags");
+                for flag in &toolchain.module_flags {
+                    field(&mut hasher, flag.as_bytes());
+                }
+                field(&mut hasher, b"deps");
+                let interfaces = self.interfaces.lock().unwrap_or_else(|p| p.into_inner());
+                let mut named: BTreeMap<&str, String> = BTreeMap::new();
+                for &d in &deps {
+                    let interface = interfaces.get(&d).cloned().unwrap_or_default();
+                    named.insert(self.graph.modules[d].name.as_str(), interface);
+                }
+                drop(interfaces);
+                for (name, interface) in named {
+                    field(&mut hasher, name.as_bytes());
+                    field(&mut hasher, interface.as_bytes());
+                }
+                let key = hex::encode(hasher.finalize());
+                self.keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(i, key.clone());
+                key
+            }
+            Step::Objects => {
+                let module_key = self
+                    .keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&i)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("{}: objects before its module step", module.name))?;
+                sha256_hex(format!("objects\n{module_key}").as_bytes())
+            }
+        };
+        let report = |outcome: &'static str| StepReport {
+            module: module.name.clone(),
+            step: step.name(),
+            outcome,
+            key: key[..16].to_owned(),
+            seconds: started.elapsed().as_secs_f64(),
+        };
+        let hit = self.store.has(&key);
+        if self.dry_run {
+            if step == Step::Module {
+                // Without a build the interface is unknown: the module's own key stands in.
+                self.interfaces
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(i, key.clone());
+            }
+            return Ok(report(if hit { "hit" } else { "planned" }));
+        }
+        if !hit {
+            let scratch = self.store.scratch(&key)?;
+            let mut command = self.base_command(&deps);
+            command.arg("-module-name").arg(&module.name);
+            command.args(&module.flags);
+            match step {
+                Step::Module => {
+                    command.args(&toolchain.module_flags);
+                    command
+                        .arg("-emit-module")
+                        .arg("-emit-module-path")
+                        .arg(scratch.join(format!("{}.swiftmodule", module.name)));
+                }
+                Step::Objects => {
+                    // The objects step reads the module's own interface only through its sources.
+                    command.arg("-c");
+                    if module.wmo {
+                        command
+                            .arg("-wmo")
+                            .arg("-o")
+                            .arg(scratch.join(format!("{}.o", module.name)));
+                    } else {
+                        let map = output_file_map(&self.root, module, &scratch)?;
+                        let map_path = scratch.join("output-file-map.json");
+                        std::fs::write(&map_path, map)?;
+                        command.arg("-output-file-map").arg(&map_path);
+                    }
+                }
+            }
+            for src in &module.srcs {
+                command.arg(self.root.join(src));
+            }
+            command.current_dir(&scratch);
+            if let Err(error) = self.run_compiler(command, i, step) {
+                let _ = std::fs::remove_dir_all(&scratch);
+                return Err(error);
+            }
+            let _ = std::fs::remove_file(scratch.join("output-file-map.json"));
+            self.store.commit(&key, &scratch)?;
+        }
+        let entry = self.store.entry(&key);
+        let target = self.module_dir(i).join(step.name());
+        materialize(&entry, &target)?;
+        if step == Step::Module {
+            let path = target.join(format!("{}.swiftmodule", module.name));
+            let bytes = std::fs::read(&path).with_context(|| {
+                format!(
+                    "{}: the module step wrote no {}",
+                    module.name,
+                    path.display()
+                )
+            })?;
+            self.interfaces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(i, sha256_hex(&bytes));
+        }
+        Ok(report(if hit { "hit" } else { "built" }))
+    }
+}
+
+/// `-output-file-map` for a non-WMO objects step: one object per source,
+/// named by the source's path so that equal file names do not collide.
+fn output_file_map(root: &Path, module: &Module, dir: &Path) -> Result<String> {
+    let mut map = serde_json::Map::new();
+    for src in &module.srcs {
+        let flat: String = src
+            .chars()
+            .map(|c| if c == '/' { '_' } else { c })
+            .collect();
+        let object = dir.join(format!("{flat}.o"));
+        // Keys are the source arguments exactly as the command passes them.
+        map.insert(
+            root.join(src).display().to_string(),
+            serde_json::json!({"object": object.display().to_string()}),
+        );
+    }
+    Ok(serde_json::to_string(&serde_json::Value::Object(map))?)
+}
+
+/// Builds the closure of `options.targets`.
+pub fn build(options: &Options) -> Result<Report> {
+    let started = Instant::now();
+    let graph = load(&options.graph)?;
+    build_graph(&graph, options, started)
+}
+
+pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result<Report> {
+    let order = closure(graph, &options.targets)?;
+    // Sources are relative to the root in the graph and in the keys; the
+    // compiler gets them as `root/path`.
+    let root = std::fs::canonicalize(&options.root)
+        .with_context(|| format!("root {}", options.root.display()))?;
+    let identity = toolchain_identity(&graph.toolchain)?;
+    std::fs::create_dir_all(&options.out)?;
+    std::fs::create_dir_all(&options.cache)?;
+    let out = std::fs::canonicalize(&options.out)?;
+    let build = Build {
+        graph,
+        root: root.clone(),
+        out,
+        store: Store {
+            dir: options.cache.clone(),
+        },
+        identity,
+        dry_run: options.dry_run,
+        interfaces: Mutex::new(HashMap::new()),
+        keys: Mutex::new(HashMap::new()),
+    };
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for (i, module) in graph.modules.iter().enumerate() {
+        index.insert(module.name.as_str(), i);
+        if !module.label.is_empty() {
+            index.insert(module.label.as_str(), i);
+        }
+    }
+    let wanted: BTreeSet<usize> = order.iter().copied().collect();
+
+    // Steps and what each waits for: a module step waits for its dependencies'
+    // module steps, an objects step for its own module step.
+    let mut waits: HashMap<(usize, u8), usize> = HashMap::new();
+    let mut unblocks: HashMap<(usize, u8), Vec<(usize, u8)>> = HashMap::new();
+    for &i in &order {
+        let deps: BTreeSet<usize> = build
+            .dep_indices(i, &index)
+            .into_iter()
+            .filter(|d| wanted.contains(d))
+            .collect();
+        waits.insert((i, 0), deps.len());
+        for d in deps {
+            unblocks.entry((d, 0)).or_default().push((i, 0));
+        }
+        waits.insert((i, 1), 1);
+        unblocks.entry((i, 0)).or_default().push((i, 1));
+    }
+    struct Queue {
+        ready: Vec<(usize, u8)>,
+        waits: HashMap<(usize, u8), usize>,
+        running: usize,
+        remaining: usize,
+        reports: Vec<StepReport>,
+        error: Option<String>,
+    }
+    let ready: Vec<(usize, u8)> = order
+        .iter()
+        .rev()
+        .filter(|&&i| waits[&(i, 0)] == 0)
+        .map(|&i| (i, 0))
+        .collect();
+    let queue = Mutex::new(Queue {
+        ready,
+        remaining: waits.len(),
+        waits,
+        running: 0,
+        reports: Vec::new(),
+        error: None,
+    });
+    let signal = Condvar::new();
+    let jobs = options.jobs.max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let next = {
+                        let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if q.error.is_some() || q.remaining == 0 {
+                                break None;
+                            }
+                            // Module steps first: they unblock dependents.
+                            if let Some(pos) = q.ready.iter().rposition(|s| s.1 == 0) {
+                                let step = q.ready.remove(pos);
+                                q.running += 1;
+                                break Some(step);
+                            }
+                            if let Some(step) = q.ready.pop() {
+                                q.running += 1;
+                                break Some(step);
+                            }
+                            if q.running == 0 {
+                                // Nothing ready, nothing running, steps left: cannot happen
+                                // for an acyclic closure, but never wait forever.
+                                q.error = Some("the build stalled".to_owned());
+                                break None;
+                            }
+                            q = signal.wait(q).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    let Some((i, s)) = next else {
+                        signal.notify_all();
+                        return;
+                    };
+                    let step = if s == 0 { Step::Module } else { Step::Objects };
+                    let result = build.run_step(i, step, &index);
+                    let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                    q.running -= 1;
+                    q.remaining -= 1;
+                    match result {
+                        Ok(report) => {
+                            eprintln!(
+                                "swift: {:<9} {:<8} {:>7.1}s {}",
+                                report.outcome, report.step, report.seconds, report.module
+                            );
+                            q.reports.push(report);
+                            for next in unblocks.get(&(i, s)).cloned().unwrap_or_default() {
+                                let left = q.waits.get_mut(&next).expect("every step waits");
+                                *left -= 1;
+                                if *left == 0 {
+                                    q.ready.push(next);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            q.reports.push(StepReport {
+                                module: graph.modules[i].name.clone(),
+                                step: step.name(),
+                                outcome: "failed",
+                                key: String::new(),
+                                seconds: 0.0,
+                            });
+                            if q.error.is_none() {
+                                q.error = Some(format!("{error:#}"));
+                            }
+                        }
+                    }
+                    signal.notify_all();
+                }
+            });
+        }
+    });
+    let q = queue.into_inner().unwrap_or_else(|p| p.into_inner());
+    let count = |outcome: &str| q.reports.iter().filter(|r| r.outcome == outcome).count();
+    Ok(Report {
+        modules: order.len(),
+        hits: count("hit"),
+        built: count("built"),
+        failed: count("failed"),
+        seconds: started.elapsed().as_secs_f64(),
+        steps: q.reports.clone(),
+        error: q.error.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for swiftc: checks imports against `-I`, writes the
+    /// `public` lines as the interface and one object per source.
+    const FAKE_SWIFTC: &str = r#"
+import hashlib, json, os, sys
+a = sys.argv[1:]
+if '--version' in a:
+    print('fake-swiftc 1.0')
+    sys.exit(0)
+def opt(n):
+    return a[a.index(n) + 1] if n in a else None
+incs = [a[i + 1] for i, x in enumerate(a) if x == '-I']
+srcs = [x for x in a if x.endswith('.swift')]
+text = {s: open(s).read() for s in srcs}
+for s, t in text.items():
+    for line in t.splitlines():
+        if line.startswith('import '):
+            dep = line.split()[1]
+            if not any(os.path.exists(os.path.join(i, dep + '.swiftmodule')) for i in incs):
+                sys.stderr.write(s + ': no such module ' + dep + '\n')
+                sys.exit(1)
+        if 'COMPILE_ERROR' in line:
+            sys.stderr.write(s + ': error: boom\n')
+            sys.exit(1)
+if '-emit-module' in a:
+    iface = sorted(l for t in text.values() for l in t.splitlines() if l.startswith('public '))
+    open(opt('-emit-module-path'), 'w').write('\n'.join(iface))
+    step = 'module'
+else:
+    if '-wmo' in a:
+        open(opt('-o'), 'w').write('wmo')
+    else:
+        m = json.load(open(opt('-output-file-map')))
+        for s in srcs:
+            open(m[s]['object'], 'w').write(hashlib.sha256(text[s].encode()).hexdigest())
+    step = 'objects'
+log = opt('--fake-log')
+if log:
+    open(log, 'a').write(opt('-module-name') + ' ' + step + '\n')
+"#;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        log: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("fake_swiftc.py"), FAKE_SWIFTC).unwrap();
+            let log = dir.path().join("calls.log");
+            let fixture = Fixture { dir, log };
+            fixture.write("src/Base/a.swift", "public func base() {}\nlet body = 1\n");
+            fixture.write("src/Base/b.swift", "public struct B {}\n");
+            fixture.write("src/Mid/m.swift", "import Base\npublic func mid() {}\n");
+            fixture.write(
+                "src/App/main.swift",
+                "import Mid\nimport Base\nlet app = 1\n",
+            );
+            fixture.write("src/Other/o.swift", "let other = 1\n");
+            fixture
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn graph(&self, extra: serde_json::Value) -> Graph {
+            let mut modules = serde_json::json!([
+                {"name": "Base", "label": "//Base:Base", "srcs": ["Base/a.swift", "Base/b.swift"]},
+                {"name": "Mid", "srcs": ["Mid/m.swift"], "deps": ["//Base:Base"]},
+                {"name": "App", "srcs": ["App/main.swift"], "deps": ["Mid", "Base"], "wmo": true},
+                {"name": "Other", "srcs": ["Other/o.swift"]},
+            ]);
+            if let serde_json::Value::Array(more) = extra {
+                modules.as_array_mut().unwrap().extend(more);
+            }
+            let fake = self.dir.path().join("fake_swiftc.py");
+            serde_json::from_value(serde_json::json!({
+                "toolchain": {
+                    "swiftc": ["python3", "-I", fake.display().to_string(), "--fake-log", self.log.display().to_string()],
+                    "flags": ["-g"],
+                },
+                "modules": modules,
+            }))
+            .unwrap()
+        }
+
+        fn options(&self, root: &str, targets: &[&str]) -> Options {
+            Options {
+                graph: PathBuf::new(),
+                root: self.dir.path().join(root),
+                targets: targets.iter().map(|t| t.to_string()).collect(),
+                out: self.dir.path().join(format!("out-{root}")),
+                cache: self.dir.path().join("cache"),
+                jobs: 3,
+                dry_run: false,
+            }
+        }
+
+        /// Builds and returns the report and the compiler calls it made.
+        fn build(&self, graph: &Graph, options: &Options) -> (Report, Vec<String>) {
+            let _ = std::fs::remove_file(&self.log);
+            let report = build_graph(graph, options, Instant::now()).unwrap();
+            let mut calls: Vec<String> = std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            calls.sort();
+            (report, calls)
+        }
+    }
+
+    #[test]
+    fn builds_dependencies_first_and_reuses_everything_the_second_time() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        let options = fixture.options("src", &[]);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(report.modules, 4);
+        assert_eq!(report.built, 8);
+        assert_eq!(calls.len(), 8);
+        let out = &options.out;
+        assert!(out.join("Base/module/Base.swiftmodule").is_file());
+        assert!(out.join("App/objects/App.o").is_file());
+        assert!(out.join("Base/objects/Base_a.swift.o").is_file());
+
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!((report.hits, report.built), (8, 0));
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn a_body_change_rebuilds_only_its_module() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        let options = fixture.options("src", &[]);
+        fixture.build(&graph, &options);
+        fixture.write("src/Base/a.swift", "public func base() {}\nlet body = 2\n");
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(calls, ["Base module", "Base objects"]);
+        assert_eq!(report.hits, 6);
+    }
+
+    #[test]
+    fn an_interface_change_rebuilds_the_dependents() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        let options = fixture.options("src", &[]);
+        fixture.build(&graph, &options);
+        fixture.write(
+            "src/Base/a.swift",
+            "public func base() {}\npublic func more() {}\n",
+        );
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(
+            calls,
+            [
+                "App module",
+                "App objects",
+                "Base module",
+                "Base objects",
+                "Mid module",
+                "Mid objects"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_target_builds_its_closure_only() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        let options = fixture.options("src", &["Mid"]);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.modules, 2);
+        assert_eq!(
+            calls,
+            ["Base module", "Base objects", "Mid module", "Mid objects"]
+        );
+    }
+
+    #[test]
+    fn another_checkout_with_the_same_sources_reuses_the_store() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        fixture.build(&graph, &fixture.options("src", &[]));
+        for path in [
+            "Base/a.swift",
+            "Base/b.swift",
+            "Mid/m.swift",
+            "App/main.swift",
+            "Other/o.swift",
+        ] {
+            let text = std::fs::read_to_string(fixture.dir.path().join("src").join(path)).unwrap();
+            fixture.write(&format!("copy/{path}"), &text);
+        }
+        let options = fixture.options("copy", &[]);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(options.out.join("App/objects/App.o").is_file());
+    }
+
+    #[test]
+    fn a_failed_step_stores_nothing_and_stops_the_dependents() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        let options = fixture.options("src", &[]);
+        fixture.write("src/Mid/m.swift", "import Base\nCOMPILE_ERROR\n");
+        let (report, calls) = fixture.build(&graph, &options);
+        let error = report.error.unwrap();
+        assert!(
+            error.contains("Mid (module step): swiftc failed"),
+            "{error}"
+        );
+        assert!(error.contains("error: boom"), "{error}");
+        assert!(!calls.iter().any(|c| c.starts_with("App")), "{calls:?}");
+        fixture.write("src/Mid/m.swift", "import Base\npublic func mid() {}\n");
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert!(calls.contains(&"Mid module".to_owned()), "{calls:?}");
+    }
+
+    #[test]
+    fn a_dry_run_compiles_nothing() {
+        let fixture = Fixture::new();
+        let graph = fixture.graph(serde_json::json!([]));
+        let mut options = fixture.options("src", &[]);
+        options.dry_run = true;
+        let (report, calls) = fixture.build(&graph, &options);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(report.steps.len(), 8);
+        assert!(report.steps.iter().all(|s| s.outcome == "planned"));
+    }
+
+    #[test]
+    fn cycles_and_unknown_dependencies_are_errors() {
+        let fixture = Fixture::new();
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "toolchain": {"swiftc": ["swiftc"]},
+            "modules": [
+                {"name": "A", "srcs": [], "deps": ["B"]},
+                {"name": "B", "srcs": [], "deps": ["A"]},
+                {"name": "C", "srcs": [], "deps": ["Missing"]},
+            ],
+        }))
+        .unwrap();
+        let error = closure(&graph, &["A".to_owned()]).unwrap_err().to_string();
+        assert_eq!(error, "dependency cycle: A -> B -> A");
+        let error = closure(&graph, &["C".to_owned()]).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "C depends on Missing, which the graph does not declare"
+        );
+        drop(fixture);
+    }
+}

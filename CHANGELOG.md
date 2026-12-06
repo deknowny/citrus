@@ -16,6 +16,18 @@
   claimant's (else the lead's) and sends «пора вернуться: …» / «можно
   начинать: …» lines to `notify`.
 
+- `citrus swift build GRAPH [MODULE…]`: the first stage of an iOS builder
+  beside Bazel. It reads a module graph (JSON: toolchain, modules with their
+  sources, dependencies and flags) and compiles the closure of the requested
+  modules with `swiftc` directly, in two steps per module: `-emit-module`
+  (what dependents import; they wait only for it, so a chain of large modules
+  is pipelined) and the objects (`-c`, per file or `-wmo`). Each step is
+  keyed by the SHA-256 of the toolchain, flags, sources and the hash of every
+  dependency's `.swiftmodule`, so a change that keeps a module's interface
+  rebuilds that module only; results live in a store shared by every
+  checkout (`--cache`, default `~/.cache/citrus/swift`) and are copied (APFS
+  clones) into `--out`. `--dry-run` shows what would be built or reused.
+
 - `citrus budget` proposes only work it may start: not a task its claimant
   reported done (`work report --done`), not one with an agent of its own
   stopped by hand (only an agent the budget paused is proposed for resume),
