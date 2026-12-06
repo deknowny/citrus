@@ -21,6 +21,9 @@ fn citrus_command() -> Command {
     }
     // Never this machine's pool (~/.config/citrus/pool).
     command.env("CITRUS_POOL", "");
+    // Nor its budget (~/.config/citrus/budget.json): its `notify` would tell
+    // the real lead about the tests' work.
+    command.env("CITRUS_BUDGET", "/nonexistent/citrus-test-budget.json");
     // State in a test database: each temporary repository gets its own schema.
     command.env("CITRUS_STATE", test_state());
     command
@@ -1253,6 +1256,255 @@ fn budget_leaves_held_done_and_closed_work_alone() {
         String::from_utf8_lossy(&late.stderr)
     );
     drop(agent);
+}
+
+/// Deferred and waiting work is out of the open work: not in `works`, the
+/// budget's candidates or `works --stuck`; `--deferred`, `--waiting` and
+/// `--all` show it. It comes back by `undefer`, `wait --clear`, its
+/// `--until`, or when what it waits for closes or merges, and then the lead
+/// (or its claimant) is told through the budget's `notify`.
+#[test]
+fn held_work_leaves_the_open_work_and_comes_back() {
+    let project = Project::new("");
+    let sent = project.root().join("sent.txt");
+    let config = project.root().join("budget.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "packs": [
+                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
+            ],
+            "agent": {"program": "citrus-test-no-such-agent", "arg": "-p"},
+            "max_proposals": 10,
+            "notify": ["sh", "-c", format!("cat >> {}", sent.display())],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    for id in ["android", "later", "base", "other", "after", "free"] {
+        let (created, code) = project.json(&[
+            "work",
+            "new",
+            id,
+            "--id",
+            id,
+            "--approve",
+            "--priority",
+            "owner",
+            "--kind",
+            "text",
+            "--estimate",
+            "1",
+        ]);
+        assert_eq!(code, 0, "{created}");
+    }
+    let ids = |value: &Value, key: &str| -> Vec<String> {
+        let mut ids: Vec<String> = value[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("no {key}: {value}"))
+            .iter()
+            .map(|item| {
+                item["id"]
+                    .as_str()
+                    .or_else(|| item["task"].as_str())
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    let refused = |args: &[&str], why: &str| {
+        let output = project.citrus(args);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(output.status.code(), Some(0), "{args:?}: {said}");
+        assert!(said.contains(why), "{args:?}: {said}");
+    };
+
+    // defer: why, and when it comes back.
+    let (deferred, code) = project.json(&["work", "defer", "android", "OD-337:", "только", "iOS"]);
+    assert_eq!(code, 0, "{deferred}");
+    assert!(deferred["task"]["deferred"].is_i64(), "{deferred}");
+    assert_eq!(deferred["task"]["deferred_reason"], "OD-337: только iOS");
+    assert_eq!(deferred["hold"], "deferred", "{deferred}");
+    refused(
+        &["work", "defer", "later", "x", "--until", "2001-01-01"],
+        "has passed",
+    );
+    refused(
+        &["work", "defer", "later", "x", "--until", "soon"],
+        "--until is a date",
+    );
+    let deferred_at = Instant::now();
+    let (later, code) = project.json(&[
+        "work",
+        "defer",
+        "later",
+        "after the release",
+        "--until",
+        "5s",
+    ]);
+    assert_eq!(code, 0, "{later}");
+    assert!(later["task"]["deferred_until"].is_i64(), "{later}");
+
+    // wait: for tasks that exist, never itself, never in a cycle.
+    refused(
+        &["work", "wait", "after", "--after", "no-such-task"],
+        "no task no-such-task",
+    );
+    refused(
+        &["work", "wait", "after", "--after", "after"],
+        "cannot wait for itself",
+    );
+    let (waiting, code) = project.json(&["work", "wait", "after", "--after", "base,other"]);
+    assert_eq!(code, 0, "{waiting}");
+    assert_eq!(waiting["task"]["after"], "t-base,t-other", "{waiting}");
+    assert_eq!(
+        waiting["waiting_for"],
+        serde_json::json!(["t-base", "t-other"])
+    );
+    refused(
+        &["work", "wait", "base", "--after", "after"],
+        "cycle t-base → t-after → t-base",
+    );
+    assert_eq!(
+        project.json(&["work", "wait", "free", "--after", "base"]).1,
+        0
+    );
+    assert_eq!(project.json(&["work", "wait", "free", "--clear"]).1, 0);
+    refused(&["work", "wait", "free", "--clear"], "waits for nothing");
+    assert_eq!(
+        project.json(&["work", "claim", "after", "--as", "lead2"]).1,
+        0
+    );
+
+    // Out of `works`, `--turn`, the budget and `--stuck`; in `--deferred`,
+    // `--waiting` and `--all`.
+    let (open, _) = project.json(&["works"]);
+    assert_eq!(
+        ids(&open, "works"),
+        ["t-base", "t-free", "t-other"],
+        "{open}"
+    );
+    let (turn, _) = project.json(&["works", "--turn", "lead2"]);
+    assert!(ids(&turn, "works").is_empty(), "{turn}");
+    let (shelf, _) = project.json(&["works", "--deferred"]);
+    assert_eq!(ids(&shelf, "works"), ["t-android", "t-later"], "{shelf}");
+    let text = project.citrus(&["works", "--deferred", "--text"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("deferred with no date: OD-337: только iOS"),
+        "{text}"
+    );
+    let (waits, _) = project.json(&["works", "--waiting"]);
+    assert_eq!(ids(&waits, "works"), ["t-after"], "{waits}");
+    assert_eq!(waits["works"][0]["hold"], "waiting");
+    assert_eq!(
+        waits["works"][0]["waiting_for"],
+        serde_json::json!(["t-base", "t-other"])
+    );
+    let (all, _) = project.json(&["works", "--all"]);
+    assert_eq!(all["works"].as_array().unwrap().len(), 6, "{all}");
+    let (dry, code) = project.json(&["budget", "tick", "--dry-run", "--config", config]);
+    assert_eq!(code, 0, "{dry}");
+    assert_eq!(
+        ids(&dry["budget"], "candidates"),
+        ["t-base", "t-free", "t-other"],
+        "{dry}"
+    );
+    std::thread::sleep(Duration::from_millis(5200).saturating_sub(deferred_at.elapsed()));
+    let (stuck, code) = project.json(&["works", "--stuck", "--idle-after", "1"]);
+    assert_eq!(code, 0, "{stuck}");
+    // `later`'s date came (5 s): it counts as open before anyone wakes it.
+    assert_eq!(
+        ids(&stuck, "stuck"),
+        ["t-base", "t-free", "t-later", "t-other"],
+        "{stuck}"
+    );
+    let (shown, _) = project.json(&["work", "show", "android"]);
+    assert!(shown["stuck"].as_array().unwrap().is_empty(), "{shown}");
+
+    // undefer: back at once.
+    assert_eq!(project.json(&["work", "undefer", "android"]).1, 0);
+    refused(&["work", "undefer", "android"], "is not deferred");
+    let (open, _) = project.json(&["works"]);
+    assert!(
+        ids(&open, "works").contains(&"t-android".to_owned()),
+        "{open}"
+    );
+
+    // The tick wakes what is due and tells the lead (or the claimant).
+    assert_eq!(project.json(&["work", "close", "base", "done"]).1, 0);
+    let (tick, code) = project.json(&["budget", "tick", "--config", config]);
+    assert_eq!(code, 0, "{tick}");
+    let told = fs::read_to_string(&sent).unwrap_or_default();
+    assert!(
+        told.contains("пора вернуться: t-later — later (отложено до ")
+            && told.contains("after the release) → lead"),
+        "{told}"
+    );
+    assert!(!told.contains("можно начинать"), "t-other is open: {told}");
+    let (later, _) = project.json(&["work", "show", "later"]);
+    assert!(later["task"]["deferred"].is_null(), "{later}");
+    assert!(later["hold"].is_null(), "{later}");
+    let last = later["events"].as_array().unwrap().last().unwrap();
+    assert!(
+        last["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("back from deferral"),
+        "{later}"
+    );
+    assert_eq!(last["agent"], "citrus");
+
+    // The last one it waits for closes: `works` on a machine with a
+    // budget `notify` wakes it, once.
+    assert_eq!(project.json(&["work", "close", "other", "done"]).1, 0);
+    let works_with_budget = || {
+        let output = citrus_command()
+            .env("CITRUS_POOL", "")
+            .env("CITRUS_BUDGET", config)
+            .env("CITRUS_AGENT", "test")
+            .args(["works", "--json"])
+            .current_dir(project.root())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let open = works_with_budget();
+    assert!(
+        ids(&open, "works").contains(&"t-after".to_owned()),
+        "{open}"
+    );
+    works_with_budget();
+    let told = fs::read_to_string(&sent).unwrap();
+    assert_eq!(
+        told.matches("можно начинать: t-after — after (дождалась t-base, t-other) → lead2")
+            .count(),
+        1,
+        "{told}"
+    );
+    let (after, _) = project.json(&["work", "show", "after"]);
+    assert_eq!(after["task"]["after"], "", "{after}");
+    assert_eq!(after["task"]["turn"], "lead2", "{after}");
+    // A closed or merged task is nothing to wait for.
+    refused(
+        &["work", "wait", "free", "--after", "base"],
+        "is closed already",
+    );
 }
 
 #[test]

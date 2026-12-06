@@ -770,6 +770,243 @@ pub fn reported_done(events: &[WorkEvent]) -> bool {
         .is_some_and(|event| event.text.starts_with(DONE))
 }
 
+// ------------------------------------------------------------------ held work
+
+/// A task out of the open work: deferred on purpose, or waiting for other
+/// tasks. Held work is not in `works` (only `--all`, `--deferred`,
+/// `--waiting`), on the board's open list, in the budget's queue or in
+/// `works --stuck`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hold {
+    Deferred,
+    Waiting,
+}
+
+/// The tasks a task waits for, as stored.
+pub fn after_of(task: &WorkTask) -> Vec<String> {
+    task.after
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Open tasks by id: what `waiting_on` and `hold` read.
+pub fn open_map(tasks: &[WorkTask]) -> HashMap<String, &WorkTask> {
+    tasks
+        .iter()
+        .filter(|task| task.closed.is_none())
+        .map(|task| (task.id.clone(), task))
+        .collect()
+}
+
+/// A task waited for is done once merged (or further) or closed; one not
+/// among the open tasks is closed.
+pub fn finished(open: &HashMap<String, &WorkTask>, id: &str) -> bool {
+    open.get(id)
+        .is_none_or(|task| task.step == "closed" || step_rank(&task.step) >= step_rank("merged"))
+}
+
+/// What a task still waits for.
+pub fn waiting_on(task: &WorkTask, open: &HashMap<String, &WorkTask>) -> Vec<String> {
+    after_of(task)
+        .into_iter()
+        .filter(|id| !finished(open, id))
+        .collect()
+}
+
+/// Deferred and its `--until` has not come.
+pub fn deferred_now(task: &WorkTask, at: i64) -> bool {
+    task.deferred.is_some() && task.deferred_until.is_none_or(|until| until > at)
+}
+
+/// Why an open task is out of the open work, if it is.
+pub fn hold(task: &WorkTask, open: &HashMap<String, &WorkTask>, at: i64) -> Option<Hold> {
+    if task.closed.is_some() {
+        return None;
+    }
+    if deferred_now(task, at) {
+        return Some(Hold::Deferred);
+    }
+    (!waiting_on(task, open).is_empty()).then_some(Hold::Waiting)
+}
+
+/// `--until`: a date (`2027-01-15`, its midnight UTC) or a duration from now
+/// (`14d`); it must be ahead.
+pub fn parse_until(text: &str, at: i64) -> Result<i64> {
+    let text = text.trim();
+    let until = if let Some((year, rest)) = text.split_once('-') {
+        let wrong =
+            || anyhow::anyhow!("--until is a date (2027-01-15) or a duration (14d): {text}");
+        let (month, day) = rest.split_once('-').ok_or_else(wrong)?;
+        let year: i64 = year.parse().map_err(|_| wrong())?;
+        let month: u32 = month.parse().map_err(|_| wrong())?;
+        let day: u32 = day.parse().map_err(|_| wrong())?;
+        ensure!(
+            (1..=12).contains(&month) && (1..=31).contains(&day) && (2000..=9999).contains(&year),
+            wrong()
+        );
+        let days = crate::tz::days_from_civil(year, month, day);
+        ensure!(
+            crate::tz::civil_from_days(days) == (year, month, day),
+            wrong()
+        );
+        days * 86400
+    } else {
+        at + parse_duration(text).map_err(|_| {
+            anyhow::anyhow!("--until is a date (2027-01-15) or a duration (14d): {text}")
+        })?
+    };
+    ensure!(until > at, "--until {text} has passed");
+    Ok(until)
+}
+
+/// `2027-01-15` (UTC), or the minute when not midnight.
+pub fn date(at: i64) -> String {
+    let (year, month, day) = crate::tz::civil_from_days(at.div_euclid(86400));
+    let seconds = at.rem_euclid(86400);
+    if seconds == 0 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        format!(
+            "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+            seconds / 3600,
+            seconds % 3600 / 60
+        )
+    }
+}
+
+/// The chain `task` → … → `task` that waiting for `after` would close, if
+/// it would (followed through the open tasks' `after`).
+pub fn cycle(
+    task: &str,
+    after: &[String],
+    open: &HashMap<String, &WorkTask>,
+) -> Option<Vec<String>> {
+    fn walk(
+        at: &str,
+        target: &str,
+        open: &HashMap<String, &WorkTask>,
+        path: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+    ) -> bool {
+        if at == target {
+            return true;
+        }
+        if !seen.insert(at.to_owned()) {
+            return false;
+        }
+        let Some(task) = open.get(at) else {
+            return false;
+        };
+        for next in after_of(task) {
+            path.push(next.clone());
+            if walk(&next, target, open, path, seen) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut seen = BTreeSet::new();
+    for first in after {
+        let mut path = vec![task.to_owned(), first.clone()];
+        if walk(first, task, open, &mut path, &mut seen) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Who acts on a task that comes back: its claimant, else the lead.
+pub fn back_to(task: &WorkTask) -> String {
+    if task.claimed_by.is_empty() {
+        "lead".into()
+    } else {
+        task.claimed_by.clone()
+    }
+}
+
+/// Bring held work back when its time came: a deferral whose `--until`
+/// passed ends, a task whose every awaited task is merged or closed stops
+/// waiting. Each is written under its row lock only if still due (another
+/// process may have done it), with an event; the turn becomes the
+/// claimant's, else the lead's. Returns one line per task that is open
+/// again, for the lead: «можно начинать: …», «пора вернуться: …».
+pub fn wake(store: &Store) -> Result<Vec<String>> {
+    let at = now() as i64;
+    let tasks = store.work_tasks(false)?;
+    let open = open_map(&tasks);
+    let mut due = Vec::new();
+    for task in &tasks {
+        let expired = task.deferred.is_some() && !deferred_now(task, at);
+        let after = after_of(task);
+        let ready = !after.is_empty() && waiting_on(task, &open).is_empty();
+        if expired || ready {
+            due.push((task.id.clone(), after));
+        }
+    }
+    let mut lines = Vec::new();
+    for (id, after) in due {
+        let mut line = None;
+        let woken = store.work_try_modify(&id, "citrus", |task| {
+            if task.closed.is_some() {
+                return Ok(None);
+            }
+            let at = now() as i64;
+            let mut events = Vec::new();
+            let mut back = Vec::new();
+            if task.deferred.is_some() && !deferred_now(task, at) {
+                let until = task.deferred_until.map(date).unwrap_or_default();
+                events.push(format!(
+                    "back from deferral: {until} came (deferred: {})",
+                    task.deferred_reason
+                ));
+                back.push(format!(
+                    "пора вернуться: {} — {} (отложено до {until}: {})",
+                    task.id, task.title, task.deferred_reason
+                ));
+                task.deferred = None;
+                task.deferred_until = None;
+                task.deferred_reason.clear();
+            }
+            if after_of(task) == after && !after.is_empty() && waiting_on(task, &open).is_empty() {
+                events.push(format!("can start: {} done", after.join(", ")));
+                back.push(format!(
+                    "можно начинать: {} — {} (дождалась {})",
+                    task.id,
+                    task.title,
+                    after.join(", ")
+                ));
+                task.after.clear();
+            }
+            if events.is_empty() {
+                return Ok(None);
+            }
+            let who = back_to(task);
+            task.turn = turn_of(&who).to_owned();
+            // Still deferred or waiting: nobody starts it yet.
+            if task.deferred.is_none() && waiting_on(task, &open).is_empty() {
+                line = Some(
+                    back.into_iter()
+                        .map(|text| format!("{text} → {who}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            Ok(Some(events.join("; ")))
+        })?;
+        if woken.is_some()
+            && let Some(line) = line
+        {
+            lines.push(line);
+        }
+    }
+    Ok(lines)
+}
+
 /// One line about a task for people.
 pub fn describe(task: &WorkTask) -> String {
     let mut line = format!("{} {:<9} turn {:<6}", task.id, task.step, task.turn);
@@ -798,6 +1035,15 @@ pub fn describe(task: &WorkTask) -> String {
     if task.paused.is_some() {
         queue.push("paused".into());
     }
+    if task.deferred.is_some() {
+        queue.push(match task.deferred_until {
+            Some(until) => format!("deferred until {}", date(until)),
+            None => "deferred".into(),
+        });
+    }
+    if !task.after.is_empty() {
+        queue.push(format!("after {}", task.after));
+    }
     if !queue.is_empty() {
         line.push_str(&format!(" · [{}]", queue.join(" ")));
     }
@@ -823,6 +1069,104 @@ mod tests {
         assert!(parse_duration("h").is_err());
         // Too large for seconds: refused, not wrapped.
         assert!(parse_duration("9223372036854775807d").is_err());
+    }
+
+    fn task(id: &str, step: &str, after: &str) -> WorkTask {
+        WorkTask {
+            id: id.into(),
+            title: id.into(),
+            card: String::new(),
+            step: step.into(),
+            turn: "lead".into(),
+            claimed_by: String::new(),
+            lease: DEFAULT_LEASE,
+            units: String::new(),
+            agent: "test".into(),
+            created: 0,
+            updated: 0,
+            closed: None,
+            approved: None,
+            priority: String::new(),
+            kind: String::new(),
+            estimate: None,
+            pack: String::new(),
+            paused: None,
+            deferred: None,
+            deferred_reason: String::new(),
+            deferred_until: None,
+            after: after.into(),
+        }
+    }
+
+    #[test]
+    fn deferred_work_is_held_until_its_date() {
+        let mut deferred = task("t-android", "open", "");
+        deferred.deferred = Some(10);
+        deferred.deferred_reason = "OD-337".into();
+        let tasks = vec![deferred.clone()];
+        let open = open_map(&tasks);
+        assert_eq!(hold(&deferred, &open, 100), Some(Hold::Deferred));
+        deferred.deferred_until = Some(200);
+        assert_eq!(hold(&deferred, &open, 100), Some(Hold::Deferred));
+        // Its date came: open again, even before anyone writes it so.
+        assert_eq!(hold(&deferred, &open, 200), None);
+        // A closed task holds nothing.
+        deferred.closed = Some(1);
+        assert_eq!(hold(&deferred, &open, 100), None);
+    }
+
+    #[test]
+    fn waiting_work_is_held_until_what_it_waits_for_merges_or_closes() {
+        let tasks = vec![
+            task("t-a", "claimed", ""),
+            task("t-b", "in-queue", ""),
+            task("t-c", "open", "t-a,t-b"),
+        ];
+        let open = open_map(&tasks);
+        assert_eq!(waiting_on(&tasks[2], &open), ["t-a", "t-b"]);
+        assert_eq!(hold(&tasks[2], &open, 0), Some(Hold::Waiting));
+        let tasks = vec![
+            task("t-a", "merged", ""),
+            // t-b closed: not among the open tasks.
+            task("t-c", "open", "t-a,t-b"),
+        ];
+        let open = open_map(&tasks);
+        assert!(waiting_on(&tasks[1], &open).is_empty());
+        assert_eq!(hold(&tasks[1], &open, 0), None);
+    }
+
+    #[test]
+    fn a_wait_that_closes_a_cycle_is_found() {
+        let tasks = vec![
+            task("t-a", "open", "t-b"),
+            task("t-b", "open", "t-c"),
+            task("t-c", "open", ""),
+        ];
+        let open = open_map(&tasks);
+        assert_eq!(
+            cycle("t-c", &["t-a".into()], &open),
+            Some(vec!["t-c".into(), "t-a".into(), "t-b".into(), "t-c".into()])
+        );
+        assert_eq!(cycle("t-c", &["t-x".into()], &open), None);
+        assert_eq!(cycle("t-d", &["t-a".into()], &open), None);
+    }
+
+    #[test]
+    fn until_is_a_date_or_a_duration_ahead() {
+        let at = crate::tz::days_from_civil(2026, 12, 6) * 86400;
+        assert_eq!(
+            parse_until("2027-01-15", at).unwrap(),
+            crate::tz::days_from_civil(2027, 1, 15) * 86400
+        );
+        assert_eq!(parse_until("14d", at).unwrap(), at + 14 * 86400);
+        assert!(parse_until("2026-12-01", at).is_err());
+        assert!(parse_until("2027-02-30", at).is_err());
+        assert!(parse_until("soon", at).is_err());
+        assert_eq!(
+            date(crate::tz::days_from_civil(2027, 1, 15) * 86400),
+            "2027-01-15"
+        );
+        assert_eq!(date(at + 3600 + 120), "2026-12-06 01:02 UTC");
     }
 
     #[test]
@@ -925,14 +1269,14 @@ mod tests {
         let exists = |client: &mut postgres::Client| -> bool {
             client
                 .query_one(
-                    "select exists (select 1 from pg_indexes where schemaname = $1 and indexname = 'budget_proposals_task')",
+                    "select exists (select 1 from pg_indexes where schemaname = $1 and indexname = 'work_tasks_held')",
                     &[&schema],
                 )
                 .unwrap()
                 .get(0)
         };
         client
-            .batch_execute(&format!("drop index {schema}.budget_proposals_task"))
+            .batch_execute(&format!("drop index {schema}.work_tasks_held"))
             .unwrap();
         assert!(!exists(&mut client));
         drop(crate::state::Store::open_schema(&url, &schema).unwrap());
@@ -971,6 +1315,10 @@ mod tests {
             estimate: None,
             pack: String::new(),
             paused: None,
+            deferred: None,
+            deferred_reason: String::new(),
+            deferred_until: None,
+            after: String::new(),
         };
         assert!(store.work_insert(&task, "opened").unwrap());
         // A refresh reads it…

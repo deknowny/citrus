@@ -210,11 +210,18 @@ enum Command {
         #[arg(long, global = true)]
         config: Option<std::path::PathBuf>,
     },
-    /// Tracked work as stored: step, whose turn, who holds it.
+    /// Tracked work as stored: step, whose turn, who holds it. Deferred and
+    /// waiting work is left out (`--deferred`, `--waiting`, `--all`).
     Works {
-        /// Closed ones too.
+        /// Closed, deferred and waiting ones too.
         #[arg(long)]
         all: bool,
+        /// Only work put off on purpose (`citrus work defer`): why, until when.
+        #[arg(long, conflicts_with_all = ["all", "stuck", "waiting"])]
+        deferred: bool,
+        /// Only work waiting for other tasks (`citrus work wait`): for which.
+        #[arg(long, conflicts_with_all = ["all", "stuck"])]
+        waiting: bool,
         /// Only those whose turn this is (owner, lead, lead2, agent, citrus).
         #[arg(long)]
         turn: Option<String>,
@@ -711,6 +718,39 @@ enum WorkAction {
     },
     /// A task with its links and latest events.
     Show { task: String },
+    /// Put a task off on purpose: it leaves the open work (`works`, the
+    /// board's open list, the budget, `works --stuck`) until `undefer` or
+    /// its `--until`.
+    Defer {
+        task: String,
+        /// Why, in a line.
+        #[arg(required = true, value_name = "REASON")]
+        reason: Vec<String>,
+        /// It comes back by itself then: a date (2027-01-15, UTC) or a
+        /// duration from now (14d).
+        #[arg(long, value_name = "DATE")]
+        until: Option<String>,
+    },
+    /// Bring a deferred task back into the open work.
+    Undefer { task: String },
+    /// Hold a task until other tasks are merged or closed: it leaves the
+    /// open work and comes back by itself, with «можно начинать» for whoever
+    /// claimed it, else the lead.
+    Wait {
+        task: String,
+        /// The tasks it waits for (comma-separated or repeated); added to
+        /// those it waits for already.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        after: Vec<String>,
+        /// It waits for nothing any more.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1288,6 +1328,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Command::Works {
             all,
+            deferred,
+            waiting,
             turn,
             stuck,
             exit_code,
@@ -1304,9 +1346,18 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     unverified: work::parse_duration(&unverified_after)?,
                     idle: work::parse_duration(&idle_after)?,
                 };
+                wake_held(&context, None, false);
                 return stuck_command(&context, limits, turn.as_deref(), exit_code, json);
             }
-            works_command(&context, all, turn.as_deref(), json)
+            wake_held(&context, None, false);
+            let only = if deferred {
+                Some(work::Hold::Deferred)
+            } else if waiting {
+                Some(work::Hold::Waiting)
+            } else {
+                None
+            };
+            works_command(&context, all, only, turn.as_deref(), json)
         }
         Command::Agree {
             key,
@@ -2959,27 +3010,115 @@ fn tasks_command(context: &Context, all: bool, base: Option<String>, json: bool)
     Ok(0)
 }
 
-/// `citrus works`: tracked work as stored (nothing is brought up to date).
-fn works_command(context: &Context, all: bool, turn: Option<&str>, json: bool) -> Result<i32> {
-    let works: Vec<state::WorkTask> = context
-        .board()?
-        .work_tasks(all)?
-        .into_iter()
-        .filter(|task| turn.is_none_or(|turn| task.turn == turn && task.closed.is_none()))
+/// `citrus works`: tracked work as stored (nothing is brought up to date);
+/// held work (deferred, waiting) only with `--all` or as `only` asks.
+fn works_command(
+    context: &Context,
+    all: bool,
+    only: Option<work::Hold>,
+    turn: Option<&str>,
+    json: bool,
+) -> Result<i32> {
+    let tasks = context.board()?.work_tasks(all)?;
+    let open = work::open_map(&tasks);
+    let at = now() as i64;
+    let works: Vec<(&state::WorkTask, Option<work::Hold>)> = tasks
+        .iter()
+        .map(|task| (task, work::hold(task, &open, at)))
+        .filter(|(_, hold)| match &only {
+            Some(only) => hold.as_ref() == Some(only),
+            None => all || hold.is_none(),
+        })
+        .filter(|(task, _)| turn.is_none_or(|turn| task.turn == turn && task.closed.is_none()))
         .collect();
     if json {
+        let works: Vec<Value> = works
+            .iter()
+            .map(|(task, hold)| held_json(task, hold.as_ref(), &open))
+            .collect::<Result<_>>()?;
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({"schema": SCHEMA, "works": works}))?
         );
     } else if works.is_empty() {
-        println!("no tracked work{}", if all { "" } else { " open" });
+        println!(
+            "no tracked work{}",
+            match only {
+                Some(work::Hold::Deferred) => " deferred",
+                Some(work::Hold::Waiting) => " waiting",
+                None if all => "",
+                None => " open",
+            }
+        );
     } else {
-        for task in &works {
-            println!("{}", work::describe(task));
+        for (task, hold) in &works {
+            let mut line = work::describe(task);
+            match hold {
+                Some(work::Hold::Deferred) => line.push_str(&format!(
+                    " · deferred {}: {}",
+                    task.deferred_until.map_or_else(
+                        || "with no date".to_owned(),
+                        |until| format!("until {}", work::date(until))
+                    ),
+                    task.deferred_reason
+                )),
+                Some(work::Hold::Waiting) => line.push_str(&format!(
+                    " · waits for {}",
+                    work::waiting_on(task, &open).join(", ")
+                )),
+                None => {}
+            }
+            println!("{line}");
         }
     }
     Ok(0)
+}
+
+/// A task as `works --json` gives it: as stored, with `hold` (deferred,
+/// waiting or null) and `waiting_for` (the tasks it still waits for).
+fn held_json(
+    task: &state::WorkTask,
+    hold: Option<&work::Hold>,
+    open: &std::collections::HashMap<String, &state::WorkTask>,
+) -> Result<Value> {
+    let mut value = serde_json::to_value(task)?;
+    value["hold"] = serde_json::to_value(hold)?;
+    value["waiting_for"] = json!(work::waiting_on(task, open));
+    Ok(value)
+}
+
+/// Held work whose time came is open again (`work::wake`); the lines go to
+/// the budget's `notify` command, the lead's alerts. Only where that
+/// command is configured unless `always`: a machine that cannot tell the
+/// lead leaves the waking to one that can (held work whose time came counts
+/// as open everywhere meanwhile). Failures are warnings: reading work must
+/// not fail on them.
+fn wake_held(context: &Context, config: Option<&std::path::Path>, always: bool) {
+    let notify = budget::Config::load(config)
+        .map(|(config, _)| config.notify)
+        .unwrap_or_default();
+    if notify.is_empty() && !always {
+        return;
+    }
+    let lines = match context.board().and_then(work::wake) {
+        Ok(lines) => lines,
+        Err(error) => {
+            eprintln!("citrus: held work not woken: {error:#}");
+            return;
+        }
+    };
+    if lines.is_empty() || notify.is_empty() {
+        return;
+    }
+    let text = format!("{}\n", lines.join("\n"));
+    if let Err(error) =
+        budget::run_command(&notify, Some(&text), std::time::Duration::from_secs(60))
+    {
+        eprintln!(
+            "citrus: the lead was not told ({}): {error:#}",
+            lines.join("; ")
+        );
+    }
 }
 
 /// `citrus works --stuck`: open work brought up to date, and what of it
@@ -2994,7 +3133,14 @@ fn stuck_command(
     let mut found = Vec::new();
     let mut errors = Vec::new();
     let ancestry = work::Ancestry::default();
-    for task in context.board()?.work_tasks(false)? {
+    let tasks = context.board()?.work_tasks(false)?;
+    let open = work::open_map(&tasks);
+    let at = now() as i64;
+    for task in tasks
+        .iter()
+        .filter(|task| work::hold(task, &open, at).is_none())
+    {
+        let task = task.clone();
         let id = task.id.clone();
         let result = work::refresh(context, task, &ancestry)
             .and_then(|(task, progress)| work::stuck(context, &task, &progress, limits));
@@ -3150,6 +3296,10 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 estimate,
                 pack: String::new(),
                 paused: None,
+                deferred: None,
+                deferred_reason: String::new(),
+                deferred_until: None,
+                after: String::new(),
             };
             let event = about.unwrap_or_else(|| format!("opened: {}", task.title));
             if !context.board()?.work_insert(&task, &event)? {
@@ -3416,7 +3566,106 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 Ok(format!("plan: {}", changed.join(", ")))
             })?
         }
-        WorkAction::Show { task } => context.board()?.work_resolve(&task)?,
+        WorkAction::Show { task } => {
+            wake_held(context, None, false);
+            context.board()?.work_resolve(&task)?
+        }
+        WorkAction::Defer {
+            task,
+            reason,
+            until,
+        } => {
+            let reason = reason.join(" ");
+            work::check_text(&reason)?;
+            anyhow::ensure!(!reason.trim().is_empty(), "say why it is put off");
+            let at = now() as i64;
+            let until = until
+                .map(|until| work::parse_until(&until, at))
+                .transpose()?;
+            let id = context.board()?.work_resolve(&task)?.id;
+            context.board()?.work_modify(&id, &agent, |task| {
+                ensure_open(task)?;
+                task.deferred = Some(at);
+                task.deferred_reason = reason.trim().to_owned();
+                task.deferred_until = until;
+                Ok(match until {
+                    Some(until) => format!(
+                        "deferred until {}: {}",
+                        work::date(until),
+                        task.deferred_reason
+                    ),
+                    None => format!("deferred: {}", task.deferred_reason),
+                })
+            })?
+        }
+        WorkAction::Undefer { task } => {
+            let id = context.board()?.work_resolve(&task)?.id;
+            context.board()?.work_modify(&id, &agent, |task| {
+                ensure_open(task)?;
+                anyhow::ensure!(task.deferred.is_some(), "{} is not deferred", task.id);
+                task.deferred = None;
+                task.deferred_until = None;
+                task.deferred_reason.clear();
+                task.turn = work::turn_of(&work::back_to(task)).to_owned();
+                Ok("undeferred".into())
+            })?
+        }
+        WorkAction::Wait { task, after, clear } => {
+            let board = context.board()?;
+            let id = board.work_resolve(&task)?.id;
+            if clear {
+                board.work_modify(&id, &agent, |task| {
+                    ensure_open(task)?;
+                    anyhow::ensure!(!task.after.is_empty(), "{} waits for nothing", task.id);
+                    let was = std::mem::take(&mut task.after);
+                    Ok(format!("waits no more for {was}"))
+                })?
+            } else {
+                let mut wanted = Vec::new();
+                for reference in after
+                    .iter()
+                    .map(|item| item.trim())
+                    .filter(|item| !item.is_empty())
+                {
+                    let other = board.work_resolve(reference)?;
+                    anyhow::ensure!(other.id != id, "{id} cannot wait for itself");
+                    anyhow::ensure!(
+                        other.closed.is_none()
+                            && work::step_rank(&other.step) < work::step_rank("merged"),
+                        "{} is {} already: nothing to wait for",
+                        other.id,
+                        other.step
+                    );
+                    if !wanted.contains(&other.id) {
+                        wanted.push(other.id);
+                    }
+                }
+                anyhow::ensure!(
+                    !wanted.is_empty(),
+                    "wait for what: --after <task>[,<task>…]"
+                );
+                let tasks = board.work_tasks(false)?;
+                let open = work::open_map(&tasks);
+                if let Some(chain) = work::cycle(&id, &wanted, &open) {
+                    anyhow::bail!(
+                        "{id} cannot wait for {}: that closes a cycle {}",
+                        wanted.join(", "),
+                        chain.join(" → ")
+                    );
+                }
+                board.work_modify(&id, &agent, |task| {
+                    ensure_open(task)?;
+                    let mut all = work::after_of(task);
+                    for other in &wanted {
+                        if !all.contains(other) {
+                            all.push(other.clone());
+                        }
+                    }
+                    task.after = all.join(",");
+                    Ok(format!("waits for {}", task.after))
+                })?
+            }
+        }
     };
     show_work(context, store_task, json)
 }
@@ -3619,6 +3868,7 @@ fn budget_command(
         }
         _ => {}
     }
+    let config_path = config;
     let (mut config, _) = budget::Config::load(config)?;
     // The queue as its links prove it: a task merged or released meanwhile
     // has left it (as `works --stuck`, a task that cannot be read is skipped
@@ -3632,6 +3882,9 @@ fn budget_command(
     let (evaluation, fresh, text) = match action {
         Some(BudgetAction::Tick { dry_run, auto }) => {
             config.auto |= auto;
+            if !dry_run {
+                wake_held(context, config_path, true);
+            }
             let (evaluation, fresh, text) = budget::tick(store, &config, dry_run)?;
             (evaluation, Some(fresh), text)
         }
@@ -3761,18 +4014,39 @@ fn show_work(context: &Context, task: state::WorkTask, json: bool) -> Result<i32
     let (task, progress) = work::refresh(context, task, &work::Ancestry::default())?;
     let links = &progress.links;
     let events = context.board()?.work_events(&task.id, 10)?;
-    let stuck = work::stuck(context, &task, &progress, work::Limits::default())?;
+    let tasks = context.board()?.work_tasks(false)?;
+    let open = work::open_map(&tasks);
+    let hold = work::hold(&task, &open, now() as i64);
+    // Held work is not stuck: nobody is meant to move it.
+    let stuck = if hold.is_none() {
+        work::stuck(context, &task, &progress, work::Limits::default())?
+    } else {
+        Vec::new()
+    };
+    let waiting_for = work::waiting_on(&task, &open);
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "schema": SCHEMA, "task": task, "links": links, "progress": progress,
-                "events": events, "stuck": stuck,
+                "events": events, "stuck": stuck, "hold": hold, "waiting_for": waiting_for,
             }))?
         );
         return Ok(0);
     }
     println!("{}", work::describe(&task));
+    match hold {
+        Some(work::Hold::Deferred) => println!(
+            "  deferred {}: {}",
+            task.deferred_until.map_or_else(
+                || "with no date".to_owned(),
+                |until| format!("until {}", work::date(until))
+            ),
+            task.deferred_reason
+        ),
+        Some(work::Hold::Waiting) => println!("  waits for {}", waiting_for.join(", ")),
+        None => {}
+    }
     if !task.units.is_empty() {
         println!("  units: {}", task.units);
     }
