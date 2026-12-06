@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate::exec::Context;
 use crate::manifest::now;
-use crate::state::{Release, Store, WorkLink, WorkTask};
+use crate::state::{Release, Store, WorkEvent, WorkLink, WorkTask};
 
 pub const STEPS: [&str; 7] = [
     "open", "claimed", "in-queue", "merged", "released", "verified", "closed",
@@ -754,6 +754,20 @@ pub fn stuck(
         );
     }
     Ok(found)
+}
+
+/// How `work report --done` starts its event.
+pub const DONE: &str = "done: ";
+
+/// Whether the claimant reported the task done and nobody moved it since
+/// (a claim, a report, a plan): its agent finished, the lead closes it or
+/// hands it on. The budget's own answers (`budget …`) do not count as a move.
+pub fn reported_done(events: &[WorkEvent]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find(|event| !event.text.starts_with("budget "))
+        .is_some_and(|event| event.text.starts_with(DONE))
 }
 
 /// One line about a task for people.

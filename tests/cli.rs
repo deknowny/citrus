@@ -1104,6 +1104,157 @@ fn budget_proposes_approved_work_and_records_the_leads_answer() {
     );
 }
 
+/// What the budget leaves alone: a task whose agent someone stopped (it is
+/// not the budget's pause: that agent is resumed by whoever stopped it, not
+/// replaced), a task its claimant reported done, a closed one. A proposal
+/// whose task closed meanwhile is withdrawn, and rejecting it never fails.
+#[test]
+fn budget_leaves_held_done_and_closed_work_alone() {
+    let project = Project::new("");
+    let marker = format!("citrus-budget-held-agent-{}", std::process::id());
+    let config = project.root().join("budget.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "packs": [
+                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
+            ],
+            "agent": {"program": "sh", "arg": marker},
+            "max_proposals": 5,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    for id in ["held", "done", "fresh", "gone"] {
+        let (created, code) = project.json(&[
+            "work",
+            "new",
+            id,
+            "--id",
+            id,
+            "--approve",
+            "--priority",
+            "owner",
+            "--kind",
+            "text",
+            "--estimate",
+            "1",
+        ]);
+        assert_eq!(code, 0, "{created}");
+    }
+    for id in ["held", "done"] {
+        assert_eq!(project.json(&["work", "claim", id, "--as", "lead2"]).1, 0);
+    }
+    // Its claimant is done: the lead closes it or hands it on, the budget
+    // starts no new agent for it.
+    let (reported, code) = project.json(&["work", "report", "done", "summary written", "--done"]);
+    assert_eq!(code, 0, "{reported}");
+    // An agent of `held`, stopped by hand (not a budget pause).
+    /// Killed however the test ends: a stopped process never ends itself.
+    struct Agent(std::process::Child);
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+    let agent = Agent(
+        Command::new("sh")
+            .args(["-c", "sleep 120; :", &marker])
+            // Its `sleep` outlives a killed `sh`: not on the tests' pipes.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = agent.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (recorded, code) = project.json(&[
+        "budget", "record", "r-held", "--task", "held", "--pack", "a", "--pid", &pid,
+    ]);
+    let proposed = |value: &Value, key: &str| -> Vec<String> {
+        value["budget"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["task"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (ticked, tick_code) = project.json(&["budget", "tick", "--config", config]);
+    assert_eq!(code, 0, "{recorded}");
+    assert_eq!(tick_code, 0, "{ticked}");
+    let mut candidates = proposed(&ticked, "candidates");
+    candidates.sort();
+    assert_eq!(candidates, ["t-fresh", "t-gone"], "{ticked}");
+    let mut taken = proposed(&ticked, "proposals");
+    taken.sort();
+    assert_eq!(taken, ["t-fresh", "t-gone"], "{ticked}");
+    let id_of = |task: &str| -> String {
+        ticked["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pair| pair[1]["task"] == task)
+            .map(|pair| pair[0].as_str().unwrap().to_owned())
+            .unwrap_or_else(|| panic!("no proposal for {task}: {ticked}"))
+    };
+    let gone = id_of("t-gone");
+    let fresh = id_of("t-fresh");
+
+    // Closed after it was proposed: rejecting the proposal is fine, and the
+    // closed task gets no event for it.
+    assert_eq!(
+        project
+            .json(&["work", "close", "gone", "merged elsewhere"])
+            .1,
+        0
+    );
+    let rejected = project.citrus(&[
+        "budget", "edit", &gone, "--reject", "--as", "lead2", "closed",
+    ]);
+    assert_eq!(
+        rejected.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    let (shown, _) = project.json(&["work", "show", "gone"]);
+    let last = shown["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["step"], "closed", "{shown}");
+
+    // Closed with its proposal open: the next tick withdraws it, and the
+    // lead's late answer still does not fail.
+    assert_eq!(
+        project.json(&["work", "close", "fresh", "done by hand"]).1,
+        0
+    );
+    let (again, code) = project.json(&["budget", "tick", "--config", config]);
+    assert_eq!(code, 0, "{again}");
+    assert!(again["open"].as_array().unwrap().is_empty(), "{again}");
+    assert!(
+        again["budget"]["proposals"].as_array().unwrap().is_empty(),
+        "{again}"
+    );
+    let late = project.citrus(&["budget", "edit", &fresh, "--reject", "late"]);
+    assert_eq!(
+        late.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&late.stderr)
+    );
+    drop(agent);
+}
+
 #[test]
 fn task_and_tasks_keep_describing_worktrees() {
     let project = Project::new("");
