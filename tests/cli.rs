@@ -3310,6 +3310,154 @@ fn a_failed_apply_resumes_quiesced_work_and_frees_the_environment() {
     assert_eq!(step(&resumed, "build:api")["state"], "passed");
 }
 
+/// A pull that fails `.kube/pull-failures` times (counting down), hangs while
+/// `.kube/pull-hangs` exists, and logs each attempt beside kubectl's calls.
+const FAKE_PULL: &str = r#"#!/bin/sh
+echo "pull $1" >> .kube/calls
+if [ -e .kube/pull-hangs ]; then sleep 30; fi
+left=$(cat .kube/pull-failures 2>/dev/null || echo 0)
+if [ "$left" -gt 0 ]; then
+    echo $((left - 1)) > .kube/pull-failures
+    echo "TLS handshake timeout" >&2
+    exit 1
+fi
+"#;
+
+/// `apply_project` with `#[prepull(…)]` and a feature commit to roll out.
+fn prepull_project(prepull: &str) -> Project {
+    let project = apply_project();
+    let text = fs::read_to_string(project.root().join("citrus.ci")).unwrap();
+    project.write(
+        "citrus.ci",
+        &text.replace(
+            "environment prod;",
+            &format!("{prepull}\nenvironment prod;"),
+        ),
+    );
+    project.write("pull.sh", FAKE_PULL);
+    let mut perms = fs::metadata(project.root().join("pull.sh"))
+        .unwrap()
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(project.root().join("pull.sh"), perms).unwrap();
+    project.write("src/a.txt", "v2\n");
+    project.write("migrations/2.sql", "alter table t;\n");
+    project.commit("feature with prepull");
+    project
+}
+
+#[test]
+fn apply_pulls_the_new_images_with_retries_before_anything_changes() {
+    let project = prepull_project(
+        r#"#[prepull(cmd!("./pull.sh {{image}}"), attempts = 3, timeout = 20s, pause = 0s)]"#,
+    );
+    project.write(".kube/pull-failures", "2");
+    let (applied, code) = project.json(&["apply", "prod", "--approve"]);
+    assert_eq!(code, 0, "{applied}");
+    let steps: Vec<&str> = applied["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "build:api",
+            "build:migrations",
+            "gate",
+            "pull",
+            "quiesce",
+            "migrate",
+            "roll:api",
+            "resume",
+            "verify"
+        ],
+        "{applied}"
+    );
+    let calls = fs::read_to_string(project.root().join(".kube/calls")).unwrap();
+    let pulls: Vec<&str> = calls
+        .lines()
+        .filter(|line| line.starts_with("pull "))
+        .collect();
+    // Two failures, then the api image; then the migrations image at once.
+    assert_eq!(pulls.len(), 4, "{calls}");
+    assert!(
+        pulls[..3]
+            .iter()
+            .all(|line| line.contains("registry.example/api@sha256:")),
+        "{calls}"
+    );
+    assert!(
+        pulls[3].contains("registry.example/migrations@sha256:"),
+        "{calls}"
+    );
+    let last_pull = calls.rfind("pull ").unwrap();
+    assert!(
+        last_pull < calls.find(r#"{"spec":{"suspend":true}}"#).unwrap()
+            && last_pull < calls.find("patch deployment api").unwrap(),
+        "every pull comes before the first change: {calls}"
+    );
+    assert!(
+        kube_state(&project)["deployments"]["api"]["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("registry.example/api@sha256:")
+    );
+}
+
+#[test]
+fn an_image_that_cannot_be_pulled_fails_the_apply_with_the_environment_untouched() {
+    let project = prepull_project(
+        r#"#[prepull(cmd!("./pull.sh {{image}}"), attempts = 2, timeout = 1s, pause = 0s)]"#,
+    );
+    // Each attempt hangs and is stopped after its second.
+    project.write(".kube/pull-hangs", "");
+    let begun = Instant::now();
+    let (failed, code) = project.json(&["apply", "prod", "--approve"]);
+    assert_eq!(code, 1, "{failed}");
+    assert!(
+        begun.elapsed() < Duration::from_secs(25),
+        "attempts were not stopped"
+    );
+    assert_eq!(step(&failed, "pull")["state"], "failed", "{failed}");
+    for later in ["quiesce", "migrate", "roll:api"] {
+        assert_ne!(step(&failed, later)["state"], "passed", "{failed}");
+    }
+    let calls = fs::read_to_string(project.root().join(".kube/calls")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("pull "))
+            .count(),
+        2,
+        "{calls}"
+    );
+    let state = kube_state(&project);
+    assert_eq!(
+        state["deployments"]["api"]["image"], "registry.example/api@sha256:old",
+        "the running workload keeps its image"
+    );
+    assert_eq!(state["cronjobs"]["backup"]["suspend"], false);
+    assert_eq!(state["jobs"], serde_json::json!([]), "no migration ran");
+
+    // The registry answers again: resume pulls and rolls out.
+    fs::remove_file(project.root().join(".kube/pull-hangs")).unwrap();
+    let id = failed["release"]["id"].as_str().unwrap().to_owned();
+    let (resumed, code) = project.json(&["release", "resume", &id, "--approve"]);
+    assert_eq!(code, 0, "{resumed}");
+    assert_eq!(step(&resumed, "pull")["state"], "passed");
+    assert_eq!(step(&resumed, "roll:api")["state"], "passed");
+}
+
+#[test]
+fn a_prepull_command_must_name_the_image() {
+    let project = prepull_project(r#"#[prepull(cmd!("./pull.sh"))]"#);
+    let (checked, code) = project.json(&["check"]);
+    assert_ne!(code, 0, "{checked}");
+    assert!(checked.to_string().contains("{{image}}"), "{checked}");
+}
+
 #[test]
 fn a_worker_that_dies_without_a_result_does_not_hang_wait() {
     // The worker of this release has no unit to run and exits at once.

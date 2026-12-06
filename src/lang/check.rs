@@ -585,6 +585,7 @@ const CONFIG: &[&str] = &[
     "gate",
     "prepare",
     "migrations",
+    "prepull",
     "verify",
     "main",
     "toolchain",

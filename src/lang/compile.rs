@@ -918,6 +918,25 @@ fn environment(
                     .ok_or_else(|| Error::at(attr.span, "`#[prepare(cmd!(\"…\"))]`"))?;
                 object.insert("prepare".into(), json!(compiler.argv(arg)?));
             }
+            "prepull" => {
+                let usage =
+                    "`#[prepull(cmd!(\"… {{image}}\"), attempts = 5, timeout = 2m, pause = 10s)]`";
+                let (_, arg) = attr
+                    .args
+                    .iter()
+                    .find(|(key, _)| key.is_none())
+                    .ok_or_else(|| Error::at(attr.span, usage))?;
+                let command = compiler.argv(arg)?;
+                if !command.iter().any(|part| part.contains("{image}")) {
+                    return Err(
+                        Error::at(attr.span, "the prepull command names no {{image}}").help(usage),
+                    );
+                }
+                let mut fields = compiler.attr_object(attr)?;
+                fields.remove("0");
+                fields.insert("command".into(), json!(command));
+                object.insert("prepull".into(), Json::Object(fields));
+            }
             "gate" => {
                 let fields = compiler.attr_object(attr)?;
                 object.insert(
