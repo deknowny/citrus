@@ -929,6 +929,94 @@ pub fn back_to(task: &WorkTask) -> String {
     }
 }
 
+/// Why a task brought up to date is finished, if it is: every unit it must
+/// reach released and verified (`verified`), or landed with no release due,
+/// none running, and its claimant's last word `work report --done`. Work
+/// without a queue entry or a release is never closed here: only a person
+/// knows it is done.
+pub fn finished_by_facts(
+    task: &WorkTask,
+    progress: &Progress,
+    events: &[WorkEvent],
+) -> Option<String> {
+    if task.closed.is_some() || task.step == "closed" {
+        return None;
+    }
+    if task.step == "verified" {
+        let units = progress.verified.iter().cloned().collect::<Vec<_>>();
+        return Some(if units.is_empty() {
+            "released and verified".to_owned()
+        } else {
+            format!("released and verified: {}", units.join(", "))
+        });
+    }
+    if task.step == "merged"
+        && progress.due.is_empty()
+        && !progress.releasing
+        && !progress.release_running
+        && progress.released.is_empty()
+        && reported_done_since(events)
+    {
+        return Some("landed, no release due, reported done".to_owned());
+    }
+    None
+}
+
+/// `reported_done` past what Citrus itself wrote since (the queue landing it,
+/// its release): the last word of a person or agent is `work report --done`.
+fn reported_done_since(events: &[WorkEvent]) -> bool {
+    let theirs: Vec<WorkEvent> = events
+        .iter()
+        .filter(|event| event.agent != "citrus")
+        .cloned()
+        .collect();
+    reported_done(&theirs)
+}
+
+/// Every open task that is not held, brought up to what its links prove
+/// (`refresh`), and closed when the facts say it is finished
+/// (`finished_by_facts`): nobody has to close landed and released work by
+/// hand, and work waiting for it wakes on the same pass. Runs on the budget's
+/// tick. Returns one line per closed task, for the lead; a task that cannot be
+/// read is skipped (`works --stuck` names it).
+pub fn sweep(context: &Context) -> Result<Vec<String>> {
+    let board = context.board()?;
+    let tasks = board.work_tasks(false)?;
+    let open = open_map(&tasks);
+    let at = now() as i64;
+    let ancestry = Ancestry::default();
+    let mut lines = Vec::new();
+    for task in &tasks {
+        if task.step == "open" || hold(task, &open, at).is_some() {
+            continue;
+        }
+        let Ok((task, progress)) = refresh(context, task.clone(), &ancestry) else {
+            continue;
+        };
+        let events = board.work_events(&task.id, 20)?;
+        let Some(why) = finished_by_facts(&task, &progress, &events) else {
+            continue;
+        };
+        let closed = board.work_try_modify(&task.id, "citrus", |stored| {
+            // Moved meanwhile: the next pass looks again.
+            if stored.closed.is_some() || stored.step != task.step {
+                return Ok(None);
+            }
+            stored.step = "closed".into();
+            stored.claimed_by.clear();
+            stored.closed = Some(now() as i64);
+            Ok(Some(format!("closed by Citrus: {why}")))
+        })?;
+        if closed.is_some() {
+            lines.push(format!(
+                "закрыта сама: {} — {} ({why})",
+                task.id, task.title
+            ));
+        }
+    }
+    Ok(lines)
+}
+
 /// Bring held work back when its time came: a deferral whose `--until`
 /// passed ends, a task whose every awaited task is merged or closed stops
 /// waiting. Each is written under its row lock only if still due (another

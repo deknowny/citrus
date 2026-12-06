@@ -1264,6 +1264,76 @@ fn budget_leaves_held_done_and_closed_work_alone() {
 /// `--until`, or when what it waits for closes or merges, and then the lead
 /// (or its claimant) is told through the budget's `notify`.
 #[test]
+fn the_tick_closes_landed_work_its_agent_finished_and_wakes_what_waits_for_it() {
+    let project = Project::new("");
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let sent = project.root().join("sent.txt");
+    let config = project.root().join("budget.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "packs": [
+                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
+            ],
+            "agent": {"program": "citrus-test-no-such-agent", "arg": "-p"},
+            "notify": ["sh", "-c", format!("cat >> {}", sent.display())],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let branch = branch_with(&project, "qdone", "src/qdone.txt", "done\n");
+    let at = |args: &[&str]| citrus_at(&branch, queue_dir.path(), args);
+    for (id, title) in [
+        ("landed", "Landed"),
+        ("unreported", "Unreported"),
+        ("next", "Next"),
+    ] {
+        assert_eq!(at(&["work", "new", title, "--id", id]).1, 0);
+    }
+    assert_eq!(at(&["work", "claim", "landed", "--as", "agent-d"]).1, 0);
+    assert_eq!(at(&["work", "wait", "next", "--after", "landed"]).1, 0);
+    let (merged, code) = at(&["queue", "add", "--task", "landed", "--wait"]);
+    assert_eq!(code, 0, "{merged}");
+    assert_eq!(merged["queue"]["state"], "merged", "{merged}");
+    let (reported, code) = at(&["work", "report", "landed", "fixed", "--done"]);
+    assert_eq!(code, 0, "{reported}");
+    // Landed too, but nobody said its part is done: it stays for the lead.
+    let other = branch_with(&project, "qopen", "src/qopen.txt", "open\n");
+    let (merged, code) = citrus_at(
+        &other,
+        queue_dir.path(),
+        &["queue", "add", "--task", "unreported", "--wait"],
+    );
+    assert_eq!(code, 0, "{merged}");
+
+    let (tick, code) = project.json(&["budget", "tick", "--config", config]);
+    assert_eq!(code, 0, "{tick}");
+    let (landed, _) = project.json(&["work", "show", "landed"]);
+    assert_eq!(landed["task"]["step"], "closed", "{landed}");
+    let last = landed["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["agent"], "citrus", "{landed}");
+    assert!(
+        last["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("closed by Citrus: landed, no release due, reported done"),
+        "{landed}"
+    );
+    let (unreported, _) = project.json(&["work", "show", "unreported"]);
+    assert_eq!(unreported["task"]["step"], "merged", "{unreported}");
+    let (next, _) = project.json(&["work", "show", "next"]);
+    assert!(next["hold"].is_null(), "{next}");
+    let told = fs::read_to_string(&sent).unwrap_or_default();
+    assert!(told.contains("закрыта сама: t-landed — Landed"), "{told}");
+    assert!(told.contains("можно начинать: t-next"), "{told}");
+    assert!(!told.contains("t-unreported"), "{told}");
+}
+
+#[test]
 fn held_work_leaves_the_open_work_and_comes_back() {
     let project = Project::new("");
     let sent = project.root().join("sent.txt");
