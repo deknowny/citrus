@@ -6031,11 +6031,15 @@ fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
         r#"
 #[paths("lint/*")]
 check lint {
-    run!("sh -c '! grep -rq bad lint'")?;
+    run!("sh lint.sh")?;
 }
 "#,
     );
     project.write("lint/a", "good\n");
+    project.write(
+        "lint.sh",
+        "if grep -rq bad lint; then echo 'lint: bad'; exit 1; fi\n",
+    );
     project.git(&["add", "-A"]);
     project.git(&[
         "-c",
@@ -6062,7 +6066,16 @@ check lint {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
+    let log = citrus_command()
+        .args(["log", "last", "--full", "--text"])
+        .current_dir(&red)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "{stderr}\n{}",
+        String::from_utf8_lossy(&log.stdout)
+    );
     assert!(
         stderr.contains("not queued: quick checks failed"),
         "{stderr}"
