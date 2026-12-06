@@ -1300,6 +1300,125 @@ fn budget_leaves_held_done_and_closed_work_alone() {
     drop(agent);
 }
 
+/// A stopped agent (SIGSTOP, `ps` state T) holds no machine slot: another
+/// task takes it, while the stopped agent's own task is still not proposed.
+/// Continued, the agent holds its slot again.
+#[test]
+fn a_stopped_agent_holds_no_slot() {
+    let project = Project::new("");
+    let marker = format!("citrus-budget-slot-agent-{}", std::process::id());
+    let config = project.root().join("budget.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "packs": [
+                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
+            ],
+            "limits": [{"name": "builds", "kinds": ["server"], "max": 1}],
+            "agent": {"program": "sh", "arg": marker},
+            "max_proposals": 5,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    for id in ["held", "next"] {
+        let (created, code) = project.json(&[
+            "work",
+            "new",
+            id,
+            "--id",
+            id,
+            "--approve",
+            "--priority",
+            "owner",
+            "--kind",
+            "server",
+            "--estimate",
+            "1",
+        ]);
+        assert_eq!(code, 0, "{created}");
+    }
+    assert_eq!(
+        project.json(&["work", "claim", "held", "--as", "lead2"]).1,
+        0
+    );
+    /// Killed however the test ends: a stopped process never ends itself.
+    struct Agent(std::process::Child);
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+    let agent = Agent(
+        Command::new("sh")
+            .args(["-c", "sleep 120; :", &marker])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = agent.0.id().to_string();
+    let (recorded, code) = project.json(&[
+        "budget", "record", "r-held", "--task", "held", "--pack", "a", "--pid", &pid,
+    ]);
+    assert_eq!(code, 0, "{recorded}");
+    let signal = |name: &str| {
+        assert!(
+            Command::new("kill")
+                .args([name, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let tasks = |value: &Value, key: &str| -> Vec<String> {
+        value["budget"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["task"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let tick = || {
+        let (ticked, code) = project.json(&["budget", "tick", "--dry-run", "--config", config]);
+        assert_eq!(code, 0, "{ticked}");
+        ticked
+    };
+
+    // Running: its slot is held, nothing else of its kind is proposed.
+    let running = tick();
+    assert_eq!(running["budget"]["limits"][0][1], 1, "{running}");
+    assert_eq!(tasks(&running, "candidates"), ["t-next"], "{running}");
+    assert!(tasks(&running, "proposals").is_empty(), "{running}");
+
+    // Stopped: the slot is free for `next`; `held` keeps its agent.
+    signal("-STOP");
+    let stopped = tick();
+    assert_eq!(
+        stopped["budget"]["running"][0]["stopped"], true,
+        "{stopped}"
+    );
+    assert_eq!(stopped["budget"]["limits"][0][1], 0, "{stopped}");
+    assert_eq!(tasks(&stopped, "candidates"), ["t-next"], "{stopped}");
+    assert_eq!(tasks(&stopped, "proposals"), ["t-next"], "{stopped}");
+
+    // Continued: it holds its slot again.
+    signal("-CONT");
+    let continued = tick();
+    assert_eq!(
+        continued["budget"]["running"][0]["stopped"], false,
+        "{continued}"
+    );
+    assert_eq!(continued["budget"]["limits"][0][1], 1, "{continued}");
+    assert!(tasks(&continued, "proposals").is_empty(), "{continued}");
+    drop(agent);
+}
+
 /// Deferred and waiting work is out of the open work: not in `works`, the
 /// budget's candidates or `works --stuck`; `--deferred`, `--waiting` and
 /// `--all` show it. It comes back by `undefer`, `wait --clear`, its

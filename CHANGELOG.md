@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Budget: a stopped agent holds no slot. Machine limits and pack use already
+  counted running agents only; now begun work no longer holds back more
+  urgent new work either: proposals go by priority, begun work (claimed or
+  paused) first within its priority, and only new work of a begun task's
+  priority or lower waits for it (01.12: two agents paused for 6.5 h kept an
+  owner task from starting). A stopped agent's task is still not proposed
+  again. `ps` state `t` (Linux, traced) counts as stopped too.
+
 - Check bodies in hrust: `std::hrust::run(script, budget) -> Result<()>`
   runs a `.hrs` program (a Rust subset, deknowny/hrust, embedded as a git
   dependency) in hrust's sandboxed VM as the check's logic. Citrus is its
