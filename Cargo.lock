@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "hrust"
 version = "0.1.0"
-source = "git+https://github.com/deknowny/hrust?rev=6ef44788d475ba920339d1489835feaa0327cd53#6ef44788d475ba920339d1489835feaa0327cd53"
+source = "git+https://github.com/deknowny/hrust?rev=1b2d0fed8f29961e336babfa302d887c35560f77#1b2d0fed8f29961e336babfa302d887c35560f77"
 
 [[package]]
 name = "hybrid-array"
