@@ -3087,7 +3087,8 @@ fn held_json(
     Ok(value)
 }
 
-/// Held work whose time came is open again (`work::wake`); the lines go to
+/// Held work whose time came is open again (`work::wake`) and, on the tick
+/// (`always`), finished work closes (`work::sweep`); the lines go to
 /// the budget's `notify` command, the lead's alerts. Only where that
 /// command is configured unless `always`: a machine that cannot tell the
 /// lead leaves the waking to one that can (held work whose time came counts
@@ -3100,8 +3101,17 @@ fn wake_held(context: &Context, config: Option<&std::path::Path>, always: bool) 
     if notify.is_empty() && !always {
         return;
     }
+    // The tick first closes what its facts finished, so work waiting for it
+    // wakes on this same pass.
+    let mut closed = Vec::new();
+    if always {
+        match work::sweep(context) {
+            Ok(lines) => closed = lines,
+            Err(error) => eprintln!("citrus: finished work not closed: {error:#}"),
+        }
+    }
     let lines = match context.board().and_then(work::wake) {
-        Ok(lines) => lines,
+        Ok(lines) => closed.into_iter().chain(lines).collect::<Vec<_>>(),
         Err(error) => {
             eprintln!("citrus: held work not woken: {error:#}");
             return;
