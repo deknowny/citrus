@@ -75,13 +75,19 @@ Then the proposals:
 
 - a `stop` pack proposes to **pause** its lowest-priority running task;
 - `take` packs get **take** (or **resume**, for a paused task) proposals, in this
-  order: started work (claimed, or paused) first — nothing new is proposed
-  while begun work waits — then by priority and age; `later` only with
+  order: by priority, begun work (claimed, or paused) first within its
+  priority, then by age — nothing new of a begun task's priority or lower is
+  proposed while it waits, but more urgent new work does not wait behind it
+  (a paused `later` task never holds back an `owner` one); `later` only with
   `later_margin` spare;
 - a task goes where it fits: estimate ≤ the pack's spare (each proposal uses
   it up), its typical hours ≤ the hours to the reset, its pinned pack if any,
   and within every machine limit (`limits`: at most `max` running tasks of
-  these kinds; a paused agent holds none);
+  these kinds);
+- only agents that run take capacity: a stopped agent (SIGSTOP, by the budget
+  or by hand; `ps` state `T`, Linux `t` too) holds no machine slot and is not
+  counted in its pack's agents or running cost. Its task still has its agent,
+  so it is not proposed again (above); continued, the agent counts again;
 - small tasks go to the pack that resets first (what is left there is lost),
   large ones (estimate ≥ `large`) to the pack that resets last; no large task
   in the last `endgame` hours before a reset, so the end of a pack is used up

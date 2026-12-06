@@ -4,9 +4,10 @@
 //! remaining cost and the background use by hour of day, both from history —
 //! and decides per pack: take new work, hold, or stop (pause the lowest
 //! priority). It then proposes approved tasks from `citrus work` to the lead:
-//! started work first, then by priority; large tasks on the pack that resets
-//! last, small ones on the pack that resets first, every task only where it
-//! fits before the reset and within the machine limits. The lead accepts or
+//! by priority, begun work first within its priority; large tasks on the pack
+//! that resets last, small ones on the pack that resets first, every task only
+//! where it fits before the reset and within the machine limits (only agents
+//! that run count: a stopped one holds no slot). The lead accepts or
 //! edits a proposal (`citrus budget accept|edit`); the answer is stored and
 //! read by the next tick. With `auto` the tick pauses and resumes agents
 //! itself (SIGSTOP/SIGCONT: an agent is stopped, never killed).
@@ -674,6 +675,8 @@ pub struct Running {
     pub priority: usize,
     pub elapsed: i64,
     pub remaining: f64,
+    /// Stopped (SIGSTOP, `ps` state `T`): it holds no machine slot and no
+    /// pack use, but its task still has its agent.
     pub stopped: bool,
 }
 
@@ -759,12 +762,20 @@ pub fn plan(
         .filter(|candidate| !quiet(&candidate.task))
         .collect();
     order.sort_by(|a, b| {
-        (!a.started, a.priority, a.created, &a.task)
-            .cmp(&(!b.started, b.priority, b.created, &b.task))
+        (a.priority, !a.started, a.created, &a.task)
+            .cmp(&(b.priority, !b.started, b.created, &b.task))
     });
-    // Started work first: nothing new starts while begun work waits.
-    if order.iter().any(|candidate| candidate.started) {
-        order.retain(|candidate| candidate.started);
+    // Begun work (claimed, or paused) before new work of its priority or
+    // lower: nothing new of that kind starts while begun work waits. More
+    // urgent new work does not wait behind it: a paused agent holds no slot,
+    // so it holds back neither a machine limit nor an owner task.
+    if let Some(begun) = order
+        .iter()
+        .filter(|candidate| candidate.started)
+        .map(|candidate| candidate.priority)
+        .min()
+    {
+        order.retain(|candidate| candidate.started || candidate.priority < begun);
     }
     for candidate in order {
         if proposals
@@ -1005,9 +1016,16 @@ pub fn agents(config: &Config) -> Result<Vec<(i64, i64, String, bool)>> {
         let Some(pack) = pack_of(config, &env, &home) else {
             continue;
         };
-        found.push((pid, elapsed, pack.to_owned(), state.starts_with('T')));
+        found.push((pid, elapsed, pack.to_owned(), is_stopped(state)));
     }
     Ok(found)
+}
+
+/// Whether a `ps -o state` value is a stopped process: `T` (SIGSTOP, on macOS
+/// and Linux) or Linux's `t` (stopped by a tracer). It does not run, so it
+/// holds no slot; `ps` adds flags after the letter (`T+`, `Ts`).
+pub fn is_stopped(state: &str) -> bool {
+    state.starts_with(['T', 't'])
 }
 
 /// Stop (`pause`) or continue an agent.
@@ -1291,7 +1309,7 @@ pub fn evaluate(
             }
         })
         .collect();
-    candidates.sort_by_key(|a| (!a.started, a.priority, a.created));
+    candidates.sort_by_key(|a| (a.priority, !a.started, a.created));
     // Recent answers of the lead: a rejected task stays quiet a while, an
     // accepted one is not proposed again while its agent starts.
     let recent = store.budget_proposals(
@@ -1835,20 +1853,22 @@ mod tests {
     fn started_work_goes_first_then_priority() {
         let config = config();
         let packs = [pack("a", 40.0, 60.0, Decision::Take)];
-        let mut started = candidate("t-started", "later", "text", 2.0, 1.0);
+        let mut started = candidate("t-started", "plan", "text", 2.0, 1.0);
         started.started = true;
         let candidates = [
             candidate("t-plan", "plan", "text", 2.0, 1.0),
             started,
             candidate("t-owner", "owner", "text", 2.0, 1.0),
+            candidate("t-later", "later", "text", 2.0, 1.0),
         ];
         let proposals = plan(&config, &packs, &candidates, &[], &|_| false);
-        // Only the started one: nothing new while begun work waits.
-        assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].task, "t-started");
+        let order: Vec<&str> = proposals.iter().map(|p| p.task.as_str()).collect();
+        // Nothing new of its priority or lower while begun work waits; more
+        // urgent new work goes ahead of it.
+        assert_eq!(order, ["t-owner", "t-started"]);
         let fresh = &candidates[..1]
             .iter()
-            .chain(&candidates[2..])
+            .chain(&candidates[2..3])
             .cloned()
             .collect::<Vec<_>>();
         let proposals = plan(&config, &packs, fresh, &[], &|_| false);
@@ -1979,7 +1999,8 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].action, "pause");
         assert_eq!(proposals[0].task, "t-later");
-        // A paused task comes back as resume, before new work.
+        // A paused task comes back as resume, before new work of its
+        // priority; new owner work does not wait behind it.
         let mut paused = candidate("t-later", "later", "text", 2.0, 1.0);
         paused.started = true;
         paused.paused = true;
@@ -1987,12 +2008,62 @@ mod tests {
         let proposals = plan(
             &config,
             &packs,
-            &[candidate("t-new", "owner", "text", 1.0, 1.0), paused],
+            &[
+                candidate("t-new", "owner", "text", 1.0, 1.0),
+                candidate("t-new-later", "later", "text", 1.0, 1.0),
+                paused,
+            ],
             &[],
             &|_| false,
         );
-        assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].action, "resume");
+        let actions: Vec<(&str, &str)> = proposals
+            .iter()
+            .map(|p| (p.action.as_str(), p.task.as_str()))
+            .collect();
+        assert_eq!(actions, [("take", "t-new"), ("resume", "t-later")]);
+    }
+
+    #[test]
+    fn a_paused_agent_holds_no_slot_and_no_owner_task() {
+        // 01.12: two agents paused for hours kept an owner task from starting.
+        let config = config();
+        let packs = [pack("a", 90.0, 60.0, Decision::Take)];
+        let mut busy = [
+            running("t-paused", "a", "server", "plan"),
+            running("t-run", "a", "server", "plan"),
+        ];
+        busy[0].stopped = true;
+        let mut paused = candidate("t-paused", "plan", "server", 2.0, 1.0);
+        paused.started = true;
+        paused.paused = true;
+        let candidates = [paused, candidate("t-owner", "owner", "server", 2.0, 1.0)];
+        let used = |running: &[Running]| -> Vec<usize> {
+            limit_use(&config.limits, running)
+                .into_iter()
+                .map(|(_, used)| used)
+                .collect()
+        };
+        // Stopped: build-slots counts only the running agent, and the owner
+        // task takes the free slot ahead of the paused one's resume.
+        assert_eq!(used(&busy), [0, 1]);
+        let proposals = plan(&config, &packs, &candidates, &busy, &|_| false);
+        let tasks: Vec<&str> = proposals.iter().map(|p| p.task.as_str()).collect();
+        assert_eq!(tasks, ["t-owner"]);
+        // Continued: it holds its slot again, and nothing more fits.
+        busy[0].stopped = false;
+        assert_eq!(used(&busy), [0, 2]);
+        assert!(plan(&config, &packs, &candidates[1..], &busy, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn stopped_processes_by_their_ps_state() {
+        // macOS and Linux `ps -o state`: T stopped (+ flags), t traced.
+        for state in ["T", "T+", "Ts", "TN", "t"] {
+            assert!(is_stopped(state), "{state}");
+        }
+        for state in ["R", "R+", "S", "Ss+", "U", "D", "I", "Z", ""] {
+            assert!(!is_stopped(state), "{state}");
+        }
     }
 
     #[test]
