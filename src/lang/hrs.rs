@@ -1,0 +1,448 @@
+//! Check bodies in hrust: `std::hrust::run("checks/x.hrs", 10m)?` runs a
+//! `.hrs` program (a Rust subset, <https://github.com/deknowny/hrust>) in
+//! hrust's sandboxed VM, embedded here as a library. The program is the
+//! check's logic; Citrus is its host and gives it, as the module `ci`:
+//!
+//! | function | what it does |
+//! |---|---|
+//! | `ci::run(argv: Vec<String>, timeout_s: i64) -> Result<String, String>` | run a program in the checkout with the check's env; `Ok(stdout)` on exit 0, else `Err` with the status and the output's tail |
+//! | `ci::exec(argv: Vec<String>, timeout_s: i64) -> Result<Vec<String>, String>` | the same, never failing on the status: `[code, stdout, stderr]` |
+//! | `ci::read(path: &str) -> Result<String, String>` | a file of the checkout (relative path; nothing outside it) |
+//! | `ci::files(glob: &str) -> Result<Vec<String>, String>` | the checkout's files (tracked and untracked, not ignored) matching a glob |
+//! | `ci::var(name: &str) -> Result<String, String>` | a variable of the check (its `env`, the profile's), not the machine's environment |
+//! | `ci::status(level: &str, message: &str) -> Result<(), String>` | report: `ok`, `warn` or `fail`; any `fail` fails the check |
+//!
+//! Permissions: `std::fs` inside the checkout only (`--allow-fs=ROOT`);
+//! no network, no processes except through `ci::run`/`ci::exec`, no
+//! environment except `ci::var`. Budget: the wall time given to
+//! `std::hrust::run` (fuel unlimited, 1 GiB of memory). The program's stdout
+//! and stderr go to the check's log; it fails the check by a non-zero exit
+//! (`panic!`, `process::exit`, `main` returning `Err`) or a `fail` status.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hrust::engine::{Engine, HostType, HostValue};
+
+/// A path inside `root` (relative, no way out through `..` or links).
+fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
+    if Path::new(path).is_absolute() {
+        return Err(format!(
+            "{path}: an absolute path; give one relative to the checkout"
+        ));
+    }
+    let base = root
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", root.display()))?;
+    let full = base
+        .join(path)
+        .canonicalize()
+        .map_err(|error| format!("{path}: {error}"))?;
+    if !full.starts_with(&base) {
+        return Err(format!("{path}: outside the checkout"));
+    }
+    Ok(full)
+}
+
+fn drain(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = from.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// Run `argv` in `root` with `env`: (exit code, stdout, stderr), or why it
+/// could not run or finish within `timeout`.
+fn exec(
+    root: &Path,
+    env: &[(String, String)],
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(i32, String, String), String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| "an empty command".to_owned())?;
+    let label = argv.join(" ");
+    println!("── {label}");
+    let mut child = Command::new(program)
+        .args(args)
+        .envs(env.iter().cloned())
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{label}` did not finish in {}s",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => return Err(format!("waiting for `{label}`: {error}")),
+        }
+    };
+    let take = |handle: Option<std::thread::JoinHandle<String>>| {
+        handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
+    };
+    Ok((status.code().unwrap_or(-1), take(stdout), take(stderr)))
+}
+
+/// The last `lines` lines of `text`.
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+fn strings(value: &HostValue) -> Vec<String> {
+    match value {
+        HostValue::Strs(items) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn text(value: &HostValue) -> String {
+    match value {
+        HostValue::Str(text) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+fn seconds(value: &HostValue) -> Duration {
+    match value {
+        HostValue::Int(seconds) => Duration::from_secs((*seconds).max(1) as u64),
+        _ => Duration::from_secs(1),
+    }
+}
+
+/// The engine of one check: permissions, budget and the `ci` functions.
+/// `failed` collects the messages of `ci::status("fail", ..)`.
+pub fn engine(
+    root: &Path,
+    env: &[(String, String)],
+    budget: Duration,
+    failed: Arc<Mutex<Vec<String>>>,
+) -> Result<Engine, String> {
+    let base = root
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", root.display()))?;
+    let mut perms = hrust::perms::Permissions::default();
+    perms.parse_flag(&format!("--allow-fs={}", base.display()))?;
+    let mut engine = Engine::new();
+    engine
+        .permissions(perms)
+        .fuel(u64::MAX)
+        .memory(1 << 30)
+        .timeout(budget);
+    let env: Arc<Vec<(String, String)>> = Arc::new(env.to_vec());
+
+    let (r, e) = (base.clone(), env.clone());
+    engine.register_fn(
+        "ci::run",
+        &[HostType::Strs, HostType::Int],
+        HostType::Str,
+        move |args| {
+            let argv = strings(&args[0]);
+            let (code, stdout, stderr) = exec(&r, &e, &argv, seconds(&args[1]))?;
+            if code == 0 {
+                Ok(HostValue::Str(stdout))
+            } else {
+                let output = tail(&format!("{stdout}{stderr}"), 20);
+                Err(format!("`{}` exited with {code}\n{output}", argv.join(" ")))
+            }
+        },
+    );
+    let (r, e) = (base.clone(), env.clone());
+    engine.register_fn(
+        "ci::exec",
+        &[HostType::Strs, HostType::Int],
+        HostType::Strs,
+        move |args| {
+            let (code, stdout, stderr) = exec(&r, &e, &strings(&args[0]), seconds(&args[1]))?;
+            Ok(HostValue::Strs(vec![code.to_string(), stdout, stderr]))
+        },
+    );
+    let r = base.clone();
+    engine.register_fn("ci::read", &[HostType::Str], HostType::Str, move |args| {
+        let path = text(&args[0]);
+        let full = inside(&r, &path)?;
+        std::fs::read_to_string(&full)
+            .map(HostValue::Str)
+            .map_err(|error| format!("{path}: {error}"))
+    });
+    let r = base.clone();
+    engine.register_fn("ci::files", &[HostType::Str], HostType::Strs, move |args| {
+        let pattern = text(&args[0]);
+        let globs = crate::manifest::GlobList::new(std::slice::from_ref(&pattern))
+            .map_err(|error| format!("{pattern}: {error:#}"))?;
+        let listed = crate::repo::git()
+            .args(["ls-files", "-co", "--exclude-standard"])
+            .current_dir(&r)
+            .output()
+            .map_err(|error| format!("git ls-files: {error}"))?;
+        Ok(HostValue::Strs(
+            String::from_utf8_lossy(&listed.stdout)
+                .lines()
+                .filter(|path| globs.matches(path))
+                .map(str::to_owned)
+                .collect(),
+        ))
+    });
+    let e = env.clone();
+    engine.register_fn("ci::var", &[HostType::Str], HostType::Str, move |args| {
+        let name = text(&args[0]);
+        e.iter()
+            .rev()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| HostValue::Str(value.clone()))
+            .ok_or_else(|| format!("the check has no variable {name}"))
+    });
+    engine.register_fn(
+        "ci::status",
+        &[HostType::Str, HostType::Str],
+        HostType::Unit,
+        move |args| {
+            let (level, message) = (text(&args[0]), text(&args[1]));
+            match level.as_str() {
+                "ok" | "warn" => {}
+                "fail" => failed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(message.clone()),
+                other => return Err(format!("status level {other}: use ok, warn or fail")),
+            }
+            println!("{level}: {message}");
+            Ok(HostValue::Unit)
+        },
+    );
+    Ok(engine)
+}
+
+/// Run the check body `script` (relative to `root`) within `budget`: Ok, or
+/// why the check fails. The program's output goes to this process's stdout
+/// and stderr (the check's log).
+pub fn run(
+    root: &Path,
+    env: &[(String, String)],
+    script: &str,
+    budget: Duration,
+) -> Result<(), String> {
+    let full = inside(root, script)?;
+    let source = std::fs::read_to_string(&full).map_err(|error| format!("{script}: {error}"))?;
+    let (root, env, script) = (root.to_path_buf(), env.to_vec(), script.to_owned());
+    // The VM runs on a thread with a large stack, as the hrust CLI does.
+    std::thread::Builder::new()
+        .name("hrust".into())
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let failed = Arc::new(Mutex::new(Vec::new()));
+            let engine = engine(&root, &env, budget, failed.clone())?;
+            let base = root.canonicalize().map_err(|error| error.to_string())?;
+            // `mod name;` files come from the checkout only
+            let read = |path: &Path| {
+                inside(&base, &path.to_string_lossy())
+                    .ok()
+                    .and_then(|full| std::fs::read_to_string(full).ok())
+            };
+            let compiled = engine
+                .compile_with(&source, &script, &read)
+                .map_err(|diag| diag.render(&script))?;
+            let outcome = engine.run(&compiled, &[]);
+            print!("{}", String::from_utf8_lossy(&outcome.stdout));
+            eprint!("{}", outcome.stderr);
+            if outcome.code != 0 {
+                let last = outcome
+                    .stderr
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty() && !line.starts_with("note: "))
+                    .unwrap_or("")
+                    .to_owned();
+                return Err(format!("{script} exited with {}: {last}", outcome.code));
+            }
+            let failed = failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{script}: {}", failed.join("; ")))
+            }
+        })
+        .map_err(|error| format!("cannot start the hrust thread: {error}"))?
+        .join()
+        .unwrap_or_else(|_| Err("the hrust thread panicked".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checkout() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("checks")).unwrap();
+        std::fs::write(dir.path().join("README.md"), "# demo\n[a](docs/a.md)\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/a.md"), "TODO: write\n").unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        dir
+    }
+
+    fn script(dir: &tempfile::TempDir, text: &str) -> Result<(), String> {
+        std::fs::write(dir.path().join("checks/x.hrs"), text).unwrap();
+        run(
+            dir.path(),
+            &[("STAGE".to_owned(), "test".to_owned())],
+            "checks/x.hrs",
+            Duration::from_secs(30),
+        )
+    }
+
+    #[test]
+    fn a_body_passes_and_fails_by_its_exit() {
+        let dir = checkout();
+        assert_eq!(script(&dir, "fn main() { println!(\"fine\"); }"), Ok(()));
+        let failed = script(&dir, "fn main() { panic!(\"broken thing\"); }").unwrap_err();
+        assert!(failed.contains("exited with 101"), "{failed}");
+        let failed = script(&dir, "fn main() { std::process::exit(3); }").unwrap_err();
+        assert!(failed.contains("exited with 3"), "{failed}");
+    }
+
+    #[test]
+    fn compile_errors_name_the_line() {
+        let dir = checkout();
+        let failed = script(&dir, "fn main() {\n    let x: i64 = \"no\";\n}").unwrap_err();
+        assert!(failed.contains("checks/x.hrs:2"), "{failed}");
+    }
+
+    #[test]
+    fn status_fail_fails_the_check() {
+        let dir = checkout();
+        let ok = "fn main() { ci::status(\"ok\", \"all good\").unwrap(); ci::status(\"warn\", \"hmm\").unwrap(); }";
+        assert_eq!(script(&dir, ok), Ok(()));
+        let failed = script(
+            &dir,
+            "fn main() { ci::status(\"fail\", \"one\").unwrap(); ci::status(\"fail\", \"two\").unwrap(); }",
+        )
+        .unwrap_err();
+        assert!(failed.ends_with("one; two"), "{failed}");
+        let bad = script(&dir, "fn main() { ci::status(\"maybe\", \"x\").unwrap(); }").unwrap_err();
+        assert!(bad.contains("status level maybe"), "{bad}");
+    }
+
+    #[test]
+    fn files_are_read_inside_the_checkout_only() {
+        let dir = checkout();
+        let body = r#"
+fn main() {
+    let text = ci::read("docs/a.md").unwrap();
+    assert!(text.starts_with("TODO"));
+    assert!(ci::read("../outside.txt").is_err());
+    assert!(ci::read("/etc/hosts").is_err());
+    assert!(ci::read("docs/missing.md").is_err());
+    let md = ci::files("**/*.md").unwrap();
+    assert_eq!(md.len(), 2);
+    let direct = std::fs::read_to_string("/etc/hosts");
+    assert!(direct.is_err());
+}
+"#;
+        assert_eq!(script(&dir, body), Ok(()));
+    }
+
+    #[test]
+    fn network_processes_and_environment_are_not_granted() {
+        let dir = checkout();
+        for (body, flag) in [
+            (
+                "use std::net::TcpStream;\nfn main() { let _ = TcpStream::connect(\"127.0.0.1:1\"); }",
+                "--allow-net",
+            ),
+            (
+                "use std::process::Command;\nfn main() { let _ = Command::new(\"true\").status(); }",
+                "--allow-run",
+            ),
+            (
+                "fn main() { let _ = std::env::var(\"HOME\"); }",
+                "--allow-env",
+            ),
+        ] {
+            let failed = script(&dir, body).unwrap_err();
+            assert!(failed.contains("H013") && failed.contains(flag), "{failed}");
+        }
+    }
+
+    #[test]
+    fn commands_run_with_a_timeout_and_captured_output() {
+        let dir = checkout();
+        let body = r#"
+fn main() {
+    let out = ci::run(vec![String::from("sh"), String::from("-c"), String::from("echo hi; echo $STAGE")], 10).unwrap();
+    assert_eq!(out, "hi\ntest\n");
+    let err = ci::run(vec![String::from("sh"), String::from("-c"), String::from("echo why >&2; exit 4")], 10).unwrap_err();
+    assert!(err.contains("exited with 4"));
+    assert!(err.contains("why"));
+    let all = ci::exec(vec![String::from("sh"), String::from("-c"), String::from("echo o; echo e >&2; exit 2")], 10).unwrap();
+    assert_eq!(all, vec![String::from("2"), String::from("o\n"), String::from("e\n")]);
+    let slow = ci::run(vec![String::from("sleep"), String::from("5")], 1).unwrap_err();
+    assert!(slow.contains("did not finish in 1s"));
+    assert!(ci::run(vec![String::from("no-such-program-x")], 5).is_err());
+    assert_eq!(ci::var("STAGE").unwrap(), "test");
+    assert!(ci::var("HOME").is_err());
+}
+"#;
+        assert_eq!(script(&dir, body), Ok(()));
+    }
+
+    #[test]
+    fn the_budget_stops_a_body() {
+        let dir = checkout();
+        std::fs::write(
+            dir.path().join("checks/x.hrs"),
+            "fn main() { let mut i: u64 = 0; loop { i = i.wrapping_add(1); } }",
+        )
+        .unwrap();
+        let started = Instant::now();
+        let failed = run(dir.path(), &[], "checks/x.hrs", Duration::from_secs(1)).unwrap_err();
+        assert!(failed.contains("exited with 105"), "{failed}");
+        assert!(failed.contains("time limit exceeded"), "{failed}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn module_files_come_from_the_checkout() {
+        let dir = checkout();
+        std::fs::write(
+            dir.path().join("checks/util.hrs"),
+            "pub fn double(x: i64) -> i64 { x * 2 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            script(
+                &dir,
+                "mod util;\nfn main() { assert_eq!(util::double(21), 42); }"
+            ),
+            Ok(())
+        );
+    }
+}

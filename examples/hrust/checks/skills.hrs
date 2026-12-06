@@ -1,0 +1,69 @@
+// Every skill (`skills/<name>/SKILL.md`) starts with front matter that has
+// `name:` and a `reviewed: YYYY-MM-DD` date.
+
+/// `YYYY-MM-DD`
+fn is_date(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() != 10 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 10 {
+        let c = chars[i];
+        let ok = if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() };
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What is wrong with the front matter of `text`, if anything.
+fn problem(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || lines[0] != "---" {
+        return Some(String::from("no front matter (`---` on the first line)"));
+    }
+    let mut name = false;
+    let mut reviewed = false;
+    let mut closed = false;
+    for k in 1..lines.len() {
+        let line: &str = lines[k];
+        if line == "---" {
+            closed = true;
+            break;
+        }
+        if line.starts_with("name:") {
+            name = true;
+        }
+        if line.starts_with("reviewed:") {
+            let date = line["reviewed:".len()..].trim();
+            if !is_date(date) {
+                return Some(format!("`reviewed: {}` is not YYYY-MM-DD", date));
+            }
+            reviewed = true;
+        }
+    }
+    if !closed {
+        return Some(String::from("the front matter is not closed with `---`"));
+    }
+    if !name {
+        return Some(String::from("no `name:`"));
+    }
+    if !reviewed {
+        return Some(String::from("no `reviewed:` date"));
+    }
+    None
+}
+
+fn main() {
+    let skills = ci::files("skills/*/SKILL.md").unwrap();
+    for file in &skills {
+        match problem(&ci::read(file).unwrap()) {
+            Some(why) => ci::status("fail", &format!("{}: {}", file, why)).unwrap(),
+            None => ci::status("ok", file).unwrap(),
+        }
+    }
+    println!("{} skills", skills.len());
+}

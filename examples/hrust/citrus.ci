@@ -1,0 +1,16 @@
+#![citrus(2)]
+
+/// Relative Markdown links point at existing files. The body is an hrust
+/// program (checks/links.hrs) run in hrust's sandbox: it reads the checkout
+/// through `ci::files` / `ci::read` and fails the check with `ci::status`.
+#[paths("**/*.md", "checks/links.hrs")]
+check links {
+    std::hrust::run("checks/links.hrs", 2m)?;
+}
+
+/// Every skill starts with front matter that has `name:` and a
+/// `reviewed: YYYY-MM-DD` date.
+#[paths("skills/**", "checks/skills.hrs")]
+check skills {
+    std::hrust::run("checks/skills.hrs", 1m)?;
+}
