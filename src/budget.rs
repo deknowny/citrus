@@ -1077,6 +1077,39 @@ fn queued(task: &WorkTask) -> bool {
         && matches!(task.step.as_str(), "open" | "claimed")
 }
 
+/// Whether the budget may propose `task` (take or resume): queued, not
+/// reported done by its claimant, and no agent of its own — a running one
+/// works on it, a stopped one is resumed by whoever stopped it. Only an
+/// agent the budget paused (`paused`) is the budget's to resume.
+pub fn proposable(task: &WorkTask, done: bool, running: &[Running]) -> bool {
+    queued(task)
+        && !done
+        && !running
+            .iter()
+            .any(|run| run.task == task.id && (!run.stopped || task.paused.is_none()))
+}
+
+/// Why an open proposal no longer holds, if it does not: its task closed,
+/// left the queue or got an agent (take, resume), or its agent stopped
+/// (pause).
+pub fn stale(
+    proposal: &crate::state::BudgetProposal,
+    evaluation: &Evaluation,
+) -> Option<&'static str> {
+    match proposal.action.as_str() {
+        "pause" => (!evaluation
+            .running
+            .iter()
+            .any(|run| run.task == proposal.task && !run.stopped))
+        .then_some("its agent is not running"),
+        _ => (!evaluation
+            .candidates
+            .iter()
+            .any(|candidate| candidate.task == proposal.task))
+        .then_some("its task is closed, done, out of the queue or has its agent"),
+    }
+}
+
 pub fn evaluate(
     store: &crate::state::Store,
     config: &Config,
@@ -1226,14 +1259,15 @@ pub fn evaluate(
             learned,
         });
     }
-    let busy: Vec<&str> = running
-        .iter()
-        .filter(|run| !run.stopped)
-        .map(|run| run.task.as_str())
-        .collect();
-    let mut candidates: Vec<Candidate> = tasks
-        .values()
-        .filter(|task| queued(task) && !busy.contains(&task.id.as_str()))
+    let mut proposable_tasks = Vec::new();
+    for task in tasks.values().filter(|task| queued(task)) {
+        let done = crate::work::reported_done(&store.work_events(&task.id, 20)?);
+        if proposable(task, done, &running) {
+            proposable_tasks.push(task);
+        }
+    }
+    let mut candidates: Vec<Candidate> = proposable_tasks
+        .into_iter()
         .map(|task| {
             let (cost, hours, source) = estimate(task, &kinds, config);
             Candidate {
@@ -1449,6 +1483,15 @@ pub fn tick(store: &crate::state::Store, config: &Config, dry_run: bool) -> Resu
                 ended: Some(now),
                 ..run
             })?;
+        }
+    }
+    // Open proposals that no longer hold (their task closed, was reported
+    // done, got its agent): withdrawn, the lead is not asked about them.
+    for old in store.budget_proposals(now - 86400)? {
+        if old.state == "proposed"
+            && let Some(why) = stale(&old, &evaluation)
+        {
+            store.budget_decide(&old.id, "withdrawn", "citrus", why)?;
         }
     }
     let recent = store.budget_proposals(now - config.seconds(&config.repeat))?;
@@ -1724,6 +1767,58 @@ mod tests {
             pack: String::new(),
             paused: None,
         }
+    }
+
+    #[test]
+    fn held_done_closed_and_landed_work_is_not_proposed() {
+        let open = work_task("t-open");
+        assert!(proposable(&open, false, &[]));
+        // Reported done by its claimant: the lead closes it.
+        assert!(!proposable(&open, true, &[]));
+        let mut closed = work_task("t-closed");
+        closed.step = "closed".into();
+        closed.closed = Some(1);
+        assert!(!proposable(&closed, false, &[]));
+        for step in ["in-queue", "merged", "released", "verified"] {
+            let mut landed = work_task("t-landed");
+            landed.step = step.into();
+            assert!(!proposable(&landed, false, &[]), "{step}");
+        }
+        let mut unapproved = work_task("t-idea");
+        unapproved.approved = None;
+        assert!(!proposable(&unapproved, false, &[]));
+        // Its agent runs, or someone stopped it: no second agent.
+        let mut claimed = work_task("t-held");
+        claimed.step = "claimed".into();
+        let mut agent = running("t-held", "a", "text", "owner");
+        assert!(!proposable(&claimed, false, std::slice::from_ref(&agent)));
+        agent.stopped = true;
+        assert!(!proposable(&claimed, false, std::slice::from_ref(&agent)));
+        // The budget paused it: resuming it is the budget's to propose.
+        claimed.paused = Some(1);
+        assert!(proposable(&claimed, false, std::slice::from_ref(&agent)));
+        agent.stopped = false;
+        assert!(!proposable(&claimed, false, &[agent]));
+    }
+
+    #[test]
+    fn a_done_report_stands_until_someone_moves_the_task() {
+        let event = |text: &str| crate::state::WorkEvent {
+            at: 0,
+            agent: "test".into(),
+            step: "open".into(),
+            turn: "lead".into(),
+            text: text.into(),
+        };
+        let done = vec![event("opened: x"), event("done: summary written")];
+        assert!(crate::work::reported_done(&done));
+        let mut answered = done.clone();
+        answered.push(event("budget bp-1a2b rejected by lead"));
+        assert!(crate::work::reported_done(&answered));
+        let mut claimed = done;
+        claimed.push(event("claimed by lead2 (lease 2h00m)"));
+        assert!(!crate::work::reported_done(&claimed));
+        assert!(!crate::work::reported_done(&[]));
     }
 
     #[test]

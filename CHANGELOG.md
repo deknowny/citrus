@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `citrus budget` proposes only work it may start: not a task its claimant
+  reported done (`work report --done`), not one with an agent of its own
+  stopped by hand (only an agent the budget paused is proposed for resume),
+  and not one merged or released meanwhile (the queue is brought up to what
+  its links prove first). A tick withdraws open proposals that no longer
+  hold (task closed, done, out of the queue or with its agent) and `budget`
+  hides them; `budget edit --reject` succeeds on a withdrawn or expired
+  proposal and on one whose task is closed instead of failing with "is
+  closed".
+
 - A pool batch's slot tree is guarded until its last check ends. Before and
   after every step of a native batch's checks, and in `citrus lane run` once
   the lane is held, the tree's HEAD must be the run's commit and, after a lane

@@ -3222,7 +3222,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 task.turn = turn;
                 if done {
                     task.claimed_by.clear();
-                    return Ok(format!("done: {text}"));
+                    return Ok(format!("{}{text}", work::DONE));
                 }
                 Ok(text)
             })?
@@ -3532,6 +3532,30 @@ fn budget_command(
             check_who(&who)?;
             let note = note.join(" ");
             work::check_text(&note)?;
+            if reject {
+                // Declining is never refused: a proposal the budget withdrew
+                // or let expire meanwhile, or whose task is closed, is
+                // declined as it stands, the closed task left as it is.
+                let proposal = store
+                    .budget_proposal(&id)?
+                    .with_context(|| format!("no proposal {id}"))?;
+                if matches!(
+                    proposal.state.as_str(),
+                    "withdrawn" | "expired" | "rejected"
+                ) {
+                    println!("{id} is {} already", proposal.state);
+                    return Ok(0);
+                }
+                let task = store.work_task(&proposal.task)?;
+                if proposal.state == "proposed" && task.is_none_or(|task| task.closed.is_some()) {
+                    store.budget_decide(&id, "rejected", &who, &note)?;
+                    println!(
+                        "{id} rejected ({} is closed: its plan is left as it is)",
+                        proposal.task
+                    );
+                    return Ok(0);
+                }
+            }
             let mut proposal = open_proposal(&id)?;
             if let Some(priority) = &priority {
                 budget::check_priority(priority)?;
@@ -3596,6 +3620,15 @@ fn budget_command(
         _ => {}
     }
     let (mut config, _) = budget::Config::load(config)?;
+    // The queue as its links prove it: a task merged or released meanwhile
+    // has left it (as `works --stuck`, a task that cannot be read is skipped
+    // here and named there).
+    let ancestry = work::Ancestry::default();
+    for task in store.work_tasks(false)? {
+        if task.approved.is_some() && matches!(task.step.as_str(), "open" | "claimed") {
+            drop(work::refresh(context, task, &ancestry));
+        }
+    }
     let (evaluation, fresh, text) = match action {
         Some(BudgetAction::Tick { dry_run, auto }) => {
             config.auto |= auto;
@@ -3610,7 +3643,9 @@ fn budget_command(
     let open: Vec<state::BudgetProposal> = store
         .budget_proposals(now() as i64 - 86400)?
         .into_iter()
-        .filter(|proposal| proposal.state == "proposed")
+        .filter(|proposal| {
+            proposal.state == "proposed" && budget::stale(proposal, &evaluation).is_none()
+        })
         .collect();
     if json {
         println!(

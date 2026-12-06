@@ -22,7 +22,18 @@ citrus budget record r-42 --result run.json --exit 0  # the agent's JSON result:
 ## The queue
 
 The queue is `citrus work` tasks that are approved (`--approve`), open and not
-yet in the merge queue (step `open` or `claimed`). Each has:
+yet in the merge queue (step `open` or `claimed`, after the task is brought up
+to what its links prove: a task merged or released meanwhile has left it).
+Not in it either:
+
+- a task its claimant reported done (`work report --done`) with nothing since
+  but the budget's own answers: the lead closes it or claims it again;
+- a task with an agent of its own, running or stopped (SIGSTOP by hand): no
+  second agent is proposed, whoever stopped it resumes it. Only a task the
+  budget paused (`paused`) comes back, as **resume**.
+
+Work set aside for a while (an area on hold by an owner decision) is
+unapproved (`work plan --unapprove`) or closed. Each task has:
 
 | Field | Set by | Meaning |
 |---|---|---|
@@ -85,7 +96,11 @@ with the numbers; one still open is not sent again. The lead answers:
   `reject_quiet`.
 
 An accepted task is not proposed again while its agent starts (`repeat`);
-proposals nobody answers expire after a day. With `auto` (configuration, or
+proposals nobody answers expire after a day. A tick withdraws an open proposal
+that no longer holds (its task closed, reported done, out of the queue or with
+its agent; a pause whose agent is not running), and `budget` shows only those
+that hold. `--reject` never fails on a proposal already withdrawn or expired,
+nor on one whose task is closed (the closed task is left as it is). With `auto` (configuration, or
 `tick --auto`) a tick carries out pauses and resumes itself; starting agents
 stays with the lead.
 
