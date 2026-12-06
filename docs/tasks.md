@@ -17,6 +17,9 @@ citrus work close t-weekly-left
 citrus works                     # as stored; --all with closed ones
 citrus works --turn lead2        # whose turn it is
 citrus works --stuck --exit-code # what nobody moves (JSON for a watcher; 1 when any)
+citrus work defer t-weekly-left "after the store release" --until 2027-01-15
+citrus work wait t-weekly-left --after t-weekly-api
+citrus works --deferred          # --waiting: what waits for what
 ```
 
 A task is named `t-<slug>` (`--id`, else `t-<utc>-<random>`); commands take the
@@ -60,6 +63,44 @@ and the task is not past `in-queue`; otherwise Citrus names the task and
 The units a task must reach are those named by `--unit` and those its queue
 entries release (`queue add --release`).
 
+## Held work: deferred and waiting
+
+```sh
+citrus work defer t-android "OD-337: iOS only for now" [--until 2027-03-01|14d]
+citrus work undefer t-android
+citrus work wait t-store-submit --after t-relay-build,t-picker-flicker
+citrus work wait t-store-submit --clear
+citrus works --deferred          # why, until when
+citrus works --waiting           # for which tasks
+```
+
+A held task is open but out of the open work: `works` (and `--turn`) leave
+it out, the budget does not propose it, `works --stuck` does not name it
+(and `work show` shows no stuck lines for it). `works --all` lists it, and
+`works --json` gives every task `hold` (`deferred`, `waiting` or null) and
+`waiting_for` (the tasks it still waits for): a board draws its
+«Отложено» and «Ждут» lists from them.
+
+- **Deferred** (`work defer`): put off on purpose, with a reason; `defer`
+  again changes the reason or date. `--until` takes a date (midnight UTC) or
+  a duration from now, ahead of now.
+- **Waiting** (`work wait --after`): until each named task is merged (or
+  further) or closed. The tasks must exist and be neither merged nor
+  closed, never the task itself; a wait that would close a cycle is refused
+  with the cycle (`t-a → t-b → t-a`). Repeating `--after` adds tasks;
+  `--clear` drops the wait.
+
+A deferral whose `--until` passed, and a wait whose tasks are all done,
+count as open at once. Citrus writes them back — the deferral or the wait
+ends with an event by `citrus`, the turn becomes the claimant's (else the
+lead's) — and tells the lead through the budget's `notify` command
+([budget.md](budget.md)): «пора вернуться: <task> — <title> (отложено до
+…: <reason>) → <who>», «можно начинать: <task> — <title> (дождалась …) →
+<who>». `budget tick` does it every tick; `works`, `works --stuck` and
+`work show` do it too where `notify` is configured, so a machine that cannot
+tell the lead leaves it to one that can. Each task comes back once: the
+write happens under its row lock only while it is still due.
+
 ## Several repositories, one board
 
 A repository whose tasks live on another one's board (a fork kept beside a
@@ -91,6 +132,8 @@ a machine without it, only the releases the queue started count.
 | `unreleased` | merged more than `--unreleased-after` (15 m) ago, a unit not released, nothing releasing | the turn's holder |
 | `unverified` | released more than `--unverified-after` (2 h) ago: the unit has no verify or postcheck step | the turn's holder |
 | `idle` | no event, commit or run for `--idle-after` (24 h) | lead |
+
+Held work (deferred or waiting) is never stuck.
 
 The turn's holder is the lead while the turn is Citrus's. `--stuck` only
 reports; delivering the lines (a watcher every few minutes) is the project's.

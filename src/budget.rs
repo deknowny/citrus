@@ -1260,7 +1260,13 @@ pub fn evaluate(
         });
     }
     let mut proposable_tasks = Vec::new();
-    for task in tasks.values().filter(|task| queued(task)) {
+    // Deferred and waiting work is not the budget's to start.
+    let open: HashMap<String, &WorkTask> =
+        tasks.iter().map(|(id, task)| (id.clone(), task)).collect();
+    for task in tasks
+        .values()
+        .filter(|task| queued(task) && crate::work::hold(task, &open, now).is_none())
+    {
         let done = crate::work::reported_done(&store.work_events(&task.id, 20)?);
         if proposable(task, done, &running) {
             proposable_tasks.push(task);
@@ -1766,6 +1772,10 @@ mod tests {
             estimate: None,
             pack: String::new(),
             paused: None,
+            deferred: None,
+            deferred_reason: String::new(),
+            deferred_until: None,
+            after: String::new(),
         }
     }
 

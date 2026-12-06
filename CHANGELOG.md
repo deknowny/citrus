@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Held work: `citrus work defer <task> <reason> [--until <date|duration>]`
+  puts a task off on purpose (`undefer` brings it back), `citrus work wait
+  <task> --after <task>[,<task>…]` holds it until each named task is merged
+  or closed (`--clear` drops the wait; a missing task, the task itself or a
+  cycle is refused). Held work is left out of `works` (and `--turn`), the
+  budget's candidates, `works --stuck` and `work show`'s stuck lines;
+  `works --deferred`, `works --waiting` and `works --all` show it, and
+  `works --json` gives each task `hold` and `waiting_for`. A deferral whose
+  `--until` passed, and a wait whose tasks are done, count as open at once;
+  `budget tick` (and `works`/`work show` where the budget's `notify` is
+  configured) writes them back with an event, makes the turn the
+  claimant's (else the lead's) and sends «пора вернуться: …» / «можно
+  начинать: …» lines to `notify`.
+
 - `citrus budget` proposes only work it may start: not a task its claimant
   reported done (`work report --done`), not one with an agent of its own
   stopped by hand (only an agent the budget paused is proposed for resume),

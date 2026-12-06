@@ -30,10 +30,14 @@ Not in it either:
   but the budget's own answers: the lead closes it or claims it again;
 - a task with an agent of its own, running or stopped (SIGSTOP by hand): no
   second agent is proposed, whoever stopped it resumes it. Only a task the
-  budget paused (`paused`) comes back, as **resume**.
+  budget paused (`paused`) comes back, as **resume**;
+- held work: a task deferred (`work defer`) or waiting for other tasks
+  (`work wait --after`) until it comes back ([tasks.md](tasks.md#held-work-deferred-and-waiting)).
 
 Work set aside for a while (an area on hold by an owner decision) is
-unapproved (`work plan --unapprove`) or closed. Each task has:
+deferred (`work defer`), keeping its approval for when it comes back. Each
+`budget tick` also brings held work whose time came back and tells the
+lead through `notify`. Each task has:
 
 | Field | Set by | Meaning |
 |---|---|---|

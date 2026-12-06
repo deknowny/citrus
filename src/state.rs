@@ -167,7 +167,11 @@ CREATE TABLE IF NOT EXISTS work_tasks (
     kind TEXT NOT NULL DEFAULT '',
     estimate DOUBLE PRECISION,
     pack TEXT NOT NULL DEFAULT '',
-    paused BIGINT
+    paused BIGINT,
+    deferred BIGINT,
+    deferred_reason TEXT NOT NULL DEFAULT '',
+    deferred_until BIGINT,
+    after TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS work_links (
     task TEXT NOT NULL,
@@ -593,7 +597,7 @@ impl Store {
                 // The newest object of SCHEMA: a schema without it is set up
                 // again (every statement there is idempotent).
                 "select exists (select 1 from pg_indexes
-                 where schemaname = $1 and indexname = 'budget_proposals_task')",
+                 where schemaname = $1 and indexname = 'work_tasks_held')",
                 &[&schema],
             )?
             .get(0);
@@ -624,6 +628,11 @@ impl Store {
              alter table work_tasks add column if not exists estimate double precision;
              alter table work_tasks add column if not exists pack text not null default '';
              alter table work_tasks add column if not exists paused bigint;
+             alter table work_tasks add column if not exists deferred bigint;
+             alter table work_tasks add column if not exists deferred_reason text not null default '';
+             alter table work_tasks add column if not exists deferred_until bigint;
+             alter table work_tasks add column if not exists after text not null default '';
+             create index if not exists work_tasks_held on work_tasks (closed, deferred);
              commit;"
         ));
         client.execute("select pg_advisory_unlock(hashtext($1))", &[&schema])?;
@@ -1684,6 +1693,15 @@ pub struct WorkTask {
     pub pack: String,
     /// Paused by the budget (its agent stopped, not killed) since.
     pub paused: Option<i64>,
+    /// Put off on purpose (`citrus work defer`) since: out of the open work.
+    pub deferred: Option<i64>,
+    /// Why it is put off.
+    pub deferred_reason: String,
+    /// When it comes back by itself, if ever.
+    pub deferred_until: Option<i64>,
+    /// Tasks it waits for (`citrus work wait --after`), separated by commas:
+    /// out of the open work until each is merged or closed.
+    pub after: String,
 }
 
 /// A branch, queue entry, release or worktree a tracked task is made of.
@@ -1705,7 +1723,8 @@ pub struct WorkEvent {
 
 const WORK_SELECT: &str =
     "SELECT id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed,
-    approved, priority, kind, estimate, pack, paused FROM work_tasks";
+    approved, priority, kind, estimate, pack, paused, deferred, deferred_reason, deferred_until, after
+    FROM work_tasks";
 
 fn work_row(row: &Row) -> Result<WorkTask> {
     Ok(WorkTask {
@@ -1727,6 +1746,10 @@ fn work_row(row: &Row) -> Result<WorkTask> {
         estimate: row.get(15)?,
         pack: row.get(16)?,
         paused: row.get(17)?,
+        deferred: row.get(18)?,
+        deferred_reason: row.get(19)?,
+        deferred_until: row.get(20)?,
+        after: row.get(21)?,
     })
 }
 
@@ -1736,12 +1759,13 @@ impl Store {
         self.conn.transaction(|tx| {
             let inserted = tx_execute(tx,
                 "INSERT INTO work_tasks (id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed,
-                     approved, priority, kind, estimate, pack, paused)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     approved, priority, kind, estimate, pack, paused, deferred, deferred_reason, deferred_until, after)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                  ON CONFLICT (id) DO NOTHING",
                 params![task.id, task.title, task.card, task.step, task.turn, task.claimed_by, task.lease, task.units,
                         task.agent, task.created, task.updated, task.closed, task.approved, task.priority, task.kind,
-                        task.estimate, task.pack, task.paused],
+                        task.estimate, task.pack, task.paused, task.deferred, task.deferred_reason,
+                        task.deferred_until, task.after],
             )? == 1;
             if inserted {
                 tx_execute(tx,
@@ -1762,26 +1786,42 @@ impl Store {
         agent: &str,
         change: impl FnOnce(&mut WorkTask) -> Result<String>,
     ) -> Result<WorkTask> {
+        self.work_try_modify(id, agent, |task| change(task).map(Some))?
+            .with_context(|| format!("no change to {id}"))
+    }
+
+    /// `work_modify` that may find nothing to do: `change` answers None and
+    /// the task stays as stored (Citrus waking a task another process woke).
+    pub fn work_try_modify(
+        &self,
+        id: &str,
+        agent: &str,
+        change: impl FnOnce(&mut WorkTask) -> Result<Option<String>>,
+    ) -> Result<Option<WorkTask>> {
         self.conn.transaction(|tx| {
             let row = tx
                 .query_opt(&sql(&format!("{WORK_SELECT} WHERE id = ?1 FOR UPDATE")), params![id])?
                 .with_context(|| format!("no task {id}"))?;
             let mut task = work_row(&Row(&row))?;
-            let text = change(&mut task)?;
+            let Some(text) = change(&mut task)? else {
+                return Ok(None);
+            };
             task.updated = now() as i64;
             tx_execute(tx,
                 "UPDATE work_tasks SET title = ?2, card = ?3, step = ?4, turn = ?5, claimed_by = ?6, lease = ?7,
                      units = ?8, updated = ?9, closed = ?10, approved = ?11, priority = ?12, kind = ?13,
-                     estimate = ?14, pack = ?15, paused = ?16 WHERE id = ?1",
+                     estimate = ?14, pack = ?15, paused = ?16, deferred = ?17, deferred_reason = ?18,
+                     deferred_until = ?19, after = ?20 WHERE id = ?1",
                 params![task.id, task.title, task.card, task.step, task.turn, task.claimed_by, task.lease,
                         task.units, task.updated, task.closed, task.approved, task.priority, task.kind,
-                        task.estimate, task.pack, task.paused],
+                        task.estimate, task.pack, task.paused, task.deferred, task.deferred_reason,
+                        task.deferred_until, task.after],
             )?;
             tx_execute(tx,
                 "INSERT INTO work_events (task, at, agent, step, turn, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![task.id, task.updated, agent, task.step, task.turn, text],
             )?;
-            Ok(task)
+            Ok(Some(task))
         })
     }
 
