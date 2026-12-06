@@ -102,9 +102,13 @@ if the plan changed since `--plan` was reviewed):
 
 1. lock the environment; check the gates (committed tree, proven checks, approval);
 2. build missing artifacts by key, publish, record digests;
-3. quiesce, run migrations, change workloads by strategy and fence, resume;
-4. verify (provider readiness, health, postcheck targets);
-5. record the release (commit, digests, plan hash) — in Citrus state and, when
+3. pull the new images where they run (`#[prepull(cmd!("ssh node crictl pull {{image}}"), attempts = 5, timeout = 2m, pause = 10s)]`:
+   each attempt stopped after `timeout`; an image that fails every attempt fails the apply
+   before anything changes, so a `Recreate` workload never stops for a registry that does
+   not answer);
+4. quiesce, run migrations, change workloads by strategy and fence, resume;
+5. verify (provider readiness, health, postcheck targets);
+6. record the release (commit, digests, plan hash) — in Citrus state and, when
    the provider supports it, in the environment itself so other machines see it.
 
 **After an interruption** the same `apply` is run again. It observes first,

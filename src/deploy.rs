@@ -76,6 +76,11 @@ pub struct Environment {
     pub prepare: Vec<String>,
     #[serde(default)]
     pub migrations: Option<Migrations>,
+    /// Pulls the new images where the workloads run before anything changes:
+    /// a workload stopped before its replacement (`Recreate`) must not wait
+    /// for a registry that does not answer.
+    #[serde(default)]
+    pub prepull: Option<Prepull>,
     /// The environment's manifests (a file, or a kustomization directory):
     /// every apply applies them whole, each declared workload set to the
     /// image it should run.
@@ -109,6 +114,37 @@ pub struct Migrations {
 
 fn five_minutes() -> u64 {
     300
+}
+
+/// `#[prepull(cmd!("ssh node crictl pull {{image}}"), attempts = 5, timeout = 2m, pause = 10s)]`:
+/// the step `pull` runs the command for every image the apply rolls out or
+/// migrates with, before quiesce, migrate and the rolls. An image fails after
+/// its last attempt, and the apply stops with the environment untouched.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepull {
+    /// The command pulling one image; `{image}` is substituted.
+    pub command: Vec<String>,
+    #[serde(default = "five")]
+    pub attempts: u32,
+    /// Seconds one attempt may take before it is stopped.
+    #[serde(default = "two_minutes")]
+    pub timeout: u64,
+    /// Seconds between attempts.
+    #[serde(default = "ten")]
+    pub pause: u64,
+}
+
+fn five() -> u32 {
+    5
+}
+
+fn two_minutes() -> u64 {
+    120
+}
+
+fn ten() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
@@ -224,6 +225,11 @@ pub fn start(context: &mut Context, request: &Request) -> Result<Option<Release>
     // Nothing changes in the environment before its checks passed.
     if plan.gate.is_some() {
         steps.push("gate".into());
+    }
+    // The new images are where they run before anything stops: a registry that
+    // does not answer fails the apply here, with the environment untouched.
+    if environment.prepull.is_some() && !plan.builds.is_empty() {
+        steps.push("pull".into());
     }
     if !plan.quiesce.is_empty() {
         steps.push("quiesce".into());
@@ -897,6 +903,13 @@ fn run_step(
         let gate = plan.gate.as_ref().context("no gate in the plan")?;
         crate::release::finish_gate(context, gate)?;
         return Ok(());
+    }
+    if step == "pull" {
+        let prepull = environment
+            .prepull
+            .as_ref()
+            .context("prepull no longer declared")?;
+        return pull_images(context, environment, plan, prepull, extra_env);
     }
     if step == "quiesce" {
         let mut suspended = Vec::new();
@@ -1679,6 +1692,105 @@ fn run(command: &mut Command) -> Result<()> {
         bail!("{:?} failed ({status})", command.get_program());
     }
     Ok(())
+}
+
+/// The step `pull`: every image this apply rolls out (unless its workload runs
+/// it already) or migrates with, pulled where it runs.
+fn pull_images(
+    context: &Context,
+    environment: &Environment,
+    plan: &Plan,
+    prepull: &deploy::Prepull,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    // Unobservable now: pull everything rather than fail on the read.
+    let observed = deploy::observe(environment).unwrap_or_default();
+    let mut images: Vec<String> = Vec::new();
+    for roll in &plan.rolls {
+        let image = context
+            .store
+            .artifact_reference(&roll.artifact, &roll.key)?
+            .context("image not built")?;
+        if observed.iter().any(|item| {
+            item.workload == roll.workload && item.image.as_deref() == Some(image.as_str())
+        }) {
+            println!("{} already runs {image}: nothing to pull", roll.workload);
+            continue;
+        }
+        if !images.contains(&image) {
+            images.push(image);
+        }
+    }
+    if let Some(artifact) = &plan.migrate
+        && let Some(build) = plan.builds.iter().find(|build| &build.artifact == artifact)
+    {
+        let image = context
+            .store
+            .artifact_reference(artifact, &build.key)?
+            .context("migration image not built")?;
+        if !images.contains(&image) {
+            images.push(image);
+        }
+    }
+    for image in &images {
+        pull_image(context, prepull, image, extra_env)?;
+    }
+    Ok(())
+}
+
+/// One image, attempt after attempt: each stopped after `timeout`, `pause` between them.
+fn pull_image(
+    context: &Context,
+    prepull: &deploy::Prepull,
+    image: &str,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let argv: Vec<String> = prepull
+        .command
+        .iter()
+        .map(|part| part.replace("{image}", image))
+        .collect();
+    let attempts = prepull.attempts.max(1);
+    let limit = std::time::Duration::from_secs(prepull.timeout.max(1));
+    for attempt in 1..=attempts {
+        let started = std::time::Instant::now();
+        let mut child = command(&argv, extra_env, context)?
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("cannot start {}", argv[0]))?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if started.elapsed() >= limit {
+                // The whole group: a shell's or ssh's children go with it.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        match status {
+            Some(status) if status.success() => {
+                println!(
+                    "pulled {image} (attempt {attempt}/{attempts}, {}s)",
+                    started.elapsed().as_secs()
+                );
+                return Ok(());
+            }
+            Some(status) => {
+                println!("pull of {image} failed ({status}), attempt {attempt}/{attempts}")
+            }
+            None => println!(
+                "pull of {image} stopped after {}s, attempt {attempt}/{attempts}",
+                prepull.timeout
+            ),
+        }
+        if attempt < attempts {
+            std::thread::sleep(std::time::Duration::from_secs(prepull.pause));
+        }
+    }
+    bail!("{image} was not pulled in {attempts} attempts: the environment is unchanged")
 }
 
 fn read_env(path: &std::path::Path) -> BTreeMap<String, String> {
