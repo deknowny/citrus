@@ -15,7 +15,7 @@ use crate::report::{self, compact_utc, strip_ansi};
 use crate::state::{Run, RunTarget, Store};
 
 /// A check this fast runs locally rather than waiting for a pool.
-const QUICK_SECONDS: i64 = 60;
+pub const QUICK_SECONDS: i64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {

@@ -6026,6 +6026,73 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
+    let project = Project::new(
+        r#"
+#[paths("lint/*")]
+check lint {
+    run!("sh -c '! grep -rq bad lint'")?;
+}
+"#,
+    );
+    project.write("lint/a", "good\n");
+    project.git(&["add", "-A"]);
+    project.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "lint",
+    ]);
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    // A pass on record makes `lint` a quick check (its recent passes took seconds).
+    let seed = branch_with(&project, "qseed", "lint/seed", "fine\n");
+    let (ran, code) = citrus_at(&seed, queue_dir.path(), &["run", "lint", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let red = branch_with(&project, "qred", "lint/b", "bad\n");
+    let output = citrus_command()
+        .args(["queue", "add", "--json"])
+        .current_dir(&red)
+        .env("CITRUS_AGENT", "test")
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("not queued: quick checks failed"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("lint failed"), "{stderr}");
+    let (listed, _) = citrus_at(&red, queue_dir.path(), &["queue", "list"]);
+    assert!(listed["queue"].as_array().unwrap().is_empty(), "{listed}");
+
+    // Skipped on request (the batch then finds it); a green branch is checked and queued.
+    let (forced, code) = citrus_at_env(
+        &red,
+        queue_dir.path(),
+        &["queue", "add"],
+        &[("CITRUS_QUEUE_GATE", "0")],
+    );
+    assert_eq!(code, 0, "{forced}");
+    assert_eq!(forced["queue"]["state"], "queued", "{forced}");
+    let green = branch_with(&project, "qgreen", "lint/c", "good\n");
+    let (added, code) = citrus_at(&green, queue_dir.path(), &["queue", "add"]);
+    assert_eq!(code, 0, "{added}");
+    assert_eq!(added["queue"]["state"], "queued", "{added}");
+    let (landed, code) = citrus_at(&green, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{landed}");
+    assert_eq!(landed["queue"]["state"], "merged", "{landed}");
+    let (dropped, code) = citrus_at(&red, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 1, "{dropped}");
+    assert_eq!(dropped["queue"]["state"], "failed", "{dropped}");
+}
+
+#[test]
 fn tracked_work_follows_its_queue_entry_to_the_release() {
     let project = release_project();
     with_origin(&project);

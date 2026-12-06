@@ -132,10 +132,82 @@ pub fn parse_releases(context: &mut Context, items: &[String]) -> Result<String>
     Ok(parsed.join(","))
 }
 
+/// The quick checks this commit needs and has not proven, run here before it
+/// is queued: a check that took at most `QUICK_SECONDS` in its recent passes
+/// (formatting, documentation lint, budgets) fails in seconds here instead of
+/// minutes later in a batch that then has to be split. Slower checks stay the
+/// batch's. `CITRUS_QUEUE_GATE=0` skips it.
+fn gate(context: &mut Context, base: &str) -> Result<()> {
+    if std::env::var("CITRUS_QUEUE_GATE").is_ok_and(|value| value == "0") {
+        return Ok(());
+    }
+    let plan = crate::plan::compute(&context.repo, &context.manifest, Some(base))?;
+    let files = context.repo.files()?;
+    let snapshot = context.repo.snapshot()?;
+    let mut quick = Vec::new();
+    for name in &plan.targets {
+        let decision = context.decide(&files, &snapshot, name, false)?;
+        if decision.result != "pending" {
+            continue;
+        }
+        if matches!(context.store.typical_seconds(name)?, Some(seconds) if seconds <= crate::exec::QUICK_SECONDS)
+        {
+            quick.push(name.clone());
+        }
+    }
+    if quick.is_empty() {
+        return Ok(());
+    }
+    eprintln!("citrus: quick checks before queueing: {}", quick.join(", "));
+    let run = context.start(&crate::exec::Request {
+        targets: quick,
+        base: Some(base.to_owned()),
+        mode: crate::exec::Mode::Local,
+        key: None,
+        force: false,
+        jobs: 1,
+        paths: None,
+    })?;
+    let run = loop {
+        let run = context.reconcile(context.store.run(&run.id)?.context("unknown run")?)?;
+        if run.finished() {
+            break run;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    if run.state == "passed" {
+        return Ok(());
+    }
+    let failed: Vec<String> = context
+        .store
+        .targets(&run.id)?
+        .into_iter()
+        .filter(|target| target.result != "passed" && target.result != "reused")
+        .map(
+            |target| match target.first_error.filter(|error| !error.is_empty()) {
+                Some(error) => format!(
+                    "{} {}: {}",
+                    target.target,
+                    target.result,
+                    error.lines().next().unwrap_or("")
+                ),
+                None => format!("{} {}", target.target, target.result),
+            },
+        )
+        .collect();
+    bail!(
+        "not queued: quick checks {} in {} ({}); fix, commit and queue again (citrus log {})",
+        run.state,
+        run.id,
+        failed.join("; "),
+        run.id
+    )
+}
+
 /// Queue the current commit for `base`. The tree must be committed: the
-/// queue lands commits, not working trees.
+/// queue lands commits, not working trees. Quick checks run first (`gate`).
 pub fn add(
-    context: &Context,
+    context: &mut Context,
     base: &str,
     releases: &str,
     retry: bool,
@@ -156,6 +228,8 @@ pub fn add(
         _ => bail!("the queue lands on a remote base such as origin/main, not {base}"),
     };
     let base = base.as_str();
+    gate(context, base)?;
+    let repo = &context.repo;
     let commit = repo.git(&["rev-parse", "HEAD"])?;
     let entry = QueueEntry {
         id: format!(
