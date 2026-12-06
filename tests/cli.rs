@@ -6066,15 +6066,28 @@ check lint {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let log = citrus_command()
-        .args(["log", "last", "--full", "--text"])
-        .current_dir(&red)
-        .output()
-        .unwrap();
+    let show = |args: &[&str]| {
+        let out = citrus_command()
+            .args(args)
+            .current_dir(&red)
+            .env("CITRUS_AGENT", "test")
+            .output()
+            .unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
     assert!(
         !output.status.success(),
-        "{stderr}\n{}",
-        String::from_utf8_lossy(&log.stdout)
+        "{stderr}\nshow: {}\nlog: {}\nfiles: {:?}",
+        show(&["show", "last", "--json"]),
+        show(&["log", "last", "--full", "--text"]),
+        fs::read_dir(red.join("lint"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>()
     );
     assert!(
         stderr.contains("not queued: quick checks failed"),
