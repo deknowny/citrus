@@ -1125,6 +1125,19 @@ impl<'a> Interp<'a> {
                 },
                 span,
             ),
+            "std::hrust::run" => match super::hrs::run(
+                self.root,
+                &crate::model::resolve_env(&self.env, self.root),
+                arg(0).as_str(),
+                std::time::Duration::from_secs(arg(1).as_int().max(1) as u64),
+            ) {
+                Ok(()) => Value::Ok(Box::new(Value::Unit)),
+                Err(message) => Value::Err(Rc::new(Failure {
+                    message,
+                    span,
+                    context: Vec::new(),
+                })),
+            },
             "std::plan::change" => Self::change(arg(0)),
             "std::plan::of" => match Self::change(arg(0)) {
                 Value::Struct(_, fields) => self.plan(&fields, span),

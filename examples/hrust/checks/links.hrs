@@ -1,0 +1,74 @@
+// Relative Markdown links point at existing files: every `[text](target)` of
+// the checkout's *.md files. http(s) and mailto links and `#anchors` are not
+// checked. A broken link is a `fail` status; the check reports them all.
+
+/// The targets of `[text](target)` links in `text`.
+fn targets(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest: &str = text;
+    while let Some(i) = rest.find("](") {
+        let after = &rest[i + 2..];
+        match after.find(')') {
+            Some(j) => {
+                out.push(after[..j].to_string());
+                rest = &after[j + 1..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// The directory of `path` with a trailing `/` (empty at the root).
+fn dir_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(i) => path[..i + 1].to_string(),
+        None => String::new(),
+    }
+}
+
+/// `a/b/../c` -> `a/c`
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split('/') {
+        if part == ".." {
+            parts.pop();
+        } else if part != "." && !part.is_empty() {
+            parts.push(part.to_string());
+        }
+    }
+    parts.join("/")
+}
+
+fn exists(path: &str) -> bool {
+    if ci::read(path).is_ok() {
+        return true;
+    }
+    let below = format!("{}/**", path);
+    !ci::files(&below).unwrap_or(Vec::new()).is_empty()
+}
+
+fn main() {
+    let files = ci::files("**/*.md").unwrap();
+    let mut links = 0;
+    let mut broken = 0;
+    for file in &files {
+        let text = ci::read(file).unwrap();
+        for target in targets(&text) {
+            let target = match target.find('#') {
+                Some(i) => target[..i].trim().to_string(),
+                None => target.trim().to_string(),
+            };
+            if target.is_empty() || target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
+                continue;
+            }
+            links += 1;
+            let path = normalize(&format!("{}{}", dir_of(file), target));
+            if !exists(&path) {
+                broken += 1;
+                ci::status("fail", &format!("{}: broken link to {}", file, target)).unwrap();
+            }
+        }
+    }
+    println!("{} Markdown files, {} relative links, {} broken", files.len(), links, broken);
+}

@@ -581,6 +581,48 @@ fn bundled_examples_are_valid_configurations() {
     }
 }
 
+/// Check bodies in hrust (`std::hrust::run`): the bundled example's two
+/// checks pass, then a broken link and a skill without a review date fail
+/// them with the reason as the first error.
+#[test]
+fn hrust_check_bodies_pass_and_fail_with_the_reason() {
+    let project = Project::new("");
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hrust"),
+        project.root(),
+    );
+    project.commit("example");
+    let (run, code) = project.json(&["run", "links", "skills"]);
+    assert_eq!(code, 0, "{run}");
+    assert_eq!(target(&run, "links")["result"], "passed", "{run}");
+    assert_eq!(target(&run, "skills")["result"], "passed", "{run}");
+
+    project.write("docs/guide.md", "See [the missing page](missing.md).\n");
+    project.write("skills/release/SKILL.md", "---\nname: release\n---\n");
+    project.commit("broken");
+    let (run, code) = project.json(&["run", "links", "skills"]);
+    assert_eq!(code, 1, "{run}");
+    let links = target(&run, "links");
+    assert_eq!(links["result"], "failed", "{run}");
+    assert!(
+        links["first_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("docs/guide.md: broken link to missing.md"),
+        "{run}"
+    );
+    let skills = target(&run, "skills");
+    assert_eq!(skills["result"], "failed", "{run}");
+    assert!(
+        skills["first_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no `reviewed:` date"),
+        "{run}"
+    );
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let path = entry.unwrap().path();

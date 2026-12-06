@@ -362,6 +362,7 @@ the run reports with its place in the file.
 | `std::env::platform() -> str` | `macos-aarch64`, `linux-x86_64`…: the machine the step runs on |
 | `std::wait::http(url, timeout)`, `tcp(address, timeout)`, `file(path, timeout)` | readiness |
 | `std::docs::check_links(glob)` | relative Markdown links point at files |
+| `std::hrust::run(script, budget) -> Result<()>` | a check body written in hrust ([below](#check-bodies-in-hrust)) |
 | `std::log::info(message)` | a line in the log |
 | `std::plan::of(paths) -> Result<Plan>`, `std::plan::change(paths)` | what a change would run ([Tests](#tests)) |
 
@@ -371,6 +372,49 @@ Methods: `str`/`path` — `len`, `contains`, `starts_with`, `ends_with`,
 a `let mut`); `Option` — `is_some`, `is_none`, `unwrap_or`, `ok_or`;
 `Result` — `is_ok`, `is_err`, `context`, `ok`; `Version` — `bump`;
 `Change` — `profile`, `env`, `plan`; `Plan` — `selects`, `owners`, `groups_of`.
+
+## Check bodies in hrust
+
+A body that is more than a few commands — parsing files, comparing lists,
+reporting several findings — can be a program in
+[hrust](https://github.com/deknowny/hrust) (a Rust subset, `.hrs`) instead
+of a script in another language:
+
+```rust
+#[paths("**/*.md", "checks/links.hrs")]
+check links {
+    std::hrust::run("checks/links.hrs", 2m)?;
+}
+```
+
+Citrus runs it in hrust's VM, embedded in the binary (no interpreter to
+install), as the host of a "CI runner": the program is trusted code from the
+repository, and the limits catch mistakes, not attacks.
+
+| host function | |
+|---|---|
+| `ci::run(argv: Vec<String>, timeout_s: i64) -> Result<String, String>` | run a program in the checkout with the check's `env`; `Ok(stdout)` on exit 0, `Err` with the status and the output's last lines otherwise, or when it does not finish in `timeout_s` (it is killed) |
+| `ci::exec(argv, timeout_s) -> Result<Vec<String>, String>` | the same without failing on the status: `[code, stdout, stderr]` |
+| `ci::read(path: &str) -> Result<String, String>` | a file of the checkout; absolute paths and paths out of it are errors |
+| `ci::files(glob: &str) -> Result<Vec<String>, String>` | the checkout's files (tracked and untracked, not ignored) matching a glob |
+| `ci::var(name: &str) -> Result<String, String>` | a variable of the check (its and its profile's `env`), not the machine's environment |
+| `ci::status(level: &str, message: &str) -> Result<(), String>` | `ok`, `warn` or `fail` with a message in the log; any `fail` fails the check (after the program ends, so it can report every finding) |
+
+- Permissions: `std::fs` inside the checkout only; no network, no
+  `std::process` (programs go through `ci::run`, with a timeout per call),
+  no `std::env` (`ci::var`); naming them is a compile error (H013) that
+  fails the check with its line.
+- Budget: `budget` is the wall time of the whole body (exit 105 when it
+  runs out); fuel is unlimited, memory 1 GiB.
+- Outcome: the check passes when the program exits 0 with no `fail`
+  status; a panic, `process::exit(n)`, `main` returning `Err`, a compile
+  error or a `fail` status fails it with that reason as the first error.
+  The program's stdout and stderr are the check's log.
+- Inputs: the `.hrs` file (and its `mod name;` files) belong in the check's
+  `#[paths]` or `#[reads]`, like any script.
+
+`examples/hrust` has two: relative Markdown links (`checks/links.hrs`) and
+skill front matter with a review date (`checks/skills.hrs`).
 
 ## Non-goals
 

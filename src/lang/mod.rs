@@ -7,6 +7,7 @@ pub mod ast;
 pub mod cargo;
 pub mod check;
 pub mod compile;
+pub mod hrs;
 pub mod interp;
 pub mod layout;
 pub mod lexer;

@@ -113,6 +113,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "hrust",
  "libc",
  "postgres",
  "rustls",
@@ -400,6 +401,11 @@ checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
 ]
+
+[[package]]
+name = "hrust"
+version = "0.1.0"
+source = "git+https://github.com/deknowny/hrust?rev=c154c64db70a3ee4e65d5365f420a6307ddd254d#c154c64db70a3ee4e65d5365f420a6307ddd254d"
 
 [[package]]
 name = "hybrid-array"

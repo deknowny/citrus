@@ -114,6 +114,7 @@ pub fn std_fn(path: &[String]) -> Option<StdFn> {
         "std::wait::file" => f(vec![Ty::Path, Ty::Duration], result_unit(), true),
         "std::fs::copy" => f(vec![Ty::Path, Ty::Path], result_unit(), true),
         "std::docs::check_links" => f(vec![Ty::Glob], result_unit(), true),
+        "std::hrust::run" => f(vec![Ty::Path, Ty::Duration], result_unit(), true),
         "std::log::info" => f(vec![Ty::Str], Ty::Unit, true),
         "std::plan::change" => f(vec![Ty::List(Box::new(Ty::Path))], Ty::Change, false),
         "std::plan::of" => f(
@@ -141,6 +142,7 @@ pub const STD_FUNCTIONS: &[&str] = &[
     "std::wait::file",
     "std::fs::copy",
     "std::docs::check_links",
+    "std::hrust::run",
     "std::log::info",
     "std::plan::change",
     "std::plan::of",

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Check bodies in hrust: `std::hrust::run(script, budget) -> Result<()>`
+  runs a `.hrs` program (a Rust subset, deknowny/hrust, embedded as a git
+  dependency) in hrust's sandboxed VM as the check's logic. Citrus is its
+  host and gives it the module `ci`: `ci::run(argv, timeout_s)` and
+  `ci::exec` (programs in the checkout with the check's env, a per-call
+  timeout, captured output), `ci::read(path)` and `ci::files(glob)` (the
+  checkout only), `ci::var(name)` (the check's variables) and
+  `ci::status(level, message)` (`fail` fails the check). `std::fs` is
+  granted inside the checkout only; no network, processes or environment
+  otherwise; the budget is wall time. The program fails the check by a
+  non-zero exit or a `fail` status; its output is the check's log.
+  `examples/hrust` holds two such checks (Markdown links, skill front
+  matter).
+
 - Held work: `citrus work defer <task> <reason> [--until <date|duration>]`
   puts a task off on purpose (`undefer` brings it back), `citrus work wait
   <task> --after <task>[,<task>…]` holds it until each named task is merged
