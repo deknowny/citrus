@@ -6089,11 +6089,14 @@ check lint {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>()
     );
+    // With --json the refusal is the answer's `error`.
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = refused["error"].as_str().unwrap_or_default();
     assert!(
-        stderr.contains("not queued: quick checks failed"),
-        "{stderr}"
+        error.contains("not queued: quick checks failed"),
+        "{refused}"
     );
-    assert!(stderr.contains("lint failed"), "{stderr}");
+    assert!(error.contains("lint failed"), "{refused}");
     let (listed, _) = citrus_at(&red, queue_dir.path(), &["queue", "list"]);
     assert!(listed["queue"].as_array().unwrap().is_empty(), "{listed}");
 
