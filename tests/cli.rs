@@ -1450,6 +1450,7 @@ fn the_tick_closes_landed_work_its_agent_finished_and_wakes_what_waits_for_it() 
     let at = |args: &[&str]| citrus_at(&branch, queue_dir.path(), args);
     for (id, title) in [
         ("landed", "Landed"),
+        ("first", "Reported first"),
         ("unreported", "Unreported"),
         ("next", "Next"),
     ] {
@@ -1462,6 +1463,23 @@ fn the_tick_closes_landed_work_its_agent_finished_and_wakes_what_waits_for_it() 
     assert_eq!(merged["queue"]["state"], "merged", "{merged}");
     let (reported, code) = at(&["work", "report", "landed", "fixed", "--done"]);
     assert_eq!(code, 0, "{reported}");
+    // Reported done before its branch was queued: the link the queue writes
+    // in the agent's name after the report is not a new word.
+    let first = branch_with(&project, "qfirst", "src/qfirst.txt", "first\n");
+    assert_eq!(at(&["work", "claim", "first", "--as", "agent-f"]).1, 0);
+    let (reported, code) = citrus_at(
+        &first,
+        queue_dir.path(),
+        &["work", "report", "first", "fixed, queueing", "--done"],
+    );
+    assert_eq!(code, 0, "{reported}");
+    let (merged, code) = citrus_at(
+        &first,
+        queue_dir.path(),
+        &["queue", "add", "--task", "first", "--wait"],
+    );
+    assert_eq!(code, 0, "{merged}");
+    let first_commit = merged["queue"]["merged"].as_str().unwrap()[..10].to_owned();
     // Landed too, but nobody said its part is done: it stays for the lead.
     let other = branch_with(&project, "qopen", "src/qopen.txt", "open\n");
     let (merged, code) = citrus_at(
@@ -1478,11 +1496,20 @@ fn the_tick_closes_landed_work_its_agent_finished_and_wakes_what_waits_for_it() 
     let last = landed["events"].as_array().unwrap().last().unwrap();
     assert_eq!(last["agent"], "citrus", "{landed}");
     assert!(
-        last["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("closed by Citrus: landed, no release due, reported done"),
+        last["text"].as_str().unwrap().starts_with(
+            "done: closed by Citrus: landed, no release due, reported done — landed as "
+        ),
         "{landed}"
+    );
+    let (first, _) = project.json(&["work", "show", "first"]);
+    assert_eq!(first["task"]["step"], "closed", "{first}");
+    let last = first["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["text"],
+        format!(
+            "done: closed by Citrus: landed, no release due, reported done — landed as {first_commit}"
+        ),
+        "{first}"
     );
     let (unreported, _) = project.json(&["work", "show", "unreported"]);
     assert_eq!(unreported["task"]["step"], "merged", "{unreported}");
@@ -6402,6 +6429,181 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
     assert!(landed.contains("qb\n"), "{landed}\n{status}");
     assert!(!landed.contains("qc"), "{landed}\n{status}");
     assert!(landed.contains("Merge qb into main"), "{landed}\n{status}");
+}
+
+/// `queue add` names the other committed branches that are not queued yet,
+/// and with `#![queue(gather = …)]` a batch waits that long after its first
+/// entry: a branch queued a few seconds later is checked in the same batch.
+#[test]
+fn queue_add_names_ready_branches_and_the_batch_waits_its_window() {
+    let project = Project::new("#![queue(gather = 10)]\n");
+    project.git(&["add", "-A"]);
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let a = branch_with(&project, "qwa", "src/qwa.txt", "a\n");
+    let b = branch_with(&project, "qwb", "src/qwb.txt", "b\n");
+    let (first, code) = citrus_at(&a, queue_dir.path(), &["queue", "add"]);
+    assert_eq!(code, 0, "{first}");
+    let ready: Vec<&str> = first["batch"]["ready"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| branch["branch"].as_str().unwrap())
+        .collect();
+    assert_eq!(ready, ["qwb"], "{first}");
+    assert_eq!(first["batch"]["gather"], 10, "{first}");
+    assert!(
+        first["batch"]["lines"][0]
+            .as_str()
+            .unwrap()
+            .contains("qwb (1 commit"),
+        "{first}"
+    );
+    // Past the processor's start (CITRUS_QUEUE_GATHER_SECONDS=3), inside the window.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let (second, code) = citrus_at(&b, queue_dir.path(), &["queue", "add"]);
+    assert_eq!(code, 0, "{second}");
+    // The first one is queued at its head now: nothing else is ready.
+    assert!(
+        second["batch"]["ready"].as_array().unwrap().is_empty(),
+        "{second}"
+    );
+    let (landed_a, code) = citrus_at(&a, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{landed_a}");
+    let (landed_b, code) = citrus_at(&b, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{landed_b}");
+    assert_eq!(landed_a["queue"]["state"], "merged", "{landed_a}");
+    assert_eq!(
+        landed_a["queue"]["batch"], landed_b["queue"]["batch"],
+        "{landed_a}\n{landed_b}"
+    );
+}
+
+/// A full build (a check whose passes took `heavy` seconds) started for one
+/// branch while another is committed and not queued: `citrus run` says so
+/// and tells the lead through the budget's `notify`.
+#[test]
+fn a_full_build_of_one_branch_beside_ready_ones_is_pointed_out() {
+    let project = Project::new(
+        "#![queue(heavy = 1)]\n\n#[paths(\"build/*\")]\ncheck build {\n    run!(\"sleep 2\")?;\n}\n",
+    );
+    project.git(&["add", "-A"]);
+    with_origin(&project);
+    let sent = project.root().join("sent.txt");
+    let config = project.root().join("budget.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "packs": [
+                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                 "background_per_hour": 0.01,
+                 "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
+            ],
+            "agent": {"program": "citrus-test-no-such-agent", "arg": "-p"},
+            "notify": ["sh", "-c", format!("cat >> {}", sent.display())],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let heavy = branch_with(&project, "qheavy", "build/app", "one\n");
+    let run = |dir: &Path| {
+        let output = citrus_command()
+            .env("CITRUS_POOL", "")
+            .env("CITRUS_AGENT", "test")
+            .env("CITRUS_BUDGET", &config)
+            .args(["run", "--local", "--json"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // Its first pass: nothing tells it is a full build yet, and nothing else is ready.
+    let quiet = run(&heavy);
+    assert!(!quiet.contains("full build"), "{quiet}");
+    branch_with(&project, "qready", "src/qready.txt", "ready\n");
+    fs::write(heavy.join("build/app"), "two\n").unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&heavy)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qam",
+        "two",
+    ]);
+    let warned = run(&heavy);
+    assert!(
+        warned.contains("a full build (build) for one branch while 1 more is ready: qready"),
+        "{warned}"
+    );
+    let told = fs::read_to_string(&sent).unwrap_or_default();
+    assert!(
+        told.contains(
+            "полная сборка (build) одной ветки qheavy при 1 готовых ветках рядом: qready"
+        ),
+        "{told}"
+    );
+    // No targets named in an agent's worktree: a full run, not the change's cheap checks.
+    assert!(
+        warned.contains("a full run in an agent's worktree: build takes minutes (OD-360)"),
+        "{warned}"
+    );
+    assert!(
+        told.contains("полный run без целей в worktree агента")
+            && told.contains(".qheavy (qheavy): build"),
+        "{told}"
+    );
+    // Named targets are the agent's choice: only the full build beside ready branches is said.
+    fs::write(heavy.join("build/app"), "three\n").unwrap();
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qam",
+        "three",
+    ]);
+    let output = citrus_command()
+        .env("CITRUS_POOL", "")
+        .env("CITRUS_AGENT", "test")
+        .args(["run", "build", "--local", "--json"])
+        .current_dir(&heavy)
+        .output()
+        .unwrap();
+    let named = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{named}");
+    assert!(!named.contains("a full run"), "{named}");
+    assert!(named.contains("a full build (build)"), "{named}");
+    // The main checkout is not an agent's worktree.
+    project.write("build/app", "main\n");
+    project.git(&["add", "-A"]);
+    project.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "main",
+    ]);
+    let main = run(project.root());
+    assert!(!main.contains("a full run"), "{main}");
 }
 
 #[test]

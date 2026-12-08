@@ -39,6 +39,412 @@ const PREBUILD_PATIENCE: i64 = 120;
 /// A prebuild running longer than this is stopped: a release no longer waits for it.
 const PREBUILD_LIMIT: Duration = Duration::from_secs(30 * 60);
 
+/// A branch whose last commit is older than this is work put aside, not
+/// ready work: the batch hints leave it out.
+const READY_FRESH: i64 = 12 * 3600;
+/// Ready branches a hint names at most.
+const READY_NAMED: usize = 6;
+
+/// How the queue gathers batches and nudges toward them
+/// (`#![queue(gather = 150, singles = 3, heavy = 300)]`): changes are
+/// checked a batch at a time, not each on its own.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Policy {
+    /// Seconds a batch waits for more branches after its oldest entry was
+    /// queued; 0 starts it at once.
+    pub gather: u64,
+    /// More branches checked alone than this in an hour tell the lead; 0 never.
+    pub singles: usize,
+    /// A check whose recent passes took at least this many seconds is a full
+    /// build: started for one branch while others are ready, it is pointed out.
+    pub heavy: i64,
+}
+
+impl Default for Policy {
+    fn default() -> Policy {
+        Policy {
+            gather: 0,
+            singles: 3,
+            heavy: 300,
+        }
+    }
+}
+
+/// The project's queue policy, else the defaults.
+pub fn policy(context: &Context) -> Policy {
+    context
+        .project
+        .as_ref()
+        .map(|project| project.queue.clone())
+        .unwrap_or_default()
+}
+
+/// A branch of another worktree, committed past the base, fresh and not
+/// queued at its head: it could be checked in the same batch.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Ready {
+    pub worktree: String,
+    pub branch: String,
+    pub commit: String,
+    /// Commits the base does not have.
+    pub ahead: u64,
+    /// Seconds since its last commit.
+    pub idle: i64,
+}
+
+/// Ready branches of this clone besides the worktree `except`, freshest first.
+pub fn ready_branches(context: &Context, base: &str, except: &str) -> Result<Vec<Ready>> {
+    let repo = &context.repo;
+    let base_commit = repo
+        .git(&["rev-parse", "--verify", "--quiet", base])
+        .unwrap_or_default();
+    if base_commit.is_empty() {
+        return Ok(Vec::new());
+    }
+    let queue_dir = dir(context);
+    let at = now() as i64;
+    let queued: Vec<String> = context
+        .store
+        .queue_recent(at - 7 * 86400)?
+        .into_iter()
+        .map(|entry| entry.commit)
+        .collect();
+    let mut ready: Vec<Ready> = Vec::new();
+    for block in repo
+        .git(&["worktree", "list", "--porcelain"])?
+        .split("\n\n")
+    {
+        let (mut path, mut head, mut branch) = (None, String::new(), None);
+        for line in block.lines() {
+            if let Some(value) = line.strip_prefix("worktree ") {
+                path = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("HEAD ") {
+                head = value.to_owned();
+            } else if let Some(value) = line.strip_prefix("branch ") {
+                branch = Some(value.trim_start_matches("refs/heads/").to_owned());
+            }
+        }
+        let (Some(path), Some(branch)) = (path, branch) else {
+            continue;
+        };
+        if path == except
+            || head.is_empty()
+            || Path::new(&path).starts_with(&queue_dir)
+            || !Path::new(&path).exists()
+            || queued.contains(&head)
+            || ready.iter().any(|known| known.commit == head)
+        {
+            continue;
+        }
+        let Some(idle) = repo
+            .git(&["log", "-1", "--format=%ct", &head])
+            .ok()
+            .and_then(|time| time.parse::<i64>().ok())
+            .map(|time| at - time)
+        else {
+            continue;
+        };
+        if idle > READY_FRESH {
+            continue;
+        }
+        let ahead = repo
+            .git(&["rev-list", "--count", &format!("{base_commit}..{head}")])
+            .ok()
+            .and_then(|count| count.parse::<u64>().ok())
+            .unwrap_or(0);
+        if ahead == 0 {
+            continue;
+        }
+        ready.push(Ready {
+            worktree: path,
+            branch,
+            commit: head,
+            ahead,
+            idle,
+        });
+    }
+    ready.sort_by_key(|branch| branch.idle);
+    Ok(ready)
+}
+
+/// `claude-x (2 commits, 12m ago), …` for people.
+fn named(ready: &[Ready]) -> String {
+    let mut names: Vec<String> = ready
+        .iter()
+        .take(READY_NAMED)
+        .map(|branch| {
+            format!(
+                "{} ({} commit{}, {} ago)",
+                branch.branch,
+                branch.ahead,
+                if branch.ahead == 1 { "" } else { "s" },
+                crate::report::age(branch.idle)
+            )
+        })
+        .collect();
+    if ready.len() > READY_NAMED {
+        names.push(format!("{} more", ready.len() - READY_NAMED));
+    }
+    names.join(", ")
+}
+
+/// What `queue add` says about batching: the ready branches that are not
+/// queued, the batch being checked, the window the next batch waits.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Hint {
+    pub ready: Vec<Ready>,
+    /// Branches of the batch being checked now.
+    pub checking: Vec<String>,
+    /// Seconds the next batch waits for more branches.
+    pub gather: u64,
+    pub lines: Vec<String>,
+}
+
+pub fn batch_hint(context: &Context, entry: &QueueEntry) -> Result<Hint> {
+    let policy = policy(context);
+    let ready = ready_branches(context, &entry.base, &entry.worktree)?;
+    let checking: Vec<String> = context
+        .store
+        .queue_in(&["checking"])?
+        .into_iter()
+        .filter(|other| other.base == entry.base && other.id != entry.id)
+        .map(|other| other.branch)
+        .collect();
+    let mut lines = Vec::new();
+    if !ready.is_empty() {
+        lines.push(format!(
+            "{} more branch{} of this repository {} committed and not queued: {}",
+            ready.len(),
+            if ready.len() == 1 { "" } else { "es" },
+            if ready.len() == 1 { "is" } else { "are" },
+            named(&ready)
+        ));
+        lines.push(if policy.gather > 0 {
+            format!(
+                "queued within {}s (`citrus queue add` in their worktrees), they are checked with this one as one batch: one full build for all",
+                policy.gather
+            )
+        } else {
+            "queue them now (`citrus queue add` in their worktrees): waiting branches are checked together as one batch, one full build for all".to_owned()
+        });
+    }
+    if !checking.is_empty() {
+        lines.push(format!(
+            "a batch is being checked now ({}): this entry goes in the next one with the branches queued meanwhile",
+            checking.join(", ")
+        ));
+    } else if policy.gather > 0 && entry.state == "queued" {
+        lines.push(format!(
+            "the batch waits up to {}s for more branches",
+            policy.gather
+        ));
+    }
+    Ok(Hint {
+        ready,
+        checking,
+        gather: policy.gather,
+        lines,
+    })
+}
+
+/// The lead's alerts: the budget's `notify` command (`budget.json`), where
+/// this machine has one. False when nobody could be told.
+pub fn tell_lead(text: &str) -> bool {
+    let Ok((config, _)) = crate::budget::Config::load(None) else {
+        return false;
+    };
+    if config.notify.is_empty() {
+        return false;
+    }
+    match crate::budget::run_command(&config.notify, Some(text), Duration::from_secs(30)) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("citrus: the lead was not told ({}): {error:#}", text.trim());
+            false
+        }
+    }
+}
+
+/// An agent's task worktree: on a branch of its own, not the main checkout
+/// (whose `.git` is the common directory) and not a checkout of the base
+/// (a release checkout is detached or on the base's branch).
+fn agent_worktree(context: &Context) -> Option<String> {
+    let repo = &context.repo;
+    if repo.root.join(".git").is_dir() {
+        return None;
+    }
+    let branch = repo.branch();
+    let base = &repo.config.plan.base;
+    let base_branch = base
+        .rsplit_once('/')
+        .map_or(base.as_str(), |(_, name)| name);
+    (branch != "HEAD" && branch != "?" && branch != base_branch).then_some(branch)
+}
+
+/// What `citrus run` is told before its checks go (OD-360 of the garvis
+/// repository: an agent proves its change with cheap checks and hands the
+/// branch to the queue, whose batch runs the full set once):
+/// - a run without named targets in an agent's worktree that starts slow
+///   checks (more than a minute in their recent passes, or than the
+///   full-build mark when it is lower): narrow targets or the queue instead;
+/// - a full build (`Policy::heavy`) of one branch while other branches of the
+///   repository are ready: queue them together.
+///
+/// Each is said here and told to the lead once the run has started anyway.
+/// Batches, the queue's own checks, releases and pool agents are left alone.
+pub fn warn_run(context: &Context, run: &str, explicit: bool) -> Result<()> {
+    let priority = std::env::var("CITRUS_RUN_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(0);
+    let worktree = context.worktree();
+    if priority >= INTEGRATE_PRIORITY
+        || std::env::var_os("CITRUS_POOL_RUN").is_some_and(|value| !value.is_empty())
+        || Path::new(&worktree).starts_with(dir(context))
+    {
+        return Ok(());
+    }
+    let policy = policy(context);
+    // Cheap: a quick check (a minute), or less where the project's full-build mark is lower.
+    let cheap = match policy.heavy {
+        heavy if heavy > 0 => crate::exec::QUICK_SECONDS.min(heavy - 1),
+        _ => crate::exec::QUICK_SECONDS,
+    };
+    let (mut slow, mut quick, mut heavy) = (Vec::new(), Vec::new(), Vec::new());
+    for target in context.store.targets(run)? {
+        if target.result != "pending" {
+            continue;
+        }
+        match context.store.typical_seconds(&target.target)? {
+            Some(seconds) if seconds <= cheap => quick.push(target.target),
+            Some(seconds) => {
+                if policy.heavy > 0 && seconds >= policy.heavy {
+                    heavy.push(target.target.clone());
+                }
+                slow.push(target.target);
+            }
+            None => {}
+        }
+    }
+    let branch = context.repo.branch();
+    let name = Path::new(&worktree)
+        .file_name()
+        .map_or(worktree.clone(), |name| name.to_string_lossy().into_owned());
+    let mut told = Vec::new();
+    if !explicit
+        && !slow.is_empty()
+        && let Some(branch) = agent_worktree(context)
+    {
+        eprintln!(
+            "citrus: ! a full run in an agent's worktree: {} take{} minutes (OD-360)",
+            slow.join(", "),
+            if slow.len() == 1 { "s" } else { "" }
+        );
+        eprintln!(
+            "citrus: ! prove the change with cheap checks (`citrus run {}`, a crate's unit tests), commit and `citrus queue add`: the queue's batch runs the full set once for every ready branch",
+            if quick.is_empty() {
+                "<target>".to_owned()
+            } else {
+                quick.join(" ")
+            }
+        );
+        told.push(format!(
+            "citrus: полный run без целей в worktree агента {name} ({branch}): {} — агенту хватает дешёвых проверок своей правки, полное — пачка в очереди (OD-360)",
+            slow.join(", ")
+        ));
+    }
+    if !heavy.is_empty() {
+        let base = context.repo.config.plan.base.clone();
+        let ready = ready_branches(context, &base, &worktree)?;
+        if !ready.is_empty() {
+            eprintln!(
+                "citrus: ! a full build ({}) for one branch while {} more {} ready: {}",
+                heavy.join(", "),
+                ready.len(),
+                if ready.len() == 1 { "is" } else { "are" },
+                named(&ready)
+            );
+            eprintln!(
+                "citrus: ! commit and `citrus queue add`: the queue checks ready branches as one batch, one full build for all (OD-360)"
+            );
+            told.push(format!(
+                "citrus: полная сборка ({}) одной ветки {branch} при {} готовых ветках рядом: {} — собрать пачкой через citrus queue add (OD-360)",
+                heavy.join(", "),
+                ready.len(),
+                ready
+                    .iter()
+                    .take(READY_NAMED)
+                    .map(|branch| branch.branch.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if !told.is_empty() {
+        tell_lead(&format!("{}\n", told.join("\n")));
+    }
+    Ok(())
+}
+
+/// Branches checked alone in the last hour beyond `Policy::singles`: one
+/// line to the lead, at most once an hour per queue (a marker beside it).
+fn tell_singles(context: &Context) -> Result<()> {
+    let policy = policy(context);
+    if policy.singles == 0 {
+        return Ok(());
+    }
+    let at = now() as i64;
+    let marker = dir(context).join("singles.told");
+    let told = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if at - told < 3600 {
+        return Ok(());
+    }
+    let singles = singles_since(&context.store.queue_recent(at - 3600)?, at - 3600);
+    if singles.len() <= policy.singles {
+        return Ok(());
+    }
+    let name = dir(context)
+        .file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .trim_end_matches(".citrus-queue")
+                .to_owned()
+        })
+        .unwrap_or_default();
+    let line = format!(
+        "citrus queue {name}: {} веток за час проверены поодиночке ({}) — готовые ветки ставить вместе, одна пачка и одна сборка на всех (OD-360)\n",
+        singles.len(),
+        singles.join(", ")
+    );
+    log(line.trim_end());
+    if tell_lead(&line) {
+        fs::write(&marker, at.to_string())?;
+    }
+    Ok(())
+}
+
+/// Branches whose batch held only them, ended since `since`, oldest first.
+fn singles_since(entries: &[QueueEntry], since: i64) -> Vec<String> {
+    let mut sizes: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for entry in entries.iter().filter(|entry| !entry.batch.is_empty()) {
+        *sizes.entry(entry.batch.as_str()).or_default() += 1;
+    }
+    let mut singles: Vec<&QueueEntry> = entries
+        .iter()
+        .filter(|entry| {
+            !entry.batch.is_empty()
+                && sizes.get(entry.batch.as_str()) == Some(&1)
+                && entry.ended.is_some_and(|ended| ended >= since)
+                && !matches!(entry.state.as_str(), "queued" | "checking" | "cancelled")
+        })
+        .collect();
+    singles.sort_by_key(|entry| entry.added);
+    singles.iter().map(|entry| entry.branch.clone()).collect()
+}
+
 /// Where the queue keeps its checkouts: CITRUS_QUEUE_DIR, else beside the
 /// main checkout (`<checkout>.citrus-queue`).
 pub fn dir(context: &Context) -> PathBuf {
@@ -369,6 +775,7 @@ pub fn work(context: &Context) -> Result<()> {
         return Ok(());
     };
     log("queue processor started");
+    let gather = policy(context).gather;
     // Let more branches join the first batch (tests, a burst of agents).
     if let Some(seconds) = std::env::var("CITRUS_QUEUE_GATHER_SECONDS")
         .ok()
@@ -401,6 +808,22 @@ pub fn work(context: &Context) -> Result<()> {
             .filter(|entry| entry.base == base)
             .take(BATCH)
             .collect();
+        // A batch starts once its oldest entry waited the window or it is full:
+        // branches queued meanwhile are checked with it.
+        let oldest = batch.iter().map(|entry| entry.added).min().unwrap_or(0);
+        let left = oldest + gather as i64 - now() as i64;
+        if batch.len() < BATCH && left > 0 {
+            for entry in batch.iter().filter(|entry| entry.note.is_empty()) {
+                context.store.queue_move(
+                    &entry.id,
+                    &["queued"],
+                    "queued",
+                    &format!("waits up to {left}s for more branches to check with"),
+                )?;
+            }
+            std::thread::sleep(Duration::from_secs(left.clamp(1, 10) as u64));
+            continue;
+        }
         if let Err(error) = land(context, &base, batch.clone()) {
             log(&format!("batch failed outside its checks: {error:#}"));
             for entry in &batch {
@@ -411,6 +834,9 @@ pub fn work(context: &Context) -> Result<()> {
                     &format!("the queue could not land it: {error:#}"),
                 )?;
             }
+        }
+        if let Err(error) = tell_singles(context) {
+            log(&format!("single-branch batches: {error:#}"));
         }
     }
     prebuild_cancel(None);
@@ -1120,4 +1546,55 @@ pub fn describe(entry: &QueueEntry) -> String {
             format!(" · {}", entry.note)
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, batch: &str, state: &str, added: i64, ended: Option<i64>) -> QueueEntry {
+        QueueEntry {
+            id: id.into(),
+            worktree: format!("/wt/{id}"),
+            branch: format!("b-{id}"),
+            agent: "test".into(),
+            commit: id.repeat(4),
+            base: "origin/main".into(),
+            releases: String::new(),
+            state: state.into(),
+            note: String::new(),
+            batch: batch.into(),
+            run: String::new(),
+            merged: String::new(),
+            started_releases: String::new(),
+            added,
+            updated: ended.unwrap_or(added),
+            ended,
+        }
+    }
+
+    #[test]
+    fn singles_are_branches_their_batch_held_alone_that_ended_in_the_window() {
+        let entries = [
+            entry("a", "b1", "merged", 30, Some(40)),
+            // Checked together: not singles.
+            entry("b", "b2", "merged", 10, Some(50)),
+            entry("c", "b2", "merged", 11, Some(50)),
+            entry("d", "b3", "failed", 20, Some(60)),
+            // Ended before the window.
+            entry("e", "b4", "merged", 1, Some(5)),
+            // Still being checked, and never checked.
+            entry("f", "b5", "checking", 70, None),
+            entry("g", "", "queued", 71, None),
+        ];
+        assert_eq!(singles_since(&entries, 20), ["b-d", "b-a"]);
+    }
+
+    #[test]
+    fn the_default_policy_gathers_nothing_and_points_out_builds_of_five_minutes() {
+        let policy = Policy::default();
+        assert_eq!(policy.gather, 0);
+        assert_eq!(policy.singles, 3);
+        assert_eq!(policy.heavy, 300);
+    }
 }

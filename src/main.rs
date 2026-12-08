@@ -1317,6 +1317,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             } else {
                 Mode::Auto
             };
+            let explicit = !targets.is_empty();
             let run = context.start(&Request {
                 targets,
                 base,
@@ -1326,6 +1327,11 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 jobs,
                 paths,
             })?;
+            if !run.finished()
+                && let Err(error) = queue::warn_run(&context, &run.id, explicit)
+            {
+                eprintln!("citrus: {error:#}");
+            }
             if detach || run.finished() {
                 return emit_run(&context, &run, json);
             }
@@ -2942,18 +2948,38 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             if !inserted && !json {
                 println!("already queued (the same commit):");
             }
+            // Batches, not single branches (the garvis repository's OD-360):
+            // what else is ready and what the queue is checking now.
+            let hint = if entry.settled() {
+                queue::Hint::default()
+            } else {
+                queue::batch_hint(context, &entry).unwrap_or_else(|error| {
+                    eprintln!("citrus: no batch hint: {error:#}");
+                    queue::Hint::default()
+                })
+            };
+            for line in &hint.lines {
+                eprintln!("citrus: {line}");
+            }
             if wait || wait_release {
                 let entry = queue::wait(context, &entry.id, wait_release)?;
                 emit(&entry, Vec::new())?;
                 return Ok(code(&entry));
             }
-            emit(
-                &entry,
-                vec![
-                    format!("citrus queue wait {}", entry.id),
-                    "citrus status".into(),
-                ],
-            )?;
+            let next = vec![
+                format!("citrus queue wait {}", entry.id),
+                "citrus status".into(),
+            ];
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"schema": SCHEMA, "queue": entry, "batch": hint, "next": next})
+                    )?
+                );
+            } else {
+                emit(&entry, next)?;
+            }
             Ok(code(&entry))
         }
         QueueAction::List { all } => {

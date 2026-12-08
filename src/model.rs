@@ -334,6 +334,8 @@ pub struct Project {
     pub commands: Vec<(String, String, String)>,
     /// Lanes of scarce machine resources (`#![lane(…)]`).
     pub lanes: Vec<crate::lanes::Policy>,
+    /// How the merge queue gathers batches (`#![queue(…)]`).
+    pub queue: crate::queue::Policy,
     /// The schema of the repository whose board holds this one's tasks
     /// (`#![work_board(origin = "…")]`): its queue entries and releases move
     /// tasks there.
