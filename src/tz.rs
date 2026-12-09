@@ -114,6 +114,21 @@ impl Zone {
         )
     }
 
+    /// This machine's zone: `TZ` when it names one, else the rule at the
+    /// end of /etc/localtime, else UTC.
+    pub fn here() -> Zone {
+        if let Ok(name) = std::env::var("TZ")
+            && let Ok(zone) = Zone::named(name.trim_start_matches(':'))
+        {
+            return zone;
+        }
+        std::fs::read("/etc/localtime")
+            .ok()
+            .and_then(|bytes| footer(&bytes))
+            .and_then(|rule| Zone::posix(&rule).ok())
+            .unwrap_or(Zone::Fixed(0))
+    }
+
     /// A POSIX TZ string.
     pub fn posix(text: &str) -> Result<Zone> {
         let mut cursor = Cursor { text, at: 0 };

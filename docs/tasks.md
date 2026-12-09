@@ -50,8 +50,8 @@ settles a lost one). `works` alone shows what is stored.
 
 The turn is always one of `owner`, `lead`, `lead2`, `agent`, `citrus`.
 `work claim --as` makes it the claimant's (`lead`, `lead2`, else `agent`);
-`work report` returns it to the lead (`--turn` to another, `--done` releases
-the claim); the queue and releases make it `citrus`; merged without a release
+`work report` returns it to the lead, except that lead2's work stays
+lead2's (`--turn` to another, `--done` releases the claim); the queue and releases make it `citrus`; merged without a release
 in flight, released or verified it is the lead's, and the claim is released
 once merged. When every queue entry of the task failed, conflicted or was
 cancelled, the turn goes back to the claimant (else the lead). A later
@@ -66,7 +66,7 @@ entries release (`queue add --release`).
 ## Held work: deferred and waiting
 
 ```sh
-citrus work defer t-android "OD-337: iOS only for now" [--until 2027-03-01|14d]
+citrus work defer t-android "OD-337: iOS only for now" [--until 2027-03-01|11:00|9h]
 citrus work undefer t-android
 citrus work wait t-store-submit --after t-relay-build,t-picker-flicker
 citrus work wait t-store-submit --clear
@@ -82,8 +82,10 @@ it out, the budget does not propose it, `works --stuck` does not name it
 «Отложено» and «Ждут» lists from them.
 
 - **Deferred** (`work defer`): put off on purpose, with a reason; `defer`
-  again changes the reason or date. `--until` takes a date (midnight UTC) or
-  a duration from now, ahead of now.
+  again changes the reason or date. `--until` takes a date (midnight UTC),
+  a time of day (`11:00`: the next one in this machine's zone), a date and
+  time (`2026-12-09T11:00`, `Z` for UTC) or a duration from now (`9h`,
+  `14d`), ahead of now.
 - **Waiting** (`work wait --after`): until each named task is merged (or
   further) or closed. The tasks must exist and be neither merged nor
   closed, never the task itself; a wait that would close a cycle is refused

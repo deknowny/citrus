@@ -899,8 +899,19 @@ fn tracked_work_carries_the_turn_from_claim_to_close() {
         "{idle}"
     );
 
-    // The turn is the lead's again: a silent claimant is no longer news.
+    // A note leaves lead2's work with lead2: it hands nothing on.
     let (reported, code) = project.json(&["work", "report", "t-weekly", "migration ready"]);
+    assert_eq!(code, 0, "{reported}");
+    assert_eq!(reported["task"]["turn"], "lead2", "{reported}");
+    // Handed to the lead: a silent claimant is no longer news.
+    let (reported, code) = project.json(&[
+        "work",
+        "report",
+        "t-weekly",
+        "handler next",
+        "--turn",
+        "lead",
+    ]);
     assert_eq!(code, 0, "{reported}");
     assert_eq!(reported["task"]["turn"], "lead", "{reported}");
     assert_eq!(reported["task"]["claimed_by"], "lead2");
