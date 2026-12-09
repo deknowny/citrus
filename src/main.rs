@@ -702,7 +702,8 @@ enum WorkAction {
         #[arg(long, default_value = "2h")]
         lease: String,
     },
-    /// Say how it goes; the turn returns to the lead (`--turn` to another).
+    /// Say how it goes; the turn returns to the lead, except that lead2's
+    /// work stays lead2's (`--turn` to another).
     Report {
         task: String,
         /// What was done, what is next.
@@ -711,8 +712,10 @@ enum WorkAction {
         /// The claimant's part is done: the claim is released.
         #[arg(long)]
         done: bool,
-        #[arg(long, default_value = "lead")]
-        turn: String,
+        /// owner, lead, lead2, agent or citrus (default: lead2 when it is
+        /// lead2's, else lead).
+        #[arg(long)]
+        turn: Option<String>,
     },
     /// Link what the task is made of: branches, queue entries, releases, units.
     Link {
@@ -759,8 +762,9 @@ enum WorkAction {
         /// Why, in a line.
         #[arg(required = true, value_name = "REASON")]
         reason: Vec<String>,
-        /// It comes back by itself then: a date (2027-01-15, UTC) or a
-        /// duration from now (14d).
+        /// It comes back by itself then: a date (2027-01-15, UTC), a time
+        /// (11:00 next, 2026-12-09T11:00; local, `Z` for UTC) or a duration
+        /// from now (9h, 14d).
         #[arg(long, value_name = "DATE")]
         until: Option<String>,
     },
@@ -3454,11 +3458,13 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
         } => {
             let text = note.join(" ");
             work::check_text(&text)?;
-            work::check_turn(&turn)?;
+            if let Some(turn) = &turn {
+                work::check_turn(turn)?;
+            }
             let id = context.board()?.work_resolve(&task)?.id;
             context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
-                task.turn = turn;
+                task.turn = turn.unwrap_or_else(|| work::report_turn(&task.turn).to_owned());
                 if done {
                     task.claimed_by.clear();
                     return Ok(format!("{}{text}", work::DONE));

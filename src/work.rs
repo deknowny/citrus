@@ -66,6 +66,17 @@ pub fn turn_of(who: &str) -> &str {
     }
 }
 
+/// Whose turn a `work report` without `--turn` leaves: lead2's work stays
+/// lead2's (its own notes and the lead's alike: a note hands nothing on —
+/// 09.12, 43 of lead2's tasks bounced to the lead in a week and fell out of
+/// lead2's nudges); any other turn returns to the lead.
+pub fn report_turn(current: &str) -> &'static str {
+    match current {
+        "lead2" => "lead2",
+        _ => "lead",
+    }
+}
+
 /// A short single-line name: a claimant, a card, a branch.
 pub fn check_name(what: &str, value: &str) -> Result<()> {
     ensure!(
@@ -833,34 +844,73 @@ pub fn hold(task: &WorkTask, open: &HashMap<String, &WorkTask>, at: i64) -> Opti
     (!waiting_on(task, open).is_empty()).then_some(Hold::Waiting)
 }
 
-/// `--until`: a date (`2027-01-15`, its midnight UTC) or a duration from now
-/// (`14d`); it must be ahead.
+/// `--until`: a date (`2027-01-15`, its midnight UTC), a time of day
+/// (`11:00`, the next one in this machine's zone), a date and time
+/// (`2026-12-09T11:00` local, `…Z` UTC) or a duration from now (`9h`, `14d`);
+/// it must be ahead.
 pub fn parse_until(text: &str, at: i64) -> Result<i64> {
+    parse_until_in(text, at, &crate::tz::Zone::here())
+}
+
+const UNTIL_FORMS: &str =
+    "a date (2027-01-15), a time (11:00, 2026-12-09T11:00, …Z for UTC) or a duration (9h, 14d)";
+
+/// `parse_until` with the zone local times are read in.
+pub fn parse_until_in(text: &str, at: i64, zone: &crate::tz::Zone) -> Result<i64> {
     let text = text.trim();
-    let until = if let Some((year, rest)) = text.split_once('-') {
-        let wrong =
-            || anyhow::anyhow!("--until is a date (2027-01-15) or a duration (14d): {text}");
-        let (month, day) = rest.split_once('-').ok_or_else(wrong)?;
-        let year: i64 = year.parse().map_err(|_| wrong())?;
-        let month: u32 = month.parse().map_err(|_| wrong())?;
-        let day: u32 = day.parse().map_err(|_| wrong())?;
-        ensure!(
-            (1..=12).contains(&month) && (1..=31).contains(&day) && (2000..=9999).contains(&year),
-            wrong()
-        );
-        let days = crate::tz::days_from_civil(year, month, day);
-        ensure!(
-            crate::tz::civil_from_days(days) == (year, month, day),
-            wrong()
-        );
-        days * 86400
+    let wrong = || anyhow::anyhow!("--until is {UNTIL_FORMS}: {text}");
+    let until = if text.contains(':') {
+        let (clock, utc) = match text.strip_suffix(['Z', 'z']) {
+            Some(clock) => (clock, true),
+            None => (text, false),
+        };
+        let utc_zone = crate::tz::Zone::Fixed(0);
+        let zone = if utc { &utc_zone } else { zone };
+        match clock.split_once(['T', 't', ' ']) {
+            Some((day, clock)) => {
+                let days = parse_date(day).map_err(|_| wrong())?;
+                let clock = crate::tz::parse_clock(clock).map_err(|_| wrong())?;
+                zone.to_utc(days * 86400 + clock)
+            }
+            None => {
+                // The next such time: today's, or tomorrow's once it has passed.
+                let clock = crate::tz::parse_clock(clock).map_err(|_| wrong())?;
+                let today = zone.local(at).div_euclid(86400);
+                let first = zone.to_utc(today * 86400 + clock);
+                if first > at {
+                    first
+                } else {
+                    zone.to_utc((today + 1) * 86400 + clock)
+                }
+            }
+        }
+    } else if text.contains('-') {
+        parse_date(text).map_err(|_| wrong())? * 86400
     } else {
-        at + parse_duration(text).map_err(|_| {
-            anyhow::anyhow!("--until is a date (2027-01-15) or a duration (14d): {text}")
-        })?
+        at + parse_duration(text).map_err(|_| wrong())?
     };
     ensure!(until > at, "--until {text} has passed");
     Ok(until)
+}
+
+/// `2027-01-15` as a day number.
+fn parse_date(text: &str) -> Result<i64> {
+    let wrong = || anyhow::anyhow!("a date is 2027-01-15: {text}");
+    let mut parts = text.splitn(3, '-');
+    let mut next = || parts.next().ok_or_else(wrong);
+    let year: i64 = next()?.parse().map_err(|_| wrong())?;
+    let month: u32 = next()?.parse().map_err(|_| wrong())?;
+    let day: u32 = next()?.parse().map_err(|_| wrong())?;
+    ensure!(
+        (1..=12).contains(&month) && (1..=31).contains(&day) && (2000..=9999).contains(&year),
+        wrong()
+    );
+    let days = crate::tz::days_from_civil(year, month, day);
+    ensure!(
+        crate::tz::civil_from_days(days) == (year, month, day),
+        wrong()
+    );
+    Ok(days)
 }
 
 /// `2027-01-15` (UTC), or the minute when not midnight.
@@ -1255,6 +1305,49 @@ mod tests {
             "2027-01-15"
         );
         assert_eq!(date(at + 3600 + 120), "2026-12-06 01:02 UTC");
+        // Hours count from now.
+        assert_eq!(parse_until("9h", at).unwrap(), at + 9 * 3600);
+    }
+
+    #[test]
+    fn until_takes_a_time_of_day_in_the_zone() {
+        let madrid = crate::tz::Zone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let utc = crate::tz::Zone::Fixed(0);
+        let day = crate::tz::days_from_civil(2026, 12, 9) * 86400;
+        // 09.12 06:00 UTC = 07:00 Madrid: 11:00 today is 10:00 UTC.
+        let at = day + 6 * 3600;
+        assert_eq!(
+            parse_until_in("11:00", at, &madrid).unwrap(),
+            day + 10 * 3600
+        );
+        // 05:00 has passed today: tomorrow's.
+        assert_eq!(
+            parse_until_in("05:00", at, &madrid).unwrap(),
+            day + 86400 + 4 * 3600
+        );
+        assert_eq!(
+            parse_until_in("11:00Z", at, &madrid).unwrap(),
+            day + 11 * 3600
+        );
+        assert_eq!(
+            parse_until_in("2026-12-10T08:30", at, &madrid).unwrap(),
+            day + 86400 + 7 * 3600 + 1800
+        );
+        assert_eq!(
+            parse_until_in("2026-12-10 08:30Z", at, &madrid).unwrap(),
+            day + 86400 + 8 * 3600 + 1800
+        );
+        assert!(parse_until_in("2026-12-09T05:00", at, &utc).is_err());
+        assert!(parse_until_in("25:00", at, &utc).is_err());
+        assert!(parse_until_in("2026-13-01T10:00", at, &utc).is_err());
+    }
+
+    #[test]
+    fn a_report_keeps_lead2_work_with_lead2() {
+        assert_eq!(report_turn("lead2"), "lead2");
+        for turn in ["lead", "agent", "citrus", "owner"] {
+            assert_eq!(report_turn(turn), "lead", "{turn}");
+        }
     }
 
     #[test]

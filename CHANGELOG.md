@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Work: `work report` without `--turn` leaves lead2's work with lead2 (a
+  note hands nothing on); any other turn returns to the lead as before.
+  09.12: 43 of lead2's tasks bounced to the lead in a week on lead2's own
+  progress notes, showed in the lead's hourly round and fell out of lead2's
+  nudges. `--turn` still sets any turn.
+
+- Work: `work defer --until` takes a time of day (`11:00`, the next one in
+  this machine's zone: `TZ`, else /etc/localtime), a date and time
+  (`2026-12-09T11:00` local, `…Z` UTC) besides a date and a duration
+  (`9h`, `14d`).
+
 - Budget: a stopped agent holds no slot. Machine limits and pack use already
   counted running agents only; now begun work no longer holds back more
   urgent new work either: proposals go by priority, begun work (claimed or
