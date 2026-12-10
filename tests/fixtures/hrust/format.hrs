@@ -1,0 +1,11 @@
+fn main() -> Result<(), String> {
+let raw = r#"a brace } and a quote "
+  raw content
+"#;
+let bytes = b"abc
+  byte content
+";
+let ch = '}';
+assert!(!raw.is_empty() && bytes.len() > 0 && ch == '}');
+Ok(())
+}
