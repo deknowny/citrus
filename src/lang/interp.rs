@@ -403,7 +403,7 @@ impl<'a> Interp<'a> {
 
     fn expr(&mut self, expr: &Expr) -> Eval<Value> {
         Ok(match expr {
-            Expr::Unit(_) => Value::Unit,
+            Expr::Unit(_) | Expr::HrustBody { .. } => Value::Unit,
             Expr::Bool(flag, _) => Value::Bool(*flag),
             Expr::Int(number, _) => Value::Int(*number),
             Expr::Duration(seconds, _) => Value::Duration(*seconds),

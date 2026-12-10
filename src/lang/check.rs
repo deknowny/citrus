@@ -1015,7 +1015,7 @@ impl<'a> Checker<'a> {
 
     pub fn expr(&mut self, expr: &Expr) -> Result<Ty, Error> {
         Ok(match expr {
-            Expr::Unit(_) => Ty::Unit,
+            Expr::Unit(_) | Expr::HrustBody { .. } => Ty::Unit,
             Expr::Bool(..) => Ty::Bool,
             Expr::Int(..) => Ty::Int,
             Expr::Duration(..) => Ty::Duration,

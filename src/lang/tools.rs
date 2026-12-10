@@ -550,6 +550,7 @@ pub fn commands<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     use super::ast::StrPart;
     let visit = |expr: &'e Expr, out: &mut Vec<&'e Expr>| commands(expr, out);
     match expr {
+        Expr::HrustBody { .. } => out.push(expr),
         Expr::Command { .. } => out.push(expr),
         Expr::Str(parts, _) => {
             for part in parts {
