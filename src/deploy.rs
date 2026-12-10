@@ -329,9 +329,17 @@ pub fn key_at(
     commit: &str,
     paths: Option<&[String]>,
 ) -> Result<(String, Vec<(String, String)>)> {
-    let listing = context
-        .repo
-        .git(&["ls-tree", "-r", "--full-tree", commit])?;
+    key_in_repo(&context.repo, name, artifact, commit, paths)
+}
+
+pub(crate) fn key_in_repo(
+    repo: &crate::repo::Repo,
+    name: &str,
+    artifact: &Artifact,
+    commit: &str,
+    paths: Option<&[String]>,
+) -> Result<(String, Vec<(String, String)>)> {
+    let listing = repo.git(&["ls-tree", "-r", "--full-tree", commit])?;
     let mut tree: BTreeMap<&str, String> = BTreeMap::new();
     for line in listing.lines() {
         let Some((meta, path)) = line.split_once('\t') else {
@@ -375,9 +383,7 @@ pub fn key_at(
     if let Some(reach) = &lock_reach {
         let slice = match tree.get("Cargo.lock") {
             Some(_) => {
-                let text = context
-                    .repo
-                    .git(&["show", &format!("{commit}:Cargo.lock")])?;
+                let text = repo.git(&["show", &format!("{commit}:Cargo.lock")])?;
                 format!("slice {}", crate::lock::build_slice_digest(&text, reach))
             }
             None => "missing".to_owned(),
@@ -388,7 +394,7 @@ pub fn key_at(
     if let Some(scope) = &artifact.dockerfile {
         for (path, identity) in files.iter_mut() {
             if *path == scope.file && identity != "missing" {
-                let text = context.repo.git(&["show", &format!("{commit}:{path}")])?;
+                let text = repo.git(&["show", &format!("{commit}:{path}")])?;
                 let scoped = crate::dockerfile::scope(&text, &scope.target)
                     .with_context(|| format!("artifact {name}: {path}"))?;
                 *identity = format!("stages {}", hex::encode(Sha256::digest(scoped)));

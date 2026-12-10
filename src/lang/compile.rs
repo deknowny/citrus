@@ -649,7 +649,11 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
     })
 }
 
-fn static_steps(body: &Block, env: &[(String, String)], name: &str) -> Compiled<Vec<Step>> {
+pub(super) fn static_steps(
+    body: &Block,
+    env: &[(String, String)],
+    name: &str,
+) -> Compiled<Vec<Step>> {
     body.stmts
         .iter()
         .map(|stmt| match stmt {
@@ -741,7 +745,7 @@ fn qualify(names: Vec<String>, group: &Option<String>) -> Vec<String> {
         .collect()
 }
 
-fn release_args() -> Vec<(String, String)> {
+pub(super) fn release_args() -> Vec<(String, String)> {
     ["version", "previous", "commit", "unit"]
         .into_iter()
         .map(|name| (name.to_owned(), format!("{{{name}}}")))
