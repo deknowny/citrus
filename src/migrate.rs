@@ -424,9 +424,16 @@ impl Generator<'_> {
     }
 
     fn generate(mut self) -> (String, Vec<Issue>) {
+        if !self.project.private.is_empty() {
+            self.call(format_args!("ci::private({})", list(&self.project.private)));
+        }
+        for lane in &self.project.lanes {
+            let spec = serde_json::to_string(lane).expect("serializable lane");
+            self.call(format_args!("ci::lane({spec:?})"));
+        }
         for attr in &self.program.inner {
             match attr.name.as_str() {
-                "citrus" => {}
+                "citrus" | "private" | "lane" => {}
                 name @ ("main" | "logs" | "receipts") => {
                     let value = match name {
                         "main" => &self.project.base,
@@ -840,6 +847,11 @@ mod tests {
                 include_str!("../tests/fixtures/hrust/path-exclusions.ci")
             ),
             r#"
+#[paths("src/**")]
+group components {
+    check worker::unit { run!("echo unit")?; }
+}
+
 #[inputs("src/**")]
 artifact demo;
 
@@ -882,6 +894,42 @@ fn resume(r: Release) -> Result<()> { run!("touch recover") }
             let differences = parity(&repo, &ci, &sources, &[path.into()]).unwrap();
             assert!(differences.is_empty(), "{path}: {differences:#?}");
         }
+    }
+
+    #[test]
+    fn migrate_private_paths_and_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            crate::repo::git()
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = Repo::discover_at(root).unwrap();
+        std::fs::write(
+            root.join("citrus.ci"),
+            include_str!("../tests/fixtures/hrust/private-lanes.ci"),
+        )
+        .unwrap();
+        let (program, sources, mut ci) = legacy(root).unwrap();
+        let (text, issues) = Generator {
+            text: "fn main() -> Result<(), String> {\n".into(),
+            issues: Vec::new(),
+            program: &program,
+            sources: &sources,
+            project: &ci,
+            handles: BTreeMap::new(),
+            count: 0,
+        }
+        .generate();
+        assert!(issues.is_empty());
+        std::fs::write(root.join(hrust_config::FILE), text).unwrap();
+        normalize_legacy(&mut ci, &program);
+        let differences = parity(&repo, &ci, &sources, &["src/example.txt".into()]).unwrap();
+        assert!(differences.is_empty(), "{differences:#?}");
     }
 
     #[test]

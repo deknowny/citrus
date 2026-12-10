@@ -22,6 +22,7 @@ struct Registry {
     default_cache: Option<bool>,
     delivery: Delivery,
     options: Vec<Attr>,
+    lanes: Vec<crate::lanes::Policy>,
     tests: BTreeMap<String, String>,
 }
 
@@ -83,12 +84,13 @@ impl Declaration {
 
 impl Registry {
     fn declare(&mut self, name: &str, kind: Kind) -> Result<HostValue, String> {
-        if !crate::manifest::valid_name(name) || name.contains('.') {
+        let qualified = matches!(kind, Kind::Check { .. });
+        if (!qualified && name.contains('.')) || !name.split('.').all(crate::manifest::valid_name) {
             return Err(format!("invalid declaration name `{name}`"));
         }
         let handle = self.declarations.len() as i64;
         self.declarations.push(Declaration {
-            name: name.to_owned(),
+            name: name.replace('.', "::"),
             kind,
             description: None,
             cache: None,
@@ -662,11 +664,13 @@ pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), S
         .map_err(|_| format!("{FILE}: the hrust configuration thread panicked"))??;
     let delivery = std::mem::take(&mut registry.delivery);
     let tests = std::mem::take(&mut registry.tests);
+    let lanes = std::mem::take(&mut registry.lanes);
     let program =
         program(registry, root, revision, &mut sources).map_err(|error| sources.render(&error))?;
     let mut project = compile::compile(&program, &sources, root, revision, true)
         .map_err(|error| sources.render(&error))?;
     project.plan_tests = tests;
+    project.lanes = lanes;
     delivery
         .lower(&mut project, root, revision, &mut sources)
         .map_err(|error| sources.render(&error))?;
@@ -1303,23 +1307,38 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             Ok(HostValue::Unit)
         },
     );
-    register(
-        engine,
-        registry,
-        "ci::toolchain",
-        &[Strs],
-        Unit,
-        |r, args| {
-            let [HostValue::Strs(paths)] = args else {
-                unreachable!("host signature")
-            };
-            r.options.push(attribute(
-                "toolchain",
-                paths.iter().cloned().map(literal).collect(),
-            ));
-            Ok(HostValue::Unit)
-        },
-    );
+    for name in ["toolchain", "private"] {
+        let function = format!("ci::{name}");
+        register(
+            engine,
+            registry,
+            &function,
+            &[Strs],
+            Unit,
+            move |r, args| {
+                let [HostValue::Strs(paths)] = args else {
+                    unreachable!("host signature")
+                };
+                r.options.push(attribute(
+                    name,
+                    paths.iter().cloned().map(literal).collect(),
+                ));
+                Ok(HostValue::Unit)
+            },
+        );
+    }
+    register(engine, registry, "ci::lane", &[Str], Unit, |r, args| {
+        let [HostValue::Str(spec)] = args else {
+            unreachable!("host signature")
+        };
+        let lane = serde_json::from_str::<crate::lanes::Policy>(spec)
+            .map_err(|error| format!("invalid lane: {error}"))?;
+        if lane.capacity == 0 {
+            return Err("a lane's capacity is at least 1".into());
+        }
+        r.lanes.push(lane);
+        Ok(HostValue::Unit)
+    });
     register(
         engine,
         registry,
