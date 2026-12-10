@@ -1,0 +1,13 @@
+fn main() -> Result<(), String> {
+    ci::profile("fast")?;
+    let slow = ci::profile("slow")?;
+    let group = ci::group("sources")?;
+    ci::paths(group, vec!["src/**".to_string()])?;
+    let demo = ci::check("demo")?;
+    ci::paths(demo, vec!["check.txt".to_string()])?;
+    ci::in_profile(demo, slow)?;
+    ci::when(demo, r#"{"env":"RUN=1"}"#)?;
+    ci::command(demo, "echo demo")?;
+    ci::plan_test("plan-facts", "plan.hrs")?;
+    Ok(())
+}

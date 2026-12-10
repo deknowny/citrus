@@ -1,0 +1,10 @@
+fn main() -> Result<(), String> {
+    let paths = vec!["src/lib.rs".to_string(), "check.txt".to_string(), "other".to_string()];
+    assert!(!ci::selects(ci::plan_of(paths.clone())?, "demo")?);
+    let plan = ci::plan_change(paths, "slow", vec!["RUN=1".to_string()])?;
+    assert!(ci::selects(plan, "demo")?);
+    assert_eq!(ci::owners(plan, "check.txt")?, vec!["demo".to_string()]);
+    assert_eq!(ci::groups_of(plan, "src/lib.rs")?, vec!["sources".to_string()]);
+    assert_eq!(ci::plan_entries(plan, "unclaimed")?, vec!["other".to_string()]);
+    Ok(())
+}
