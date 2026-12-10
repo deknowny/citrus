@@ -1,0 +1,61 @@
+# Citrus configuration in hrust
+
+Citrus will load project configuration from `citrus.hrs`. Checks, groups, profiles, services, tasks, artifacts, and releases are declared with ordinary hrust functions and calls to the Citrus host API. Both configuration formats compile to the same Citrus project model during migration.
+
+## First supported format
+
+This is the `examples/make/citrus.ci` example expressed with the proposed API. The command macro registers a command descriptor during Load.
+
+```rust
+macro_rules! run {
+    ($check:expr, $command:literal) => {
+        ci::command($check, $command)
+    };
+}
+
+fn main() -> Result<(), String> {
+    let api = ci::check("test_api")?;
+    ci::describe(api, "API unit tests.")?;
+    ci::paths(api, vec!["api/**".to_string()])?;
+    ci::reads(api, vec!["Cargo.lock".to_string()])?;
+    run!(api, "make test-api")?;
+
+    let docs = ci::check("lint_docs")?;
+    ci::describe(docs, "Markdown links and spelling.")?;
+    ci::paths(docs, vec!["docs/**".to_string(), "*.md".to_string()])?;
+    run!(docs, "make lint-docs")?;
+
+    Ok(())
+}
+```
+
+`ci::group("name")?` creates a group handle. `ci::in_group(check, group)?` attaches a check. `ci::paths`, `ci::reads`, and `ci::cache` work on either handle and preserve the existing inheritance and override rules. The first implementation can use validated integer handles and the pinned `Engine::register_fn` API. A group fixture will exercise `ci::when_touched(check, globs)?` and inherited paths.
+
+## Load, Plan, Run, and Test
+
+- **Load.** Citrus compiles and runs `main` with a bounded `Engine` whose host functions only register declarations. Host calls append typed records to a temporary registry. Citrus validates and commits the registry only after a successful run. `mod` sources come from the same checkout or Git revision as the entry point. Late-bound facts such as changed paths, signals, and active profile are unavailable in Load.
+- **Plan.** Both frontends produce the same `Project`, `Check`, `Cond`, and `Step` model. `ci::when_touched` records a `Cond` for the planner to evaluate. With explicit paths, both the path match and the condition are required. A condition-only check retains its current selection semantics. The full API will add named path sets, condition composition, and the remaining predicates.
+- **Inputs and cache.** `paths` selects checks and contributes to their inputs. `reads` adds fingerprint inputs without claiming paths. `cache(handle, bool)` is an explicit override and an omitted call inherits the existing default. Track the loaded `.hrs` module graph as configuration inputs and preserve command-derived inputs. For converted configurations, compare the effective inputs and cache eligibility as well as selected checks.
+- **Run.** For a static `run!`, Citrus reuses its command parser and tool adapters, then produces the same native process step and argv. Shell use stays explicit. Later, `run!` and `cmd!` inside hrust bodies preserve interpolation, splat, environment overrides, output, and error semantics. Load-time command descriptors give the planner the information it needs for literal commands. Dynamic commands require explicit inputs when they cannot be inferred. Task, service, and release bodies run in the Run phase with their own host context.
+- **Test.** A `.hrs` config registers plan tests by name. `citrus test [filter]` selects those functions and invokes them with a Plan-only host API, including `ci::plan_of(paths)` and `ci::selects(plan, name)`. Existing `.ci` `#[test]` functions keep their current behavior. A future discovery API can support `#[test]` in `.hrs` if the language exposes it generically.
+
+## Rollout
+
+| PR | Scope and acceptance |
+|---|---|
+| 1 | This design. |
+| 2 | Load root `citrus.hrs` for checks, groups, touched conditions, and static `run!`. Add `src/lang/hrust_config.rs`, route discovery through `src/model.rs`, and reuse check and command lowering from `src/lang/{compile,parser,tools}.rs`. Compare the public Make example in both formats in `tests/cli.rs`. Add grouped, touched-only, unchanged, and invalid-config cases. Compare names, selection reasons, inputs, and argv. Exercise the working tree and revision loads. |
+| 3 | Add the remaining planner predicates, cache settings, project options, modular config and plan tests. Compare cache behavior and test selection for both formats. |
+| 4 | Add profiles, services, and tasks, including executable hrust bodies and command output. Exercise lifecycle, inherited environment, and failure handling. |
+| 5 | Add artifacts, environments, and releases. Compare artifact keys, deployment plans, step order, and rollback on public fixtures. |
+| 6 | Add `citrus migrate`. Generate `.hrs` alongside `.ci`, report unsupported constructs with locations, and offer a parity check before switching. Convert the bundled examples and Citrus itself after parity. Remove the `.ci` loader in a separate PR at the end of the compatibility window. |
+
+During the transition, `.ci` wins when both formats exist. A later explicit format selector enables side-by-side trials, including revision loads and pool execution. `citrus.hrs` is selected automatically when it is the only configuration. Each load uses a single format, and an error in the selected file is reported directly.
+
+PRs use GitHub Actions on Linux and macOS. Run `cargo test --locked` and `.ci` and `.hrs` plan tests. Use public fixtures for migration and compatibility coverage.
+
+## Changes in hrust
+
+The first loader needs no upstream change. The pinned engine already supports scalar values, lists of strings, registered host functions, and `macro_rules!`.
+
+Propose upstream changes separately when later stages need them. Candidates are typed invocation of a named function in a compiled script, source spans for host calls and macro invocations, and structured values at the host boundary. Generic embedding improvements belong in hrust. The `ci` module, command semantics, planner, migration code, and fixtures belong in Citrus.
