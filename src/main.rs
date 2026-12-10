@@ -307,7 +307,7 @@ enum Command {
         #[command(subcommand)]
         action: Option<ReleaseAction>,
     },
-    /// Check citrus.ci before anything runs: syntax, names, fields, globs, portability.
+    /// Check the project configuration: syntax, names, fields, globs, portability.
     Check,
     /// Run the configuration's `#[test]` functions (plans of example changes).
     Test { filter: Option<String> },
@@ -4332,7 +4332,7 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
         );
         return Ok(0);
     }
-    println!("{} declared checks in citrus.ci", rows.len());
+    println!("{} declared checks", rows.len());
     for (target, last) in rows {
         let when = last
             .map(|evidence| format!("passed {} ago", age(now() as i64 - evidence.created)))
@@ -4917,7 +4917,9 @@ fn check_command(context: &Context, json: bool) -> Result<i32> {
         if json {
             println!("{}", json!({"schema": SCHEMA, "ok": true, "file": null}));
         } else {
-            println!("no Citrus configuration here (citrus.ci or .citrus/*.ci); nothing to check");
+            println!(
+                "no Citrus configuration here (citrus.ci, .citrus/*.ci, or citrus.hrs); nothing to check"
+            );
         }
         return Ok(0);
     };

@@ -7079,3 +7079,140 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
     let (release, _) = project.json(&["release", "show", id]);
     assert_eq!(release["release"]["state"], "passed", "{release}");
 }
+
+#[test]
+fn hrust_make_example_has_the_same_plan_and_inputs() {
+    let project = Project::v2(include_str!("../examples/make/citrus.ci"));
+    project.write("Makefile", include_str!("../examples/make/Makefile"));
+    project.write("api/lib.rs", include_str!("../examples/make/api/lib.rs"));
+    project.write(
+        "docs/index.md",
+        include_str!("../examples/make/docs/index.md"),
+    );
+    project.write("Cargo.lock", include_str!("../examples/make/Cargo.lock"));
+    project.commit("Make example");
+
+    let paths = ["api/lib.rs\n", "docs/index.md\n", "Cargo.lock\n", ""];
+    let plan_for = |paths: &str| {
+        project.write("paths.txt", paths);
+        let (output, code) = project.json(&["plan", "--paths-file", "paths.txt", "--base", "HEAD"]);
+        assert_eq!(code, 0, "{output}");
+        (output["plan"].clone(), output["run"].clone())
+    };
+    let declarations = || {
+        let (output, code) = project.json(&["targets"]);
+        assert_eq!(code, 0, "{output}");
+        let mut targets = output["targets"].as_array().unwrap().clone();
+        for target in &mut targets {
+            target.as_object_mut().unwrap().remove("source");
+        }
+        targets
+    };
+
+    let expected = paths.map(plan_for);
+    assert_eq!(expected[0].0["targets"], serde_json::json!(["test-api"]));
+    assert_eq!(expected[1].0["targets"], serde_json::json!(["lint-docs"]));
+    assert_eq!(expected[3].0["targets"], serde_json::json!([]));
+    let expected_declarations = declarations();
+
+    // A sibling .hrs file is ignored while the .ci config exists.
+    project.write("citrus.hrs", "invalid hrust");
+    assert_eq!(declarations(), expected_declarations);
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
+    project.write("citrus.hrs", include_str!("../examples/make/citrus.hrs"));
+    project.commit("Switch to hrust");
+    assert_eq!(paths.map(plan_for), expected);
+    assert_eq!(declarations(), expected_declarations);
+
+    // Comparing a config edit against HEAD must read the committed .hrs.
+    project.write("paths.txt", "citrus.hrs\n");
+    project.write(
+        "citrus.hrs",
+        concat!(
+            include_str!("../examples/make/citrus.hrs"),
+            "\n// comment\n"
+        ),
+    );
+    let (output, code) = project.json(&["plan", "--paths-file", "paths.txt", "--base", "HEAD"]);
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(
+        output["plan"]["mapped"],
+        serde_json::json!([["citrus.hrs", "config"]])
+    );
+    assert_eq!(output["plan"]["targets"], serde_json::json!([]));
+}
+
+#[test]
+fn hrust_groups_inherit_paths_and_touched_gates_selection() {
+    let project = Project::new("");
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
+    project.write(
+        "citrus.hrs",
+        r#"
+macro_rules! run {
+    ($check:expr, $command:literal) => { ci::command($check, $command) };
+}
+
+fn main() -> Result<(), String> {
+    let api = ci::group("api")?;
+    ci::paths(api, vec!["api/**".to_string()])?;
+    ci::reads(api, vec!["Cargo.lock".to_string()])?;
+    ci::cache(api, false)?;
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, api)?;
+    ci::when_touched(unit, vec!["api/*.rs".to_string()])?;
+    run!(unit, "echo 'api check'")?;
+    run!(unit, "echo done")?;
+    let docs = ci::check("docs")?;
+    ci::when_touched(docs, vec!["docs/**".to_string()])?;
+    run!(docs, "echo docs")?;
+    Ok(())
+}
+"#,
+    );
+    project.commit("hrust configuration");
+    for (paths, checks) in [
+        ("api/a.rs\n", serde_json::json!(["api.unit"])),
+        ("api/a.txt\n", serde_json::json!([])),
+        ("docs/a.md\n", serde_json::json!(["docs"])),
+        ("", serde_json::json!([])),
+    ] {
+        project.write("paths.txt", paths);
+        let (output, code) = project.json(&["plan", "--paths-file", "paths.txt", "--base", "HEAD"]);
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(output["plan"]["targets"], checks, "{output}");
+        if paths == "api/a.rs\n" {
+            assert_eq!(
+                output["run"]["api.unit"],
+                serde_json::json!([["run", "echo", "api check"], ["run", "echo", "done"]])
+            );
+        }
+    }
+}
+
+#[test]
+fn hrust_reports_invalid_configuration() {
+    let project = Project::new("");
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
+    for (source, message) in [
+        ("fn main( {", "citrus.hrs"),
+        (
+            r#"fn main() -> Result<(), String> { ci::command(99, "echo hello")?; Ok(()) }"#,
+            "unknown declaration handle 99",
+        ),
+        (
+            r#"fn main() -> Result<(), String> { ci::group("test_api")?; ci::group("test-api")?; Ok(()) }"#,
+            "duplicate declaration",
+        ),
+        (
+            r#"fn main() -> Result<(), String> { let c = ci::check("check")?; ci::command(c, "echo 'broken")?; Ok(()) }"#,
+            "unclosed",
+        ),
+    ] {
+        project.write("citrus.hrs", source);
+        let output = project.citrus(&["check", "--text"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}

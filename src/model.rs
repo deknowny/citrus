@@ -609,41 +609,34 @@ fn markdown_links(text: &str) -> Vec<&str> {
     links
 }
 
-/// The project in `citrus.ci` or `.citrus/*.ci` (not both), or None.
+/// The project in the working tree, if configured.
 pub fn load(root: &Path) -> Result<Option<(Project, Sources)>, String> {
-    let file = root.join("citrus.ci").exists();
-    let directory = root.join(".citrus").is_dir()
-        && std::fs::read_dir(root.join(".citrus"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .any(|entry| entry.path().extension().is_some_and(|ext| ext == "ci"))
-            })
-            .unwrap_or(false);
-    match (file, directory) {
-        (true, true) => Err(
-            "error: both citrus.ci and .citrus/ hold a configuration; keep one\nhelp: a small project uses citrus.ci, a larger one .citrus/*.ci\n".into(),
-        ),
-        (false, false) => Ok(None),
-        _ => load_at(root, None),
-    }
+    load_at(root, None)
 }
 
 /// The project as committed at `revision` (or the working tree), compiled.
 pub fn load_at(root: &Path, revision: Option<&str>) -> Result<Option<(Project, Sources)>, String> {
-    let entry = match revision {
-        None if root.join("citrus.ci").exists() => "citrus.ci",
-        None => ".citrus",
-        Some(revision) => {
-            let listed = crate::repo::git()
-                .arg("-C")
-                .arg(root)
-                .args(["cat-file", "-e", &format!("{revision}:citrus.ci")])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success());
-            if listed { "citrus.ci" } else { ".citrus" }
-        }
+    let exists = |file: &str| match revision {
+        None => root.join(file).exists(),
+        Some(revision) => crate::repo::git()
+            .arg("-C")
+            .arg(root)
+            .args(["cat-file", "-e", &format!("{revision}:{file}")])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success()),
     };
-    crate::lang::load(root, entry, revision).map(Some)
+    let single = exists("citrus.ci");
+    let split = !crate::lang::files(root, ".citrus", revision).is_empty();
+    match (single, split) {
+        (true, true) => Err(
+            "error: both citrus.ci and .citrus/ hold a configuration; keep one\nhelp: a small project uses citrus.ci, a larger one .citrus/*.ci\n".into(),
+        ),
+        (true, false) => crate::lang::load(root, "citrus.ci", revision).map(Some),
+        (false, true) => crate::lang::load(root, ".citrus", revision).map(Some),
+        (false, false) if exists(crate::lang::hrust_config::FILE) => {
+            crate::lang::hrust_config::load(root, revision).map(Some)
+        }
+        (false, false) => Ok(None),
+    }
 }

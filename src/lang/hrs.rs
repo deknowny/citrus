@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use hrust::engine::{Engine, HostType, HostValue};
 
 /// A path inside `root` (relative, no way out through `..` or links).
-fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
+pub(super) fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
     if Path::new(path).is_absolute() {
         return Err(format!(
             "{path}: an absolute path; give one relative to the checkout"
