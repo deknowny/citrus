@@ -1369,6 +1369,24 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     register(
         engine,
         registry,
+        "ci::inputs_complete",
+        &[Int],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle)] = args else {
+                unreachable!("host signature");
+            };
+            let item = r.get(*handle)?;
+            if !matches!(item.kind, Kind::Check { .. }) {
+                return Err("command inputs belong to a check".into());
+            }
+            item.attrs.push(attribute("inputs_complete", Vec::new()));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
         "ci::plan_test",
         &[Str, Str],
         Unit,
@@ -1880,6 +1898,41 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
 mod tests {
     use super::*;
 
+    #[test]
+    fn complete_body_inputs_keep_cargo_selection_and_cache_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(FILE),
+            include_str!("../../tests/fixtures/hrust/complete-inputs.hrs"),
+        )
+        .unwrap();
+        std::fs::write(root.join("body.hrs"), "fn main() {}").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            assert!(
+                crate::repo::git()
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let (project, _) = load(root, None).unwrap();
+        assert!(project.checks[0].inferred);
+        assert!(
+            project.checks[0]
+                .follows
+                .iter()
+                .any(|path| path == "Cargo.toml")
+        );
+        assert!(!project.checks[1].inferred);
+    }
     #[test]
     fn artifact_paths_follow_cargo_dependencies_at_the_checked_revision() {
         let dir = tempfile::tempdir().unwrap();

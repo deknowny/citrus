@@ -1,0 +1,12 @@
+fn main() -> Result<(), String> {
+    let complete = ci::check("complete")?;
+    let partial = ci::check("partial")?;
+    for check in [complete, partial] {
+        ci::reads(check, vec!["src/**".to_string()])?;
+        ci::when(check, r#"{"always":true}"#)?;
+        ci::body(check, "body.hrs", 10)?;
+        ci::inputs_command(check, "cargo fmt --all --check")?;
+    }
+    ci::inputs_complete(complete)?;
+    Ok(())
+}
