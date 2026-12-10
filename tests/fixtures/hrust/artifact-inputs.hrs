@@ -1,0 +1,6 @@
+fn main() -> Result<(), String> {
+    ci::artifact("demo", r#"{"inputs":[]}"#)?;
+    ci::artifact_paths_from("demo", "cargo", vec!["app".to_string()])?;
+    ci::artifact_paths("demo", vec!["Dockerfile".to_string()])?;
+    Ok(())
+}

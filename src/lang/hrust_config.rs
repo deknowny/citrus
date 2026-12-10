@@ -808,9 +808,15 @@ fn lower_body(
 #[derive(Default)]
 struct Delivery {
     artifacts: BTreeMap<String, crate::deploy::Artifact>,
+    artifact_inputs: BTreeMap<String, Vec<ArtifactInput>>,
     environments: BTreeMap<String, Option<crate::deploy::Environment>>,
     releases: Vec<(String, Release)>,
     steps: Vec<(usize, ReleaseStep)>,
+}
+
+enum ArtifactInput {
+    Paths(Vec<String>),
+    Adapter(String, Vec<String>),
 }
 
 struct Release {
@@ -854,13 +860,36 @@ impl ReleaseStep {
 
 impl Delivery {
     fn lower(
-        self,
+        mut self,
         project: &mut Project,
         root: &Path,
         revision: Option<&str>,
         sources: &mut Sources,
     ) -> Result<(), Error> {
         let span = Span::default();
+        let files = super::tools::RepoFiles::new(root, revision);
+        for (name, inputs) in self.artifact_inputs {
+            let artifact = self
+                .artifacts
+                .get_mut(&name)
+                .ok_or_else(|| Error::at(span, format!("unknown artifact {name}")))?;
+            for input in inputs {
+                let paths = match input {
+                    ArtifactInput::Paths(paths) => Ok(paths),
+                    ArtifactInput::Adapter(adapter, selectors) => match adapter.as_str() {
+                        "cargo" => super::cargo::crates(&files, &selectors),
+                        "cargo_lock" => super::cargo::lock_only(&files, &selectors),
+                        "next" => super::web::closure(&files, &selectors, super::web::Kind::Next),
+                        "package" => {
+                            super::web::closure(&files, &selectors, super::web::Kind::Package)
+                        }
+                        _ => Err(format!("unknown artifact input adapter {adapter}")),
+                    },
+                }
+                .map_err(|error| Error::at(span, format!("artifact {name}: {error}")))?;
+                artifact.inputs.extend(paths);
+            }
+        }
         for (name, env) in &self.environments {
             if let Some(env) = env {
                 for (workload, spec) in &env.workloads {
@@ -968,6 +997,47 @@ fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             {
                 return Err(format!("duplicate artifact {name}"));
             }
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::artifact_paths",
+        &[Str, Strs],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Strs(paths)] = args else {
+                unreachable!("host signature");
+            };
+            r.delivery
+                .artifact_inputs
+                .entry(delivery_name(name)?)
+                .or_default()
+                .push(ArtifactInput::Paths(paths.clone()));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::artifact_paths_from",
+        &[Str, Str, Strs],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Str(name),
+                HostValue::Str(adapter),
+                HostValue::Strs(selectors),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            r.delivery
+                .artifact_inputs
+                .entry(delivery_name(name)?)
+                .or_default()
+                .push(ArtifactInput::Adapter(adapter.clone(), selectors.clone()));
             Ok(HostValue::Unit)
         },
     );
@@ -1717,6 +1787,78 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_paths_follow_cargo_dependencies_at_the_checked_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            crate::repo::git()
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            root.join(FILE),
+            include_str!("../../tests/fixtures/hrust/artifact-inputs.hrs"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"helper\"]\n",
+        )
+        .unwrap();
+        let app = root.join("app");
+        let helper = root.join("helper");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::create_dir(&helper).unwrap();
+        let without = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        std::fs::write(app.join("Cargo.toml"), without).unwrap();
+        std::fs::write(
+            helper.join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for args in [
+            &["add", "."][..],
+            &[
+                "-c",
+                "user.name=ci",
+                "-c",
+                "user.email=ci@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ][..],
+        ] {
+            assert!(
+                crate::repo::git()
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let inputs = |revision| {
+            load(root, revision).unwrap().0.artifacts["demo"]
+                .inputs
+                .clone()
+        };
+        let original = inputs(Some("HEAD"));
+        assert!(!original.iter().any(|path| path.starts_with("helper/")));
+        std::fs::write(
+            app.join("Cargo.toml"),
+            format!("{without}[dependencies]\nhelper = {{ path = \"../helper\" }}\n"),
+        )
+        .unwrap();
+        let current = inputs(None);
+        assert!(current.iter().any(|path| path.starts_with("helper/")));
+        assert_eq!(current.last().unwrap(), "Dockerfile");
+        assert_eq!(inputs(Some("HEAD")), original);
+    }
 
     #[test]
     fn plan_tests_see_profile_environment_and_ownership() {
