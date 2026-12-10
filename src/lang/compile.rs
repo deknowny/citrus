@@ -1272,6 +1272,34 @@ pub fn compile(
                     legacy_priority: text("legacy_priority"),
                 });
             }
+            "queue" => {
+                let fields = compiler.attr_object(attr)?;
+                let usage = "#![queue(gather = 150, singles = 3, heavy = 300)]";
+                if let Some(other) = fields
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "gather" | "singles" | "heavy"))
+                {
+                    return Err(
+                        Error::at(attr.span, format!("`#![queue]` has no `{other}`")).help(usage),
+                    );
+                }
+                let mut policy = crate::queue::Policy::default();
+                for (key, value) in &fields {
+                    let Some(number) = value.as_u64() else {
+                        return Err(Error::at(
+                            attr.span,
+                            format!("`#![queue]`'s `{key}` is a number of seconds or branches"),
+                        )
+                        .help(usage));
+                    };
+                    match key.as_str() {
+                        "gather" => policy.gather = number,
+                        "singles" => policy.singles = number as usize,
+                        _ => policy.heavy = number as i64,
+                    }
+                }
+                project.queue = policy;
+            }
             "label" => {
                 let [(_, name), (_, when)] = attr.args.as_slice() else {
                     return Err(Error::at(attr.span, "`#![label(\"name\", condition)]`"));
@@ -1282,7 +1310,7 @@ pub fn compile(
             }
             other => {
                 return Err(Error::at(attr.span, format!("unknown project attribute `#![{other}]`")).help(
-                    "project attributes: citrus, main, toolchain, logs, receipts, cache, signals, free_version, after_merge, runner, image, private, prepare, tool, command, label, lane",
+                    "project attributes: citrus, main, toolchain, logs, receipts, cache, signals, free_version, after_merge, runner, image, private, prepare, tool, command, label, lane, queue, work_board",
                 ));
             }
         }

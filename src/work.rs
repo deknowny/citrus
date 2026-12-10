@@ -979,11 +979,11 @@ pub fn back_to(task: &WorkTask) -> String {
     }
 }
 
-/// Why a task brought up to date is finished, if it is: every unit it must
-/// reach released and verified (`verified`), or landed with no release due,
-/// none running, and its claimant's last word `work report --done`. Work
-/// without a queue entry or a release is never closed here: only a person
-/// knows it is done.
+/// Why a task brought up to date is finished, if it is, with what it ended
+/// in: every unit it must reach released and verified (`verified`), or
+/// landed with no release due, none running, and its claimant's last word
+/// `work report --done`. Work without a queue entry or a release is never
+/// closed here: only a person knows it is done.
 pub fn finished_by_facts(
     task: &WorkTask,
     progress: &Progress,
@@ -995,9 +995,13 @@ pub fn finished_by_facts(
     if task.step == "verified" {
         let units = progress.verified.iter().cloned().collect::<Vec<_>>();
         return Some(if units.is_empty() {
-            "released and verified".to_owned()
+            format!("released and verified{}", outcome(progress))
         } else {
-            format!("released and verified: {}", units.join(", "))
+            format!(
+                "released and verified: {}{}",
+                units.join(", "),
+                outcome(progress)
+            )
         });
     }
     if task.step == "merged"
@@ -1007,20 +1011,59 @@ pub fn finished_by_facts(
         && progress.released.is_empty()
         && reported_done_since(events)
     {
-        return Some("landed, no release due, reported done".to_owned());
+        return Some(format!(
+            "landed, no release due, reported done{}",
+            outcome(progress)
+        ));
     }
     None
 }
 
+/// What the work ended in, for the closing report: the commits its entries
+/// landed as and its releases (` — landed as 035f86b01; releases rel-…`).
+fn outcome(progress: &Progress) -> String {
+    let mut parts = Vec::new();
+    let commits: Vec<String> = progress
+        .merged
+        .iter()
+        .map(|(commit, _)| commit.chars().take(10).collect())
+        .collect();
+    if !commits.is_empty() {
+        parts.push(format!("landed as {}", commits.join(", ")));
+    }
+    let releases: Vec<&str> = progress
+        .links
+        .iter()
+        .filter(|link| link.kind == "release")
+        .map(|link| split_link(&link.value).0)
+        .collect();
+    if !releases.is_empty() {
+        parts.push(format!("releases {}", releases.join(", ")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", parts.join("; "))
+    }
+}
+
 /// `reported_done` past what Citrus itself wrote since (the queue landing it,
-/// its release): the last word of a person or agent is `work report --done`.
+/// its release) and the link `citrus queue add --task` writes in the agent's
+/// name (`queued q-… (branch)`): an agent reports done, then queues its
+/// branch, and that is still its last word.
 fn reported_done_since(events: &[WorkEvent]) -> bool {
     let theirs: Vec<WorkEvent> = events
         .iter()
-        .filter(|event| event.agent != "citrus")
+        .filter(|event| event.agent != "citrus" && !queue_link(&event.text))
         .cloned()
         .collect();
     reported_done(&theirs)
+}
+
+/// The event `citrus queue add` writes when it links an entry to the task.
+fn queue_link(text: &str) -> bool {
+    text.strip_prefix("queued q-")
+        .is_some_and(|rest| rest.ends_with(')') && rest.contains(" ("))
 }
 
 /// Every open task that is not held, brought up to what its links prove
@@ -1055,7 +1098,7 @@ pub fn sweep(context: &Context) -> Result<Vec<String>> {
             stored.step = "closed".into();
             stored.claimed_by.clear();
             stored.closed = Some(now() as i64);
-            Ok(Some(format!("closed by Citrus: {why}")))
+            Ok(Some(format!("{DONE}closed by Citrus: {why}")))
         })?;
         if closed.is_some() {
             lines.push(format!(

@@ -600,6 +600,7 @@ const CONFIG: &[&str] = &[
     "prepare",
     "command",
     "lane",
+    "queue",
     "work_board",
     "citrus",
     "tool",
