@@ -77,10 +77,14 @@ impl Context {
                         .ok()
                         .filter(|value| !value.is_empty())
                 });
+                let config_file = sources.files.first().map_or_else(
+                    || "project configuration".into(),
+                    |(path, _)| path.display().to_string(),
+                );
                 config.plan.profile = match requested {
                     Some(name) if project.profiles.contains(&name) => Some(name),
                     Some(name) => bail!(
-                        "no profile `{name}` in citrus.ci; declared: {}",
+                        "no profile `{name}` in {config_file}; declared: {}",
                         if project.profiles.is_empty() {
                             "none".to_owned()
                         } else {

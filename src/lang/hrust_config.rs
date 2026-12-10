@@ -17,6 +17,7 @@ pub const FILE: &str = "citrus.hrs";
 struct Registry {
     declarations: Vec<Declaration>,
     registered_bytes: usize,
+    default_cache: Option<bool>,
 }
 
 struct Declaration {
@@ -26,10 +27,21 @@ struct Declaration {
     paths: Vec<String>,
     reads: Vec<String>,
     cache: Option<bool>,
+    env: Vec<(String, String)>,
+    profiles: Vec<usize>,
+    needs: Vec<usize>,
 }
 
 enum Kind {
     Group,
+    Profile,
+    Service {
+        start: Vec<String>,
+        ready: Vec<String>,
+        stop: Vec<String>,
+        limit: Option<i64>,
+        requires: Vec<String>,
+    },
     Check {
         group: Option<usize>,
         touched: Option<Vec<String>>,
@@ -50,8 +62,19 @@ impl Registry {
             paths: Vec::new(),
             reads: Vec::new(),
             cache: None,
+            env: Vec::new(),
+            profiles: Vec::new(),
+            needs: Vec::new(),
         });
         Ok(HostValue::Int(handle))
+    }
+
+    fn target(&mut self, handle: i64) -> Result<&mut Declaration, String> {
+        let item = self.get(handle)?;
+        if !matches!(item.kind, Kind::Group | Kind::Check { .. }) {
+            return Err(format!("`{}` is not a check or group", item.name));
+        }
+        Ok(item)
     }
 
     fn index(&self, handle: i64) -> Result<usize, String> {
@@ -105,39 +128,30 @@ fn evaluate(source: &str) -> Result<Registry, String> {
         .fuel(1_000_000)
         .memory(32 << 20)
         .timeout(Duration::from_secs(2));
-    register(
-        &mut engine,
-        &registry,
-        "ci::check",
-        &[Str],
-        Int,
-        |r, args| {
-            let [HostValue::Str(name)] = args else {
+    for name in ["ci::check", "ci::group", "ci::profile", "ci::service"] {
+        register(&mut engine, &registry, name, &[Str], Int, move |r, args| {
+            let [HostValue::Str(item)] = args else {
                 unreachable!("host signature")
             };
-            r.declare(
-                name,
-                Kind::Check {
+            let kind = match name {
+                "ci::check" => Kind::Check {
                     group: None,
                     touched: None,
                     commands: Vec::new(),
                 },
-            )
-        },
-    );
-    register(
-        &mut engine,
-        &registry,
-        "ci::group",
-        &[Str],
-        Int,
-        |r, args| {
-            let [HostValue::Str(name)] = args else {
-                unreachable!("host signature")
+                "ci::group" => Kind::Group,
+                "ci::profile" => Kind::Profile,
+                _ => Kind::Service {
+                    start: Vec::new(),
+                    ready: Vec::new(),
+                    stop: Vec::new(),
+                    limit: None,
+                    requires: Vec::new(),
+                },
             };
-            r.declare(name, Kind::Group)
-        },
-    );
+            r.declare(item, kind)
+        });
+    }
     register(
         &mut engine,
         &registry,
@@ -188,7 +202,7 @@ fn evaluate(source: &str) -> Result<Registry, String> {
                 let [HostValue::Int(handle), HostValue::Strs(globs)] = args else {
                     unreachable!("host signature")
                 };
-                let item = r.get(*handle)?;
+                let item = r.target(*handle)?;
                 let paths = if name == "ci::paths" {
                     &mut item.paths
                 } else {
@@ -209,7 +223,7 @@ fn evaluate(source: &str) -> Result<Registry, String> {
             let [HostValue::Int(handle), HostValue::Bool(cache)] = args else {
                 unreachable!("host signature")
             };
-            r.get(*handle)?.cache = Some(*cache);
+            r.target(*handle)?.cache = Some(*cache);
             Ok(HostValue::Unit)
         },
     );
@@ -251,6 +265,150 @@ fn evaluate(source: &str) -> Result<Registry, String> {
         },
     );
 
+    register(
+        &mut engine,
+        &registry,
+        "ci::default_cache",
+        &[Bool],
+        Unit,
+        |r, args| {
+            let [HostValue::Bool(cache)] = args else {
+                unreachable!("host signature")
+            };
+            r.default_cache = Some(*cache);
+            Ok(HostValue::Unit)
+        },
+    );
+    for name in ["ci::in_profile", "ci::needs"] {
+        register(
+            &mut engine,
+            &registry,
+            name,
+            &[Int, Int],
+            Unit,
+            move |r, args| {
+                let [HostValue::Int(target), HostValue::Int(reference)] = args else {
+                    unreachable!("host signature")
+                };
+                let index = r.index(*reference)?;
+                let is_profile = name == "ci::in_profile";
+                let item = &r.declarations[index];
+                match (is_profile, &item.kind) {
+                    (true, Kind::Profile) | (false, Kind::Service { .. }) => {}
+                    (true, _) => return Err(format!("`{}` is not a profile", item.name)),
+                    (false, _) => return Err(format!("`{}` is not a service", item.name)),
+                }
+                let target = r.target(*target)?;
+                let references = if is_profile {
+                    &mut target.profiles
+                } else {
+                    &mut target.needs
+                };
+                if !references.contains(&index) {
+                    references.push(index);
+                }
+                Ok(HostValue::Unit)
+            },
+        );
+    }
+    register(
+        &mut engine,
+        &registry,
+        "ci::env",
+        &[Int, Str, Str],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(key),
+                HostValue::Str(value),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            let item = r.get(*handle)?;
+            if matches!(item.kind, Kind::Service { .. }) {
+                return Err(format!("`{}` is not a check, group, or profile", item.name));
+            }
+            if key.is_empty()
+                || key == "@env_file"
+                || key.contains(['=', '\0'])
+                || value.contains('\0')
+            {
+                return Err(format!("invalid environment entry `{key}`"));
+            }
+            item.env.push((key.clone(), value.clone()));
+            Ok(HostValue::Unit)
+        },
+    );
+    for name in ["ci::start", "ci::ready", "ci::stop"] {
+        register(
+            &mut engine,
+            &registry,
+            name,
+            &[Int, Str],
+            Unit,
+            move |r, args| {
+                let [HostValue::Int(handle), HostValue::Str(command)] = args else {
+                    unreachable!("host signature")
+                };
+                let item = r.get(*handle)?;
+                let Kind::Service {
+                    start, ready, stop, ..
+                } = &mut item.kind
+                else {
+                    return Err(format!("`{}` is not a service", item.name));
+                };
+                let phase = match name {
+                    "ci::start" => start,
+                    "ci::ready" => ready,
+                    _ => stop,
+                };
+                phase.push(command.clone());
+                Ok(HostValue::Unit)
+            },
+        );
+    }
+    register(
+        &mut engine,
+        &registry,
+        "ci::limit",
+        &[Int, Int],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Int(value)] = args else {
+                unreachable!("host signature")
+            };
+            let item = r.get(*handle)?;
+            let Kind::Service { limit, .. } = &mut item.kind else {
+                return Err(format!("`{}` is not a service", item.name));
+            };
+            if *value <= 0 {
+                return Err("a service limit must be positive".to_owned());
+            }
+            *limit = Some(*value);
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        &mut engine,
+        &registry,
+        "ci::requires",
+        &[Int, Strs],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Strs(labels)] = args else {
+                unreachable!("host signature")
+            };
+            let item = r.get(*handle)?;
+            let Kind::Service { requires, .. } = &mut item.kind else {
+                return Err(format!("`{}` is not a service", item.name));
+            };
+            requires.extend(labels.iter().cloned());
+            Ok(HostValue::Unit)
+        },
+    );
+
     let script = engine
         .compile(source, FILE)
         .map_err(|diag| diag.render(FILE))?;
@@ -272,6 +430,7 @@ fn evaluate(source: &str) -> Result<Registry, String> {
 fn program(registry: Registry) -> Result<Program, Error> {
     let span = Span::default();
     let mut names = BTreeSet::new();
+    let mut reference_names = Vec::new();
     let mut items = Vec::new();
     let mut members = vec![Vec::new(); registry.declarations.len()];
     let attr = |name: &str, values: Vec<Expr>| Attr {
@@ -279,12 +438,8 @@ fn program(registry: Registry) -> Result<Program, Error> {
         args: values.into_iter().map(|expr| (None, expr)).collect(),
         span,
     };
-    let strings = |values: Vec<String>| {
-        values
-            .into_iter()
-            .map(|text| Expr::Str(vec![StrPart::Lit(text)], span))
-            .collect()
-    };
+    let text = |value| Expr::Str(vec![StrPart::Lit(value)], span);
+    let strings = |values: Vec<String>| values.into_iter().map(text).collect();
 
     for declaration in &registry.declarations {
         let name = match declaration.kind {
@@ -293,21 +448,80 @@ fn program(registry: Registry) -> Result<Program, Error> {
             } => compile::member_name(&registry.declarations[index].name, &declaration.name),
             _ => compile::dash(&declaration.name),
         };
+        reference_names.push(declaration.name.clone());
         if !names.insert(name.clone()) {
             return Err(Error::at(span, format!("duplicate declaration `{name}`")));
         }
     }
 
+    let references = |handles: Vec<usize>| {
+        handles
+            .into_iter()
+            .map(|index| Expr::Path(vec![reference_names[index].clone()], span))
+            .collect()
+    };
+    let body = |commands: Vec<String>| -> Result<Block, Error> {
+        let stmts = commands
+            .into_iter()
+            .map(|command| parser::static_command(command, span).map(Stmt::Expr))
+            .collect::<Result<_, _>>()?;
+        Ok(Block {
+            stmts,
+            tail: None,
+            span,
+        })
+    };
+    let phase = |commands: Vec<String>| (!commands.is_empty()).then(|| body(commands)).transpose();
+
     for (index, declaration) in registry.declarations.into_iter().enumerate() {
         let mut attrs = vec![
             attr("paths", strings(declaration.paths)),
             attr("reads", strings(declaration.reads)),
+            attr("profile", references(declaration.profiles)),
+            attr("needs", references(declaration.needs)),
+            Attr {
+                name: "env".to_owned(),
+                args: declaration
+                    .env
+                    .into_iter()
+                    .map(|(key, value)| (Some(key), text(value)))
+                    .collect(),
+                span,
+            },
         ];
         if let Some(cache) = declaration.cache {
             attrs.push(attr("cache", vec![Expr::Bool(cache, span)]));
         }
         let (kind, group) = match declaration.kind {
             Kind::Group => (ItemKind::Group { items: Vec::new() }, None),
+            Kind::Profile => (ItemKind::Profile, None),
+            Kind::Service {
+                start,
+                ready,
+                stop,
+                limit,
+                requires,
+            } => {
+                if let Some(limit) = limit {
+                    attrs.push(attr("limit", vec![Expr::Int(limit, span)]));
+                }
+                attrs.push(Attr {
+                    name: "meta".to_owned(),
+                    args: vec![(
+                        Some("requires".to_owned()),
+                        Expr::List(strings(requires), span),
+                    )],
+                    span,
+                });
+                (
+                    ItemKind::Service {
+                        start: phase(start)?,
+                        ready: phase(ready)?,
+                        stop: phase(stop)?,
+                    },
+                    None,
+                )
+            }
             Kind::Check {
                 group,
                 touched,
@@ -323,17 +537,9 @@ fn program(registry: Registry) -> Result<Program, Error> {
                         }],
                     ));
                 }
-                let stmts = commands
-                    .into_iter()
-                    .map(|command| parser::static_command(command, span).map(Stmt::Expr))
-                    .collect::<Result<_, _>>()?;
                 (
                     ItemKind::Check {
-                        body: Block {
-                            stmts,
-                            tail: None,
-                            span,
-                        },
+                        body: body(commands)?,
                     },
                     group,
                 )
@@ -363,7 +569,11 @@ fn program(registry: Registry) -> Result<Program, Error> {
         .collect();
     Ok(Program {
         items,
-        ..Program::default()
+        inner: registry
+            .default_cache
+            .into_iter()
+            .map(|cache| attr("cache", vec![Expr::Bool(cache, span)]))
+            .collect(),
     })
 }
 

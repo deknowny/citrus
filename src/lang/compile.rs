@@ -71,7 +71,7 @@ struct Compiler<'a> {
     files: tools::RepoFiles<'a>,
     /// What every body depends on besides itself: functions, constants, structs.
     shared: String,
-    static_checks: bool,
+    static_commands: bool,
     /// Programs declared with `#![tool]`: a wrapper and the command line it is.
     tools: Vec<(String, Vec<String>)>,
     /// The project's Makefiles, read once when a body runs `make`.
@@ -612,21 +612,8 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
         return Err(Error::at(item.name_span, format!("check {name} has no paths"))
             .help("run a command Citrus understands (cargo …), put it in a group, or give it `#[paths(\"…\")]`"));
     }
-    let steps = if compiler.static_checks {
-        body.stmts
-            .iter()
-            .map(|stmt| match stmt {
-                super::ast::Stmt::Expr(expr) => process_step(expr, &env, item.span),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .filter(|steps| !steps.is_empty())
-            .ok_or_else(|| {
-                Error::at(
-                    item.span,
-                    format!("check {name} needs at least one static command"),
-                )
-            })?
+    let steps = if compiler.static_commands {
+        static_steps(body, &env, &format!("check {name}"))?
     } else {
         vec![lowered(body, &env, item.span).unwrap_or_else(|| {
             compiler.script(format!("check:{name}"), item.span, Vec::new(), env.clone())
@@ -657,6 +644,23 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
         replaces: qualify(Compiler::names(&item.attrs, "replaces"), &from.group),
         span: item.span,
     })
+}
+
+fn static_steps(body: &Block, env: &[(String, String)], name: &str) -> Compiled<Vec<Step>> {
+    body.stmts
+        .iter()
+        .map(|stmt| match stmt {
+            super::ast::Stmt::Expr(expr) => process_step(expr, env, body.span),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|steps| !steps.is_empty())
+        .ok_or_else(|| {
+            Error::at(
+                body.span,
+                format!("{name} needs at least one static command"),
+            )
+        })
 }
 
 /// A body that only runs one fixed command line is that process: other
@@ -999,7 +1003,7 @@ pub fn compile(
     sources: &Sources,
     root: &Path,
     revision: Option<&str>,
-    static_checks: bool,
+    static_commands: bool,
 ) -> Compiled<Project> {
     let mut interp = Interp::new(program, root);
     interp.revision = revision.map(str::to_owned);
@@ -1022,7 +1026,7 @@ pub fn compile(
         interp,
         files: tools::RepoFiles::new(root, revision),
         shared,
-        static_checks,
+        static_commands,
         tools: Vec::new(),
         make: std::cell::OnceCell::new(),
     };
@@ -1247,39 +1251,25 @@ pub fn compile(
                     },
                     None => None,
                 };
-                let start = start
-                    .as_ref()
-                    .map(|body| {
-                        vec![compiler.script(
-                            format!("service-start:{}", dash(&item.name)),
+                let name = dash(&item.name);
+                let phase = |label: &str, body: Option<&Block>| {
+                    let Some(body) = body else {
+                        return Ok(Vec::new());
+                    };
+                    if compiler.static_commands {
+                        static_steps(body, &[], &format!("service {name} {label}"))
+                    } else {
+                        Ok(vec![compiler.script(
+                            format!("service-{label}:{name}"),
                             body.span,
                             Vec::new(),
                             Vec::new(),
-                        )]
-                    })
-                    .unwrap_or_default();
-                let ready = ready
-                    .as_ref()
-                    .map(|body| {
-                        vec![compiler.script(
-                            format!("service-ready:{}", dash(&item.name)),
-                            body.span,
-                            Vec::new(),
-                            Vec::new(),
-                        )]
-                    })
-                    .unwrap_or_default();
-                let stop = stop
-                    .as_ref()
-                    .map(|body| {
-                        vec![compiler.script(
-                            format!("service-stop:{}", dash(&item.name)),
-                            body.span,
-                            Vec::new(),
-                            Vec::new(),
-                        )]
-                    })
-                    .unwrap_or_default();
+                        )])
+                    }
+                };
+                let start = phase("start", start.as_ref())?;
+                let ready = phase("ready", ready.as_ref())?;
+                let stop = phase("stop", stop.as_ref())?;
                 let mut requires = Vec::new();
                 for attr in item.attrs.iter().filter(|attr| attr.name == "meta") {
                     for (key, value) in compiler.attr_object(attr)? {
@@ -1294,7 +1284,7 @@ pub fn compile(
                 }
                 project.services.push(Service {
                     requires,
-                    name: dash(&item.name),
+                    name,
                     description: item.doc.clone(),
                     start,
                     ready,

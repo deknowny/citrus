@@ -68,6 +68,32 @@ task seed_db {
 Releases, artifacts and environments: docs/releases.md and
 docs/design/declarative.md.
 
+## Configuration in hrust
+
+Citrus loads a root `citrus.hrs` when the repository has neither a root
+`citrus.ci` nor split `.citrus/*.ci` configuration. The hrust `main` function
+registers declarations. Citrus runs check and service commands during execution.
+
+- `ci::profile(name)` declares a profile. The first declared profile is the
+  default. Use `ci::in_profile(check_or_group, profile)` to assign a check or
+  group. A check with explicit profiles overrides its group's profiles.
+  `ci::env(handle, key, value)` sets environment for a profile, group or check.
+- `ci::reads(check_or_group, globs)` adds fingerprint inputs without selecting
+  checks. `ci::default_cache(enabled)` sets the project default.
+  `ci::cache(check_or_group, enabled)` overrides it. A check inherits its
+  group's setting when it omits its own. Input caching requires known inputs.
+- `ci::service(name)` declares a service. Attach it with
+  `ci::needs(check_or_group, service)`. Register static command strings with
+  `ci::start(service, command)`, `ci::ready(service, command)` and
+  `ci::stop(service, command)`. Commands within a phase run in registration
+  order. `ci::limit(service, count)` limits concurrent checks using the
+  service on a local runner, and `ci::requires(service, labels)` declares
+  pool agent labels.
+
+See the [Make example](../examples/make/citrus.hrs) for `run!` and the
+[profile and service example](../examples/profiled/citrus.hrs) for both
+configuration formats.
+
 ## Values Citrus fills in
 
 `{{before}}` in `#![after_merge]` (the commit before a merge), and in
