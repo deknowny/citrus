@@ -175,6 +175,11 @@ can infer, declare it with `ci::inputs_command(handle, text)`. Use
 `ci::paths_from(handle, adapter, selector)` for Cargo, Next.js, and package
 closures. For plan tests, register `ci::plan_test(name, path)` and use
 `ci::plan_of(paths)` and `ci::selects(plan, name)` in the test program.
+Use `ci::env_file(handle, path)` to load a checkout-relative environment file,
+`ci::meta(handle, json)` for metadata, and `ci::covers(handle, names)` for checks
+covered by this check. Use `ci::work_board("origin", origin)` to share a work
+board, `ci::guide_command(section, command, description)` to list a command in
+the guide, and `ci::label(name, condition_json)` to report matching plan labels.
 See [the hrust configuration design](design/hrust-config.md) for deployment
 declarations and command output.
 

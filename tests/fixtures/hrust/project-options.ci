@@ -1,0 +1,13 @@
+#![work_board(origin = "https://example.invalid/team/demo.git")]
+#![command("task", "citrus do prepare", "Prepare a checkout")]
+#![label("source", touched(["src/**"]))]
+
+#[paths("src/**")]
+group config_example {
+    check small { run!("echo small")?; }
+
+    #[env_file("test.env")]
+    #[meta(requires = ["demo"], local = true, size = 2)]
+    #[covers(small)]
+    check large { run!("echo large")?; }
+}
