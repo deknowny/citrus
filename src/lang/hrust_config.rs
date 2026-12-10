@@ -1171,6 +1171,27 @@ fn attribute(name: &str, args: Vec<Expr>) -> Attr {
     }
 }
 
+fn metadata_expr(value: serde_json::Value) -> Result<Expr, String> {
+    use serde_json::Value;
+    let span = Span::default();
+    match value {
+        Value::String(value) => Ok(literal(value)),
+        Value::Bool(value) => Ok(Expr::Bool(value, span)),
+        Value::Number(value) => value
+            .as_i64()
+            .map(|value| Expr::Int(value, span))
+            .ok_or_else(|| "metadata numbers must be integers".to_owned()),
+        Value::Array(values) => Ok(Expr::List(
+            values
+                .into_iter()
+                .map(metadata_expr)
+                .collect::<Result<_, _>>()?,
+            span,
+        )),
+        _ => Err("expected metadata string, boolean, integer or list".to_owned()),
+    }
+}
+
 fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     use HostType::{Int, Str, Strs, Unit};
     register(
@@ -1327,6 +1348,131 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             },
         );
     }
+    register(
+        engine,
+        registry,
+        "ci::work_board",
+        &[Str, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(key), HostValue::Str(value)] = args else {
+                unreachable!("host signature");
+            };
+            r.options.push(Attr {
+                name: "work_board".into(),
+                args: vec![(Some(key.clone()), literal(value.clone()))],
+                span: Span::default(),
+            });
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::guide_command",
+        &[Str, Str, Str],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Str(section),
+                HostValue::Str(command),
+                HostValue::Str(description),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            r.options.push(attribute(
+                "command",
+                vec![
+                    literal(section.clone()),
+                    literal(command.clone()),
+                    literal(description.clone()),
+                ],
+            ));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::label",
+        &[Str, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Str(condition)] = args else {
+                unreachable!("host signature");
+            };
+            let condition =
+                serde_json::from_str(condition).map_err(|error| format!("condition: {error}"))?;
+            r.options.push(attribute(
+                "label",
+                vec![
+                    literal(name.clone()),
+                    Expr::Condition(condition, Span::default()),
+                ],
+            ));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::env_file",
+        &[Int, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Str(path)] = args else {
+                unreachable!("host signature");
+            };
+            r.get(*handle)?
+                .attrs
+                .push(attribute("env_file", vec![literal(path.clone())]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::covers",
+        &[Int, Strs],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Strs(names)] = args else {
+                unreachable!("host signature");
+            };
+            let span = Span::default();
+            let paths = names
+                .iter()
+                .map(|name| Expr::Path(name.split('.').map(str::to_owned).collect(), span))
+                .collect();
+            r.target(*handle)?.attrs.push(attribute("covers", paths));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::meta",
+        &[Int, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Str(spec)] = args else {
+                unreachable!("host signature");
+            };
+            let fields = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(spec)
+                .map_err(|error| format!("metadata: {error}"))?;
+            let args = fields
+                .into_iter()
+                .map(|(key, value)| Ok((Some(key), metadata_expr(value)?)))
+                .collect::<Result<_, String>>()?;
+            r.target(*handle)?.attrs.push(Attr {
+                name: "meta".into(),
+                args,
+                span: Span::default(),
+            });
+            Ok(HostValue::Unit)
+        },
+    );
     register(engine, registry, "ci::lane", &[Str], Unit, |r, args| {
         let [HostValue::Str(spec)] = args else {
             unreachable!("host signature")
