@@ -183,6 +183,10 @@ the guide, and `ci::label(name, condition_json)` to report matching plan labels.
 For long-running programs use `ci::run_logged(argv, seconds)` to stream both
 output streams to the check log. `ci::run_priority()` returns the priority Citrus
 gave the run, or `"0"` when it is unset.
+A plan test can use `ci::plan_change(paths, profile, env)` to specify a profile
+and a list of `KEY=value` overrides. Use `ci::owners(plan, path)` and
+`ci::groups_of(plan, path)` for path assignments and `ci::plan_entries(plan,
+field)` for checks, groups, labels, unclaimed paths or artifacts.
 See [the hrust configuration design](design/hrust-config.md) for deployment
 declarations and command output.
 
