@@ -2039,6 +2039,8 @@ fn versions_belong_to_one_source_and_skip_taken_ones() {
     assert_eq!(list["reservations"].as_array().unwrap().len(), 5, "{list}");
 
     // A release reserves its own version for its scope (the unit's name).
+    // Reservations are ordered by whole seconds. Keep the two sources in different seconds.
+    std::thread::sleep(std::time::Duration::from_secs(1));
     assert_eq!(project.json(&["run"]).1, 0);
     let (release, code) = project.json(&["release", "start", "app", "--approve"]);
     assert_eq!(code, 0, "{release}");
