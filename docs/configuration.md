@@ -183,6 +183,10 @@ Use `ci::env_file(handle, path)` to load a checkout-relative environment file,
 covered by this check. Use `ci::work_board("origin", origin)` to share a work
 board, `ci::guide_command(section, command, description)` to list a command in
 the guide, and `ci::label(name, condition_json)` to report matching plan labels.
+A plan test can use `ci::plan_change(paths, profile, env)` to specify a profile
+and a list of `KEY=value` overrides. Use `ci::owners(plan, path)` and
+`ci::groups_of(plan, path)` for path assignments and `ci::plan_entries(plan,
+field)` for checks, groups, labels, unclaimed paths or artifacts.
 See [the hrust configuration design](design/hrust-config.md) for deployment
 declarations and command output.
 

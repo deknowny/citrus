@@ -1578,6 +1578,102 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     }
 }
 
+fn register_plan_test_host(engine: &mut Engine, root: &Path) {
+    use HostType::{Bool, Int, Str, Strs};
+    let plans = Arc::new(Mutex::new(Vec::<crate::plan::Plan>::new()));
+    for (name, params) in [
+        ("ci::plan_of", &[Strs][..]),
+        ("ci::plan_change", &[Strs, Str, Strs][..]),
+    ] {
+        let plans = plans.clone();
+        let root = root.to_path_buf();
+        engine.register_fn(name, params, Int, move |args| {
+            let change = match args {
+                [HostValue::Strs(paths)] => crate::plan::Change {
+                    paths: paths.clone(),
+                    ..Default::default()
+                },
+                [
+                    HostValue::Strs(paths),
+                    HostValue::Str(profile),
+                    HostValue::Strs(env),
+                ] => {
+                    let env = env
+                        .iter()
+                        .map(|entry| {
+                            let (key, value) = entry.split_once('=').ok_or("expected KEY=value")?;
+                            Ok((key.to_owned(), value.to_owned()))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    crate::plan::Change {
+                        paths: paths.clone(),
+                        profile: (!profile.is_empty()).then(|| profile.clone()),
+                        env,
+                    }
+                }
+                _ => unreachable!("host signature"),
+            };
+            let result = crate::plan::planner(&root)(&change).map_err(|error| error.to_string())?;
+            let mut plans = plans.lock().map_err(|error| error.to_string())?;
+            if plans.len() >= 128 {
+                return Err("plan test exceeded 128 plans".into());
+            }
+            let handle = plans.len() as i64;
+            plans.push(result);
+            Ok(HostValue::Int(handle))
+        });
+    }
+    let stored = plans.clone();
+    engine.register_fn("ci::selects", &[Int, Str], Bool, move |args| {
+        let [HostValue::Int(handle), HostValue::Str(name)] = args else {
+            unreachable!("host signature");
+        };
+        let plans = stored.lock().map_err(|error| error.to_string())?;
+        let plan = plans.get(*handle as usize).ok_or("unknown plan handle")?;
+        Ok(HostValue::Bool(plan.targets.contains(name)))
+    });
+    engine.register_fn("ci::plan_entries", &[Int, Str], Strs, {
+        let plans = plans.clone();
+        move |args| {
+            let [HostValue::Int(handle), HostValue::Str(field)] = args else {
+                unreachable!("host signature");
+            };
+            let plans = plans.lock().map_err(|error| error.to_string())?;
+            let plan = plans.get(*handle as usize).ok_or("unknown plan handle")?;
+            let entries = match field.as_str() {
+                "checks" => &plan.targets,
+                "groups" => &plan.groups,
+                "labels" => &plan.labels,
+                "unclaimed" => &plan.unmapped,
+                "artifacts" => &plan.artifacts,
+                _ => return Err(format!("unknown plan field {field}")),
+            };
+            Ok(HostValue::Strs(entries.clone()))
+        }
+    });
+    for (name, prefix) in [("ci::owners", "target:"), ("ci::groups_of", "group:")] {
+        let plans = plans.clone();
+        engine.register_fn(name, &[Int, Str], Strs, move |args| {
+            let [HostValue::Int(handle), HostValue::Str(path)] = args else {
+                unreachable!("host signature");
+            };
+            let plans = plans.lock().map_err(|error| error.to_string())?;
+            let plan = plans.get(*handle as usize).ok_or("unknown plan handle")?;
+            let entries = plan
+                .mapped
+                .iter()
+                .find(|(candidate, _)| candidate == path)
+                .map(|(_, owners)| owners.as_str())
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|entry| entry.strip_prefix(prefix))
+                .map(str::to_owned)
+                .collect();
+            Ok(HostValue::Strs(entries))
+        });
+    }
+}
+
 pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOutcome>, String> {
     let (project, _) = load(root, None)?;
     let mut outcomes = Vec::new();
@@ -1596,45 +1692,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
                     .memory(32 << 20)
                     .fuel(1_000_000)
                     .timeout(Duration::from_secs(2));
-                let plans = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-                let stored = plans.clone();
-                let checkout = root.clone();
-                engine.register_fn(
-                    "ci::plan_of",
-                    &[HostType::Strs],
-                    HostType::Int,
-                    move |args| {
-                        let [HostValue::Strs(paths)] = args else {
-                            unreachable!("host signature")
-                        };
-                        let change = crate::plan::Change {
-                            paths: paths.clone(),
-                            ..Default::default()
-                        };
-                        let result = crate::plan::planner(&checkout)(&change)
-                            .map_err(|error| error.to_string())?;
-                        let mut plans = stored.lock().map_err(|error| error.to_string())?;
-                        if plans.len() >= 128 {
-                            return Err("plan test exceeded 128 plans".into());
-                        }
-                        let handle = plans.len() as i64;
-                        plans.push(result.targets);
-                        Ok(HostValue::Int(handle))
-                    },
-                );
-                engine.register_fn(
-                    "ci::selects",
-                    &[HostType::Int, HostType::Str],
-                    HostType::Bool,
-                    move |args| {
-                        let [HostValue::Int(handle), HostValue::Str(name)] = args else {
-                            unreachable!("host signature")
-                        };
-                        let plans = plans.lock().map_err(|error| error.to_string())?;
-                        let selected = plans.get(*handle as usize).ok_or("unknown plan handle")?;
-                        Ok(HostValue::Bool(selected.contains(name)))
-                    },
-                );
+                register_plan_test_host(&mut engine, &root);
                 let source = read_source(&root, None, Path::new(&script))?;
                 let compiled = engine
                     .compile_with(&source, &script, &|path| {
@@ -1659,6 +1717,33 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_tests_see_profile_environment_and_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            crate::repo::git()
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            root.join(FILE),
+            include_str!("../../tests/fixtures/hrust/plan-facts-config.hrs"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plan.hrs"),
+            include_str!("../../tests/fixtures/hrust/plan-facts.hrs"),
+        )
+        .unwrap();
+        let tests = run_tests(root, None).unwrap();
+        assert_eq!(tests.len(), 1);
+        assert!(tests[0].failure.is_none(), "{:?}", tests[0].failure);
+    }
 
     #[test]
     fn task_bodies_run_in_order_and_capture_output() {
