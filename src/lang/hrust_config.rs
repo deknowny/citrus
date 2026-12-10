@@ -754,6 +754,7 @@ fn lower_body(
                                 &[],
                                 Duration::from_secs(timeout),
                                 Arc::default(),
+                                false,
                             )?;
                             hrs::register_args(&mut engine, Vec::new());
                             hrs::register_runtime(&mut engine, &root, Duration::from_secs(timeout));

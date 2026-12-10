@@ -128,18 +128,30 @@ fn run_logged(
     env: &[(String, String)],
     argv: &[String],
     timeout: Duration,
+    stdout_to_stderr: bool,
 ) -> Result<(), String> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| "an empty command".to_owned())?;
     let label = argv.join(" ");
     eprintln!("── {label}");
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .envs(env.iter().cloned())
         .current_dir(root)
-        .stdin(Stdio::null())
-        .process_group(0)
+        .stdin(Stdio::null());
+    if stdout_to_stderr {
+        use std::os::fd::AsFd;
+        command.stdout(Stdio::from(
+            std::io::stderr()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|error| error.to_string())?,
+        ));
+    }
+    // Keep the command in the check's process group so cancellation reaches it.
+    let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run {program}: {error}"))?;
     let start = Instant::now();
@@ -154,8 +166,18 @@ fn run_logged(
             Err(error) => break format!("waiting for `{label}`: {error}"),
         }
     };
-    // SAFETY: this child started a new process group.
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    // SAFETY: child is an owned process and has not been reaped. Give lane
+    // launchers a chance to forward termination and release their lease.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let grace = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < grace {
+        match child.try_wait() {
+            Ok(Some(_)) => return Err(result),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
     let _ = child.wait();
     Err(result)
 }
@@ -194,6 +216,7 @@ pub fn engine(
     env: &[(String, String)],
     budget: Duration,
     failed: Arc<Mutex<Vec<String>>>,
+    stdout_to_stderr: bool,
 ) -> Result<Engine, String> {
     let base = root
         .canonicalize()
@@ -217,7 +240,13 @@ pub fn engine(
         &[HostType::Strs, HostType::Int],
         HostType::Unit,
         move |args| {
-            run_logged(&r, &e, &strings(&args[0]), remaining(&args[1]))?;
+            run_logged(
+                &r,
+                &e,
+                &strings(&args[0]),
+                remaining(&args[1]),
+                stdout_to_stderr,
+            )?;
             Ok(HostValue::Unit)
         },
     );
@@ -427,7 +456,7 @@ fn run_program(
         .stack_size(256 << 20)
         .spawn(move || {
             let failed = Arc::new(Mutex::new(Vec::new()));
-            let mut engine = engine(&root, &env, budget, failed.clone())?;
+            let mut engine = engine(&root, &env, budget, failed.clone(), stderr)?;
             if let Some(args) = args {
                 register_args(&mut engine, args);
                 register_runtime(&mut engine, &root, budget);
