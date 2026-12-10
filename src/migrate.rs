@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::lang::ast::{Attr, Block, Expr, Item, ItemKind, Program, Stmt, StrPart};
 use crate::lang::{Sources, Span, compile, hrust_config};
-use crate::model::{Check, Project, Step, Work};
+use crate::model::{Project, Step, Work};
 use crate::repo::Repo;
 
 #[derive(Serialize)]
@@ -213,6 +213,35 @@ impl Generator<'_> {
                         }
                     }
                 }
+                "env_file" => {
+                    for (_, expr) in &attr.args {
+                        if let Some(path) = string(expr) {
+                            self.call(format_args!("ci::env_file({handle}, {path:?})"));
+                        } else {
+                            self.issue(expr.span(), "computed environment file");
+                        }
+                    }
+                }
+                "covers" => {
+                    let names = attr
+                        .args
+                        .iter()
+                        .filter_map(|(_, expr)| {
+                            if let Expr::Path(parts, _) = expr {
+                                Some(
+                                    parts
+                                        .iter()
+                                        .map(|part| compile::dash(part))
+                                        .collect::<Vec<_>>()
+                                        .join("."),
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    self.call(format_args!("ci::covers({handle}, {})", list(&names)));
+                }
                 "cache" => match attr.args.as_slice() {
                     [] => self.call(format_args!("ci::cache({handle}, true)")),
                     [(_, Expr::Bool(value, _))] => {
@@ -310,7 +339,9 @@ impl Generator<'_> {
             ItemKind::Group { items } => {
                 self.attrs(
                     &item.attrs,
-                    &["paths", "reads", "cache", "needs", "profile", "env", "when"],
+                    &[
+                        "paths", "reads", "cache", "needs", "profile", "env", "env_file", "when",
+                    ],
                 );
                 for member in items {
                     self.item(member, Some((&item.name, &handle)));
@@ -319,14 +350,22 @@ impl Generator<'_> {
             ItemKind::Check { body } => {
                 self.attrs(
                     &item.attrs,
-                    &["paths", "reads", "cache", "needs", "profile", "env", "when"],
+                    &[
+                        "paths", "reads", "cache", "needs", "profile", "env", "env_file", "when",
+                        "meta", "covers",
+                    ],
                 );
-                if let Some(Check {
-                    when: Some(cond), ..
-                }) = self.project.checks.iter().find(|check| check.name == name)
-                {
-                    let cond = serde_json::to_string(cond).expect("serializable condition");
-                    self.call(format_args!("ci::when({handle}, {cond:?})"));
+                if let Some(check) = self.project.checks.iter().find(|check| check.name == name) {
+                    if let Some(cond) = &check.when {
+                        let cond = serde_json::to_string(cond).expect("serializable condition");
+                        self.call(format_args!("ci::when({handle}, {cond:?})"));
+                    }
+                    if item.attr("meta").is_some() {
+                        let mut meta = check.meta.clone();
+                        meta.remove("understood");
+                        let spec = serde_json::to_string(&meta).expect("serializable metadata");
+                        self.call(format_args!("ci::meta({handle}, {spec:?})"));
+                    }
                 }
                 self.body(body, &handle, "command");
             }
@@ -334,7 +373,7 @@ impl Generator<'_> {
                 self.attrs(&item.attrs, &[]);
                 self.body(body, &handle, "command");
             }
-            ItemKind::Profile => self.attrs(&item.attrs, &["env"]),
+            ItemKind::Profile => self.attrs(&item.attrs, &["env", "env_file"]),
             ItemKind::Service { start, ready, stop } => {
                 self.attrs(&item.attrs, &["limit", "meta"]);
                 if let Some(service) = self
@@ -431,9 +470,21 @@ impl Generator<'_> {
             let spec = serde_json::to_string(lane).expect("serializable lane");
             self.call(format_args!("ci::lane({spec:?})"));
         }
+        if let Some(board) = &self.project.work_board {
+            self.call(format_args!("ci::work_board(\"schema\", {board:?})"));
+        }
+        for (command, description, section) in &self.project.commands {
+            self.call(format_args!(
+                "ci::guide_command({section:?}, {command:?}, {description:?})"
+            ));
+        }
+        for (name, condition) in &self.project.labels {
+            let condition = serde_json::to_string(condition).expect("serializable condition");
+            self.call(format_args!("ci::label({name:?}, {condition:?})"));
+        }
         for attr in &self.program.inner {
             match attr.name.as_str() {
-                "citrus" | "private" | "lane" => {}
+                "citrus" | "private" | "lane" | "work_board" | "label" | "command" => {}
                 name @ ("main" | "logs" | "receipts") => {
                     let value = match name {
                         "main" => &self.project.base,
@@ -844,7 +895,8 @@ mod tests {
             "{}\n{}",
             concat!(
                 include_str!("../tests/fixtures/hrust/profiled.ci"),
-                include_str!("../tests/fixtures/hrust/path-exclusions.ci")
+                include_str!("../tests/fixtures/hrust/path-exclusions.ci"),
+                include_str!("../tests/fixtures/hrust/project-options.ci")
             ),
             r#"
 #[paths("src/**")]

@@ -178,6 +178,11 @@ closures. For plan tests, register `ci::plan_test(name, path)` and use
 For long-running programs use `ci::run_logged(argv, seconds)` to stream both
 output streams to the check log. `ci::run_priority()` returns the priority Citrus
 gave the run, or `"0"` when it is unset.
+Use `ci::env_file(handle, path)` to load a checkout-relative environment file,
+`ci::meta(handle, json)` for metadata, and `ci::covers(handle, names)` for checks
+covered by this check. Use `ci::work_board("origin", origin)` to share a work
+board, `ci::guide_command(section, command, description)` to list a command in
+the guide, and `ci::label(name, condition_json)` to report matching plan labels.
 See [the hrust configuration design](design/hrust-config.md) for deployment
 declarations and command output.
 
