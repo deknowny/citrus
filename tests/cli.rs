@@ -7143,6 +7143,120 @@ fn hrust_make_example_has_the_same_plan_and_inputs() {
 }
 
 #[test]
+fn hrust_profiled_example_matches_the_ci_plan_and_service_lifecycle() {
+    let ci = include_str!("../examples/profiled/citrus.ci");
+    let hrs = include_str!("../examples/profiled/citrus.hrs");
+    let project = Project::v2(ci);
+    project.write("checks.sh", include_str!("../examples/profiled/checks.sh"));
+    project.write(
+        "settings.txt",
+        include_str!("../examples/profiled/settings.txt"),
+    );
+    project.write(
+        "src/example.txt",
+        include_str!("../examples/profiled/src/example.txt"),
+    );
+    project.write("README.md", include_str!("../examples/profiled/README.md"));
+    project.write("citrus.hrs", hrs);
+    project.commit("Profiled example");
+
+    let plan_for = |paths: &str, profile: &[&str]| {
+        project.write("paths.txt", paths);
+        let args = ["plan", "--paths-file", "paths.txt", "--base", "HEAD"];
+        let (output, code) = project.json(&[args.as_slice(), profile].concat());
+        assert_eq!(code, 0, "{output}");
+        (output["plan"].clone(), output["run"].clone())
+    };
+    let declarations = |profile: &[&str]| {
+        let (output, code) = project.json(&[&["targets", "--fingerprints"], profile].concat());
+        assert_eq!(code, 0, "{output}");
+        let mut targets = output["targets"].as_array().unwrap().clone();
+        for row in &mut targets {
+            let row = row.as_object_mut().unwrap();
+            row.remove("source");
+            row.remove("last_pass");
+        }
+        targets
+    };
+    let with_service = ["--profile", "with-service"];
+    let parity = || {
+        [
+            plan_for("src/example.txt\n", &[]),
+            plan_for("src/example.txt\n", &with_service),
+            plan_for("settings.txt\n", &[]),
+            plan_for("README.md\n", &with_service),
+            plan_for("", &with_service),
+        ]
+    };
+    let expected = parity();
+    assert_eq!(expected[0].0["targets"], serde_json::json!(["api.unit"]));
+    assert_eq!(
+        expected[1].0["targets"],
+        serde_json::json!(["api.integration"])
+    );
+    assert_eq!(expected[2].0["targets"], serde_json::json!([]));
+    assert_eq!(expected[3].0["targets"], serde_json::json!(["lint"]));
+    assert_eq!(expected[4].0["targets"], serde_json::json!([]));
+
+    let default_declarations = declarations(&[]);
+    let service_declarations = declarations(&with_service);
+    let [integration, unit, lint] = default_declarations.as_slice() else {
+        panic!("{default_declarations:?}");
+    };
+    assert_eq!(
+        integration["resources"],
+        serde_json::json!(["demo-service"])
+    );
+    assert_eq!(integration["cache"], false);
+    assert_eq!(unit["cache"], true);
+    assert_eq!(lint["cache"], false);
+    assert_eq!(unit["declaration"]["env"]["MODE"], "fast");
+    assert_eq!(
+        service_declarations[0]["declaration"]["env"]["MODE"],
+        "service"
+    );
+    assert!(unit["fingerprint"].is_string());
+    assert!(integration.get("fingerprint").is_none());
+    project.write("settings.txt", "disabled\n");
+    assert_ne!(declarations(&[])[1]["fingerprint"], unit["fingerprint"]);
+    project.write(
+        "settings.txt",
+        include_str!("../examples/profiled/settings.txt"),
+    );
+
+    let run_service = |jobs: &str, code_expected, log_expected| {
+        let log = project.root().join("service.log");
+        assert!(!log.exists());
+        let (output, code) = project.json(&[
+            "run",
+            "--local",
+            "--force",
+            "--jobs",
+            jobs,
+            "--profile",
+            "with-service",
+            "api.integration",
+        ]);
+        assert_eq!(code, code_expected, "{output}");
+        assert_eq!(fs::read_to_string(&log).unwrap(), log_expected);
+        fs::remove_file(log).unwrap();
+    };
+
+    let full_log = "started\nready\nchecked\nstopped\n";
+    run_service("1", 0, full_log);
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
+    project.commit("Switch profile example to hrust");
+    assert_eq!(parity(), expected);
+    assert_eq!(declarations(&[]), default_declarations);
+    assert_eq!(declarations(&with_service), service_declarations);
+    run_service("1", 0, full_log);
+    project.write("fail-integration", "");
+    run_service("2", 1, full_log);
+    project.write("fail-ready", "");
+    run_service("1", 1, "started\nstopped\n");
+}
+
+#[test]
 fn hrust_groups_inherit_paths_and_touched_gates_selection() {
     let project = Project::new("");
     fs::remove_file(project.root().join("citrus.ci")).unwrap();
@@ -7199,6 +7313,14 @@ fn hrust_reports_invalid_configuration() {
         (
             r#"fn main() -> Result<(), String> { ci::command(99, "echo hello")?; Ok(()) }"#,
             "unknown declaration handle 99",
+        ),
+        (
+            r#"fn main() -> Result<(), String> { let p = ci::profile("fast")?; ci::ready(p, "true")?; Ok(()) }"#,
+            "is not a service",
+        ),
+        (
+            r#"fn main() -> Result<(), String> { let c = ci::check("unit")?; let s = ci::service("db")?; ci::in_profile(c, s)?; Ok(()) }"#,
+            "is not a profile",
         ),
         (
             r#"fn main() -> Result<(), String> { ci::group("test_api")?; ci::group("test-api")?; Ok(()) }"#,

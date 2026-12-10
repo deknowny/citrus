@@ -1,0 +1,39 @@
+macro_rules! run {
+    ($check:expr, $command:literal) => { ci::command($check, $command) };
+}
+
+fn main() -> Result<(), String> {
+    ci::default_cache(false)?;
+    let fast = ci::profile("fast")?;
+    ci::env(fast, "MODE", "fast")?;
+    let with_service = ci::profile("with_service")?;
+    ci::env(with_service, "MODE", "service")?;
+
+    let service = ci::service("demo_service")?;
+    ci::limit(service, 1)?;
+    ci::start(service, "sh checks.sh start")?;
+    ci::ready(service, "sh checks.sh ready")?;
+    ci::stop(service, "sh checks.sh stop")?;
+
+    let api = ci::group("api")?;
+    ci::paths(api, vec!["src/**".to_string()])?;
+    ci::reads(api, vec!["checks.sh".to_string(), "settings.txt".to_string()])?;
+    ci::in_profile(api, fast)?;
+    ci::cache(api, true)?;
+
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, api)?;
+    run!(unit, "sh checks.sh unit")?;
+
+    let integration = ci::check("integration")?;
+    ci::in_group(integration, api)?;
+    ci::in_profile(integration, with_service)?;
+    ci::needs(integration, service)?;
+    ci::cache(integration, false)?;
+    run!(integration, "sh checks.sh integration")?;
+
+    let lint = ci::check("lint")?;
+    ci::paths(lint, vec!["*.md".to_string()])?;
+    run!(lint, "echo lint")?;
+    Ok(())
+}
