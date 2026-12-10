@@ -89,6 +89,10 @@ registers declarations. Citrus runs check and service commands during execution.
   order. `ci::limit(service, count)` limits concurrent checks using the
   service on a local runner, and `ci::requires(service, labels)` declares
   pool agent labels.
+- `ci::private(globs)` excludes matching paths from pool snapshots.
+- `ci::lane(policy_json)` declares a resource lane. The JSON object takes
+  `name`, `capacity`, and optional `ttl` (seconds), `about`, `legacy_lock`,
+  and `legacy_priority`.
 
 See the [Make example](../examples/make/citrus.hrs) for `run!` and the
 [profile and service example](../examples/profiled/citrus.hrs) for profiles and lifecycle commands.
