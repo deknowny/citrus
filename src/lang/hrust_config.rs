@@ -1665,7 +1665,7 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     }
 }
 
-fn register_plan_test_host(engine: &mut Engine, root: &Path) {
+fn register_plan_test_host(engine: &mut Engine, planner: Arc<crate::plan::TestPlanner>) {
     use HostType::{Bool, Int, Str, Strs};
     let plans = Arc::new(Mutex::new(Vec::<crate::plan::Plan>::new()));
     for (name, params) in [
@@ -1673,7 +1673,7 @@ fn register_plan_test_host(engine: &mut Engine, root: &Path) {
         ("ci::plan_change", &[Strs, Str, Strs][..]),
     ] {
         let plans = plans.clone();
-        let root = root.to_path_buf();
+        let planner = planner.clone();
         engine.register_fn(name, params, Int, move |args| {
             let change = match args {
                 [HostValue::Strs(paths)] => crate::plan::Change {
@@ -1700,7 +1700,7 @@ fn register_plan_test_host(engine: &mut Engine, root: &Path) {
                 }
                 _ => unreachable!("host signature"),
             };
-            let result = crate::plan::planner(&root)(&change).map_err(|error| error.to_string())?;
+            let result = planner.plan(&change).map_err(|error| error.to_string())?;
             let mut plans = plans.lock().map_err(|error| error.to_string())?;
             if plans.len() >= 128 {
                 return Err("plan test exceeded 128 plans".into());
@@ -1762,7 +1762,11 @@ fn register_plan_test_host(engine: &mut Engine, root: &Path) {
 }
 
 pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOutcome>, String> {
-    let (project, _) = load(root, None)?;
+    let (project, sources) = load(root, None)?;
+    let planner = Arc::new(
+        crate::plan::TestPlanner::new(root, &project, &sources)
+            .map_err(|error| format!("{error:#}"))?,
+    );
     let mut outcomes = Vec::new();
     for (name, script) in project.plan_tests {
         if filter.is_some_and(|filter| {
@@ -1771,6 +1775,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
             continue;
         }
         let root = root.to_path_buf();
+        let planner = planner.clone();
         let failure = std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(move || {
@@ -1779,7 +1784,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
                     .memory(32 << 20)
                     .fuel(1_000_000)
                     .timeout(Duration::from_secs(2));
-                register_plan_test_host(&mut engine, &root);
+                register_plan_test_host(&mut engine, planner);
                 let source = read_source(&root, None, Path::new(&script))?;
                 let compiled = engine
                     .compile_with(&source, &script, &|path| {
