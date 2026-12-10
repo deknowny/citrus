@@ -139,6 +139,7 @@ impl Context {
                         }
                         for step in &mut target.steps {
                             if let crate::model::Work::Process { env, .. }
+                            | crate::model::Work::Hrust { env, .. }
                             | crate::model::Work::Script { env, .. } = &mut step.work
                             {
                                 for (name, value) in &profile_env {
@@ -810,6 +811,7 @@ impl Context {
         let mut passed = Vec::new();
         // Services a check needs start once, before the first check needing them.
         let mut started_services: Vec<String> = Vec::new();
+        let mut failed_services = Vec::new();
         for target in targets.iter().filter(|target| target.result == "pending") {
             let mut current = target.clone();
             current.result = "running".into();
@@ -822,6 +824,9 @@ impl Context {
                 let mut code = 0;
                 let services = self.project.iter().flat_map(|project| &project.services);
                 for service in services.filter(|service| entry.resources.contains(&service.name)) {
+                    if failed_services.contains(&service.name) {
+                        code = 1;
+                    }
                     if code != 0 || started_services.contains(&service.name) {
                         continue;
                     }
@@ -830,6 +835,7 @@ impl Context {
                         println!("── {}  (service {})", step.label, service.name);
                         code = i64::from(crate::model::execute(step, &self.repo.root, false)?);
                         if code != 0 {
+                            failed_services.push(service.name.clone());
                             println!("service {} did not start", service.name);
                             break;
                         }

@@ -59,3 +59,20 @@ PRs use GitHub Actions on Linux and macOS. Run `cargo test --locked` and `.ci` a
 The first loader needs no upstream change. The pinned engine already supports scalar values, lists of strings, registered host functions, and `macro_rules!`.
 
 Propose upstream changes separately when later stages need them. Candidates are typed invocation of a named function in a compiled script, source spans for host calls and macro invocations, and structured values at the host boundary. Generic embedding improvements belong in hrust. The `ci` module, command semantics, planner, migration code, and fixtures belong in Citrus.
+
+## Tasks and Run-phase bodies
+
+`ci::task(name)?` registers a task listed and executed by `citrus do`.
+Checks and tasks accept ordered `ci::command(handle, text)?` and
+`ci::body(handle, "path/to/body.hrs", seconds)?` calls. Services accept
+`start_body`, `ready_body`, and `stop_body` alongside static phase commands.
+Each body is a standalone hrust program with a `main` function. Body and
+module sources are resolved from the selected checkout or Git revision.
+Give checks explicit paths and reads for inputs used by dynamic bodies.
+
+Within a body, `ci::run(argv, seconds)` yields stdout or an error on nonzero
+exit. `ci::exec(argv, seconds)` and `ci::exec_env(argv, overrides, seconds)`
+yield `[code, stdout, stderr]`. Overrides are a list of `KEY=value` strings.
+Construct argv with hrust strings and lists, including `format!` and
+`Vec::extend` for interpolation and splats. `ci::var` reads the step's
+effective environment.

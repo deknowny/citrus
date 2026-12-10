@@ -20,6 +20,7 @@
 //! (`panic!`, `process::exit`, `main` returning `Err`) or a `fail` status.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -47,12 +48,27 @@ pub(super) fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
-fn drain(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+fn drain(
+    mut from: impl Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<String, String>> {
+    let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = from.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+        let result = (&mut from)
+            .take((16 << 20) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|_| {
+                if bytes.len() > (16 << 20) {
+                    let _ = std::io::copy(&mut from, &mut std::io::sink());
+                    Err("command output exceeded 16 MiB per stream".to_owned())
+                } else {
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                }
+            });
+        let _ = send.send(result);
+    });
+    receive
 }
 
 /// Run `argv` in `root` with `env`: (exit code, stdout, stderr), or why it
@@ -67,7 +83,7 @@ fn exec(
         .split_first()
         .ok_or_else(|| "an empty command".to_owned())?;
     let label = argv.join(" ");
-    println!("── {label}");
+    eprintln!("── {label}");
     let mut child = Command::new(program)
         .args(args)
         .envs(env.iter().cloned())
@@ -75,32 +91,35 @@ fn exec(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|error| format!("cannot run {program}: {error}"))?;
-    let stdout = child.stdout.take().map(drain);
-    let stderr = child.stderr.take().map(drain);
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
     let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "`{label}` did not finish in {}s",
-                    timeout.as_secs()
-                ));
+    let timed_out = || format!("`{label}` did not finish in {}s", timeout.as_secs());
+    let result = (|| {
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() >= timeout => return Err(timed_out()),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(error) => return Err(format!("waiting for `{label}`: {error}")),
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => return Err(format!("waiting for `{label}`: {error}")),
-        }
-    };
-    let take = |handle: Option<std::thread::JoinHandle<String>>| {
-        handle
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default()
-    };
-    Ok((status.code().unwrap_or(-1), take(stdout), take(stderr)))
+        };
+        let take = |output: std::sync::mpsc::Receiver<_>| {
+            output
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                .map_err(|_| timed_out())?
+        };
+        Ok((status.code().unwrap_or(-1), take(stdout)?, take(stderr)?))
+    })();
+    if result.is_err() {
+        // SAFETY: the command was started in its own process group.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+    }
+    result
 }
 
 /// The last `lines` lines of `text`.
@@ -149,6 +168,9 @@ pub fn engine(
         .fuel(u64::MAX)
         .memory(1 << 30)
         .timeout(budget);
+    let started = Instant::now();
+    let remaining =
+        move |value: &HostValue| seconds(value).min(budget.saturating_sub(started.elapsed()));
     let env: Arc<Vec<(String, String)>> = Arc::new(env.to_vec());
 
     let (r, e) = (base.clone(), env.clone());
@@ -158,7 +180,7 @@ pub fn engine(
         HostType::Str,
         move |args| {
             let argv = strings(&args[0]);
-            let (code, stdout, stderr) = exec(&r, &e, &argv, seconds(&args[1]))?;
+            let (code, stdout, stderr) = exec(&r, &e, &argv, remaining(&args[1]))?;
             if code == 0 {
                 Ok(HostValue::Str(stdout))
             } else {
@@ -173,7 +195,25 @@ pub fn engine(
         &[HostType::Strs, HostType::Int],
         HostType::Strs,
         move |args| {
-            let (code, stdout, stderr) = exec(&r, &e, &strings(&args[0]), seconds(&args[1]))?;
+            let (code, stdout, stderr) = exec(&r, &e, &strings(&args[0]), remaining(&args[1]))?;
+            Ok(HostValue::Strs(vec![code.to_string(), stdout, stderr]))
+        },
+    );
+    let (r, e) = (base.clone(), env.clone());
+    engine.register_fn(
+        "ci::exec_env",
+        &[HostType::Strs, HostType::Strs, HostType::Int],
+        HostType::Strs,
+        move |args| {
+            let mut env = e.as_ref().clone();
+            for entry in strings(&args[1]) {
+                let (key, value) = entry.split_once('=').ok_or("expected KEY=value")?;
+                if key.is_empty() || entry.contains('\0') {
+                    return Err("invalid command environment entry".to_owned());
+                }
+                env.push((key.to_owned(), value.to_owned()));
+            }
+            let (code, stdout, stderr) = exec(&r, &env, &strings(&args[0]), remaining(&args[2]))?;
             Ok(HostValue::Strs(vec![code.to_string(), stdout, stderr]))
         },
     );
@@ -242,16 +282,29 @@ pub fn run(
     script: &str,
     budget: Duration,
 ) -> Result<(), String> {
+    run_body(root, env, script, budget, &[], false)
+}
+
+pub fn run_body(
+    root: &Path,
+    env: &[(String, String)],
+    script: &str,
+    budget: Duration,
+    args: &[(String, String)],
+    stderr: bool,
+) -> Result<(), String> {
     let full = inside(root, script)?;
     let source = std::fs::read_to_string(&full).map_err(|error| format!("{script}: {error}"))?;
     let (root, env, script) = (root.to_path_buf(), env.to_vec(), script.to_owned());
+    let args = args.to_vec();
     // The VM runs on a thread with a large stack, as the hrust CLI does.
     std::thread::Builder::new()
         .name("hrust".into())
         .stack_size(256 << 20)
         .spawn(move || {
             let failed = Arc::new(Mutex::new(Vec::new()));
-            let engine = engine(&root, &env, budget, failed.clone())?;
+            let mut engine = engine(&root, &env, budget, failed.clone())?;
+            register_args(&mut engine, args);
             let base = root.canonicalize().map_err(|error| error.to_string())?;
             // `mod name;` files come from the checkout only
             let read = |path: &Path| {
@@ -263,7 +316,12 @@ pub fn run(
                 .compile_with(&source, &script, &read)
                 .map_err(|diag| diag.render(&script))?;
             let outcome = engine.run(&compiled, &[]);
-            print!("{}", String::from_utf8_lossy(&outcome.stdout));
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            if stderr {
+                eprint!("{stdout}");
+            } else {
+                print!("{stdout}");
+            }
             eprint!("{}", outcome.stderr);
             if outcome.code != 0 {
                 let last = outcome
@@ -288,6 +346,16 @@ pub fn run(
         .map_err(|error| format!("cannot start the hrust thread: {error}"))?
         .join()
         .unwrap_or_else(|_| Err("the hrust thread panicked".to_owned()))
+}
+
+pub(super) fn register_args(engine: &mut Engine, args: Vec<(String, String)>) {
+    engine.register_fn("ci::arg", &[HostType::Str], HostType::Str, move |values| {
+        let name = text(&values[0]);
+        args.iter()
+            .find(|(key, _)| key == &name)
+            .map(|(_, value)| HostValue::Str(value.clone()))
+            .ok_or_else(|| format!("no runtime argument {name}"))
+    });
 }
 
 #[cfg(test)]
