@@ -1486,7 +1486,7 @@ fn serve(
         // A batch never starts on a disk that cannot hold it: a full disk
         // fails checks with errors that look like their own (an aborted
         // transaction), so the agent waits, trims and says why instead.
-        if let Some(short) = disk_short(&machine.cache) {
+        if let Some(short) = disk_short(&machine.cache, disk_waiting) {
             if !disk_waiting {
                 eprintln!(
                     "citrus agent {}: {short}; trimming caches, taking no checks",
@@ -1588,7 +1588,7 @@ fn work(
         let _ = crate::state::Store::drop_schema(url, &batch_schema(batch));
         // A disk that filled up during the batch is the machine's failure,
         // not the checks': say so where the run's log shows it.
-        if let Some(short) = disk_short(&machine.cache) {
+        if let Some(short) = disk_short(&machine.cache, false) {
             let _ = emit(
                 &mut client,
                 &run.id,
@@ -3004,6 +3004,8 @@ fn execute(
     let mut looked = Instant::now();
     let mut cancelled = false;
     let mut stopped = false;
+    let mut gone: Option<Instant> = None;
+    let mut abandoned = false;
     loop {
         // The client has read the environment once the container exists.
         if envfile.as_ref().is_some_and(EnvFile::read) {
@@ -3145,8 +3147,24 @@ fn execute(
                 executor.kill();
             }
         }
+        // A descendant (a build server, a zombie's orphan) can keep the pipe
+        // open after the executor is gone or killed; the slot then stays
+        // "running" forever. The pipe gets a grace period, then the run ends.
+        if gone.is_none() && (cancelled || matches!(executor.child.try_wait(), Ok(Some(_)))) {
+            gone = Some(Instant::now());
+        }
+        if gone.is_some_and(|since| since.elapsed() >= Duration::from_secs(20)) {
+            abandoned = true;
+            eprintln!(
+                "citrus agent {}: run {} — the executor is gone but its output stays open; ending the run (worker died)",
+                machine.name, run.id
+            );
+            break;
+        }
     }
-    let _ = reader.join();
+    if !abandoned {
+        let _ = reader.join();
+    }
     // A killed executor is gone only when its container is: `Executor::drop`
     // waits for that.
     let status = if cancelled {
@@ -3341,12 +3359,16 @@ fn disk_floor_gib() -> f64 {
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.
-fn disk_short(dir: &Path) -> Option<String> {
+/// Once the disk is short it counts as short until it has a margin again
+/// (2 GiB and 2% beyond the limits), so a trim that frees a little does not
+/// flip the agent between "low" and "has room" every few seconds.
+fn disk_short(dir: &Path, waiting: bool) -> Option<String> {
     let (free, total) = crate::disk::space(dir)?;
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let floor = disk_floor_gib();
     let used = 1.0 - free as f64 / total.max(1) as f64;
-    (gib(free) < floor || used > 0.95).then(|| {
+    let (margin_gib, margin_used) = if waiting { (2.0, 0.02) } else { (0.0, 0.0) };
+    (gib(free) < floor + margin_gib || used > 0.95 - margin_used).then(|| {
         format!(
             "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used; a batch needs {floor:.0} GiB)",
             gib(free),
