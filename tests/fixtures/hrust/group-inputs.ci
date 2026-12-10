@@ -1,0 +1,6 @@
+#[paths(library)]
+#[reads(library, std::paths::cargo("library", "utility"))]
+check compile_libs { run!("echo build")?; }
+
+#[paths("src/**")]
+group library {}

@@ -519,6 +519,27 @@ fn program(
         }
     }
 
+    for item in &registry.declarations {
+        for attr in item
+            .attrs
+            .iter()
+            .filter(|attr| matches!(attr.name.as_str(), "paths" | "reads"))
+        {
+            for (_, expr) in &attr.args {
+                if let Expr::Path(name, _) = expr
+                    && !registry.declarations.iter().any(|decl| {
+                        matches!(decl.kind, Kind::Group) && name.as_slice() == [decl.name.as_str()]
+                    })
+                {
+                    return Err(Error::at(
+                        span,
+                        format!("unknown group {}", name.join("::")),
+                    ));
+                }
+            }
+        }
+    }
+
     let references = |handles: Vec<usize>| {
         handles
             .into_iter()
@@ -808,9 +829,15 @@ fn lower_body(
 #[derive(Default)]
 struct Delivery {
     artifacts: BTreeMap<String, crate::deploy::Artifact>,
+    artifact_inputs: BTreeMap<String, Vec<ArtifactInput>>,
     environments: BTreeMap<String, Option<crate::deploy::Environment>>,
     releases: Vec<(String, Release)>,
     steps: Vec<(usize, ReleaseStep)>,
+}
+
+enum ArtifactInput {
+    Paths(Vec<String>),
+    Adapter(String, Vec<String>),
 }
 
 struct Release {
@@ -854,13 +881,36 @@ impl ReleaseStep {
 
 impl Delivery {
     fn lower(
-        self,
+        mut self,
         project: &mut Project,
         root: &Path,
         revision: Option<&str>,
         sources: &mut Sources,
     ) -> Result<(), Error> {
         let span = Span::default();
+        let files = super::tools::RepoFiles::new(root, revision);
+        for (name, inputs) in self.artifact_inputs {
+            let artifact = self
+                .artifacts
+                .get_mut(&name)
+                .ok_or_else(|| Error::at(span, format!("unknown artifact {name}")))?;
+            for input in inputs {
+                let paths = match input {
+                    ArtifactInput::Paths(paths) => Ok(paths),
+                    ArtifactInput::Adapter(adapter, selectors) => match adapter.as_str() {
+                        "cargo" => super::cargo::crates(&files, &selectors),
+                        "cargo_lock" => super::cargo::lock_only(&files, &selectors),
+                        "next" => super::web::closure(&files, &selectors, super::web::Kind::Next),
+                        "package" => {
+                            super::web::closure(&files, &selectors, super::web::Kind::Package)
+                        }
+                        _ => Err(format!("unknown artifact input adapter {adapter}")),
+                    },
+                }
+                .map_err(|error| Error::at(span, format!("artifact {name}: {error}")))?;
+                artifact.inputs.extend(paths);
+            }
+        }
         for (name, env) in &self.environments {
             if let Some(env) = env {
                 for (workload, spec) in &env.workloads {
@@ -968,6 +1018,47 @@ fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             {
                 return Err(format!("duplicate artifact {name}"));
             }
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::artifact_paths",
+        &[Str, Strs],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Strs(paths)] = args else {
+                unreachable!("host signature");
+            };
+            r.delivery
+                .artifact_inputs
+                .entry(delivery_name(name)?)
+                .or_default()
+                .push(ArtifactInput::Paths(paths.clone()));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::artifact_paths_from",
+        &[Str, Str, Strs],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Str(name),
+                HostValue::Str(adapter),
+                HostValue::Strs(selectors),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            r.delivery
+                .artifact_inputs
+                .entry(delivery_name(name)?)
+                .or_default()
+                .push(ArtifactInput::Adapter(adapter.clone(), selectors.clone()));
             Ok(HostValue::Unit)
         },
     );
@@ -1172,6 +1263,21 @@ fn attribute(name: &str, args: Vec<Expr>) -> Attr {
     }
 }
 
+fn input_adapter(adapter: &str, selectors: &[String]) -> Result<Expr, String> {
+    if !matches!(adapter, "cargo" | "cargo_lock" | "next" | "package") {
+        return Err(format!("unknown path adapter {adapter}"));
+    }
+    let span = Span::default();
+    Ok(Expr::Call {
+        callee: Box::new(Expr::Path(
+            vec!["std".into(), "paths".into(), adapter.to_owned()],
+            span,
+        )),
+        args: selectors.iter().cloned().map(literal).collect(),
+        span,
+    })
+}
+
 fn metadata_expr(value: serde_json::Value) -> Result<Expr, String> {
     use serde_json::Value;
     let span = Span::default();
@@ -1298,6 +1404,68 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     register(
         engine,
         registry,
+        "ci::group_inputs",
+        &[Int, Str, Str],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(field),
+                HostValue::Str(group),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            if !matches!(field.as_str(), "paths" | "reads") {
+                return Err(format!("invalid input field {field}"));
+            }
+            if !crate::manifest::valid_name(group) {
+                return Err(format!("invalid group name {group}"));
+            }
+            let reference = Expr::Path(vec![group.clone()], Span::default());
+            r.target(*handle)?
+                .attrs
+                .push(attribute(field, vec![reference]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::inputs_from",
+        &[Int, Str, Str, Strs, HostType::Bool],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(field),
+                HostValue::Str(adapter),
+                HostValue::Strs(selectors),
+                HostValue::Bool(exclude),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            if !matches!(field.as_str(), "paths" | "reads") {
+                return Err(format!("invalid input field {field}"));
+            }
+            let mut expr = input_adapter(adapter, selectors)?;
+            if *exclude {
+                let span = Span::default();
+                expr = Expr::Binary(
+                    "-",
+                    Box::new(Expr::List(Vec::new(), span)),
+                    Box::new(expr),
+                    span,
+                );
+            }
+            r.target(*handle)?.attrs.push(attribute(field, vec![expr]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
         "ci::paths_from",
         &[Int, Str, Str],
         Unit,
@@ -1308,20 +1476,9 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
                 HostValue::Str(selector),
             ] = args
             else {
-                unreachable!("host signature")
+                unreachable!("host signature");
             };
-            if !matches!(adapter.as_str(), "cargo" | "next" | "package") {
-                return Err(format!("unknown path adapter {adapter}"));
-            }
-            let span = Span::default();
-            let call = Expr::Call {
-                callee: Box::new(Expr::Path(
-                    vec!["std".into(), "paths".into(), adapter.clone()],
-                    span,
-                )),
-                args: vec![literal(selector.clone())],
-                span,
-            };
+            let call = input_adapter(adapter, std::slice::from_ref(selector))?;
             r.target(*handle)?
                 .attrs
                 .push(attribute("paths", vec![call]));
@@ -1596,7 +1753,7 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     }
 }
 
-fn register_plan_test_host(engine: &mut Engine, root: &Path) {
+fn register_plan_test_host(engine: &mut Engine, planner: Arc<crate::plan::TestPlanner>) {
     use HostType::{Bool, Int, Str, Strs};
     let plans = Arc::new(Mutex::new(Vec::<crate::plan::Plan>::new()));
     for (name, params) in [
@@ -1604,7 +1761,7 @@ fn register_plan_test_host(engine: &mut Engine, root: &Path) {
         ("ci::plan_change", &[Strs, Str, Strs][..]),
     ] {
         let plans = plans.clone();
-        let root = root.to_path_buf();
+        let planner = planner.clone();
         engine.register_fn(name, params, Int, move |args| {
             let change = match args {
                 [HostValue::Strs(paths)] => crate::plan::Change {
@@ -1631,7 +1788,7 @@ fn register_plan_test_host(engine: &mut Engine, root: &Path) {
                 }
                 _ => unreachable!("host signature"),
             };
-            let result = crate::plan::planner(&root)(&change).map_err(|error| error.to_string())?;
+            let result = planner.plan(&change).map_err(|error| error.to_string())?;
             let mut plans = plans.lock().map_err(|error| error.to_string())?;
             if plans.len() >= 128 {
                 return Err("plan test exceeded 128 plans".into());
@@ -1693,7 +1850,11 @@ fn register_plan_test_host(engine: &mut Engine, root: &Path) {
 }
 
 pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOutcome>, String> {
-    let (project, _) = load(root, None)?;
+    let (project, sources) = load(root, None)?;
+    let planner = Arc::new(
+        crate::plan::TestPlanner::new(root, &project, &sources)
+            .map_err(|error| format!("{error:#}"))?,
+    );
     let mut outcomes = Vec::new();
     for (name, script) in project.plan_tests {
         if filter.is_some_and(|filter| {
@@ -1702,6 +1863,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
             continue;
         }
         let root = root.to_path_buf();
+        let planner = planner.clone();
         let failure = std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(move || {
@@ -1710,7 +1872,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
                     .memory(32 << 20)
                     .fuel(1_000_000)
                     .timeout(Duration::from_secs(2));
-                register_plan_test_host(&mut engine, &root);
+                register_plan_test_host(&mut engine, planner);
                 let source = read_source(&root, None, Path::new(&script))?;
                 let compiled = engine
                     .compile_with(&source, &script, &|path| {
@@ -1770,6 +1932,77 @@ mod tests {
                 .any(|path| path == "Cargo.toml")
         );
         assert!(!project.checks[1].inferred);
+    }
+    #[test]
+    fn artifact_paths_follow_cargo_dependencies_at_the_checked_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            crate::repo::git()
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(
+            root.join(FILE),
+            include_str!("../../tests/fixtures/hrust/artifact-inputs.hrs"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"helper\"]\n",
+        )
+        .unwrap();
+        let app = root.join("app");
+        let helper = root.join("helper");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::create_dir(&helper).unwrap();
+        let without = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        std::fs::write(app.join("Cargo.toml"), without).unwrap();
+        std::fs::write(
+            helper.join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for args in [
+            &["add", "."][..],
+            &[
+                "-c",
+                "user.name=ci",
+                "-c",
+                "user.email=ci@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ][..],
+        ] {
+            assert!(
+                crate::repo::git()
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let inputs = |revision| {
+            load(root, revision).unwrap().0.artifacts["demo"]
+                .inputs
+                .clone()
+        };
+        let original = inputs(Some("HEAD"));
+        assert!(!original.iter().any(|path| path.starts_with("helper/")));
+        std::fs::write(
+            app.join("Cargo.toml"),
+            format!("{without}[dependencies]\nhelper = {{ path = \"../helper\" }}\n"),
+        )
+        .unwrap();
+        let current = inputs(None);
+        assert!(current.iter().any(|path| path.starts_with("helper/")));
+        assert_eq!(current.last().unwrap(), "Dockerfile");
+        assert_eq!(inputs(Some("HEAD")), original);
     }
 
     #[test]
