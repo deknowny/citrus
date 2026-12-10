@@ -1,0 +1,20 @@
+macro_rules! run {
+    ($check:expr, $command:literal) => {
+        ci::command($check, $command)
+    };
+}
+
+fn main() -> Result<(), String> {
+    let api = ci::check("test_api")?;
+    ci::describe(api, "API unit tests.")?;
+    ci::paths(api, vec!["api/**".to_string()])?;
+    ci::reads(api, vec!["Cargo.lock".to_string()])?;
+    run!(api, "make test-api")?;
+
+    let docs = ci::check("lint_docs")?;
+    ci::describe(docs, "Markdown links and spelling.")?;
+    ci::paths(docs, vec!["docs/**".to_string(), "*.md".to_string()])?;
+    run!(docs, "make lint-docs")?;
+
+    Ok(())
+}

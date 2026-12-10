@@ -66,6 +66,23 @@ pub fn parse_file(file: usize, source: &str, program: &mut Program) -> Parsed<()
     Ok(())
 }
 
+/// Parse an already evaluated command string with no interpolation.
+pub(super) fn static_command(command: String, span: Span) -> Parsed<Expr> {
+    let (env, words) = Parser::command_words(&[Part::Lit(command)], span)?;
+    if words.is_empty() {
+        return Err(Error::at(span, "an empty command"));
+    }
+    Ok(Expr::Try(
+        Box::new(Expr::Command {
+            run: true,
+            env,
+            words,
+            span,
+        }),
+        span,
+    ))
+}
+
 impl Parser {
     fn peek(&self) -> &Tok {
         &self.tokens[self.index].tok
@@ -880,7 +897,7 @@ impl Parser {
                 };
                 let text_span = self.bump().span;
                 self.expect_sym(")")?;
-                let (env, words) = self.command_words(&parts, text_span)?;
+                let (env, words) = Self::command_words(&parts, text_span)?;
                 if words.is_empty() {
                     return Err(Error::at(text_span, "an empty command"));
                 }
@@ -937,7 +954,7 @@ impl Parser {
     /// Split a command line into words: whitespace separates, `'…'` keeps
     /// spaces, `{x}` is part of the word it is in, `{xs...}` a whole word
     /// spread from a list. No shell: `|`, `>`, `*` are plain characters.
-    fn command_words(&self, parts: &[Part], span: Span) -> Parsed<CommandLine> {
+    fn command_words(parts: &[Part], span: Span) -> Parsed<CommandLine> {
         let mut words: Vec<CmdWord> = Vec::new();
         let mut current: Vec<CmdPiece> = Vec::new();
         let mut text = String::new();
@@ -974,7 +991,7 @@ impl Parser {
                         if !text.is_empty() || !current.is_empty() || quoted {
                             return Err(Error::at(span, "`{list...}` must be a word of its own"));
                         }
-                        let expr = self.hole_expr(list, *offset)?;
+                        let expr = Self::hole_expr(span.file, list, *offset)?;
                         words.push(CmdWord::Splat(expr));
                         splat_pending = true;
                         continue;
@@ -982,7 +999,7 @@ impl Parser {
                     if !text.is_empty() {
                         current.push(CmdPiece::Lit(std::mem::take(&mut text)));
                     }
-                    current.push(CmdPiece::Expr(self.hole_expr(source, *offset)?));
+                    current.push(CmdPiece::Expr(Self::hole_expr(span.file, source, *offset)?));
                 }
             }
         }
@@ -1016,12 +1033,12 @@ impl Parser {
         Ok((env, words))
     }
 
-    fn hole_expr(&self, source: &str, offset: usize) -> Parsed<Expr> {
-        let tokens = lex(self.file, source, offset)?;
+    fn hole_expr(file: usize, source: &str, offset: usize) -> Parsed<Expr> {
+        let tokens = lex(file, source, offset)?;
         let mut inner = Parser {
             tokens,
             index: 0,
-            file: self.file,
+            file,
             no_struct: false,
             name_span: Span::default(),
         };

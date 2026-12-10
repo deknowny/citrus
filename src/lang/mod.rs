@@ -8,6 +8,7 @@ pub mod cargo;
 pub mod check;
 pub mod compile;
 pub mod hrs;
+pub mod hrust_config;
 pub mod interp;
 pub mod layout;
 pub mod lexer;
@@ -185,7 +186,7 @@ pub fn config_files(root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn files(root: &Path, entry: &str, revision: Option<&str>) -> Vec<String> {
+pub(super) fn files(root: &Path, entry: &str, revision: Option<&str>) -> Vec<String> {
     if entry != ".citrus" {
         return vec![entry.to_owned()];
     }
@@ -259,7 +260,7 @@ pub fn load(
 ) -> Result<(Project, Sources), String> {
     let (program, sources) =
         parse(root, entry, revision).map_err(|(error, sources)| sources.render(&error))?;
-    compile::compile(&program, &sources, root, revision)
+    compile::compile(&program, &sources, root, revision, false)
         .map(|project| (project, sources.clone()))
         .map_err(|error| sources.render(&error))
 }

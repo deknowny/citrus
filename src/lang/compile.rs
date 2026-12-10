@@ -71,6 +71,7 @@ struct Compiler<'a> {
     files: tools::RepoFiles<'a>,
     /// What every body depends on besides itself: functions, constants, structs.
     shared: String,
+    static_checks: bool,
     /// Programs declared with `#![tool]`: a wrapper and the command line it is.
     tools: Vec<(String, Vec<String>)>,
     /// The project's Makefiles, read once when a body runs `make`.
@@ -611,9 +612,26 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
         return Err(Error::at(item.name_span, format!("check {name} has no paths"))
             .help("run a command Citrus understands (cargo …), put it in a group, or give it `#[paths(\"…\")]`"));
     }
-    let step = lowered(body, &env, item.span).unwrap_or_else(|| {
-        compiler.script(format!("check:{name}"), item.span, Vec::new(), env.clone())
-    });
+    let steps = if compiler.static_checks {
+        body.stmts
+            .iter()
+            .map(|stmt| match stmt {
+                super::ast::Stmt::Expr(expr) => process_step(expr, &env, item.span),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|steps| !steps.is_empty())
+            .ok_or_else(|| {
+                Error::at(
+                    item.span,
+                    format!("check {name} needs at least one static command"),
+                )
+            })?
+    } else {
+        vec![lowered(body, &env, item.span).unwrap_or_else(|| {
+            compiler.script(format!("check:{name}"), item.span, Vec::new(), env.clone())
+        })]
+    };
     Ok(Check {
         name: name.to_owned(),
         description: item.doc.clone(),
@@ -629,7 +647,7 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
         resources,
         meta,
         env,
-        steps: vec![step],
+        steps,
         group: from.group.clone(),
         narrows,
         via,
@@ -649,6 +667,10 @@ fn lowered(body: &Block, env: &[(String, String)], span: Span) -> Option<Step> {
         ([], Some(tail)) => &**tail,
         _ => return None,
     };
+    process_step(expr, env, span)
+}
+
+fn process_step(expr: &Expr, env: &[(String, String)], span: Span) -> Option<Step> {
     let Expr::Try(inner, _) = expr else {
         return None;
     };
@@ -977,6 +999,7 @@ pub fn compile(
     sources: &Sources,
     root: &Path,
     revision: Option<&str>,
+    static_checks: bool,
 ) -> Compiled<Project> {
     let mut interp = Interp::new(program, root);
     interp.revision = revision.map(str::to_owned);
@@ -999,6 +1022,7 @@ pub fn compile(
         interp,
         files: tools::RepoFiles::new(root, revision),
         shared,
+        static_checks,
         tools: Vec::new(),
         make: std::cell::OnceCell::new(),
     };
