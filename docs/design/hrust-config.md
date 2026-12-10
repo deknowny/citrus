@@ -76,3 +76,19 @@ yield `[code, stdout, stderr]`. Overrides are a list of `KEY=value` strings.
 Construct argv with hrust strings and lists, including `format!` and
 `Vec::extend` for interpolation and splats. `ci::var` reads the step's
 effective environment.
+
+## Delivery declarations
+
+`ci::artifact(name, json)?` and `ci::environment(name, json)?` accept JSON
+objects with the fields of the Citrus artifact and environment models.
+Use `"null"` for a lock-only environment. Artifact keys use the same
+declaration and Git input identities in both formats.
+
+`ci::release(name, environment, description, checks)?` returns a release
+handle. Use `ci::version(release, initial, scope)?` to configure versions.
+`ci::step(release, name, production)?` declares a step in execution order.
+Use `step_command` or `step_body` with that step handle to add work.
+`recover_command` and `recover_body` add recovery work to a step.
+`rollback_command` and `rollback_body` take the release handle.
+Body calls take a script path and a timeout in seconds. In release bodies,
+`ci::arg` exposes `version`, `previous`, `commit`, and `unit`.
