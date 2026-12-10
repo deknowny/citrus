@@ -118,24 +118,31 @@ impl Generator<'_> {
         }
     }
 
-    fn path_expr(&mut self, expr: &Expr, field: &str, handle: &str, depth: usize) {
+    fn path_expr(&mut self, expr: &Expr, field: &str, handle: &str, depth: usize, exclude: bool) {
         if depth > 64 {
             self.issue(expr.span(), "path expression is too deeply nested");
             return;
         }
-        if let Some(glob) = string(expr) {
+        if let Some(mut glob) = string(expr) {
+            if exclude {
+                glob.insert(0, '!');
+            }
             self.call(format_args!("ci::{field}({handle}, {})", list(&[glob])));
             return;
         }
         match expr {
             Expr::List(items, _) => {
                 for item in items {
-                    self.path_expr(item, field, handle, depth + 1);
+                    self.path_expr(item, field, handle, depth + 1, exclude);
                 }
             }
             Expr::Binary("+", a, b, _) => {
-                self.path_expr(a, field, handle, depth + 1);
-                self.path_expr(b, field, handle, depth + 1);
+                self.path_expr(a, field, handle, depth + 1, exclude);
+                self.path_expr(b, field, handle, depth + 1, exclude);
+            }
+            Expr::Binary("-", a, b, _) if !exclude => {
+                self.path_expr(a, field, handle, depth + 1, false);
+                self.path_expr(b, field, handle, depth + 1, true);
             }
             Expr::Path(names, _) if names.len() == 1 => {
                 if let Some(ItemKind::Const { value, .. }) = self
@@ -145,12 +152,12 @@ impl Generator<'_> {
                     .find(|item| item.name == names[0])
                     .map(|item| &item.kind)
                 {
-                    self.path_expr(value, field, handle, depth + 1);
+                    self.path_expr(value, field, handle, depth + 1, exclude);
                 } else {
                     self.issue(expr.span(), format!("unsupported {field} reference"));
                 }
             }
-            Expr::Call { callee, args, .. } if field == "paths" => {
+            Expr::Call { callee, args, .. } if field == "paths" && !exclude => {
                 if let (Expr::Path(parts, _), [selector]) = (&**callee, args.as_slice())
                     && let [std, paths, adapter] = parts.as_slice()
                     && std == "std"
@@ -177,7 +184,7 @@ impl Generator<'_> {
             match attr.name.as_str() {
                 field @ ("paths" | "reads") => {
                     for (_, expr) in &attr.args {
-                        self.path_expr(expr, field, handle, 0);
+                        self.path_expr(expr, field, handle, 0, false);
                     }
                 }
                 "profile" | "needs" => {
@@ -835,7 +842,10 @@ mod tests {
         let repo = Repo::discover_at(root).unwrap();
         let ci = format!(
             "{}\n{}",
-            include_str!("../tests/fixtures/hrust/profiled.ci"),
+            concat!(
+                include_str!("../tests/fixtures/hrust/profiled.ci"),
+                include_str!("../tests/fixtures/hrust/path-exclusions.ci")
+            ),
             r#"
 #[paths("src/**")]
 group components {
@@ -876,8 +886,14 @@ fn resume(r: Release) -> Result<()> { run!("touch recover") }
         assert!(issues.is_empty());
         std::fs::write(root.join(hrust_config::FILE), text).unwrap();
         normalize_legacy(&mut ci, &program);
-        let differences = parity(&repo, &ci, &sources, &["src/example.txt".into()]).unwrap();
-        assert!(differences.is_empty(), "{differences:#?}");
+        for path in [
+            "src/example.txt",
+            "assets/button.png",
+            "assets/draft/button.png",
+        ] {
+            let differences = parity(&repo, &ci, &sources, &[path.into()]).unwrap();
+            assert!(differences.is_empty(), "{path}: {differences:#?}");
+        }
     }
 
     #[test]
