@@ -352,6 +352,7 @@ fn condition_in(
     };
     let help = "conditions: touched(…), only(…), without(…), signal(\"…\"), selected(…), profile(…), with &&, || and !";
     Ok(match expr {
+        Expr::Condition(condition, _) => condition.clone(),
         Expr::Bool(flag, _) => Cond::Always(*flag),
         Expr::Unary("!", inner, _) => Cond::Not(Box::new(condition_in(inner, compiler, bound)?)),
         Expr::Binary(op @ ("&&" | "||"), left, right, _) => {
@@ -430,9 +431,18 @@ struct Reads {
     follows: Vec<String>,
 }
 
-fn understood(compiler: &Compiler, body: &Block) -> Compiled<Reads> {
+fn understood(compiler: &Compiler, body: &Block, attrs: &[Attr]) -> Compiled<Reads> {
     let mut found: Vec<&Expr> = Vec::new();
     tools::block_commands(body, &mut found);
+    if compiler.static_commands {
+        for (_, expr) in attrs
+            .iter()
+            .filter(|attr| attr.name == "inputs_command")
+            .flat_map(|attr| &attr.args)
+        {
+            tools::commands(expr, &mut found);
+        }
+    }
     let mut seen_fns: Vec<String> = Vec::new();
     let mut index = 0;
     while index < found.len() {
@@ -542,7 +552,7 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
         summaries,
         opaque,
         mut follows,
-    } = understood(compiler, body)?;
+    } = understood(compiler, body, &item.attrs)?;
     // Understood inputs select the check on their own only when every command
     // was understood; a plain process next to them needs `#[paths]`. Like a
     // Make recipe's files they choose the check without taking the path from
@@ -649,7 +659,7 @@ fn check(compiler: &mut Compiler, item: &Item, name: &str, from: &Inherited) -> 
     })
 }
 
-pub(super) fn static_steps(
+pub(crate) fn static_steps(
     body: &Block,
     env: &[(String, String)],
     name: &str,
@@ -660,6 +670,11 @@ pub(super) fn static_steps(
             super::ast::Stmt::Expr(expr) => process_step(expr, env, body.span),
             _ => None,
         })
+        .chain(
+            body.tail
+                .iter()
+                .map(|expr| lowered_tail(expr, env, body.span)),
+        )
         .collect::<Option<Vec<_>>>()
         .filter(|steps| !steps.is_empty())
         .ok_or_else(|| {
@@ -679,6 +694,15 @@ fn lowered(body: &Block, env: &[(String, String)], span: Span) -> Option<Step> {
         _ => return None,
     };
     process_step(expr, env, span)
+}
+
+fn lowered_tail(expr: &Expr, env: &[(String, String)], span: Span) -> Option<Step> {
+    match expr {
+        Expr::Command { run: true, .. } => {
+            process_step(&Expr::Try(Box::new(expr.clone()), span), env, span)
+        }
+        _ => process_step(expr, env, span),
+    }
 }
 
 fn process_step(expr: &Expr, env: &[(String, String)], span: Span) -> Option<Step> {

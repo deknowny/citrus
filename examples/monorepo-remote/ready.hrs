@@ -1,0 +1,3 @@
+fn main() -> Result<(), String> {
+    ci::wait_tcp("localhost:5432", 60)
+}

@@ -1,0 +1,17 @@
+fn main() -> Result<(), String> {
+    let shop = ci::group("shop")?;
+    ci::paths_from(shop, "next", "@acme/shop")?;
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, shop)?;
+    ci::command(unit, "pnpm --dir . --filter @acme/shop run test")?;
+    let build = ci::check("build")?;
+    ci::in_group(build, shop)?;
+    ci::command(build, "pnpm --dir . --filter @acme/shop run build")?;
+
+    let ui = ci::group("ui")?;
+    ci::paths_from(ui, "package", "@acme/ui")?;
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, ui)?;
+    ci::command(unit, "pnpm --dir . --filter @acme/ui run test")?;
+    Ok(())
+}

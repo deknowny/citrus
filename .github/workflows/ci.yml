@@ -25,7 +25,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # The CLI tests keep their state in Postgres (CITRUS_TEST_STATE; each
-      # throwaway repository its own schema), as citrus.ci's `test` check:
+      # throwaway repository its own schema), as citrus.hrs's `test` check:
       # the same postgres:17 with room for the tests' many processes. Not a
       # `services:` container: those run on Linux runners only and take no
       # server flags (max_connections).

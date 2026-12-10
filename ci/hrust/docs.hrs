@@ -1,0 +1,3 @@
+fn main() -> Result<(), String> {
+    ci::check_links("**/*.md")
+}

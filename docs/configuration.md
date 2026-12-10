@@ -91,8 +91,7 @@ registers declarations. Citrus runs check and service commands during execution.
   pool agent labels.
 
 See the [Make example](../examples/make/citrus.hrs) for `run!` and the
-[profile and service example](../examples/profiled/citrus.hrs) for both
-configuration formats.
+[profile and service example](../examples/profiled/citrus.hrs) for profiles and lifecycle commands.
 
 ## Values Citrus fills in
 
@@ -162,3 +161,33 @@ clock runs only while its own commands run: waiting for the checkout's turn
 or for a lane (`citrus lane run`) does not count. A hung batch goes back to
 the queue once per run; a second hung check fails. A stopped batch's local run
 is cancelled with it, so its commands and the lanes they hold end too.
+
+
+Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
+mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.
+A body is a standalone hrust program. Services accept `start_body`,
+`ready_body`, and `stop_body`. For a command inside a body whose inputs Citrus
+can infer, declare it with `ci::inputs_command(handle, text)`. Use
+`ci::paths_from(handle, adapter, selector)` for Cargo, Next.js, and package
+closures. For plan tests, register `ci::plan_test(name, path)` and use
+`ci::plan_of(paths)` and `ci::selects(plan, name)` in the test program.
+See [the hrust configuration design](design/hrust-config.md) for deployment
+declarations and command output.
+
+### Migrating a legacy configuration
+
+Run `citrus migrate` to generate `citrus.hrs` alongside the existing
+configuration. It exits with status 1 when it reports unsupported constructs,
+with a file, line, and column for each. The generated configuration reports
+an error until you complete those edits. Existing `citrus.hrs` files are
+preserved.
+
+Run `citrus migrate --check` to compare declarations, effective input
+globs, cache eligibility, static argv, deployment settings and step order.
+It also compares the plans for every legacy profile. By default the sample
+contains the repository's files other than the legacy configuration and the
+root `citrus.hrs`. Pass `--paths-file FILE` for a specific change set, one
+path per line. The comparison reads both formats directly. It compares
+signal command declarations without invoking them. Manually rewritten
+dynamic bodies need behavioral tests. Configuration filenames and source
+locations do not participate in the comparison.

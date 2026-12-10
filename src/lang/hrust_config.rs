@@ -21,23 +21,31 @@ struct Registry {
     registered_bytes: usize,
     default_cache: Option<bool>,
     delivery: Delivery,
+    options: Vec<Attr>,
+    tests: BTreeMap<String, String>,
 }
 
 struct Declaration {
     name: String,
     kind: Kind,
     description: Option<String>,
-    paths: Vec<String>,
-    reads: Vec<String>,
     cache: Option<bool>,
     env: Vec<(String, String)>,
     profiles: Vec<usize>,
     needs: Vec<usize>,
+    attrs: Vec<Attr>,
 }
 
 enum Entry {
     Command(String),
-    Body { script: String, timeout: u64 },
+    Argv {
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    Body {
+        script: String,
+        timeout: u64,
+    },
 }
 
 enum Kind {
@@ -83,12 +91,11 @@ impl Registry {
             name: name.to_owned(),
             kind,
             description: None,
-            paths: Vec::new(),
-            reads: Vec::new(),
             cache: None,
             env: Vec::new(),
             profiles: Vec::new(),
             needs: Vec::new(),
+            attrs: Vec::new(),
         });
         Ok(HostValue::Int(handle))
     }
@@ -235,13 +242,10 @@ fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String
                 let [HostValue::Int(handle), HostValue::Strs(globs)] = args else {
                     unreachable!("host signature")
                 };
-                let item = r.target(*handle)?;
-                let paths = if name == "ci::paths" {
-                    &mut item.paths
-                } else {
-                    &mut item.reads
-                };
-                paths.extend(globs.iter().cloned());
+                r.target(*handle)?.attrs.push(attribute(
+                    &name[4..],
+                    globs.iter().cloned().map(literal).collect(),
+                ));
                 Ok(HostValue::Unit)
             },
         );
@@ -461,6 +465,7 @@ fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String
     }
 
     register_delivery(&mut engine, &registry);
+    register_planner(&mut engine, &registry);
 
     let script = engine
         .compile_with(source, FILE, read)
@@ -522,8 +527,6 @@ fn program(
 
     for (index, declaration) in registry.declarations.into_iter().enumerate() {
         let mut attrs = vec![
-            attr("paths", strings(declaration.paths)),
-            attr("reads", strings(declaration.reads)),
             attr("profile", references(declaration.profiles)),
             attr("needs", references(declaration.needs)),
             Attr {
@@ -536,6 +539,7 @@ fn program(
                 span,
             },
         ];
+        attrs.extend(declaration.attrs);
         if let Some(cache) = declaration.cache {
             attrs.push(attr("cache", vec![Expr::Bool(cache, span)]));
         }
@@ -622,14 +626,14 @@ fn program(
             item
         })
         .collect();
-    Ok(Program {
-        items,
-        inner: registry
+    let mut inner = registry.options;
+    inner.extend(
+        registry
             .default_cache
             .into_iter()
-            .map(|cache| attr("cache", vec![Expr::Bool(cache, span)]))
-            .collect(),
-    })
+            .map(|cache| attr("cache", vec![Expr::Bool(cache, span)])),
+    );
+    Ok(Program { items, inner })
 }
 
 pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), String> {
@@ -657,10 +661,12 @@ pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), S
         .join()
         .map_err(|_| format!("{FILE}: the hrust configuration thread panicked"))??;
     let delivery = std::mem::take(&mut registry.delivery);
+    let tests = std::mem::take(&mut registry.tests);
     let program =
         program(registry, root, revision, &mut sources).map_err(|error| sources.render(&error))?;
     let mut project = compile::compile(&program, &sources, root, revision, true)
         .map_err(|error| sources.render(&error))?;
+    project.plan_tests = tests;
     delivery
         .lower(&mut project, root, revision, &mut sources)
         .map_err(|error| sources.render(&error))?;
@@ -714,6 +720,22 @@ fn lower_body(
         .map(|entry| {
             let expr = match entry {
                 Entry::Command(command) => parser::static_command(command, span)?,
+                Entry::Argv { argv, env } => {
+                    let word =
+                        |text| super::ast::CmdWord::Word(vec![super::ast::CmdPiece::Lit(text)]);
+                    Expr::Try(
+                        Box::new(Expr::Command {
+                            run: true,
+                            words: argv.into_iter().map(word).collect(),
+                            env: env
+                                .into_iter()
+                                .map(|(key, value)| (key, word(value)))
+                                .collect(),
+                            span,
+                        }),
+                        span,
+                    )
+                }
                 Entry::Body { script, timeout } => {
                     let source = read_source(root, revision, Path::new(&script))
                         .map_err(|error| Error::at(span, error))?;
@@ -730,6 +752,7 @@ fn lower_body(
                                 Arc::default(),
                             )?;
                             hrs::register_args(&mut engine, Vec::new());
+                            hrs::register_runtime(&mut engine, &root, Duration::from_secs(timeout));
                             let modules =
                                 std::cell::RefCell::new(std::collections::BTreeMap::new());
                             engine
@@ -833,6 +856,32 @@ impl Delivery {
         sources: &mut Sources,
     ) -> Result<(), Error> {
         let span = Span::default();
+        for (name, env) in &self.environments {
+            if let Some(env) = env {
+                for (workload, spec) in &env.workloads {
+                    if !self.artifacts.contains_key(&spec.artifact) {
+                        return Err(Error::at(
+                            span,
+                            format!(
+                                "environment {name}: workload {workload} refers to unknown artifact {}",
+                                spec.artifact
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, release) in &self.releases {
+            if !self.environments.contains_key(&release.unit.environment) {
+                return Err(Error::at(
+                    span,
+                    format!(
+                        "release {name}: unknown environment {}",
+                        release.unit.environment
+                    ),
+                ));
+            }
+        }
         let mut releases = self.releases;
         let mut lower = |entries| {
             let body = lower_body(entries, root, revision, sources, span)?;
@@ -1028,6 +1077,25 @@ fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             Ok(HostValue::Int(handle))
         },
     );
+    register(
+        engine,
+        registry,
+        "ci::rollback_production",
+        &[Int, Bool],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(release), HostValue::Bool(production)] = args else {
+                unreachable!("host signature")
+            };
+            r.delivery
+                .release(*release)?
+                .1
+                .rollback
+                .get_or_insert_with(|| ReleaseStep::new("rollback".to_owned(), false))
+                .production = *production;
+            Ok(HostValue::Unit)
+        },
+    );
     for (name, lane) in [
         ("ci::step_command", "run"),
         ("ci::step_body", "run"),
@@ -1035,6 +1103,8 @@ fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
         ("ci::recover_body", "recover"),
         ("ci::rollback_command", "rollback"),
         ("ci::rollback_body", "rollback"),
+        ("ci::rollback_recover_command", "rollback_recover"),
+        ("ci::rollback_recover_body", "rollback_recover"),
     ] {
         let body = name.ends_with("_body");
         let params: &[HostType] = if body { &[Int, Str, Int] } else { &[Int, Str] };
@@ -1052,14 +1122,18 @@ fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             let HostValue::Int(handle) = args[0] else {
                 unreachable!("host signature")
             };
-            let entries = if lane == "rollback" {
-                &mut r
+            let entries = if lane.starts_with("rollback") {
+                let rollback = r
                     .delivery
                     .release(handle)?
                     .1
                     .rollback
-                    .get_or_insert_with(|| ReleaseStep::new("rollback".to_owned(), false))
-                    .run
+                    .get_or_insert_with(|| ReleaseStep::new("rollback".to_owned(), false));
+                if lane == "rollback" {
+                    &mut rollback.run
+                } else {
+                    &mut rollback.recover
+                }
             } else {
                 let index = handle
                     .checked_neg()
@@ -1079,6 +1153,341 @@ fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             Ok(HostValue::Unit)
         });
     }
+}
+
+fn literal(value: String) -> Expr {
+    Expr::Str(vec![StrPart::Lit(value)], Span::default())
+}
+
+fn attribute(name: &str, args: Vec<Expr>) -> Attr {
+    Attr {
+        name: name.into(),
+        args: args.into_iter().map(|arg| (None, arg)).collect(),
+        span: Span::default(),
+    }
+}
+
+fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
+    use HostType::{Int, Str, Strs, Unit};
+    register(
+        engine,
+        registry,
+        "ci::argv",
+        &[Int, Str, Strs, Strs],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(phase),
+                HostValue::Strs(argv),
+                HostValue::Strs(env),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            if argv.first().is_none_or(String::is_empty)
+                || argv.iter().any(|arg| arg.contains('\0'))
+            {
+                return Err("invalid argv".into());
+            }
+            let env = env
+                .iter()
+                .map(|entry| {
+                    let (key, value) = entry.split_once('=').ok_or("expected KEY=value")?;
+                    if key.is_empty() || entry.contains('\0') {
+                        return Err("invalid command environment");
+                    }
+                    Ok((key.to_owned(), value.to_owned()))
+                })
+                .collect::<Result<_, _>>()?;
+            r.get(*handle)?.entries(phase)?.push(Entry::Argv {
+                argv: argv.clone(),
+                env,
+            });
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::inputs_command",
+        &[Int, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Str(command)] = args else {
+                unreachable!("host signature")
+            };
+            let mut expr = parser::static_command(command.clone(), Span::default())
+                .map_err(|error| error.message)?;
+            let Expr::Try(command, _) = &mut expr else {
+                unreachable!("static command")
+            };
+            let Expr::Command { run, .. } = &mut **command else {
+                unreachable!("static command")
+            };
+            *run = false;
+            let item = r.get(*handle)?;
+            if !matches!(item.kind, Kind::Check { .. }) {
+                return Err("command inputs belong to a check".into());
+            }
+            item.attrs.push(attribute("inputs_command", vec![expr]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::plan_test",
+        &[Str, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Str(script)] = args else {
+                unreachable!("host signature")
+            };
+            let name = delivery_name(name)?;
+            if r.tests.insert(name.clone(), script.clone()).is_some() {
+                return Err(format!("duplicate plan test {name}"));
+            }
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::paths_from",
+        &[Int, Str, Str],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(adapter),
+                HostValue::Str(selector),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            if !matches!(adapter.as_str(), "cargo" | "next" | "package") {
+                return Err(format!("unknown path adapter {adapter}"));
+            }
+            let span = Span::default();
+            let call = Expr::Call {
+                callee: Box::new(Expr::Path(
+                    vec!["std".into(), "paths".into(), adapter.clone()],
+                    span,
+                )),
+                args: vec![literal(selector.clone())],
+                span,
+            };
+            r.target(*handle)?
+                .attrs
+                .push(attribute("paths", vec![call]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::when",
+        &[Int, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Int(handle), HostValue::Str(condition)] = args else {
+                unreachable!("host signature")
+            };
+            let condition: crate::model::Cond =
+                serde_json::from_str(condition).map_err(|error| format!("condition: {error}"))?;
+            r.target(*handle)?.attrs.push(attribute(
+                "when",
+                vec![Expr::Condition(condition, Span::default())],
+            ));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::toolchain",
+        &[Strs],
+        Unit,
+        |r, args| {
+            let [HostValue::Strs(paths)] = args else {
+                unreachable!("host signature")
+            };
+            r.options.push(attribute(
+                "toolchain",
+                paths.iter().cloned().map(literal).collect(),
+            ));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::project_string",
+        &[Str, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Str(value)] = args else {
+                unreachable!("host signature")
+            };
+            if !matches!(name.as_str(), "main" | "logs" | "receipts") {
+                return Err(format!("unknown project string option {name}"));
+            }
+            r.options
+                .push(attribute(name, vec![literal(value.clone())]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::image",
+        &[Str, Str, Str],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Str(file),
+                HostValue::Str(target),
+                HostValue::Str(context),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            let mut attr = attribute("image", Vec::new());
+            attr.args
+                .push((Some("dockerfile".into()), literal(file.clone())));
+            attr.args
+                .push((Some("context".into()), literal(context.clone())));
+            if !target.is_empty() {
+                attr.args
+                    .push((Some("target".into()), literal(target.clone())));
+            }
+            r.options.push(attr);
+            Ok(HostValue::Unit)
+        },
+    );
+    for name in [
+        "ci::runner",
+        "ci::signals",
+        "ci::prepare",
+        "ci::after_merge",
+        "ci::free_version",
+    ] {
+        let params: &[HostType] = if name == "ci::runner" {
+            &[Str, Str]
+        } else {
+            &[Str]
+        };
+        register(engine, registry, name, params, Unit, move |r, args| {
+            let span = Span::default();
+            let mut attr = attribute(&name[4..], Vec::new());
+            for (index, arg) in args.iter().enumerate() {
+                let HostValue::Str(command) = arg else {
+                    unreachable!("host signature")
+                };
+                if index == 1 && command.is_empty() {
+                    continue;
+                }
+                let Expr::Try(command, _) =
+                    parser::static_command(command.clone(), span).map_err(|error| error.message)?
+                else {
+                    unreachable!("static command")
+                };
+                let Expr::Command { env, words, .. } = *command else {
+                    unreachable!("static command")
+                };
+                attr.args.push((
+                    (index == 1).then(|| "status".into()),
+                    Expr::Command {
+                        run: false,
+                        env,
+                        words,
+                        span,
+                    },
+                ));
+            }
+            r.options.push(attr);
+            Ok(HostValue::Unit)
+        });
+    }
+}
+
+pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOutcome>, String> {
+    let (project, _) = load(root, None)?;
+    let mut outcomes = Vec::new();
+    for (name, script) in project.plan_tests {
+        if filter.is_some_and(|filter| {
+            !name.contains(filter) && !name.replace('-', "_").contains(filter)
+        }) {
+            continue;
+        }
+        let root = root.to_path_buf();
+        let failure = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || {
+                let mut engine = Engine::new();
+                engine
+                    .memory(32 << 20)
+                    .fuel(1_000_000)
+                    .timeout(Duration::from_secs(2));
+                let plans = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+                let stored = plans.clone();
+                let checkout = root.clone();
+                engine.register_fn(
+                    "ci::plan_of",
+                    &[HostType::Strs],
+                    HostType::Int,
+                    move |args| {
+                        let [HostValue::Strs(paths)] = args else {
+                            unreachable!("host signature")
+                        };
+                        let change = crate::plan::Change {
+                            paths: paths.clone(),
+                            ..Default::default()
+                        };
+                        let result = crate::plan::planner(&checkout)(&change)
+                            .map_err(|error| error.to_string())?;
+                        let mut plans = stored.lock().map_err(|error| error.to_string())?;
+                        if plans.len() >= 128 {
+                            return Err("plan test exceeded 128 plans".into());
+                        }
+                        let handle = plans.len() as i64;
+                        plans.push(result.targets);
+                        Ok(HostValue::Int(handle))
+                    },
+                );
+                engine.register_fn(
+                    "ci::selects",
+                    &[HostType::Int, HostType::Str],
+                    HostType::Bool,
+                    move |args| {
+                        let [HostValue::Int(handle), HostValue::Str(name)] = args else {
+                            unreachable!("host signature")
+                        };
+                        let plans = plans.lock().map_err(|error| error.to_string())?;
+                        let selected = plans.get(*handle as usize).ok_or("unknown plan handle")?;
+                        Ok(HostValue::Bool(selected.contains(name)))
+                    },
+                );
+                let source = read_source(&root, None, Path::new(&script))?;
+                let compiled = engine
+                    .compile_with(&source, &script, &|path| {
+                        read_source(&root, None, path).ok()
+                    })
+                    .map_err(|diag| diag.render(&script))?;
+                let outcome = engine.run(&compiled, &[]);
+                if outcome.code != 0 {
+                    return Err(outcome.stderr);
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?
+            .join()
+            .map_err(|_| "the hrust plan test thread panicked".to_owned())?
+            .err();
+        outcomes.push(super::TestOutcome { name, failure });
+    }
+    Ok(outcomes)
 }
 
 #[cfg(test)]
