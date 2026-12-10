@@ -830,6 +830,11 @@ mod tests {
             "{}\n{}",
             include_str!("../tests/fixtures/hrust/profiled.ci"),
             r#"
+#[paths("src/**")]
+group components {
+    check worker::unit { run!("echo unit")?; }
+}
+
 #[inputs("src/**")]
 artifact demo;
 
