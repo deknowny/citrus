@@ -469,7 +469,9 @@ fn understood(compiler: &Compiler, body: &Block, attrs: &[Attr]) -> Compiled<Rea
     let mut opaque = false;
     for expr in found {
         let Expr::Command { words, span, .. } = expr else {
-            if matches!(expr, Expr::HrustBody { .. }) {
+            if matches!(expr, Expr::HrustBody { .. })
+                && !attrs.iter().any(|attr| attr.name == "inputs_complete")
+            {
                 opaque = true;
             }
             if let Expr::Call { callee, .. } = expr
