@@ -459,6 +459,9 @@ fn understood(compiler: &Compiler, body: &Block) -> Compiled<Reads> {
     let mut opaque = false;
     for expr in found {
         let Expr::Command { words, span, .. } = expr else {
+            if matches!(expr, Expr::HrustBody { .. }) {
+                opaque = true;
+            }
             if let Expr::Call { callee, .. } = expr
                 && let Expr::Path(segments, _) = &**callee
                 && segments.first().is_some_and(|first| first == "std")
@@ -658,7 +661,7 @@ fn static_steps(body: &Block, env: &[(String, String)], name: &str) -> Compiled<
         .ok_or_else(|| {
             Error::at(
                 body.span,
-                format!("{name} needs at least one static command"),
+                format!("{name} needs at least one command or hrust body"),
             )
         })
 }
@@ -675,6 +678,26 @@ fn lowered(body: &Block, env: &[(String, String)], span: Span) -> Option<Step> {
 }
 
 fn process_step(expr: &Expr, env: &[(String, String)], span: Span) -> Option<Step> {
+    if let Expr::HrustBody {
+        script,
+        digest,
+        timeout,
+        ..
+    } = expr
+    {
+        let work = Work::Hrust {
+            script: script.clone(),
+            digest: digest.clone(),
+            timeout: *timeout,
+            args: Vec::new(),
+            env: env.to_vec(),
+        };
+        return Some(Step {
+            span,
+            label: work.label(),
+            work,
+        });
+    }
     let Expr::Try(inner, _) = expr else {
         return None;
     };
@@ -1252,12 +1275,16 @@ pub fn compile(
                     None => None,
                 };
                 let name = dash(&item.name);
-                let phase = |label: &str, body: Option<&Block>| {
+                let mut phase = |label: &str, body: Option<&Block>| {
                     let Some(body) = body else {
                         return Ok(Vec::new());
                     };
                     if compiler.static_commands {
-                        static_steps(body, &[], &format!("service {name} {label}"))
+                        static_steps(
+                            body,
+                            &compiler.env(&item.attrs)?,
+                            &format!("service {name} {label}"),
+                        )
                     } else {
                         Ok(vec![compiler.script(
                             format!("service-{label}:{name}"),
@@ -1334,18 +1361,26 @@ pub fn compile(
                 project.checks.push(compiled);
             }
             ItemKind::Task { body } => {
-                let step = lowered(body, &[], item.span).unwrap_or_else(|| {
-                    compiler.script(
-                        format!("task:{}", dash(&item.name)),
-                        item.span,
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                });
+                let steps = if compiler.static_commands {
+                    static_steps(
+                        body,
+                        &compiler.env(&item.attrs)?,
+                        &format!("task {}", item.name),
+                    )?
+                } else {
+                    vec![lowered(body, &[], item.span).unwrap_or_else(|| {
+                        compiler.script(
+                            format!("task:{}", dash(&item.name)),
+                            item.span,
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    })]
+                };
                 project.tasks.push(Task {
                     name: dash(&item.name),
                     about: item.doc.clone().unwrap_or_default(),
-                    steps: vec![step],
+                    steps,
                     span: item.span,
                 });
             }

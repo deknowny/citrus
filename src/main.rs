@@ -324,7 +324,7 @@ enum Command {
         #[arg(long)]
         target_dir: Option<std::path::PathBuf>,
     },
-    /// Run a task declared in citrus.ci (no name: list the tasks).
+    /// Run a task declared in the Citrus configuration (no name: list the tasks).
     Do { task: Option<String> },
     /// Check that this repository is set up so Citrus can be trusted.
     Doctor,
@@ -4984,7 +4984,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
     let project = context
         .project
         .as_ref()
-        .context("tasks live in citrus.ci; this repository has none")?;
+        .context("this repository has no Citrus configuration")?;
     let Some(name) = task else {
         if json {
             let tasks: Vec<Value> = project.tasks.iter().map(|task| json!({"task": task.name, "about": task.about, "steps": task.steps.iter().map(|step| &step.label).collect::<Vec<_>>()})).collect();
@@ -4993,7 +4993,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
                 serde_json::to_string_pretty(&json!({"schema": SCHEMA, "tasks": tasks}))?
             );
         } else if project.tasks.is_empty() {
-            println!("no tasks in citrus.ci");
+            println!("no tasks in the Citrus configuration");
         } else {
             for task in &project.tasks {
                 println!("  {:<24} {}", task.name, task.about);
@@ -5019,7 +5019,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
         })?;
     let (_, sources) = model::load(&context.repo.root)
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
-        .context("citrus.ci disappeared")?;
+        .context("Citrus configuration disappeared")?;
     let started = std::time::Instant::now();
     for (index, step) in task.steps.iter().enumerate() {
         let (file, line, _) = sources.locate(step.span);

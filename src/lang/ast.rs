@@ -190,6 +190,13 @@ impl CmdWord {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
+    /// A Run-phase body registered by a hrust configuration.
+    HrustBody {
+        script: String,
+        digest: String,
+        timeout: u64,
+        span: Span,
+    },
     Unit(Span),
     Bool(bool, Span),
     Int(i64, Span),
@@ -244,7 +251,8 @@ pub enum Expr {
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
-            Expr::Unit(span)
+            Expr::HrustBody { span, .. }
+            | Expr::Unit(span)
             | Expr::Bool(_, span)
             | Expr::Int(_, span)
             | Expr::Duration(_, span)

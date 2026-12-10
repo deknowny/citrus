@@ -44,6 +44,14 @@ pub enum Work {
     LinksCheck {
         pattern: String,
     },
+    /// A standalone hrust body in the checkout.
+    Hrust {
+        script: String,
+        digest: String,
+        timeout: u64,
+        args: Vec<(String, String)>,
+        env: Vec<(String, String)>,
+    },
     /// A body written in language v2 (`check:name`, `step:release:name`, …);
     /// `digest` changes with its source, `args` are the release's values.
     Script {
@@ -71,6 +79,7 @@ impl Work {
             Work::WaitFile { path, .. } => format!("wait.file {path}"),
             Work::Copy { from, to } => format!("copy {from} → {to}"),
             Work::LinksCheck { pattern } => format!("links.check {pattern}"),
+            Work::Hrust { script, .. } => format!("hrust {script}"),
             Work::Script { item, .. } => item.clone(),
         }
     }
@@ -108,6 +117,25 @@ impl Work {
             },
             Work::LinksCheck { pattern } => Work::LinksCheck {
                 pattern: apply(pattern),
+            },
+            Work::Hrust {
+                script,
+                digest,
+                timeout,
+                args,
+                env,
+            } => Work::Hrust {
+                script: script.clone(),
+                digest: digest.clone(),
+                timeout: *timeout,
+                args: args
+                    .iter()
+                    .map(|(key, value)| (key.clone(), apply(value)))
+                    .collect(),
+                env: env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), apply(value)))
+                    .collect(),
             },
             Work::Script {
                 item,
@@ -148,6 +176,17 @@ impl Work {
             }
             Work::Copy { from, to } => out.extend(["copy".into(), from.clone(), to.clone()]),
             Work::LinksCheck { pattern } => out.extend(["links.check".into(), pattern.clone()]),
+            Work::Hrust {
+                script,
+                digest,
+                timeout,
+                ..
+            } => out.extend([
+                "hrust".into(),
+                script.clone(),
+                digest.clone(),
+                timeout.to_string(),
+            ]),
             Work::Script { item, digest, .. } => {
                 out.extend(["script".into(), item.clone(), digest.clone()])
             }
@@ -546,6 +585,32 @@ pub fn execute_env(
                 std::thread::sleep(Duration::from_millis(500));
             }
             Ok(0)
+        }
+        Work::Hrust {
+            script,
+            timeout,
+            args,
+            env,
+            ..
+        } => {
+            let env = env.iter().chain(extra).cloned().collect::<Vec<_>>();
+            let env = resolve_env(&env, root);
+            Ok(
+                match crate::lang::hrs::run_body(
+                    root,
+                    &env,
+                    script,
+                    Duration::from_secs(*timeout),
+                    args,
+                    stdout_to_stderr,
+                ) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        1
+                    }
+                },
+            )
         }
         Work::Script {
             item, args, env, ..

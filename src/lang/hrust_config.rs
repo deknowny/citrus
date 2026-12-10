@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use hrust::engine::{Engine, HostType, HostValue};
 
 use super::ast::{Attr, Block, Expr, Item, ItemKind, Program, Stmt, StrPart};
@@ -32,21 +34,41 @@ struct Declaration {
     needs: Vec<usize>,
 }
 
+enum Entry {
+    Command(String),
+    Body { script: String, timeout: u64 },
+}
+
 enum Kind {
+    Task {
+        commands: Vec<Entry>,
+    },
     Group,
     Profile,
     Service {
-        start: Vec<String>,
-        ready: Vec<String>,
-        stop: Vec<String>,
+        start: Vec<Entry>,
+        ready: Vec<Entry>,
+        stop: Vec<Entry>,
         limit: Option<i64>,
         requires: Vec<String>,
     },
     Check {
         group: Option<usize>,
         touched: Option<Vec<String>>,
-        commands: Vec<String>,
+        commands: Vec<Entry>,
     },
+}
+
+impl Declaration {
+    fn entries(&mut self, phase: &str) -> Result<&mut Vec<Entry>, String> {
+        match (&mut self.kind, phase) {
+            (Kind::Check { commands, .. } | Kind::Task { commands }, "command") => Ok(commands),
+            (Kind::Service { start, .. }, "start") => Ok(start),
+            (Kind::Service { ready, .. }, "ready") => Ok(ready),
+            (Kind::Service { stop, .. }, "stop") => Ok(stop),
+            _ => Err(format!("`{}` does not accept a {phase} body", self.name)),
+        }
+    }
 }
 
 impl Registry {
@@ -119,7 +141,7 @@ fn register(
     });
 }
 
-fn evaluate(source: &str) -> Result<Registry, String> {
+fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String> {
     use HostType::{Bool, Int, Str, Strs, Unit};
 
     let registry = Arc::new(Mutex::new(Registry::default()));
@@ -128,7 +150,13 @@ fn evaluate(source: &str) -> Result<Registry, String> {
         .fuel(1_000_000)
         .memory(32 << 20)
         .timeout(Duration::from_secs(2));
-    for name in ["ci::check", "ci::group", "ci::profile", "ci::service"] {
+    for name in [
+        "ci::check",
+        "ci::group",
+        "ci::profile",
+        "ci::service",
+        "ci::task",
+    ] {
         register(&mut engine, &registry, name, &[Str], Int, move |r, args| {
             let [HostValue::Str(item)] = args else {
                 unreachable!("host signature")
@@ -141,6 +169,9 @@ fn evaluate(source: &str) -> Result<Registry, String> {
                 },
                 "ci::group" => Kind::Group,
                 "ci::profile" => Kind::Profile,
+                "ci::task" => Kind::Task {
+                    commands: Vec::new(),
+                },
                 _ => Kind::Service {
                     start: Vec::new(),
                     ready: Vec::new(),
@@ -256,11 +287,9 @@ fn evaluate(source: &str) -> Result<Registry, String> {
             let [HostValue::Int(handle), HostValue::Str(command)] = args else {
                 unreachable!("host signature")
             };
-            let check = r.get(*handle)?;
-            let Kind::Check { commands, .. } = &mut check.kind else {
-                return Err(format!("`{}` is not a check", check.name));
-            };
-            commands.push(command.clone());
+            r.get(*handle)?
+                .entries("command")?
+                .push(Entry::Command(command.clone()));
             Ok(HostValue::Unit)
         },
     );
@@ -327,9 +356,6 @@ fn evaluate(source: &str) -> Result<Registry, String> {
                 unreachable!("host signature")
             };
             let item = r.get(*handle)?;
-            if matches!(item.kind, Kind::Service { .. }) {
-                return Err(format!("`{}` is not a check, group, or profile", item.name));
-            }
             if key.is_empty()
                 || key == "@env_file"
                 || key.contains(['=', '\0'])
@@ -352,19 +378,9 @@ fn evaluate(source: &str) -> Result<Registry, String> {
                 let [HostValue::Int(handle), HostValue::Str(command)] = args else {
                     unreachable!("host signature")
                 };
-                let item = r.get(*handle)?;
-                let Kind::Service {
-                    start, ready, stop, ..
-                } = &mut item.kind
-                else {
-                    return Err(format!("`{}` is not a service", item.name));
-                };
-                let phase = match name {
-                    "ci::start" => start,
-                    "ci::ready" => ready,
-                    _ => stop,
-                };
-                phase.push(command.clone());
+                r.get(*handle)?
+                    .entries(&name[4..])?
+                    .push(Entry::Command(command.clone()));
                 Ok(HostValue::Unit)
             },
         );
@@ -409,8 +425,41 @@ fn evaluate(source: &str) -> Result<Registry, String> {
         },
     );
 
+    for (name, phase) in [
+        ("ci::body", "command"),
+        ("ci::start_body", "start"),
+        ("ci::ready_body", "ready"),
+        ("ci::stop_body", "stop"),
+    ] {
+        register(
+            &mut engine,
+            &registry,
+            name,
+            &[Int, Str, Int],
+            Unit,
+            move |r, args| {
+                let [
+                    HostValue::Int(handle),
+                    HostValue::Str(script),
+                    HostValue::Int(timeout),
+                ] = args
+                else {
+                    unreachable!("host signature");
+                };
+                if *timeout <= 0 {
+                    return Err("a body timeout must be positive".to_owned());
+                }
+                r.get(*handle)?.entries(phase)?.push(Entry::Body {
+                    script: script.clone(),
+                    timeout: *timeout as u64,
+                });
+                Ok(HostValue::Unit)
+            },
+        );
+    }
+
     let script = engine
-        .compile(source, FILE)
+        .compile_with(source, FILE, read)
         .map_err(|diag| diag.render(FILE))?;
     let outcome = engine.run(&script, &[]);
     if outcome.code != 0 {
@@ -427,7 +476,12 @@ fn evaluate(source: &str) -> Result<Registry, String> {
         .map_err(|error| error.to_string())
 }
 
-fn program(registry: Registry) -> Result<Program, Error> {
+fn program(
+    registry: Registry,
+    root: &Path,
+    revision: Option<&str>,
+    sources: &mut Sources,
+) -> Result<Program, Error> {
     let span = Span::default();
     let mut names = BTreeSet::new();
     let mut reference_names = Vec::new();
@@ -460,18 +514,7 @@ fn program(registry: Registry) -> Result<Program, Error> {
             .map(|index| Expr::Path(vec![reference_names[index].clone()], span))
             .collect()
     };
-    let body = |commands: Vec<String>| -> Result<Block, Error> {
-        let stmts = commands
-            .into_iter()
-            .map(|command| parser::static_command(command, span).map(Stmt::Expr))
-            .collect::<Result<_, _>>()?;
-        Ok(Block {
-            stmts,
-            tail: None,
-            span,
-        })
-    };
-    let phase = |commands: Vec<String>| (!commands.is_empty()).then(|| body(commands)).transpose();
+    let mut body = |entries: Vec<Entry>| lower_body(entries, root, revision, sources, span);
 
     for (index, declaration) in registry.declarations.into_iter().enumerate() {
         let mut attrs = vec![
@@ -495,6 +538,12 @@ fn program(registry: Registry) -> Result<Program, Error> {
         let (kind, group) = match declaration.kind {
             Kind::Group => (ItemKind::Group { items: Vec::new() }, None),
             Kind::Profile => (ItemKind::Profile, None),
+            Kind::Task { commands } => (
+                ItemKind::Task {
+                    body: body(commands)?,
+                },
+                None,
+            ),
             Kind::Service {
                 start,
                 ready,
@@ -513,6 +562,8 @@ fn program(registry: Registry) -> Result<Program, Error> {
                     )],
                     span,
                 });
+                let mut phase =
+                    |entries: Vec<Entry>| (!entries.is_empty()).then(|| body(entries)).transpose();
                 (
                     ItemKind::Service {
                         start: phase(start)?,
@@ -578,37 +629,185 @@ fn program(registry: Registry) -> Result<Program, Error> {
 }
 
 pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), String> {
-    let source = match revision {
-        Some(revision) => {
-            let output = crate::repo::git()
-                .arg("-C")
-                .arg(root)
-                .args(["show", &format!("{revision}:{FILE}")])
-                .output()
-                .map_err(|error| format!("{FILE} at {revision}: {error}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "{FILE} at {revision}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ));
-            }
-            String::from_utf8(output.stdout).map_err(|error| format!("{FILE}: {error}"))?
-        }
-        None => std::fs::read_to_string(hrs::inside(root, FILE)?)
-            .map_err(|error| format!("{FILE}: {error}"))?,
-    };
-    // Compile and run on the same large VM stack used by hrust check bodies.
-    let (registry, source) = std::thread::Builder::new()
+    let source = read_source(root, revision, Path::new(FILE))?;
+    let checkout = root.to_path_buf();
+    let rev = revision.map(str::to_owned);
+    let (registry, mut sources) = std::thread::Builder::new()
         .name("hrust-config".into())
         .stack_size(256 << 20)
-        .spawn(move || evaluate(&source).map(|registry| (registry, source)))
+        .spawn(move || {
+            let modules = std::cell::RefCell::new(std::collections::BTreeMap::new());
+            let registry = evaluate(&source, &|path| {
+                let text = read_source(&checkout, rev.as_deref(), path).ok()?;
+                modules
+                    .borrow_mut()
+                    .insert(path.to_path_buf(), text.clone());
+                Some(text)
+            })?;
+            let mut sources = Sources::default();
+            sources.add(FILE.into(), source);
+            sources.files.extend(modules.into_inner());
+            Ok::<_, String>((registry, sources))
+        })
         .map_err(|error| format!("cannot start the hrust configuration thread: {error}"))?
         .join()
         .map_err(|_| format!("{FILE}: the hrust configuration thread panicked"))??;
-    let mut sources = Sources::default();
-    sources.add(FILE.into(), source);
-    let program = program(registry).map_err(|error| sources.render(&error))?;
+    let program =
+        program(registry, root, revision, &mut sources).map_err(|error| sources.render(&error))?;
     let project = compile::compile(&program, &sources, root, revision, true)
         .map_err(|error| sources.render(&error))?;
     Ok((project, sources))
+}
+
+fn read_source(root: &Path, revision: Option<&str>, path: &Path) -> Result<String, String> {
+    if path
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(format!(
+            "{}: expected a checkout-relative source path",
+            path.display()
+        ));
+    }
+    let name = path.to_str().ok_or("source path is not UTF-8")?;
+    if let Some(revision) = revision {
+        let bytes = crate::repo::git()
+            .current_dir(root)
+            .args(["show", &format!("{revision}:{name}")])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !bytes.status.success() {
+            return Err(format!(
+                "{name} at {revision}: {}",
+                String::from_utf8_lossy(&bytes.stderr)
+            ));
+        }
+        String::from_utf8(bytes.stdout).map_err(|error| format!("{name}: {error}"))
+    } else {
+        std::fs::read_to_string(hrs::inside(root, name)?)
+            .map_err(|error| format!("{name}: {error}"))
+    }
+}
+
+fn lower_body(
+    entries: Vec<Entry>,
+    root: &Path,
+    revision: Option<&str>,
+    sources: &mut Sources,
+    span: Span,
+) -> Result<Block, Error> {
+    let stmts = entries
+        .into_iter()
+        .map(|entry| {
+            let expr = match entry {
+                Entry::Command(command) => parser::static_command(command, span)?,
+                Entry::Body { script, timeout } => {
+                    let source = read_source(root, revision, Path::new(&script))
+                        .map_err(|error| Error::at(span, error))?;
+                    let script_name = script.clone();
+                    let root = root.to_path_buf();
+                    let revision = revision.map(str::to_owned);
+                    let graph = std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn(move || {
+                            let mut engine = hrs::engine(
+                                &root,
+                                &[],
+                                Duration::from_secs(timeout),
+                                Arc::default(),
+                            )?;
+                            hrs::register_args(&mut engine, Vec::new());
+                            let modules =
+                                std::cell::RefCell::new(std::collections::BTreeMap::new());
+                            engine
+                                .compile_with(&source, &script_name, &|path| {
+                                    let text =
+                                        read_source(&root, revision.as_deref(), path).ok()?;
+                                    modules
+                                        .borrow_mut()
+                                        .insert(path.to_path_buf(), text.clone());
+                                    Some(text)
+                                })
+                                .map_err(|diag| diag.render(&script_name))?;
+                            let mut modules = modules.into_inner();
+                            modules.insert(script_name.into(), source);
+                            Ok::<_, String>(modules)
+                        })
+                        .map_err(|error| Error::at(span, error.to_string()))?
+                        .join()
+                        .map_err(|_| Error::at(span, "the hrust body compiler panicked"))?
+                        .map_err(|error| Error::at(span, error))?;
+                    let mut digest = Sha256::new();
+                    for (path, text) in graph {
+                        digest.update(path.as_os_str().as_encoded_bytes());
+                        digest.update([0]);
+                        digest.update(Sha256::digest(&text));
+                        if !sources.files.iter().any(|(known, _)| *known == path) {
+                            sources.add(path, text);
+                        }
+                    }
+                    Expr::HrustBody {
+                        script,
+                        timeout,
+                        digest: hex::encode(digest.finalize()),
+                        span,
+                    }
+                }
+            };
+            Ok(Stmt::Expr(expr))
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(Block {
+        stmts,
+        tail: None,
+        span,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_bodies_run_in_order_and_capture_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(FILE),
+            r#"
+fn main() -> Result<(), String> {
+    let task = ci::task("demo")?;
+    ci::env(task, "MODE", "task")?;
+    ci::command(task, "touch first")?;
+    ci::body(task, "body.hrs", 5)?;
+    ci::command(task, "touch last")?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("body.hrs"),
+            r#"
+fn main() -> Result<(), String> {
+    ci::read("first")?;
+    assert_eq!(ci::var("MODE")?, "task");
+    let argv = vec!["sh".to_string(), "-c".to_string(), "printf '%s' \"$MODE\"".to_string()];
+    let output = ci::exec_env(argv, vec!["MODE=override".to_string()], 2)?;
+    assert_eq!(output[0], "0");
+    assert_eq!(output[1], "override");
+    ci::status("fail", "intentional failure")?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+        let (project, _) = load(root, None).unwrap();
+        assert!(!root.join("first").exists());
+        let steps = &project.tasks[0].steps;
+        assert_eq!(steps.len(), 3);
+        assert_eq!(crate::model::execute(&steps[0], root, true).unwrap(), 0);
+        assert_eq!(crate::model::execute(&steps[1], root, true).unwrap(), 1);
+        assert!(!root.join("last").exists());
+    }
 }
