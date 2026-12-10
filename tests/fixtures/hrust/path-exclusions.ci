@@ -1,0 +1,10 @@
+
+const ASSETS = ["assets/**"];
+const DRAFTS = ["assets/draft/**"];
+const PUBLISHED = ASSETS - DRAFTS;
+
+#[paths(PUBLISHED)]
+#[reads(ASSETS - DRAFTS)]
+check assets {
+    run!("echo assets")?;
+}
