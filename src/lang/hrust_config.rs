@@ -66,7 +66,8 @@ impl Declaration {
             (Kind::Service { start, .. }, "start") => Ok(start),
             (Kind::Service { ready, .. }, "ready") => Ok(ready),
             (Kind::Service { stop, .. }, "stop") => Ok(stop),
-            _ => Err(format!("`{}` does not accept a {phase} body", self.name)),
+            (_, "command") => Err(format!("`{}` is not a check or task", self.name)),
+            _ => Err(format!("`{}` is not a service", self.name)),
         }
     }
 }
