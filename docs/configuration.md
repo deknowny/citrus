@@ -175,6 +175,9 @@ can infer, declare it with `ci::inputs_command(handle, text)`. Use
 `ci::paths_from(handle, adapter, selector)` for Cargo, Next.js, and package
 closures. For plan tests, register `ci::plan_test(name, path)` and use
 `ci::plan_of(paths)` and `ci::selects(plan, name)` in the test program.
+For long-running programs use `ci::run_logged(argv, seconds)` to stream both
+output streams to the check log. `ci::run_priority()` returns the priority Citrus
+gave the run, or `"0"` when it is unset.
 Use `ci::env_file(handle, path)` to load a checkout-relative environment file,
 `ci::meta(handle, json)` for metadata, and `ci::covers(handle, names)` for checks
 covered by this check. Use `ci::work_board("origin", origin)` to share a work

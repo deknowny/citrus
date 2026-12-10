@@ -122,6 +122,66 @@ fn exec(
     result
 }
 
+/// Stream a long-running command into the check log, keeping its output out of the VM.
+fn run_logged(
+    root: &Path,
+    env: &[(String, String)],
+    argv: &[String],
+    timeout: Duration,
+    stdout_to_stderr: bool,
+) -> Result<(), String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| "an empty command".to_owned())?;
+    let label = argv.join(" ");
+    eprintln!("── {label}");
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .envs(env.iter().cloned())
+        .current_dir(root)
+        .stdin(Stdio::null());
+    if stdout_to_stderr {
+        use std::os::fd::AsFd;
+        command.stdout(Stdio::from(
+            std::io::stderr()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|error| error.to_string())?,
+        ));
+    }
+    // Keep the command in the check's process group so cancellation reaches it.
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    let start = Instant::now();
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("`{label}` exited with {status}")),
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => break format!("`{label}` did not finish in {}s", timeout.as_secs()),
+            Err(error) => break format!("waiting for `{label}`: {error}"),
+        }
+    };
+    // SAFETY: child is an owned process and has not been reaped. Give lane
+    // launchers a chance to forward termination and release their lease.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let grace = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < grace {
+        match child.try_wait() {
+            Ok(Some(_)) => return Err(result),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(result)
+}
+
 /// The last `lines` lines of `text`.
 fn tail(text: &str, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
@@ -156,6 +216,7 @@ pub fn engine(
     env: &[(String, String)],
     budget: Duration,
     failed: Arc<Mutex<Vec<String>>>,
+    stdout_to_stderr: bool,
 ) -> Result<Engine, String> {
     let base = root
         .canonicalize()
@@ -172,6 +233,28 @@ pub fn engine(
     let remaining =
         move |value: &HostValue| seconds(value).min(budget.saturating_sub(started.elapsed()));
     let env: Arc<Vec<(String, String)>> = Arc::new(env.to_vec());
+
+    let (r, e) = (base.clone(), env.clone());
+    engine.register_fn(
+        "ci::run_logged",
+        &[HostType::Strs, HostType::Int],
+        HostType::Unit,
+        move |args| {
+            run_logged(
+                &r,
+                &e,
+                &strings(&args[0]),
+                remaining(&args[1]),
+                stdout_to_stderr,
+            )?;
+            Ok(HostValue::Unit)
+        },
+    );
+    engine.register_fn("ci::run_priority", &[], HostType::Str, move |_| {
+        Ok(HostValue::Str(
+            std::env::var("CITRUS_RUN_PRIORITY").unwrap_or_else(|_| "0".to_owned()),
+        ))
+    });
 
     let (r, e) = (base.clone(), env.clone());
     engine.register_fn(
@@ -373,7 +456,7 @@ fn run_program(
         .stack_size(256 << 20)
         .spawn(move || {
             let failed = Arc::new(Mutex::new(Vec::new()));
-            let mut engine = engine(&root, &env, budget, failed.clone())?;
+            let mut engine = engine(&root, &env, budget, failed.clone(), stderr)?;
             if let Some(args) = args {
                 register_args(&mut engine, args);
                 register_runtime(&mut engine, &root, budget);
@@ -531,6 +614,17 @@ fn main() {
             let failed = script(&dir, body).unwrap_err();
             assert!(failed.contains("H013") && failed.contains(flag), "{failed}");
         }
+    }
+
+    #[test]
+    fn logged_commands_keep_exit_and_environment_without_capturing_output() {
+        let dir = checkout();
+        let body = include_str!("../../tests/fixtures/hrust/logged-command.hrs");
+        assert_eq!(script(&dir, body), Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stage")).unwrap(),
+            "test"
+        );
     }
 
     #[test]
