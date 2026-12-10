@@ -7,6 +7,14 @@
 /// The sources every Rust check reads.
 const RUST: list<glob> = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "build.rs"];
 
+#[test]
+fn agent_changes_select_pool_tests() -> Result<()> {
+    let plan = std::plan::of(["src/pool.rs"])?;
+    assert plan.selects("test");
+    assert plan.selects("pool");
+    Ok(())
+}
+
 /// Unit and integration tests on throwaway Git repositories, their state in
 /// a throwaway Postgres (each repository its own schema). Many tests wait on
 /// child processes rather than compute, so more threads than cores keep the

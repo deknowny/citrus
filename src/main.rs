@@ -363,10 +363,16 @@ enum Command {
         /// Leave the pool after this many idle seconds.
         #[arg(long, value_name = "SECONDS")]
         idle_exit: Option<u64>,
-        /// Take no new checks while another process holds this lock file
+        /// Pause new checks while another process holds this lock file
         /// (repeatable), e.g. a release build that owns the machine.
         #[arg(long, value_name = "FILE")]
         pause_while_locked: Vec<std::path::PathBuf>,
+        /// Minimum idle logical CPUs (CPU count minus 1-minute load) while locked (default: 4).
+        #[arg(long, value_name = "CPUS", value_parser = clap::value_parser!(u32).range(2..), requires = "locked_min_free_gib")]
+        locked_min_idle_cpus: Option<u32>,
+        /// Allow one native check at nice +10 while locked if this much memory is available (GiB).
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..), requires = "pause_while_locked")]
+        locked_min_free_gib: Option<u64>,
         /// Keep the share fixed instead of adapting to the machine's other load
         #[arg(long)]
         fixed: bool,
@@ -1223,6 +1229,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             native,
             idle_exit,
             pause_while_locked,
+            locked_min_idle_cpus,
+            locked_min_free_gib,
             fixed,
             min_cpus,
             target_util,
@@ -1238,6 +1246,10 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 native: *native,
                 idle_exit: *idle_exit,
                 pause_while_locked: pause_while_locked.clone(),
+                locked_headroom: locked_min_free_gib.map(|free_gib| pool::LockedHeadroom {
+                    idle_cpus: locked_min_idle_cpus.unwrap_or(4),
+                    free_gib,
+                }),
                 fixed: *fixed,
                 min_cpus: *min_cpus,
                 target_util: Some(*target_util),
@@ -5045,6 +5057,32 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_admission_requires_a_lock_and_a_memory_threshold() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["citrus", "agent"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(parse(&["--pause-while-locked", "build.lock"]).is_ok());
+        assert!(parse(&["--locked-min-free-gib", "3"]).is_err());
+        assert!(
+            parse(&[
+                "--pause-while-locked",
+                "build.lock",
+                "--locked-min-idle-cpus",
+                "6"
+            ])
+            .is_err()
+        );
+        let args = [
+            "--pause-while-locked",
+            "build.lock",
+            "--locked-min-free-gib",
+            "3",
+        ];
+        assert!(parse(&args).is_ok());
+        assert!(parse(&[args.as_slice(), &["--locked-min-idle-cpus", "1"]].concat()).is_err());
+    }
 
     #[test]
     fn a_server_error_is_not_a_moved_base() {

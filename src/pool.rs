@@ -1010,9 +1010,9 @@ pub struct AgentOptions {
     pub native: bool,
     /// Exit after this many seconds without work (tests, one-off helpers).
     pub idle_exit: Option<u64>,
-    /// Take no new checks while another process holds a lock on one of
-    /// these files (a release build owning this machine).
+    /// Locks that pause or limit new checks (a release build owning this machine).
     pub pause_while_locked: Vec<PathBuf>,
+    pub locked_headroom: Option<LockedHeadroom>,
     /// Keep the share fixed instead of adapting to the machine's other load.
     pub fixed: bool,
     /// The least CPUs the pool keeps under pressure (default 1).
@@ -1027,9 +1027,81 @@ pub struct AgentOptions {
     pub cache_gib: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LockedHeadroom {
+    pub idle_cpus: u32,
+    pub free_gib: u64,
+}
+
+impl LockedHeadroom {
+    fn allows(self, cpus: usize, load: Option<f64>, free_gib: Option<u64>) -> bool {
+        load.is_some_and(|load| {
+            load.is_finite() && load >= 0.0 && cpus as f64 - load >= f64::from(self.idle_cpus)
+        }) && free_gib.is_some_and(|free| free >= self.free_gib)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn available_memory_gib() -> Option<u64> {
+    let stats = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let available = stats
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    Some(available.split_whitespace().next()?.parse::<u64>().ok()? / (1 << 20))
+}
+
+#[cfg(target_os = "macos")]
+fn available_memory_gib() -> Option<u64> {
+    let output = Command::new("/usr/bin/vm_stat")
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    vm_stat_available_gib(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn vm_stat_available_gib(stats: &str) -> Option<u64> {
+    let page_size = stats
+        .lines()
+        .next()?
+        .split_once("page size of ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let available_pages = [
+        "Pages free:",
+        "Pages inactive:",
+        "Pages speculative:",
+        "Pages purgeable:",
+    ]
+    .into_iter()
+    .try_fold(0u64, |total, label| {
+        let pages = stats
+            .lines()
+            .find_map(|line| line.strip_prefix(label))?
+            .trim()
+            .strip_suffix('.')?
+            .parse::<u64>()
+            .ok()?;
+        total.checked_add(pages)
+    })?;
+    Some(available_pages.checked_mul(page_size)? / (1 << 30))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn available_memory_gib() -> Option<u64> {
+    None
+}
+
 #[derive(Clone)]
 struct Machine {
     name: String,
+    cpus: usize,
     share: usize,
     slots: usize,
     labels: Vec<String>,
@@ -1086,11 +1158,11 @@ fn hostname() -> String {
     }
 }
 
-fn load_average() -> f32 {
-    let mut values = [0f64; 3];
-    // SAFETY: getloadavg writes at most 3 doubles into the array.
-    let read = unsafe { libc::getloadavg(values.as_mut_ptr(), 3) };
-    if read >= 1 { values[0] as f32 } else { 0.0 }
+fn load_average() -> Option<f64> {
+    let mut value = 0.0;
+    // SAFETY: getloadavg writes at most one double into value.
+    let read = unsafe { libc::getloadavg(&mut value, 1) };
+    (read == 1).then_some(value)
 }
 
 /// HOME, or the account's home directory when a service manager leaves it unset.
@@ -1160,6 +1232,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
     };
     let machine = Machine {
         name: options.name.clone().unwrap_or_else(hostname),
+        cpus,
         share,
         slots,
         labels,
@@ -1376,7 +1449,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                      where name = $1 returning state",
                     &[
                         &name,
-                        &load_average(),
+                        &(load_average().unwrap_or(0.0) as f32),
                         &(running.load(Ordering::SeqCst) as i32),
                         &(budget.load(Ordering::SeqCst) as f32 / 1000.0),
                         &throttle.lock().unwrap().to_string(),
@@ -1470,7 +1543,13 @@ fn serve(
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
-        if let Some(path) = options.pause_while_locked.iter().find(|path| held(path)) {
+        let locked = options.pause_while_locked.iter().find(|path| held(path));
+        if let Some(path) = locked
+            && !options.locked_headroom.is_some_and(|headroom| {
+                workers.is_empty()
+                    && headroom.allows(machine.cpus, load_average(), available_memory_gib())
+            })
+        {
             if !paused {
                 eprintln!(
                     "citrus agent {}: paused while {} is held",
@@ -1512,11 +1591,20 @@ fn serve(
         let free_now = free.load(Ordering::SeqCst);
         // The governor lowers how many checks run at once beside production.
         let in_use = machine.slots - free_now;
-        let limit = free_now.min(allowed.load(Ordering::SeqCst).saturating_sub(in_use));
+        let mut limit = free_now.min(allowed.load(Ordering::SeqCst).saturating_sub(in_use));
+        if locked.is_some() {
+            limit = limit.min(1);
+        }
         // The last free slot waits for a release's (or an owner build's) checks.
         let reserved = machine.slots > 1 && free_now == 1;
         let claimed = if limit > 0 {
-            claim(client, machine, limit, if reserved { 20 } else { i32::MIN })?
+            claim(
+                client,
+                machine,
+                limit,
+                if reserved { 20 } else { i32::MIN },
+                locked.is_some(),
+            )?
         } else {
             None
         };
@@ -1749,6 +1837,7 @@ struct RunRow {
     profile: String,
     image: Option<crate::model::Image>,
     prepare: Vec<String>,
+    low_priority: bool,
 }
 
 /// Take up to `limit` checks of the oldest run this machine can run.
@@ -1757,6 +1846,7 @@ fn claim(
     machine: &Machine,
     limit: usize,
     min_priority: i32,
+    low_priority: bool,
 ) -> Result<Option<(RunRow, Vec<String>)>> {
     let fits = "case when r.image is null then j.requires <@ $1::text[]
                      else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end";
@@ -1784,7 +1874,7 @@ fn claim(
             &[
                 &machine.labels,
                 &machine.container,
-                &machine.docker,
+                &(machine.docker && !low_priority),
                 &native,
                 &slots,
                 &machine.name,
@@ -1813,6 +1903,7 @@ fn claim(
         profile: row.get(5),
         image: image.map(serde_json::from_value).transpose()?,
         prepare: row.get(7),
+        low_priority,
     };
     Ok(Some((run, checks)))
 }
@@ -2707,7 +2798,7 @@ fn execute(
     )?;
     slot.name_holder(&run.id);
     let (mirror, tree) = checkout(machine, run, &slot)?;
-    let in_container = run.image.is_some() && machine.docker;
+    let in_container = run.image.is_some() && machine.docker && !run.low_priority;
     // The tree must stay the run's commit until the batch's last check ends:
     // the executor checks that before and after each step, and `citrus lane
     // run` once it holds a lane (after a wait of hours, 2026-12-01).
@@ -2948,7 +3039,11 @@ fn execute(
     wrapper
         .arg("-c")
         .arg("exec \"$@\" 2>&1")
-        .arg("citrus-agent")
+        .arg("citrus-agent");
+    if run.low_priority {
+        wrapper.args(["/usr/bin/nice", "-n", "10"]);
+    }
+    wrapper
         .arg(command.get_program())
         .args(command.get_args())
         .envs(
@@ -3445,6 +3540,53 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_stat_counts_free_and_reclaimable_pages() {
+        let stats = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     5760.
+Pages active:                                 200000.
+Pages inactive:                               187000.
+Pages speculative:                              3000.
+Pages wired down:                             155000.
+Pages purgeable:                                 848.
+";
+        assert_eq!(vm_stat_available_gib(stats), Some(3));
+        assert_eq!(
+            vm_stat_available_gib(&stats.replace("848.", "847.")),
+            Some(2)
+        );
+        assert_eq!(
+            vm_stat_available_gib(&stats.replace("848.", "unknown")),
+            None
+        );
+        assert_eq!(
+            vm_stat_available_gib(stats.split("Pages purgeable:").next().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_held_lock_requires_cpu_and_memory_headroom() {
+        let headroom = LockedHeadroom {
+            idle_cpus: 6,
+            free_gib: 3,
+        };
+        assert!(headroom.allows(11, Some(4.0), Some(4)));
+        assert!(headroom.allows(11, Some(5.0), Some(3)));
+        assert!(!headroom.allows(11, Some(5.01), Some(4)));
+        assert!(!headroom.allows(11, Some(10.0), Some(4)));
+        assert!(!headroom.allows(11, Some(4.0), Some(2)));
+        assert!(!headroom.allows(11, None, Some(4)));
+        assert!(!headroom.allows(11, Some(4.0), None));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn can_read_host_memory() {
+        assert!(available_memory_gib().is_some());
+    }
 
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
