@@ -84,12 +84,13 @@ impl Declaration {
 
 impl Registry {
     fn declare(&mut self, name: &str, kind: Kind) -> Result<HostValue, String> {
-        if !crate::manifest::valid_name(name) || name.contains('.') {
+        let qualified = matches!(kind, Kind::Check { .. });
+        if (!qualified && name.contains('.')) || !name.split('.').all(crate::manifest::valid_name) {
             return Err(format!("invalid declaration name `{name}`"));
         }
         let handle = self.declarations.len() as i64;
         self.declarations.push(Declaration {
-            name: name.to_owned(),
+            name: name.replace('.', "::"),
             kind,
             description: None,
             cache: None,
