@@ -1,0 +1,5 @@
+fn main() -> Result<(), String> {
+    let output = ci::run(vec!["printf".to_string(), "%s".to_string(), "demo".to_string()], 2)?;
+    assert_eq!(output, "demo");
+    Ok(())
+}

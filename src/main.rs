@@ -333,6 +333,9 @@ enum Command {
         /// File listing changed paths for the plan comparison.
         #[arg(long, requires = "check")]
         paths_file: Option<std::path::PathBuf>,
+        /// JSON records of separately verified legacy and hrust body digests.
+        #[arg(long, requires = "check")]
+        body_evidence: Option<std::path::PathBuf>,
     },
     /// Run a task declared in the Citrus configuration (no name: list the tasks).
     Do { task: Option<String> },
@@ -1268,8 +1271,17 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 decline: decline.clone(),
             });
         }
-        Some(Command::Migrate { check, paths_file }) => {
-            return migrate::run(*check, paths_file.as_deref(), json);
+        Some(Command::Migrate {
+            check,
+            paths_file,
+            body_evidence,
+        }) => {
+            return migrate::run(
+                *check,
+                paths_file.as_deref(),
+                body_evidence.as_deref(),
+                json,
+            );
         }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
