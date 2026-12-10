@@ -145,28 +145,34 @@ impl Generator<'_> {
                 self.path_expr(b, field, handle, depth + 1, true);
             }
             Expr::Path(names, _) if names.len() == 1 => {
-                if let Some(ItemKind::Const { value, .. }) = self
-                    .program
-                    .items
-                    .iter()
-                    .find(|item| item.name == names[0])
-                    .map(|item| &item.kind)
-                {
-                    self.path_expr(value, field, handle, depth + 1, exclude);
-                } else {
-                    self.issue(expr.span(), format!("unsupported {field} reference"));
+                let referent = self.program.items.iter().find(|item| item.name == names[0]);
+                match referent.map(|item| &item.kind) {
+                    Some(ItemKind::Const { value, .. }) => {
+                        self.path_expr(value, field, handle, depth + 1, exclude);
+                    }
+                    Some(ItemKind::Group { .. }) if !exclude => {
+                        let group = compile::dash(&names[0]);
+                        self.call(format_args!(
+                            "ci::group_inputs({handle}, {field:?}, {group:?})"
+                        ));
+                    }
+                    _ => self.issue(expr.span(), format!("unsupported {field} reference")),
                 }
             }
-            Expr::Call { callee, args, .. } if field == "paths" && !exclude => {
-                if let (Expr::Path(parts, _), [selector]) = (&**callee, args.as_slice())
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Path(parts, _) = &**callee
                     && let [std, paths, adapter] = parts.as_slice()
                     && std == "std"
                     && paths == "paths"
-                    && matches!(adapter.as_str(), "cargo" | "next" | "package")
-                    && let Some(selector) = string(selector)
+                    && matches!(
+                        adapter.as_str(),
+                        "cargo" | "cargo_lock" | "next" | "package"
+                    )
+                    && let Some(selectors) = args.iter().map(string).collect::<Option<Vec<_>>>()
                 {
                     self.call(format_args!(
-                        "ci::paths_from({handle}, {adapter:?}, {selector:?})"
+                        "ci::inputs_from({handle}, {field:?}, {adapter:?}, {}, {exclude})",
+                        list(&selectors)
                     ));
                 } else {
                     self.issue(expr.span(), "unsupported path adapter");
@@ -1075,6 +1081,23 @@ release demo_release {
 fn resume(r: Release) -> Result<()> { run!("touch recover") }
 "#
         );
+        let ci = format!(
+            "{ci}\n{}",
+            include_str!("../tests/fixtures/hrust/group-inputs.ci")
+        );
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"library\", \"utility\"]\n",
+        )
+        .unwrap();
+        for name in ["library", "utility"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
         std::fs::write(root.join("citrus.ci"), ci).unwrap();
         let (program, sources, mut ci) = legacy(root).unwrap();
         let (text, issues) = Generator {

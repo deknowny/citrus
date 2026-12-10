@@ -519,6 +519,27 @@ fn program(
         }
     }
 
+    for item in &registry.declarations {
+        for attr in item
+            .attrs
+            .iter()
+            .filter(|attr| matches!(attr.name.as_str(), "paths" | "reads"))
+        {
+            for (_, expr) in &attr.args {
+                if let Expr::Path(name, _) = expr
+                    && !registry.declarations.iter().any(|decl| {
+                        matches!(decl.kind, Kind::Group) && name.as_slice() == [decl.name.as_str()]
+                    })
+                {
+                    return Err(Error::at(
+                        span,
+                        format!("unknown group {}", name.join("::")),
+                    ));
+                }
+            }
+        }
+    }
+
     let references = |handles: Vec<usize>| {
         handles
             .into_iter()
@@ -1172,6 +1193,21 @@ fn attribute(name: &str, args: Vec<Expr>) -> Attr {
     }
 }
 
+fn input_adapter(adapter: &str, selectors: &[String]) -> Result<Expr, String> {
+    if !matches!(adapter, "cargo" | "cargo_lock" | "next" | "package") {
+        return Err(format!("unknown path adapter {adapter}"));
+    }
+    let span = Span::default();
+    Ok(Expr::Call {
+        callee: Box::new(Expr::Path(
+            vec!["std".into(), "paths".into(), adapter.to_owned()],
+            span,
+        )),
+        args: selectors.iter().cloned().map(literal).collect(),
+        span,
+    })
+}
+
 fn metadata_expr(value: serde_json::Value) -> Result<Expr, String> {
     use serde_json::Value;
     let span = Span::default();
@@ -1280,6 +1316,68 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
     register(
         engine,
         registry,
+        "ci::group_inputs",
+        &[Int, Str, Str],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(field),
+                HostValue::Str(group),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            if !matches!(field.as_str(), "paths" | "reads") {
+                return Err(format!("invalid input field {field}"));
+            }
+            if !crate::manifest::valid_name(group) {
+                return Err(format!("invalid group name {group}"));
+            }
+            let reference = Expr::Path(vec![group.clone()], Span::default());
+            r.target(*handle)?
+                .attrs
+                .push(attribute(field, vec![reference]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::inputs_from",
+        &[Int, Str, Str, Strs, HostType::Bool],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(handle),
+                HostValue::Str(field),
+                HostValue::Str(adapter),
+                HostValue::Strs(selectors),
+                HostValue::Bool(exclude),
+            ] = args
+            else {
+                unreachable!("host signature");
+            };
+            if !matches!(field.as_str(), "paths" | "reads") {
+                return Err(format!("invalid input field {field}"));
+            }
+            let mut expr = input_adapter(adapter, selectors)?;
+            if *exclude {
+                let span = Span::default();
+                expr = Expr::Binary(
+                    "-",
+                    Box::new(Expr::List(Vec::new(), span)),
+                    Box::new(expr),
+                    span,
+                );
+            }
+            r.target(*handle)?.attrs.push(attribute(field, vec![expr]));
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
         "ci::paths_from",
         &[Int, Str, Str],
         Unit,
@@ -1290,20 +1388,9 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
                 HostValue::Str(selector),
             ] = args
             else {
-                unreachable!("host signature")
+                unreachable!("host signature");
             };
-            if !matches!(adapter.as_str(), "cargo" | "next" | "package") {
-                return Err(format!("unknown path adapter {adapter}"));
-            }
-            let span = Span::default();
-            let call = Expr::Call {
-                callee: Box::new(Expr::Path(
-                    vec!["std".into(), "paths".into(), adapter.clone()],
-                    span,
-                )),
-                args: vec![literal(selector.clone())],
-                span,
-            };
+            let call = input_adapter(adapter, std::slice::from_ref(selector))?;
             r.target(*handle)?
                 .attrs
                 .push(attribute("paths", vec![call]));
