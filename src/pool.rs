@@ -1059,7 +1059,11 @@ fn available_memory_gib() -> Option<u64> {
     if !output.status.success() {
         return None;
     }
-    let stats = std::str::from_utf8(&output.stdout).ok()?;
+    vm_stat_available_gib(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn vm_stat_available_gib(stats: &str) -> Option<u64> {
     let page_size = stats
         .lines()
         .next()?
@@ -1069,14 +1073,24 @@ fn available_memory_gib() -> Option<u64> {
         .next()?
         .parse::<u64>()
         .ok()?;
-    let free_pages = stats
-        .lines()
-        .find_map(|line| line.strip_prefix("Pages free:"))?
-        .trim()
-        .strip_suffix('.')?
-        .parse::<u64>()
-        .ok()?;
-    Some(free_pages.checked_mul(page_size)? / (1 << 30))
+    let available_pages = [
+        "Pages free:",
+        "Pages inactive:",
+        "Pages speculative:",
+        "Pages purgeable:",
+    ]
+    .into_iter()
+    .try_fold(0u64, |total, label| {
+        let pages = stats
+            .lines()
+            .find_map(|line| line.strip_prefix(label))?
+            .trim()
+            .strip_suffix('.')?
+            .parse::<u64>()
+            .ok()?;
+        total.checked_add(pages)
+    })?;
+    Some(available_pages.checked_mul(page_size)? / (1 << 30))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3526,6 +3540,32 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_stat_counts_free_and_reclaimable_pages() {
+        let stats = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     5760.
+Pages active:                                 200000.
+Pages inactive:                               187000.
+Pages speculative:                              3000.
+Pages wired down:                             155000.
+Pages purgeable:                                 848.
+";
+        assert_eq!(vm_stat_available_gib(stats), Some(3));
+        assert_eq!(
+            vm_stat_available_gib(&stats.replace("848.", "847.")),
+            Some(2)
+        );
+        assert_eq!(
+            vm_stat_available_gib(&stats.replace("848.", "unknown")),
+            None
+        );
+        assert_eq!(
+            vm_stat_available_gib(stats.split("Pages purgeable:").next().unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn a_held_lock_requires_cpu_and_memory_headroom() {

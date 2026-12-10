@@ -109,7 +109,8 @@ and accepts values of at least 2. Size it for the typical check. For example,
 6 on an 11-CPU host admits work at a load average of 5 or less.
 
 The memory threshold must be positive. The agent uses `MemAvailable` on
-Linux and free pages from `vm_stat` on macOS. If either measurement is
+Linux and estimates available memory on macOS by summing the free, inactive,
+speculative and purgeable pages reported by `vm_stat`. If either measurement is
 unavailable, the agent waits. The agent also waits for any existing batch to
 finish. The admitted executor, its prepare command and its children run at
 `nice -n 10` with their usual tool parallelism. CPU scheduling favors
