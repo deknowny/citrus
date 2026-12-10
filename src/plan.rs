@@ -147,41 +147,41 @@ pub struct Change {
     pub env: Vec<(String, String)>,
 }
 
-/// Plans changes for `std::plan` in the checkout at `root`: the project is
-/// loaded on first use, and a change without a profile is planned in the
-/// project's first one, whatever the caller's environment says.
-pub fn planner(root: &std::path::Path) -> impl Fn(&Change) -> Result<Plan> + '_ {
-    type Loaded = (
-        Repo,
-        Manifest,
-        String,
-        std::collections::BTreeMap<String, crate::deploy::Artifact>,
-    );
-    let loaded: std::cell::OnceCell<std::result::Result<Loaded, String>> =
-        std::cell::OnceCell::new();
-    move |change| {
-        let found = loaded.get_or_init(|| {
-            (|| -> Result<Loaded> {
-                let mut repo = Repo::discover_at(root)?;
-                let (project, sources) = crate::model::load(root)
-                    .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
-                    .ok_or_else(|| anyhow::anyhow!("no Citrus configuration here"))?;
-                if let Some(base) = &project.base {
-                    repo.config.plan.base = base.clone();
-                }
-                repo.config.plan.profile = project.profiles.first().cloned();
-                let manifest = Manifest::from_project(&project, &sources)?;
-                let before = repo
-                    .git(&["merge-base", &repo.config.plan.base, "HEAD"])
-                    .unwrap_or_default();
-                Ok((repo, manifest, before, project.artifacts))
-            })()
-            .map_err(|error| format!("{error:#}"))
-        });
-        let (repo, manifest, before, artifacts) =
-            found.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-        let mut plan = for_change(repo, manifest, change, before)?;
-        plan.artifacts = artifacts
+/// A configuration and its merge base, shared by all cases in a plan test run.
+pub(crate) struct TestPlanner {
+    repo: Repo,
+    manifest: Manifest,
+    before: String,
+    artifacts: std::collections::BTreeMap<String, crate::deploy::Artifact>,
+}
+
+impl TestPlanner {
+    pub(crate) fn new(
+        root: &std::path::Path,
+        project: &crate::model::Project,
+        sources: &crate::lang::Sources,
+    ) -> Result<Self> {
+        let mut repo = Repo::discover_at(root)?;
+        if let Some(base) = &project.base {
+            repo.config.plan.base = base.clone();
+        }
+        repo.config.plan.profile = project.profiles.first().cloned();
+        let manifest = Manifest::from_project(project, sources)?;
+        let before = repo
+            .git(&["merge-base", &repo.config.plan.base, "HEAD"])
+            .unwrap_or_default();
+        Ok(Self {
+            repo,
+            manifest,
+            before,
+            artifacts: project.artifacts.clone(),
+        })
+    }
+
+    pub(crate) fn plan(&self, change: &Change) -> Result<Plan> {
+        let mut plan = for_change(&self.repo, &self.manifest, change, &self.before)?;
+        plan.artifacts = self
+            .artifacts
             .iter()
             .filter(|(_, artifact)| {
                 change
@@ -192,6 +192,25 @@ pub fn planner(root: &std::path::Path) -> impl Fn(&Change) -> Result<Plan> + '_ 
             .map(|(name, _)| name.clone())
             .collect();
         Ok(plan)
+    }
+}
+
+/// Plans changes for `std::plan` in the checkout at `root`: the project is
+/// loaded on first use, and a change without a profile is planned in the
+/// project's first one, whatever the caller's environment says.
+pub fn planner(root: &std::path::Path) -> impl Fn(&Change) -> Result<Plan> + '_ {
+    let loaded: std::cell::OnceCell<std::result::Result<TestPlanner, String>> =
+        std::cell::OnceCell::new();
+    move |change| {
+        let planner = loaded.get_or_init(|| {
+            let (project, sources) = crate::model::load(root)?
+                .ok_or_else(|| "no Citrus configuration here".to_owned())?;
+            TestPlanner::new(root, &project, &sources).map_err(|error| format!("{error:#}"))
+        });
+        planner
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .plan(change)
     }
 }
 
