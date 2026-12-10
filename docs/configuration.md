@@ -207,3 +207,11 @@ path per line. The comparison reads both formats directly. It compares
 signal command declarations without invoking them. Manually rewritten
 dynamic bodies need behavioral tests. Configuration filenames and source
 locations do not participate in the comparison.
+
+For dynamic bodies, JSON output lists unmatched pairs in `unverified_bodies`.
+After verifying equivalent behavior separately, put the verified pairs in a
+JSON array and pass it with `migrate --check --body-evidence FILE`. Each entry
+is tied to both implementation digests and the hrust time budget. Comparison
+still checks the step's position, environment and arguments. Any unused entry
+fails the comparison. The evidence file has no effect on ordinary plans,
+execution or receipt reuse.

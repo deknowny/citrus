@@ -716,6 +716,72 @@ fn normalize_legacy(project: &mut Project, program: &Program) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Serialize)]
+struct BodyPair {
+    item: String,
+    legacy_digest: String,
+    script: String,
+    hrust_digest: String,
+    timeout: u64,
+}
+
+fn body_pair(left: &Value, right: &Value) -> Option<BodyPair> {
+    let ci = left.get("Script")?;
+    let hrs = right.get("Hrust")?;
+    if ci.get("env") != hrs.get("env") || ci.get("args") != hrs.get("args") {
+        return None;
+    }
+    Some(BodyPair {
+        item: ci.get("item")?.as_str()?.to_owned(),
+        legacy_digest: ci.get("digest")?.as_str()?.to_owned(),
+        script: hrs.get("script")?.as_str()?.to_owned(),
+        hrust_digest: hrs.get("digest")?.as_str()?.to_owned(),
+        timeout: hrs.get("timeout")?.as_u64()?,
+    })
+}
+
+/// Accept a reviewed one-for-one replacement only at the same model position.
+fn compare_bodies(
+    left: &mut Value,
+    right: &mut Value,
+    evidence: &[BodyPair],
+    found: &mut Vec<BodyPair>,
+    used: &mut Vec<BodyPair>,
+) {
+    if let Some(pair) = body_pair(left, right) {
+        if evidence.contains(&pair) {
+            *right = left.clone();
+            used.push(pair);
+        } else {
+            found.push(pair);
+        }
+        return;
+    }
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            let accepted_step = a
+                .get("work")
+                .zip(b.get("work"))
+                .and_then(|(a, b)| body_pair(a, b))
+                .is_some_and(|pair| evidence.contains(&pair));
+            if accepted_step && let Some(label) = a.get("label") {
+                b.insert("label".into(), label.clone());
+            }
+            for (key, a) in a {
+                if let Some(b) = b.get_mut(key) {
+                    compare_bodies(a, b, evidence, found, used);
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (a, b) in a.iter_mut().zip(b) {
+                compare_bodies(a, b, evidence, found, used);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn comparison(project: &Project) -> Result<Value> {
     let mut result = serde_json::to_value(project)?;
     result
@@ -749,15 +815,28 @@ fn parity(
     ci: &Project,
     ci_sources: &Sources,
     paths: &[String],
-) -> Result<Vec<String>> {
+    evidence: &[BodyPair],
+) -> Result<(Vec<String>, Vec<BodyPair>)> {
     let (hrs, hrs_sources) = hrust_config::load(&repo.root, None).map_err(anyhow::Error::msg)?;
     let mut differences = Vec::new();
-    field_diffs(
-        &comparison(ci)?,
-        &comparison(&hrs)?,
-        "project",
-        &mut differences,
+    let mut ci_model = comparison(ci)?;
+    let mut hrs_model = comparison(&hrs)?;
+    let mut unverified = Vec::new();
+    let mut used = Vec::new();
+    compare_bodies(
+        &mut ci_model,
+        &mut hrs_model,
+        evidence,
+        &mut unverified,
+        &mut used,
     );
+    field_diffs(&ci_model, &hrs_model, "project", &mut differences);
+    for pair in evidence.iter().filter(|pair| !used.contains(pair)) {
+        differences.push(format!(
+            "unused body evidence: {} → {}",
+            pair.item, pair.script
+        ));
+    }
     let ci_manifest = crate::manifest::Manifest::from_project(ci, ci_sources)?;
     let hrs_manifest = crate::manifest::Manifest::from_project(&hrs, &hrs_sources)?;
     let default_profiles = [None];
@@ -800,10 +879,15 @@ fn parity(
             &mut differences,
         );
     }
-    Ok(differences)
+    Ok((differences, unverified))
 }
 
-pub fn run(check: bool, path_file: Option<&Path>, json_output: bool) -> Result<i32> {
+pub fn run(
+    check: bool,
+    path_file: Option<&Path>,
+    body_evidence: Option<&Path>,
+    json_output: bool,
+) -> Result<i32> {
     let repo = Repo::discover()?;
     let (program, sources, mut project) = legacy(&repo.root)?;
     if check {
@@ -820,17 +904,28 @@ pub fn run(check: bool, path_file: Option<&Path>, json_output: bool) -> Result<i
                 .filter(|path| !project.files.contains(path) && path != hrust_config::FILE)
                 .collect(),
         };
-        let differences = parity(&repo, &project, &sources, &paths)?;
+        let evidence = body_evidence
+            .map(|path| -> Result<Vec<BodyPair>> {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("read body evidence {}", path.display()))?;
+                Ok(serde_json::from_str(&text)?)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let (differences, unverified) = parity(&repo, &project, &sources, &paths, &evidence)?;
         if json_output {
             println!(
                 "{}",
-                json!({"parity": differences.is_empty(), "differences": differences})
+                json!({"parity": differences.is_empty(), "differences": differences, "unverified_bodies": unverified})
             );
         } else if differences.is_empty() {
             println!("Configuration and plan match.");
         } else {
             for difference in &differences {
                 println!("Different {difference}");
+            }
+            for pair in unverified {
+                println!("Unverified {} → {}", pair.item, pair.script);
             }
         }
         return Ok(i32::from(!differences.is_empty()));
@@ -877,6 +972,63 @@ pub fn run(check: bool, path_file: Option<&Path>, json_output: bool) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_evidence_matches_the_verified_pair_and_expires_when_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            crate::repo::git()
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = Repo::discover_at(root).unwrap();
+        std::fs::write(
+            root.join("citrus.ci"),
+            include_str!("../tests/fixtures/hrust/ported-body.ci"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("body.hrs"),
+            include_str!("../tests/fixtures/hrust/ported-body.hrs"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("citrus.hrs"),
+            r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("demo")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::body(check, "body.hrs", 5)?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+        let (program, sources, mut ci) = legacy(root).unwrap();
+        normalize_legacy(&mut ci, &program);
+        let paths = ["src/example".into()];
+        let (differences, pairs) = parity(&repo, &ci, &sources, &paths, &[]).unwrap();
+        assert!(!differences.is_empty());
+        assert_eq!(pairs.len(), 1);
+        assert!(
+            parity(&repo, &ci, &sources, &paths, &pairs)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        std::fs::write(root.join("body.hrs"), "fn main() {}").unwrap();
+        let (differences, unverified) = parity(&repo, &ci, &sources, &paths, &pairs).unwrap();
+        assert!(
+            differences
+                .iter()
+                .any(|entry| entry.starts_with("unused body evidence:"))
+        );
+        assert_eq!(unverified.len(), 1);
+    }
 
     #[test]
     fn migrate_static_configuration_and_check_parity() {
@@ -943,7 +1095,7 @@ fn resume(r: Release) -> Result<()> { run!("touch recover") }
             "assets/button.png",
             "assets/draft/button.png",
         ] {
-            let differences = parity(&repo, &ci, &sources, &[path.into()]).unwrap();
+            let differences = parity(&repo, &ci, &sources, &[path.into()], &[]).unwrap().0;
             assert!(differences.is_empty(), "{path}: {differences:#?}");
         }
     }
@@ -980,7 +1132,9 @@ fn resume(r: Release) -> Result<()> { run!("touch recover") }
         assert!(issues.is_empty());
         std::fs::write(root.join(hrust_config::FILE), text).unwrap();
         normalize_legacy(&mut ci, &program);
-        let differences = parity(&repo, &ci, &sources, &["src/example.txt".into()]).unwrap();
+        let differences = parity(&repo, &ci, &sources, &["src/example.txt".into()], &[])
+            .unwrap()
+            .0;
         assert!(differences.is_empty(), "{differences:#?}");
     }
 
