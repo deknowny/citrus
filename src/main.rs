@@ -312,7 +312,7 @@ enum Command {
     Check,
     /// Run the configuration's `#[test]` functions (plans of example changes).
     Test { filter: Option<String> },
-    /// Lay out the .ci files: indentation by brackets, no trailing spaces.
+    /// Lay out the configuration files: indentation by brackets, no trailing spaces.
     Fmt {
         /// Change nothing; exit 1 and name the files that need formatting.
         #[arg(long)]
@@ -4843,15 +4843,32 @@ fn test_command(context: &Context, filter: Option<&str>, json: bool) -> Result<i
 fn fmt_command(context: &Context, check: bool, json: bool) -> Result<i32> {
     let root = &context.repo.root;
     let mut changed = Vec::new();
-    for file in lang::config_files(root) {
+    let mut files = lang::config_files(root);
+    if files.is_empty()
+        && let Some(project) = &context.project
+    {
+        files.extend(project.files.iter().cloned());
+        files.sort();
+        files.dedup();
+    }
+    let mut edits = Vec::new();
+    for file in files {
         let path = root.join(&file);
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {file}"))?;
-        let formatted = lang::layout::format(&text);
+        let formatted = if file.ends_with(".hrs") {
+            lang::layout::format_hrust(&text).map_err(|error| anyhow::anyhow!("{file}: {error}"))?
+        } else {
+            lang::layout::format(&text)
+        };
         if formatted != text {
-            if !check {
-                std::fs::write(&path, &formatted).with_context(|| format!("write {file}"))?;
-            }
+            edits.push((path, formatted));
             changed.push(file);
+        }
+    }
+    if !check {
+        for (path, formatted) in edits {
+            std::fs::write(&path, formatted)
+                .with_context(|| format!("write {}", path.display()))?;
         }
     }
     if json {

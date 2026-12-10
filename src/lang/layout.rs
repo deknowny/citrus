@@ -5,15 +5,119 @@
 
 /// The formatted text of a `.ci` file.
 pub fn format(text: &str) -> String {
+    format_lines(text, |_, line, open_string| scan(line, open_string), &[])
+}
+
+/// Hrust carries raw strings, character literals and block comments. Read
+/// brackets from the Hrust lexer so punctuation inside those cannot indent code.
+pub fn format_hrust(text: &str) -> Result<String, String> {
+    use hrust::lexer::{Tok, lex};
+
+    let tokens = lex(text).map_err(|error| error.render("Hrust source"))?;
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
+    let mut offsets = Vec::with_capacity(lines.len());
+    let mut offset = 0;
+    for line in &lines {
+        offsets.push(offset);
+        offset += line.len();
+    }
+    let mut scans: Vec<_> = lines.iter().map(|_| Scan::default()).collect();
+    let mut started = vec![false; scans.len()];
+    let mut preserve = vec![false; scans.len()];
+    for token in &tokens {
+        let line = (token.pos.line - 1) as usize;
+        if matches!(token.tok, Tok::Eof) {
+            break;
+        }
+        if matches!(token.tok, Tok::Str(_) | Tok::Punct("&")) {
+            let column = (token.pos.col - 1) as usize;
+            let byte = lines[line].char_indices().nth(column).map(|(byte, _)| byte);
+            if let Some(byte) = byte {
+                let source = &text[offsets[line] + byte..];
+                preserve[line + 1..line + 1 + string_line_breaks(source)].fill(true);
+            }
+        }
+        let scan = &mut scans[line];
+        match token.tok {
+            Tok::Punct("{" | "[" | "(") => {
+                scan.brackets.push(true);
+                started[line] = true;
+            }
+            Tok::Punct("}" | "]" | ")") => {
+                scan.brackets.push(false);
+                if !started[line] {
+                    scan.leading_closers += 1;
+                }
+            }
+            _ => started[line] = true,
+        }
+    }
+
+    let formatted = format_lines(
+        text,
+        |index, _, _| std::mem::take(&mut scans[index]),
+        &preserve,
+    );
+    let after = lex(&formatted).map_err(|error| error.render("formatted Hrust source"))?;
+    if tokens
+        .iter()
+        .map(|token| &token.tok)
+        .ne(after.iter().map(|token| &token.tok))
+    {
+        return Err("formatting would change a Hrust token".into());
+    }
+    Ok(formatted)
+}
+
+fn string_line_breaks(source: &str) -> usize {
+    if let Some(raw) = source.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|byte| *byte == b'#').count();
+        if let Some(content) = raw[hashes..].strip_prefix('"') {
+            let closing = format!("\"{}", "#".repeat(hashes));
+            return content
+                .split_once(&closing)
+                .map_or(0, |(value, _)| value.matches('\n').count());
+        }
+    }
+    let Some(content) = source
+        .strip_prefix('"')
+        .or_else(|| source.strip_prefix("b\""))
+    else {
+        return 0;
+    };
+    let mut chars = content.chars();
+    let mut breaks = 0;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => breaks += usize::from(chars.next() == Some('\n')),
+            '\n' => breaks += 1,
+            _ => {}
+        }
+    }
+    breaks
+}
+
+fn format_lines(
+    text: &str,
+    mut scan_line: impl FnMut(usize, &str, bool) -> Scan,
+    preserve: &[bool],
+) -> String {
     let mut out: Vec<String> = Vec::new();
     // Open brackets by the line that opened them: a line opening several
     // (`#[paths(`) indents what follows by one level, not by each.
     let mut levels: Vec<usize> = Vec::new();
     // Inside a string that continues on the next line: copy lines as they are.
     let mut open_string = false;
-    for raw in text.lines() {
+    for (index, raw) in text.lines().enumerate() {
+        if preserve.get(index) == Some(&true) {
+            let scan = scan_line(index, raw, false);
+            apply(&mut levels, &scan);
+            out.push(raw.to_owned());
+            continue;
+        }
         if open_string {
-            let scan = scan(raw, true);
+            let scan = scan_line(index, raw, true);
             open_string = scan.open_string;
             apply(&mut levels, &scan);
             out.push(raw.trim_end().to_owned());
@@ -26,7 +130,7 @@ pub fn format(text: &str) -> String {
             }
             continue;
         }
-        let scan = scan(line, false);
+        let scan = scan_line(index, line, false);
         // Levels the line's leading closers end.
         let mut ended = 0;
         let mut closers = scan.leading_closers;
@@ -65,6 +169,7 @@ pub fn format(text: &str) -> String {
     text
 }
 
+#[derive(Default)]
 struct Scan {
     /// Closing brackets before anything else on the line.
     leading_closers: usize,
@@ -145,7 +250,7 @@ fn scan(line: &str, in_string: bool) -> Scan {
 
 #[cfg(test)]
 mod tests {
-    use super::format;
+    use super::{format, format_hrust};
 
     #[test]
     fn indentation_follows_brackets_and_keeps_words() {
@@ -169,5 +274,17 @@ mod tests {
     fn formatting_twice_changes_nothing() {
         let once = format("group g {\ncheck c { run!(\"x\")?; }\n  }\n");
         assert_eq!(format(&once), once);
+    }
+
+    #[test]
+    fn hrust_configuration_and_its_body_keep_literal_contents() {
+        let fixture = include_str!("../../tests/fixtures/hrust/format.hrs");
+        let layout = format_hrust(fixture).unwrap();
+        assert_ne!(layout, fixture);
+        assert!(layout.contains("    let raw ="));
+        assert!(layout.contains("\n  raw content\n"));
+        assert!(layout.contains("\n  byte content\n"));
+        assert!(layout.contains("    let ch = '}'"));
+        assert_eq!(format_hrust(&layout).unwrap(), layout);
     }
 }
