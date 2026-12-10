@@ -97,6 +97,26 @@ at most 6 CPUs, only on mains, and stops taking work while its owner is
 active. A production host can join with `--share 4 --quiet-hours 01-07` or not
 at all: heavy builds next to production workloads have hurt before.
 
+### Sharing a machine while a lock is held
+
+`--pause-while-locked FILE` pauses new checks while another process holds a
+`flock` on any listed file. The option is repeatable. To allow one native
+check at a time while a lock is held, set `--locked-min-free-gib GIB`. The
+agent subtracts the one-minute load average
+from the number of logical CPUs (equivalently, it limits normalized load to
+`1 - CPUS / logical_cpus`). `--locked-min-idle-cpus CPUS` defaults to 4
+and accepts values of at least 2. Size it for the typical check. For example,
+6 on an 11-CPU host admits work at a load average of 5 or less.
+
+The memory threshold must be positive. The agent uses `MemAvailable` on
+Linux and free pages from `vm_stat` on macOS. If either measurement is
+unavailable, the agent waits. The agent also waits for any existing batch to
+finish. The admitted executor, its prepare command and its children run at
+`nice -n 10` with their usual tool parallelism. CPU scheduling favors
+higher-priority processes when they compete. Image-backed checks are eligible
+only when the agent can execute them natively (for example with `--native`
+and matching host labels). Load and memory are sampled at admission.
+
 ### Keeping the disk small
 
 An agent trims its own caches once an hour (no timer or script on the machine):

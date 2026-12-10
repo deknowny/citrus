@@ -60,6 +60,7 @@ jobs:
           git config --global user.email ci@example.invalid
           git config --global init.defaultBranch main
           cargo test --locked
+      - run: target/debug/citrus test
 
   pool:
     # The pool against a real Postgres, and checks inside an image (Docker).
