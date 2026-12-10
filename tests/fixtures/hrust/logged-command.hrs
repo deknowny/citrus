@@ -1,0 +1,7 @@
+fn main() -> Result<(), String> {
+    assert!(!ci::run_priority()?.is_empty());
+    ci::run_logged(vec!["sh".to_string(), "-c".to_string(), "printf %s \"$STAGE\" > stage".to_string()], 2)?;
+    let bad = ci::run_logged(vec!["sh".to_string(), "-c".to_string(), "exit 7".to_string()], 2);
+    assert!(bad.unwrap_err().contains("exit status: 7"));
+    Ok(())
+}
