@@ -1,6 +1,6 @@
 //! Load declarations from a root citrus.hrs without running any check commands.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,7 @@ struct Registry {
     declarations: Vec<Declaration>,
     registered_bytes: usize,
     default_cache: Option<bool>,
+    delivery: Delivery,
 }
 
 struct Declaration {
@@ -459,6 +460,8 @@ fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String
         );
     }
 
+    register_delivery(&mut engine, &registry);
+
     let script = engine
         .compile_with(source, FILE, read)
         .map_err(|diag| diag.render(FILE))?;
@@ -633,7 +636,7 @@ pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), S
     let source = read_source(root, revision, Path::new(FILE))?;
     let checkout = root.to_path_buf();
     let rev = revision.map(str::to_owned);
-    let (registry, mut sources) = std::thread::Builder::new()
+    let (mut registry, mut sources) = std::thread::Builder::new()
         .name("hrust-config".into())
         .stack_size(256 << 20)
         .spawn(move || {
@@ -653,10 +656,19 @@ pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), S
         .map_err(|error| format!("cannot start the hrust configuration thread: {error}"))?
         .join()
         .map_err(|_| format!("{FILE}: the hrust configuration thread panicked"))??;
+    let delivery = std::mem::take(&mut registry.delivery);
     let program =
         program(registry, root, revision, &mut sources).map_err(|error| sources.render(&error))?;
-    let project = compile::compile(&program, &sources, root, revision, true)
+    let mut project = compile::compile(&program, &sources, root, revision, true)
         .map_err(|error| sources.render(&error))?;
+    delivery
+        .lower(&mut project, root, revision, &mut sources)
+        .map_err(|error| sources.render(&error))?;
+    project.files = sources
+        .files
+        .iter()
+        .map(|(path, _)| path.display().to_string())
+        .collect();
     Ok((project, sources))
 }
 
@@ -765,6 +777,310 @@ fn lower_body(
     })
 }
 
+#[derive(Default)]
+struct Delivery {
+    artifacts: BTreeMap<String, crate::deploy::Artifact>,
+    environments: BTreeMap<String, Option<crate::deploy::Environment>>,
+    releases: Vec<(String, Release)>,
+    steps: Vec<(usize, ReleaseStep)>,
+}
+
+struct Release {
+    unit: crate::release::Unit,
+    rollback: Option<ReleaseStep>,
+}
+
+struct ReleaseStep {
+    name: String,
+    production: bool,
+    run: Vec<Entry>,
+    recover: Vec<Entry>,
+}
+
+impl ReleaseStep {
+    fn new(name: String, production: bool) -> Self {
+        Self {
+            name,
+            production,
+            run: Vec::new(),
+            recover: Vec::new(),
+        }
+    }
+
+    fn lower(
+        self,
+        lower: &mut impl FnMut(Vec<Entry>) -> Result<Vec<crate::model::Work>, Error>,
+    ) -> Result<crate::release::Step, Error> {
+        Ok(crate::release::Step {
+            name: self.name,
+            production: self.production,
+            run: lower(self.run)?,
+            recover: if self.recover.is_empty() {
+                Vec::new()
+            } else {
+                lower(self.recover)?
+            },
+        })
+    }
+}
+
+impl Delivery {
+    fn lower(
+        self,
+        project: &mut Project,
+        root: &Path,
+        revision: Option<&str>,
+        sources: &mut Sources,
+    ) -> Result<(), Error> {
+        let span = Span::default();
+        let mut releases = self.releases;
+        let mut lower = |entries| {
+            let body = lower_body(entries, root, revision, sources, span)?;
+            let steps = compile::static_steps(&body, &[], "release step")?;
+            Ok(steps
+                .into_iter()
+                .map(|step| {
+                    let mut work = step.work;
+                    if let crate::model::Work::Hrust { args, .. } = &mut work {
+                        *args = compile::release_args();
+                    }
+                    work
+                })
+                .collect())
+        };
+        for (owner, step) in self.steps {
+            releases[owner].1.unit.steps.push(step.lower(&mut lower)?);
+        }
+        for (name, mut release) in releases {
+            release.unit.rollback = release
+                .rollback
+                .map(|step| step.lower(&mut lower))
+                .transpose()?;
+            release
+                .unit
+                .validate(&name)
+                .map_err(|error| Error::at(span, error.to_string()))?;
+            project.releases.insert(name, release.unit);
+        }
+        project.artifacts = self.artifacts;
+        project.environments = self
+            .environments
+            .into_iter()
+            .filter_map(|(name, env)| env.map(|env| (name, env)))
+            .collect();
+        Ok(())
+    }
+
+    fn release(&mut self, id: i64) -> Result<(usize, &mut Release), String> {
+        let index = id
+            .checked_neg()
+            .and_then(|id| id.checked_sub(1))
+            .filter(|id| id % 2 == 0)
+            .map(|id| id as usize / 2)
+            .ok_or_else(|| format!("unknown release handle {id}"))?;
+        self.releases
+            .get_mut(index)
+            .map(|(_, release)| (index, release))
+            .ok_or_else(|| format!("unknown release handle {id}"))
+    }
+}
+
+fn delivery_name(name: &str) -> Result<String, String> {
+    if !crate::manifest::valid_name(name) || name.contains('.') {
+        return Err(format!("invalid delivery name `{name}`"));
+    }
+    Ok(compile::dash(name))
+}
+
+fn register_delivery(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
+    use HostType::{Bool, Int, Str, Strs, Unit};
+    register(
+        engine,
+        registry,
+        "ci::artifact",
+        &[Str, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Str(spec)] = args else {
+                unreachable!("host signature")
+            };
+            let name = delivery_name(name)?;
+            let artifact =
+                serde_json::from_str(spec).map_err(|error| format!("artifact {name}: {error}"))?;
+            if r.delivery
+                .artifacts
+                .insert(name.clone(), artifact)
+                .is_some()
+            {
+                return Err(format!("duplicate artifact {name}"));
+            }
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::environment",
+        &[Str, Str],
+        Unit,
+        |r, args| {
+            let [HostValue::Str(name), HostValue::Str(spec)] = args else {
+                unreachable!("host signature")
+            };
+            let name = delivery_name(name)?;
+            let env: Option<crate::deploy::Environment> = serde_json::from_str(spec)
+                .map_err(|error| format!("environment {name}: {error}"))?;
+            if let Some(env) = &env
+                && env.provider != "kubernetes"
+            {
+                return Err(format!(
+                    "environment {name}: unsupported provider {}",
+                    env.provider
+                ));
+            }
+            if r.delivery.environments.insert(name.clone(), env).is_some() {
+                return Err(format!("duplicate environment {name}"));
+            }
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::release",
+        &[Str, Str, Str, Str],
+        Int,
+        |r, args| {
+            let [
+                HostValue::Str(name),
+                HostValue::Str(env),
+                HostValue::Str(description),
+                HostValue::Str(checks),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            let name = delivery_name(name)?;
+            let environment = delivery_name(env)?;
+            if r.delivery.releases.iter().any(|(known, _)| known == &name) {
+                return Err(format!("duplicate release {name}"));
+            }
+            let id = -1 - 2 * r.delivery.releases.len() as i64;
+            r.delivery.releases.push((
+                name,
+                Release {
+                    unit: crate::release::Unit {
+                        description: description.clone(),
+                        environment,
+                        checks: checks.clone(),
+                        version: None,
+                        steps: Vec::new(),
+                        rollback: None,
+                    },
+                    rollback: None,
+                },
+            ));
+            Ok(HostValue::Int(id))
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::version",
+        &[Int, Str, Strs],
+        Unit,
+        |r, args| {
+            let [
+                HostValue::Int(id),
+                HostValue::Str(initial),
+                HostValue::Strs(scope),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            r.delivery.release(*id)?.1.unit.version = Some(crate::release::Version {
+                initial: initial.clone(),
+                scope: scope.clone(),
+            });
+            Ok(HostValue::Unit)
+        },
+    );
+    register(
+        engine,
+        registry,
+        "ci::step",
+        &[Int, Str, Bool],
+        Int,
+        |r, args| {
+            let [
+                HostValue::Int(id),
+                HostValue::Str(name),
+                HostValue::Bool(prod),
+            ] = args
+            else {
+                unreachable!("host signature")
+            };
+            let (owner, _) = r.delivery.release(*id)?;
+            let handle = -2 - 2 * r.delivery.steps.len() as i64;
+            r.delivery
+                .steps
+                .push((owner, ReleaseStep::new(delivery_name(name)?, *prod)));
+            Ok(HostValue::Int(handle))
+        },
+    );
+    for (name, lane) in [
+        ("ci::step_command", "run"),
+        ("ci::step_body", "run"),
+        ("ci::recover_command", "recover"),
+        ("ci::recover_body", "recover"),
+        ("ci::rollback_command", "rollback"),
+        ("ci::rollback_body", "rollback"),
+    ] {
+        let body = name.ends_with("_body");
+        let params: &[HostType] = if body { &[Int, Str, Int] } else { &[Int, Str] };
+        register(engine, registry, name, params, Unit, move |r, args| {
+            let entry = match args {
+                [_, HostValue::Str(command)] => Entry::Command(command.clone()),
+                [_, HostValue::Str(script), HostValue::Int(timeout)] if *timeout > 0 => {
+                    Entry::Body {
+                        script: script.clone(),
+                        timeout: *timeout as u64,
+                    }
+                }
+                _ => return Err("a body timeout must be positive".to_owned()),
+            };
+            let HostValue::Int(handle) = args[0] else {
+                unreachable!("host signature")
+            };
+            let entries = if lane == "rollback" {
+                &mut r
+                    .delivery
+                    .release(handle)?
+                    .1
+                    .rollback
+                    .get_or_insert_with(|| ReleaseStep::new("rollback".to_owned(), false))
+                    .run
+            } else {
+                let index = handle
+                    .checked_neg()
+                    .and_then(|handle| handle.checked_sub(2))
+                    .filter(|id| *id >= 0 && id % 2 == 0)
+                    .map(|id| id as usize / 2);
+                let (_, step) = index
+                    .and_then(|index| r.delivery.steps.get_mut(index))
+                    .ok_or_else(|| format!("unknown release step handle {handle}"))?;
+                if lane == "recover" {
+                    &mut step.recover
+                } else {
+                    &mut step.run
+                }
+            };
+            entries.push(entry);
+            Ok(HostValue::Unit)
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,5 +1126,130 @@ fn main() -> Result<(), String> {
         assert_eq!(crate::model::execute(&steps[0], root, true).unwrap(), 0);
         assert_eq!(crate::model::execute(&steps[1], root, true).unwrap(), 1);
         assert!(!root.join("last").exists());
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn delivery_preserves_artifact_keys_and_step_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            crate::repo::git()
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = crate::repo::Repo::discover_at(root).unwrap();
+        std::fs::write(
+            root.join("Dockerfile"),
+            "FROM scratch AS app\nCOPY data /data\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("data"), "example\n").unwrap();
+        repo.git(&["add", "Dockerfile", "data"]).unwrap();
+        repo.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "inputs",
+        ])
+        .unwrap();
+        std::fs::write(
+            root.join("citrus.ci"),
+            r#"
+#![citrus(2)]
+#[inputs("Dockerfile", "data")]
+#[dockerfile("Dockerfile", target = "app")]
+#[build(provider = "docker")]
+#[publish(repository = "example/app")]
+artifact app;
+
+#[kubernetes(namespace = "example")]
+#[deploy("app", app)]
+environment staging;
+
+#[environment(staging)]
+#[checks(none)]
+release app_release {
+    step prepare { run!("touch prepared")?; }
+    #[production]
+    step publish { run!("touch published")?; }
+    rollback { run!("touch reverted")?; }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(FILE), r##"
+fn main() -> Result<(), String> {
+    ci::artifact("app", r#"{"inputs":["Dockerfile","data"],"dockerfile":{"file":"Dockerfile","target":"app"},"build":{"provider":"docker"},"publish":{"repository":"example/app"}}"#)?;
+    ci::environment("staging", r#"{"provider":"kubernetes","connection":{"namespace":"example"},"workloads":{"app":{"artifact":"app"}}}"#)?;
+    let release = ci::release("app-release", "staging", "", "none")?;
+    let prepare = ci::step(release, "prepare", false)?;
+    let publish = ci::step(release, "publish", true)?;
+    ci::step_command(prepare, "touch prepared")?;
+    ci::step_body(publish, "publish.hrs", 5)?;
+    ci::recover_command(publish, "touch recovered")?;
+    ci::rollback_command(release, "touch reverted")?;
+    Ok(())
+}
+"##).unwrap();
+        std::fs::write(
+            root.join("publish.hrs"),
+            r#"
+fn main() -> Result<(), String> {
+    assert_eq!(ci::arg("version")?, "1.2.3");
+    ci::run(vec!["touch".to_string(), "published".to_string()], 2)?;
+    Ok(())
+}
+"#,
+        )
+        .unwrap();
+        let (ci, _) = super::super::load(root, "citrus.ci", None).unwrap();
+        let (hrs, _) = load(root, None).unwrap();
+        let key = |project: &Project| {
+            crate::deploy::key_in_repo(&repo, "app", &project.artifacts["app"], "HEAD", None)
+                .unwrap()
+        };
+        assert_eq!(key(&ci), key(&hrs));
+        assert_eq!(
+            serde_json::to_value(&ci.environments).unwrap(),
+            serde_json::to_value(&hrs.environments).unwrap()
+        );
+        let order = |project: &Project| {
+            project.releases["app-release"]
+                .steps
+                .iter()
+                .map(|step| (step.name.clone(), step.production))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&ci), order(&hrs));
+        let unit = &hrs.releases["app-release"];
+        for work in unit
+            .steps
+            .iter()
+            .flat_map(|step| &step.run)
+            .chain(&unit.steps[1].recover)
+            .chain(&unit.rollback.as_ref().unwrap().run)
+        {
+            let work = work.map_text(|text| text.replace("{version}", "1.2.3"));
+            let step = crate::model::Step {
+                label: work.label(),
+                work,
+                span: Span::default(),
+            };
+            assert_eq!(crate::model::execute(&step, root, false).unwrap(), 0);
+        }
+        for file in ["prepared", "published", "recovered", "reverted"] {
+            assert!(root.join(file).exists(), "{file}");
+        }
     }
 }
