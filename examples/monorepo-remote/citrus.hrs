@@ -1,0 +1,49 @@
+fn main() -> Result<(), String> {
+    ci::toolchain(vec!["rust-toolchain.toml".to_string(), ".python-version".to_string()])?;
+    ci::runner("make remote-check", "make builders-status")?;
+
+    let fast = ci::profile("fast")?;
+    ci::describe(fast, "Fast checks never touch a database: SQLx reads the committed metadata.")?;
+    ci::env(fast, "SQLX_OFFLINE", "true")?;
+    let e2e = ci::profile("e2e")?;
+    ci::describe(e2e, "Slow checks against real services.")?;
+    let database = ci::service("database")?;
+    ci::describe(database, "PostgreSQL for the e2e checks.")?;
+    ci::start(database, "docker compose up -d postgres")?;
+    ci::ready_body(database, "ready.hrs", 60)?;
+
+    let api = ci::group("api")?;
+    ci::paths_from(api, "cargo", "api")?;
+    ci::paths(api, vec!["migrations/**".to_string()])?;
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, api)?;
+    ci::command(unit, "cargo test --locked -p api")?;
+    let integration = ci::check("database")?;
+    ci::describe(integration, "Against a real database, so only in the slow profile.")?;
+    ci::in_group(integration, api)?;
+    ci::in_profile(integration, e2e)?;
+    ci::needs(integration, database)?;
+    ci::command(integration, "make test-api-db")?;
+
+    let web = ci::group("web")?;
+    ci::paths_from(web, "next", "@acme/web")?;
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, web)?;
+    ci::command(unit, "pnpm --dir . --filter @acme/web run test")?;
+
+    let pipeline = ci::group("pipeline")?;
+    ci::paths(pipeline, vec!["scripts/**".to_string(), "Makefile".to_string()])?;
+    let contract = ci::check("contract_0")?;
+    ci::in_group(contract, pipeline)?;
+    ci::when(contract, r#"{"only":{"name":"pipeline"}}"#)?;
+    ci::command(contract, "make test-pipeline")?;
+    let contract = ci::check("contract_1")?;
+    ci::in_group(contract, pipeline)?;
+    ci::when(contract, r#"{"and":[{"not":{"only":{"name":"pipeline"}}},{"without":{"name":"web"}}]}"#)?;
+    ci::command(contract, "make test-pipeline-api")?;
+    let contract = ci::check("contract")?;
+    ci::in_group(contract, pipeline)?;
+    ci::when(contract, r#"{"and":[{"not":{"only":{"name":"pipeline"}}},{"not":{"without":{"name":"web"}}}]}"#)?;
+    ci::command(contract, "make test-pipeline-all")?;
+    Ok(())
+}

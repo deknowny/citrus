@@ -7082,7 +7082,7 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
 
 #[test]
 fn hrust_make_example_has_the_same_plan_and_inputs() {
-    let project = Project::v2(include_str!("../examples/make/citrus.ci"));
+    let project = Project::v2(include_str!("fixtures/hrust/make.ci"));
     project.write("Makefile", include_str!("../examples/make/Makefile"));
     project.write("api/lib.rs", include_str!("../examples/make/api/lib.rs"));
     project.write(
@@ -7144,7 +7144,7 @@ fn hrust_make_example_has_the_same_plan_and_inputs() {
 
 #[test]
 fn hrust_profiled_example_matches_the_ci_plan_and_service_lifecycle() {
-    let ci = include_str!("../examples/profiled/citrus.ci");
+    let ci = include_str!("fixtures/hrust/profiled.ci");
     let hrs = include_str!("../examples/profiled/citrus.hrs");
     let project = Project::v2(ci);
     project.write("checks.sh", include_str!("../examples/profiled/checks.sh"));

@@ -49,7 +49,7 @@ pub fn diagnose(context: &mut Context) -> Vec<Finding> {
     let config = &context.repo.config;
     match &context.project {
         Some(project) => note(
-            "citrus.ci",
+            project.files.first().map_or("Citrus configuration", String::as_str),
             "ok",
             format!(
                 "{} checks, {} tasks, {} releases",
@@ -59,9 +59,9 @@ pub fn diagnose(context: &mut Context) -> Vec<Finding> {
             ),
         ),
         None => note(
-            "citrus.ci",
+            "Citrus configuration",
             "warn",
-            "no citrus.ci: nothing is declared, only identical snapshots are reused (`citrus add` starts one)".into(),
+            "no project configuration: only identical snapshots are reused (`citrus add` starts one)".into(),
         ),
     }
     if context.repo.root.join("citrus.toml").exists() {

@@ -1,0 +1,77 @@
+fn rust_inputs() -> Vec<String> {
+    vec![
+        "src/**".to_string(),
+        "tests/**".to_string(),
+        "Cargo.toml".to_string(),
+        "Cargo.lock".to_string(),
+        "build.rs".to_string(),
+    ]
+}
+
+fn main() -> Result<(), String> {
+    ci::toolchain(vec!["Cargo.lock".to_string()])?;
+    ci::image("ci/pool.Dockerfile", "", "ci")?;
+    ci::plan_test("agent_changes_select_pool_tests", "ci/hrust/plan.hrs")?;
+
+    let test = ci::check("test")?;
+    ci::describe(test, "Unit and integration tests on throwaway Git repositories with state in throwaway Postgres.")?;
+    ci::paths(test, vec!["examples/**".to_string()])?;
+    ci::env(test, "RUST_TEST_THREADS", "32")?;
+    ci::env(test, "CITRUS_POOL_RUN", "${CITRUS_POOL_RUN}")?;
+    ci::env(test, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
+    ci::inputs_command(test, "cargo test --locked --bins --test cli")?;
+    ci::body(test, "ci/hrust/test.hrs", 1800)?;
+
+    let pool = ci::check("pool")?;
+    ci::describe(pool, "The pool against a throwaway Postgres.")?;
+    ci::paths(pool, vec!["src/pool.rs".to_string(), "src/state.rs".to_string(), "tests/pool.rs".to_string()])?;
+    ci::reads(pool, rust_inputs())?;
+    ci::env(pool, "CITRUS_POOL_RUN", "${CITRUS_POOL_RUN}")?;
+    ci::env(pool, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
+    ci::inputs_command(pool, "cargo test --locked --test pool")?;
+    ci::body(pool, "ci/hrust/pool.hrs", 1800)?;
+
+    let lint = ci::check("lint")?;
+    ci::describe(lint, "rustfmt and clippy with warnings as errors.")?;
+    ci::command(lint, "cargo fmt --all --check")?;
+    ci::command(lint, "cargo clippy --locked --all-targets -- -D warnings")?;
+    ci::command(lint, "cargo run --quiet --locked -- fmt --check")?;
+
+    let docs = ci::check("docs")?;
+    ci::describe(docs, "Relative links in Markdown point at existing files.")?;
+    ci::paths(docs, vec!["*.md".to_string(), "docs/**".to_string(), "skills/**".to_string(), "examples/**".to_string()])?;
+    ci::body(docs, "ci/hrust/docs.hrs", 120)?;
+
+    let doctor = ci::check("doctor")?;
+    ci::describe(doctor, "This repository's own configuration is valid.")?;
+    ci::paths(doctor, vec!["citrus.hrs".to_string(), "ci/hrust/**".to_string()])?;
+    ci::reads(doctor, rust_inputs())?;
+    ci::command(doctor, "cargo run --quiet -- doctor --text")?;
+
+    let build = ci::check("build")?;
+    ci::describe(build, "Build and publish Citrus for the current platform.")?;
+    ci::paths(build, rust_inputs())?;
+    ci::env(build, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
+    ci::inputs_command(build, "cargo build --quiet --locked --profile fast")?;
+    ci::body(build, "ci/hrust/build.hrs", 1800)?;
+
+    let linux = ci::check("build_linux")?;
+    ci::describe(linux, "Build and publish a static Linux binary from a non-Linux checkout.")?;
+    ci::paths(linux, rust_inputs())?;
+    ci::body(linux, "ci/hrust/build_linux.hrs", 1800)?;
+
+    let fmt = ci::task("fmt")?;
+    ci::describe(fmt, "Format the code.")?;
+    ci::command(fmt, "cargo fmt --all")?;
+
+    ci::environment("github_repo", "null")?;
+    let release = ci::release("github", "github_repo", "Tag a proven main commit for the release workflow.", "proven")?;
+    let main = ci::step(release, "main", false)?;
+    ci::step_body(main, "ci/hrust/release_main.hrs", 120)?;
+    let tag = ci::step(release, "tag", true)?;
+    ci::step_body(tag, "ci/hrust/release_tag.hrs", 120)?;
+    ci::recover_body(tag, "ci/hrust/release_push.hrs", 120)?;
+    let binaries = ci::step(release, "binaries", false)?;
+    ci::step_body(binaries, "ci/hrust/release_binaries.hrs", 1800)?;
+    Ok(())
+}

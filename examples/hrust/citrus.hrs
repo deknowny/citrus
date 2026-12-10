@@ -1,0 +1,12 @@
+fn main() -> Result<(), String> {
+    let links = ci::check("links")?;
+    ci::describe(links, "Relative Markdown links point at existing files. The body is an hrust\nprogram (checks/links.hrs) run in hrust's sandbox: it reads the checkout\nthrough ci::files / ci::read and fails the check with ci::status.")?;
+    ci::paths(links, vec!["**/*.md".to_string(), "checks/links.hrs".to_string()])?;
+    ci::body(links, "checks/links.hrs", 120)?;
+
+    let skills = ci::check("skills")?;
+    ci::describe(skills, "Every skill starts with front matter that has name: and a\nreviewed: YYYY-MM-DD date.")?;
+    ci::paths(skills, vec!["skills/**".to_string(), "checks/skills.hrs".to_string()])?;
+    ci::body(skills, "checks/skills.hrs", 60)?;
+    Ok(())
+}

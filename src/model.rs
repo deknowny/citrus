@@ -197,7 +197,7 @@ impl Work {
 
 /// What `touched`, `only` and `without` look at: a group or check by name,
 /// or a list of path globs.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Paths {
     Name(String),
@@ -205,7 +205,7 @@ pub enum Paths {
 }
 
 /// A plan-time condition (`when`), evaluated once the changed paths are known.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cond {
     Always(bool),
@@ -351,6 +351,8 @@ impl Image {
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Project {
+    #[serde(skip)]
+    pub plan_tests: BTreeMap<String, String>,
     pub base: Option<String>,
     /// Profiles checks may belong to; the first one is the default.
     pub profiles: Vec<String>,

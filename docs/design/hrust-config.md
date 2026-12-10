@@ -4,7 +4,7 @@ Citrus will load project configuration from `citrus.hrs`. Checks, groups, profil
 
 ## First supported format
 
-This is the `examples/make/citrus.ci` example expressed with the proposed API. The command macro registers a command descriptor during Load.
+This is the `tests/fixtures/hrust/make.ci` example expressed with the proposed API. The command macro registers a command descriptor during Load.
 
 ```rust
 macro_rules! run {
@@ -92,3 +92,28 @@ Use `step_command` or `step_body` with that step handle to add work.
 `rollback_command` and `rollback_body` take the release handle.
 Body calls take a script path and a timeout in seconds. In release bodies,
 `ci::arg` exposes `version`, `previous`, `commit`, and `unit`.
+
+Use `ci::rollback_production(release, true)` to require approval for rollback.
+Add rollback recovery actions with `rollback_recover_command` or
+`rollback_recover_body`.
+
+Runtime `run!` and `cmd!` aliases can wrap the argv API in a body. This keeps
+interpolated strings as single arguments and lets the body inspect failures.
+
+```rust
+macro_rules! run {
+    ($argv:expr, $seconds:expr) => { ci::run($argv, $seconds) };
+}
+macro_rules! cmd {
+    ($argv:expr, $env:expr, $seconds:expr) => { ci::exec_env($argv, $env, $seconds) };
+}
+
+fn main() -> Result<(), String> {
+    let name = "example";
+    let args = vec!["printf".to_string(), "%s".to_string(), format!("<{name}>")];
+    let output = run!(args.clone(), 10)?;
+    let result = cmd!(args, vec!["MODE=demo".to_string()], 10)?;
+    assert_eq!(output, result[1]);
+    Ok(())
+}
+```

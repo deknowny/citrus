@@ -190,6 +190,7 @@ impl CmdWord {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
+    Condition(crate::model::Cond, Span),
     /// A Run-phase body registered by a hrust configuration.
     HrustBody {
         script: String,
@@ -252,6 +253,7 @@ impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::HrustBody { span, .. }
+            | Expr::Condition(_, span)
             | Expr::Unit(span)
             | Expr::Bool(_, span)
             | Expr::Int(_, span)
