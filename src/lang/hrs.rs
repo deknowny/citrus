@@ -273,6 +273,65 @@ pub fn engine(
     Ok(engine)
 }
 
+pub(super) fn register_runtime(engine: &mut Engine, base: &Path, budget: Duration) {
+    let started = Instant::now();
+    let remaining =
+        move |arg: &HostValue| seconds(arg).min(budget.saturating_sub(started.elapsed()));
+    for name in [
+        "ci::wait_tcp",
+        "ci::wait_http",
+        "ci::wait_file",
+        "ci::check_links",
+    ] {
+        let root = base.to_path_buf();
+        let types: &[HostType] = if name == "ci::check_links" {
+            &[HostType::Str]
+        } else {
+            &[HostType::Str, HostType::Int]
+        };
+        engine.register_fn(name, types, HostType::Unit, move |args| {
+            use crate::model::{Step, Work};
+            let target = text(&args[0]);
+            let timeout = args
+                .get(1)
+                .map(|arg| remaining(arg).as_secs())
+                .unwrap_or_default();
+            let work = match name {
+                "ci::wait_tcp" => Work::WaitTcp {
+                    address: target,
+                    timeout,
+                },
+                "ci::wait_http" => Work::WaitHttp {
+                    url: target,
+                    timeout,
+                },
+                "ci::wait_file" => Work::WaitFile {
+                    path: target,
+                    timeout,
+                },
+                _ => Work::LinksCheck { pattern: target },
+            };
+            let step = Step {
+                label: work.label(),
+                work,
+                span: super::Span::default(),
+            };
+            match crate::model::execute(&step, &root, true) {
+                Ok(0) => Ok(HostValue::Unit),
+                Ok(code) => Err(format!("{} exited with {code}", step.label)),
+                Err(error) => Err(error.to_string()),
+            }
+        });
+    }
+    engine.register_fn("ci::platform", &[], HostType::Str, |_| {
+        Ok(HostValue::Str(format!(
+            "{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )))
+    });
+}
+
 /// Run the check body `script` (relative to `root`) within `budget`: Ok, or
 /// why the check fails. The program's output goes to this process's stdout
 /// and stderr (the check's log).
@@ -282,7 +341,7 @@ pub fn run(
     script: &str,
     budget: Duration,
 ) -> Result<(), String> {
-    run_body(root, env, script, budget, &[], false)
+    run_program(root, env, script, budget, None, false)
 }
 
 pub fn run_body(
@@ -293,10 +352,21 @@ pub fn run_body(
     args: &[(String, String)],
     stderr: bool,
 ) -> Result<(), String> {
+    run_program(root, env, script, budget, Some(args), stderr)
+}
+
+fn run_program(
+    root: &Path,
+    env: &[(String, String)],
+    script: &str,
+    budget: Duration,
+    args: Option<&[(String, String)]>,
+    stderr: bool,
+) -> Result<(), String> {
     let full = inside(root, script)?;
     let source = std::fs::read_to_string(&full).map_err(|error| format!("{script}: {error}"))?;
     let (root, env, script) = (root.to_path_buf(), env.to_vec(), script.to_owned());
-    let args = args.to_vec();
+    let args = args.map(<[_]>::to_vec);
     // The VM runs on a thread with a large stack, as the hrust CLI does.
     std::thread::Builder::new()
         .name("hrust".into())
@@ -304,7 +374,10 @@ pub fn run_body(
         .spawn(move || {
             let failed = Arc::new(Mutex::new(Vec::new()));
             let mut engine = engine(&root, &env, budget, failed.clone())?;
-            register_args(&mut engine, args);
+            if let Some(args) = args {
+                register_args(&mut engine, args);
+                register_runtime(&mut engine, &root, budget);
+            }
             let base = root.canonicalize().map_err(|error| error.to_string())?;
             // `mod name;` files come from the checkout only
             let read = |path: &Path| {

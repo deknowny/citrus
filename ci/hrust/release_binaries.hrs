@@ -1,0 +1,4 @@
+fn main() -> Result<(), String> {
+    let version = ci::arg("version")?;
+    ci::wait_http(&format!("https://github.com/deknowny/citrus/releases/download/v{version}/SHA256SUMS"), 1800)
+}

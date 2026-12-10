@@ -360,6 +360,9 @@ pub struct TestOutcome {
 
 /// Run the `#[test]` functions whose names contain `filter`.
 pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<TestOutcome>, String> {
+    if config_files(root).is_empty() && root.join(hrust_config::FILE).is_file() {
+        return hrust_config::run_tests(root, filter);
+    }
     let entry = if root.join("citrus.ci").exists() {
         "citrus.ci"
     } else {
@@ -400,7 +403,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<TestOutcome>, 
     Ok(outcomes)
 }
 
-fn find_body<'a>(
+pub(crate) fn find_body<'a>(
     program: &'a Program,
     kind: &str,
     name: &str,

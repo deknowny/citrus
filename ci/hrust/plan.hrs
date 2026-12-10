@@ -1,0 +1,6 @@
+fn main() -> Result<(), String> {
+    let plan = ci::plan_of(vec!["src/pool.rs".to_string()])?;
+    assert!(ci::selects(plan, "test")?);
+    assert!(ci::selects(plan, "pool")?);
+    Ok(())
+}

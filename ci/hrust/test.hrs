@@ -1,0 +1,5 @@
+mod postgres;
+
+fn main() -> Result<(), String> {
+    postgres::tests("test", "CITRUS_TEST_STATE", vec!["--bins".to_string(), "--test".to_string(), "cli".to_string()])
+}

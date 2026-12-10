@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 
 use anyhow::{Context as _, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::exec::{Context, agent, read_log, segment};
 use crate::manifest::now;
@@ -17,7 +17,7 @@ use crate::model::Work;
 use crate::report::{self, compact_utc};
 use crate::state::{Release, ReleaseStep};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unit {
     #[serde(default)]
@@ -39,7 +39,7 @@ fn proven() -> String {
     "proven".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
     /// Version to start from, and the floor of every later one: raising it
@@ -60,7 +60,7 @@ impl Version {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     #[serde(default)]

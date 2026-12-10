@@ -106,19 +106,12 @@ citrus run
 citrus do dev_db
 ```
 
-`citrus.ci` is the whole configuration, in a small language that reads
-like Rust: items (`check test`, `group api`, `profile e2e`), attributes
-(`#[paths(…)]`, `#[needs(…)]`, `#[when(…)]`), typed bodies checked before
-anything runs, and a `///` comment as the description. Commands are written
-as in a terminal, `run!("cargo test -p api")`, and Citrus understands the
-ones it knows: a Cargo check needs no paths, its inputs are the packages it
-builds; a typo in a package name is an error before anything runs. A larger
-project splits it into `.citrus/*.ci`, one file per product — see
-[docs/design/language.md](docs/design/language.md). This repository's own
-[`citrus.ci`](citrus.ci) is a short real example; every declaration is
-listed in [docs/configuration.md](docs/configuration.md), and
-[examples/](examples/) shows a Make project, a pnpm workspace and a monorepo
-with remote builders.
+Projects can declare checks, groups, tasks, services, and releases in
+[`citrus.hrs`](citrus.hrs), as Citrus itself does. Citrus recognizes Cargo, Make,
+and workspace commands and can infer their inputs. See
+[the configuration guide](docs/configuration.md) and [the examples](examples/).
+Existing projects can generate `citrus.hrs` alongside their current
+configuration with `citrus migrate`.
 
 ## Pinning Citrus in a repository
 

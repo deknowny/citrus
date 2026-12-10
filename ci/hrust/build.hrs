@@ -1,0 +1,24 @@
+fn main() -> Result<(), String> {
+    ci::run(vec![
+        "cargo".to_string(), "build".to_string(), "--quiet".to_string(),
+        "--locked".to_string(), "--profile".to_string(), "fast".to_string(),
+    ], 1500)?;
+    let target = ci::var("CARGO_TARGET_DIR")?;
+    let target = if target.is_empty() { "target".to_string() } else { target };
+    let binary = format!("{target}/fast/citrus");
+    let overrides = vec!["CITRUS_BIN=".to_string(), "CITRUS_NO_PIN=1".to_string()];
+    let version = ci::exec_env(vec![binary.clone(), "--version".to_string()], overrides.clone(), 10)?;
+    let head = ci::run(vec!["git".to_string(), "rev-parse".to_string(), "HEAD".to_string()], 10)?;
+    let head = head.trim();
+    assert_eq!(version[0], "0");
+    assert!(!version[1].trim().ends_with("-dirty)"), "commit the working tree before publishing the build");
+    assert!(version[1].trim().ends_with(&format!("({head})")), "the build is not for HEAD");
+    let published = ci::exec_env(vec![
+        binary.clone(), "pool".to_string(), "publish".to_string(), binary,
+    ], overrides, 180)?;
+    if published[0] != "0" {
+        return Err(format!("{}\n{}", published[1], published[2]));
+    }
+    println!("{}", published[1]);
+    Ok(())
+}

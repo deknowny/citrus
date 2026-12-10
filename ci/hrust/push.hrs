@@ -1,0 +1,4 @@
+pub fn tag(version: &str) -> Result<(), String> {
+    ci::run(vec!["git".to_string(), "push".to_string(), "--quiet".to_string(), "origin".to_string(), format!("v{version}")], 100)?;
+    Ok(())
+}

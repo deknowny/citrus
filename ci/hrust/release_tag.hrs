@@ -1,0 +1,10 @@
+mod push;
+
+fn main() -> Result<(), String> {
+    let version = ci::arg("version")?;
+    ci::run(vec![
+        "git".to_string(), "tag".to_string(), "-a".to_string(), format!("v{version}"),
+        "-m".to_string(), format!("Citrus v{version}"),
+    ], 10)?;
+    push::tag(&version)
+}

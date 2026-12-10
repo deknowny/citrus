@@ -22,6 +22,7 @@ mod lanes;
 mod lang;
 mod lock;
 mod manifest;
+mod migrate;
 mod model;
 mod observe;
 mod pin;
@@ -323,6 +324,15 @@ enum Command {
         /// Cargo's target directory (default: CARGO_TARGET_DIR, else target).
         #[arg(long)]
         target_dir: Option<std::path::PathBuf>,
+    },
+    /// Generate citrus.hrs beside the legacy configuration or compare both formats.
+    Migrate {
+        /// Check existing configurations without writing files.
+        #[arg(long)]
+        check: bool,
+        /// File listing changed paths for the plan comparison.
+        #[arg(long, requires = "check")]
+        paths_file: Option<std::path::PathBuf>,
     },
     /// Run a task declared in the Citrus configuration (no name: list the tasks).
     Do { task: Option<String> },
@@ -1258,6 +1268,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 decline: decline.clone(),
             });
         }
+        Some(Command::Migrate { check, paths_file }) => {
+            return migrate::run(*check, paths_file.as_deref(), json);
+        }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
         Some(Command::Swift { action }) => return swift_command(action, json),
@@ -1708,6 +1721,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             }
             Ok(if failed { 1 } else { 0 })
         }
+        Command::Migrate { .. } => unreachable!("handled before state opens"),
         Command::ExecSteps { .. } => unreachable!("handled before the configuration loads"),
         Command::Agent { .. }
         | Command::Pool { .. }

@@ -1,0 +1,5 @@
+mod push;
+
+fn main() -> Result<(), String> {
+    push::tag(&ci::arg("version")?)
+}
