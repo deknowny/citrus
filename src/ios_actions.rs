@@ -135,7 +135,7 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
                 action.label,
                 input.display()
             );
-            if let Some(&producer) = producers.get(input.as_path()) {
+            if let Some(&producer) = input.ancestors().find_map(|path| producers.get(path)) {
                 dependencies.insert(producer);
             }
         }
@@ -529,11 +529,13 @@ mod tests {
                   "executable": true}, "inputs": [], "outputs": ["generate.sh"]},
                 {"label": "tool", "argv": [root.join("generate.sh")],
                   "inputs": ["generate.sh"], "outputs": ["tree"]},
+                {"label": "consume", "argv": ["/bin/cp", "tree/result", "copy"],
+                  "inputs": ["tree/result"], "outputs": ["copy"]},
             ],
         })).unwrap()).unwrap();
-        assert_eq!(compile(&plan, root, &cache, 3).unwrap().built, 2);
+        assert_eq!(compile(&plan, root, &cache, 3).unwrap().built, 3);
         std::fs::remove_dir_all(root.join("tree")).unwrap();
-        assert_eq!(compile(&plan, root, &cache, 3).unwrap().reused, 2);
+        assert_eq!(compile(&plan, root, &cache, 3).unwrap().reused, 3);
         assert_eq!(
             std::fs::read_to_string(root.join("tree/result")).unwrap(),
             "asset"
