@@ -1282,6 +1282,47 @@ if log:
         assert_eq!(store.prune(0).unwrap(), (0, 1));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pinned_xcode_version_is_reused_and_refreshed_when_the_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let store = Store {
+            dir: fixture.dir.path().join("cache"),
+        };
+        let _lease = store.lock().unwrap();
+        let compiler = fixture
+            .dir
+            .path()
+            .join("XcodeDefault.xctoolchain/usr/bin/swiftc");
+        let script = format!(
+            "#!/bin/sh\nprintf 'version 1\\n'\nprintf x >> '{}'\n",
+            fixture.log.display()
+        );
+        std::fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+        std::fs::write(&compiler, script).unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut graph = fixture.graph(serde_json::json!([]));
+        graph.toolchain.swiftc = vec![compiler.display().to_string()];
+        graph.toolchain.identity = "test Xcode build".to_owned();
+        assert_eq!(
+            toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
+            "version 1\ntest Xcode build"
+        );
+        assert_eq!(
+            toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
+            "version 1\ntest Xcode build"
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.log).unwrap(), "x");
+
+        std::fs::write(&compiler, "#!/bin/sh\nprintf 'version 2 is newer\\n'\n").unwrap();
+        assert_eq!(
+            toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
+            "version 2 is newer\ntest Xcode build"
+        );
+    }
+
     #[test]
     fn incremental_state_reuses_interfaces_and_checks_preserved_source_times() {
         let fixture = Fixture::new();
