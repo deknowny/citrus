@@ -4,6 +4,7 @@ on:
     branches: [codex-swift-pilot-hosted]
 permissions:
   contents: read
+  actions: read
 jobs:
   compare:
     runs-on: xcode-27
@@ -15,8 +16,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked
+      - name: Fetch the built Citrus pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 48762563928 --repo deknowny/citrus \
+            --name citrus-2d8ccca-darwin-arm64 --dir "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/citrus-darwin-arm64.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/citrus" --version
       - uses: actions/checkout@v7
         with:
           repository: deknowny/telenok-ios
@@ -45,7 +52,7 @@ jobs:
         working-directory: snapshot
         run: |
           python3 ../ci/telenok-swift-pilot.py \
-            --citrus ../target/debug/citrus \
+            --citrus "$RUNNER_TEMP/citrus" \
             --output "$RUNNER_TEMP/swift-pilot"
       - name: Compiler diagnostics
         if: failure()
@@ -53,25 +60,10 @@ jobs:
           for f in "$RUNNER_TEMP"/swift-pilot/*.log; do
             if test -f "$f"; then tail -n 40 "$f"; fi
           done
-  pin-binary:
-    runs-on: xcode-27
-    timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: "2"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: 2d8cccaa2bd8ebbcbe66f5699c90f279cc05ea4f
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          cargo build --locked
-          target/debug/citrus --version
-          test "$(target/debug/citrus --version | sed -E 's/.*\(([^)]+)\).*/\1/')" = 2d8cccaa2bd8ebbcbe66f5699c90f279cc05ea4f
-          tar -czf "$RUNNER_TEMP/citrus-darwin-arm64.tgz" -C target/debug citrus
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: citrus-2d8ccca-darwin-arm64
-          path: ${{ runner.temp }}/citrus-darwin-arm64.tgz
-          if-no-files-found: error
+          name: swift-pilot-evidence
+          path: ${{ runner.temp }}/swift-pilot
+          if-no-files-found: warn
           retention-days: 7

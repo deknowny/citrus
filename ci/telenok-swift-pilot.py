@@ -89,6 +89,8 @@ def compiler_flags(action, sources, sdk, developer_dir):
             value = next(flags)
             if flag == "-I" and not value.startswith("bazel-out/"):
                 raise ValueError(f"unmodeled include path: {value}")
+        elif flag.startswith("-Ibazel-out/"):
+            continue
         elif flag in sources:
             ordered_sources.append(flag)
         elif flag in OUTPUT_FLAGS or flag.startswith("-Xwrapped-swift="):
@@ -202,6 +204,7 @@ def main():
                 startup + ["aquery", f"mnemonic(SwiftCompile,deps({FILES}))", *BAZEL_FLAGS,
                            "--output=jsonproto", "--include_param_files"], capture=True
             )
+            (output / "aquery.json").write_text(aquery)
             graph = export_graph(json.loads(aquery), developer_dir)
             graph_path = scratch / "graph.json"
             graph_path.write_text(json.dumps(graph, indent=2))
