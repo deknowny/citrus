@@ -126,8 +126,8 @@ another handoff. The batch can use the normal executor, including Docker. Runs t
 one of the agent's locks wait for a normal slot so their checks can take that
 lock themselves. Use `--lock-handoff-decline` with check name patterns for
 older requesters or commands that take locks outside a declared lane.
-Set `--lock-wait-seconds SECONDS` to change the threshold and the interval
-between handoffs (the interval is at least five seconds). The agent log,
+Set `--lock-wait-seconds SECONDS` to change the queue age threshold. After
+handing the lock back, the agent can queue again once a build holds it. The agent log,
 `citrus pool` and `citrus status` show when the agent is paused, has joined the
 lock queue, or holds the lock for a batch.
 
