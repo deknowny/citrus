@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: a17fbe2beb37ffd43fdc4f0f42a2b683942860b2
+          ref: 3804240c8b53b71020951f6b6b731966a143ccb4
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -41,6 +41,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Capture the unsigned simulator app graph
+        timeout-minutes: 8
         working-directory: snapshot
         run: |
           df -g .
