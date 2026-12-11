@@ -15,6 +15,7 @@ pub enum Kind {
     Cargo,
     Bazel,
     Next,
+    IosArtifacts,
 }
 
 fn root() -> Result<PathBuf> {
@@ -62,7 +63,9 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
                 field(repo.common.as_os_str().as_encoded_bytes());
             }
         }
-        Kind::Cargo | Kind::Next => field(repo.common.as_os_str().as_encoded_bytes()),
+        Kind::Cargo | Kind::Next | Kind::IosArtifacts => {
+            field(repo.common.as_os_str().as_encoded_bytes())
+        }
     }
     // Cargo and Next embed absolute source paths and maintain mutable build
     // state. Bazel's disk cache and pnpm's store already address blobs by content.
@@ -85,6 +88,7 @@ const KINDS: &[(&str, u64)] = &[
     ("bazel", 10),
     ("docker", 12),
     ("ios", 16),
+    ("ios_artifacts", 6),
     ("other", 12),
 ];
 
@@ -439,8 +443,12 @@ pub fn gc(limit_gib: u64, min_free_gib: u64) -> Result<i32> {
     Ok(0)
 }
 
-pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) -> Result<i32> {
-    let (program, args) = argv.split_first().context("missing build command")?;
+pub(crate) fn with_data<T>(
+    kind: Kind,
+    inputs: &[PathBuf],
+    limit_gib: u64,
+    action: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let repo = crate::repo::Repo::discover()?;
     let root = root()?;
     let limit = limit_gib.saturating_mul(1 << 30);
@@ -455,9 +463,25 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
             Kind::Cargo => "cargo",
             Kind::Bazel => "bazel",
             Kind::Next => "next",
+            Kind::IosArtifacts => "ios_artifacts",
         },
     )?;
     let used = File::create(path.join(".used"))?;
+    let result = action(&data);
+    used.set_modified(std::time::SystemTime::now())?;
+    periodic_gc(&root, limit)?;
+    drop(lease);
+    result
+}
+
+pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) -> Result<i32> {
+    let (program, args) = argv.split_first().context("missing build command")?;
+    with_data(kind, inputs, limit_gib, |data| {
+        run_cached(kind, data, program, args)
+    })
+}
+
+fn run_cached(kind: Kind, data: &Path, program: &OsString, args: &[OsString]) -> Result<i32> {
     let mut command = Command::new(program);
     match kind {
         Kind::Pnpm => {
@@ -470,14 +494,19 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
             }
             command
                 .arg("--store-dir")
-                .arg(&data)
+                .arg(data)
                 .arg("--package-import-method=hardlink");
         }
         Kind::Cargo => {
-            command.env("CARGO_TARGET_DIR", &data);
+            command.env("CARGO_TARGET_DIR", data);
         }
         Kind::Bazel => {
-            command.env("CITRUS_BAZEL_DISK_CACHE", &data);
+            command.env("CITRUS_BAZEL_DISK_CACHE", data);
+        }
+        Kind::IosArtifacts => {
+            command
+                .env("CITRUS_SWIFT_CACHE", data)
+                .env("CITRUS_IOS_ARTIFACT_CACHE", data);
         }
         Kind::Next => {
             let cwd = std::env::current_dir()?;
@@ -495,14 +524,15 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
                 Ok(target) if target == data => {}
                 Ok(target)
                     if target.ends_with("data")
-                        && target.parent().and_then(Path::parent) == Some(root.as_path()) =>
+                        && target.parent().and_then(Path::parent)
+                            == data.parent().and_then(Path::parent) =>
                 {
                     let replacement = cwd.join(format!(".next.citrus-{}", std::process::id()));
-                    std::os::unix::fs::symlink(&data, &replacement)?;
+                    std::os::unix::fs::symlink(data, &replacement)?;
                     fs::rename(replacement, &link)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    std::os::unix::fs::symlink(&data, &link)?;
+                    std::os::unix::fs::symlink(data, &link)?;
                 }
                 _ => bail!("{} already exists with a different target", link.display()),
             }
@@ -519,11 +549,7 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
     let status = command
         .args(args)
         .status()
-        .with_context(|| format!("run {program:?}"));
-    used.set_modified(std::time::SystemTime::now())?;
-    periodic_gc(&root, limit)?;
-    drop(lease);
-    let status = status?;
+        .with_context(|| format!("run {program:?}"))?;
     use std::os::unix::process::ExitStatusExt;
     Ok(status
         .code()

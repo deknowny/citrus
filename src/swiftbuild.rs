@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256};
 /// Bumped when the meaning of a key changes: old entries are never reused.
 const SPLIT_KEY_VERSION: &str = "citrus-swift/1";
 const BATCH_KEY_VERSION: &str = "citrus-swift-batch/1";
-const CACHE_LIMIT_BYTES: u64 = 6_000_000_000;
+pub(crate) const CACHE_LIMIT_BYTES: u64 = 6_000_000_000;
 
 /// The module graph an exporter writes.
 #[derive(Debug, Deserialize)]
@@ -104,6 +104,9 @@ pub struct Module {
     /// Use one incremental driver invocation for the module and its objects.
     #[serde(default)]
     pub incremental: bool,
+    /// Publish the generated Objective-C header beside the Swift module.
+    #[serde(default)]
+    pub emit_objc_header: bool,
 }
 
 pub struct Options {
@@ -241,7 +244,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Feeds a length-prefixed field, so that no two field lists hash alike.
-fn field(hasher: &mut Sha256, bytes: &[u8]) {
+pub(crate) fn field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
@@ -419,12 +422,12 @@ fn inputs_digest(
 }
 
 /// The content-addressed store: `<cache>/v1/<key>/` holds a finished step's files.
-struct Store {
-    dir: PathBuf,
+pub(crate) struct Store {
+    pub(crate) dir: PathBuf,
 }
 
 impl Store {
-    fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<File> {
         std::fs::create_dir_all(&self.dir)?;
         let lease = OpenOptions::new()
             .write(true)
@@ -435,7 +438,7 @@ impl Store {
         Ok(lease)
     }
 
-    fn clear_scratch(&self) -> Result<()> {
+    pub(crate) fn clear_scratch(&self) -> Result<()> {
         // Every builder holds the lease. Only an interrupted build can leave scratch here.
         match std::fs::remove_dir_all(self.dir.join("tmp")) {
             Ok(()) => Ok(()),
@@ -444,7 +447,7 @@ impl Store {
         }
     }
 
-    fn prune(&self, limit: u64) -> Result<(u64, usize)> {
+    pub(crate) fn prune(&self, limit: u64) -> Result<(u64, usize)> {
         let version = self.dir.join("v1");
         let buckets = match std::fs::read_dir(&version) {
             Ok(buckets) => buckets,
@@ -502,7 +505,7 @@ impl Store {
         Ok(dir)
     }
 
-    fn touch(&self, key: &str) -> Result<()> {
+    pub(crate) fn touch(&self, key: &str) -> Result<()> {
         OpenOptions::new()
             .write(true)
             .open(self.entry(key).join(".done"))?
@@ -510,16 +513,16 @@ impl Store {
         Ok(())
     }
 
-    fn entry(&self, key: &str) -> PathBuf {
+    pub(crate) fn entry(&self, key: &str) -> PathBuf {
         self.dir.join("v1").join(&key[..2]).join(key)
     }
 
-    fn has(&self, key: &str) -> bool {
+    pub(crate) fn has(&self, key: &str) -> bool {
         self.entry(key).join(".done").is_file()
     }
 
     /// A fresh directory the step writes into before `commit`.
-    fn scratch(&self, key: &str) -> Result<PathBuf> {
+    pub(crate) fn scratch(&self, key: &str) -> Result<PathBuf> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = self
@@ -535,7 +538,7 @@ impl Store {
 
     /// Moves a finished scratch directory into the store. Another process
     /// that stored the same key first wins; both results are the same step.
-    fn commit(&self, key: &str, scratch: &Path) -> Result<()> {
+    pub(crate) fn commit(&self, key: &str, scratch: &Path) -> Result<()> {
         let bytes = tree_bytes(scratch)?;
         std::fs::write(scratch.join(".done"), format!("{key}\n{bytes}"))?;
         let entry = self.entry(key);
@@ -769,6 +772,9 @@ impl Build<'_> {
                 field(&mut context, b"shared-module-cache");
             }
             field(&mut context, self.identity.as_bytes());
+            if module.emit_objc_header {
+                field(&mut context, b"emit-objc-header");
+            }
             field(&mut context, b"module-flags");
             for flag in &toolchain.module_flags {
                 field(&mut context, flag.as_bytes());
@@ -894,6 +900,7 @@ impl Build<'_> {
                     .arg("-emit-module")
                     .arg("-emit-module-path")
                     .arg(scratch.join(format!("{}.swiftmodule", module.name)));
+                objc_header(&mut command, module, scratch);
             }
             Step::Objects => {
                 // The objects step reads the module's own interface only through its sources.
@@ -915,6 +922,9 @@ impl Build<'_> {
         command.args(module.srcs.iter().map(|src| self.root.join(src)));
         command.current_dir(scratch);
         let seconds = self.run_compiler(command, i, step)?;
+        if step == Step::Module {
+            check_objc_header(module, scratch)?;
+        }
         let _ = std::fs::remove_file(scratch.join("output-file-map.json"));
         Ok(seconds)
     }
@@ -989,7 +999,9 @@ impl Build<'_> {
             .arg(modules.join(format!("{}.swiftmodule", module.name)))
             .args(module.srcs.iter().map(|src| self.root.join(src)))
             .current_dir(&state);
+        objc_header(&mut command, module, &modules);
         let seconds = self.run_compiler(command, i, Step::Batch)?;
+        check_objc_header(module, &modules)?;
         for src in &module.srcs {
             let stem = sha256_hex(src.as_bytes());
             let name = format!("{stem}.o");
@@ -1006,6 +1018,21 @@ impl Build<'_> {
         std::fs::write(stamp_path, serde_json::to_vec(&sources)?)?;
         Ok(seconds)
     }
+}
+
+fn objc_header(command: &mut Command, module: &Module, directory: &Path) {
+    if module.emit_objc_header {
+        command
+            .args(["-emit-objc-header", "-emit-objc-header-path"])
+            .arg(directory.join(format!("{}-Swift.h", module.name)));
+    }
+}
+
+fn check_objc_header(module: &Module, directory: &Path) -> Result<()> {
+    if module.emit_objc_header && !directory.join(format!("{}-Swift.h", module.name)).is_file() {
+        bail!("{}: swiftc did not emit an Objective-C header", module.name);
+    }
+    Ok(())
 }
 
 /// `-output-file-map` for a non-WMO objects step: one object per source,
@@ -1271,6 +1298,8 @@ if '-emit-module' in a:
     iface = sorted(l for t in text.values() for l in t.splitlines() if l.startswith('public '))
     open(opt('-emit-module-path'), 'w').write('\n'.join(iface))
     step = 'module'
+if '-emit-objc-header' in a:
+    open(opt('-emit-objc-header-path'), 'w').write('void citrus(void);\n')
 if '-c' in a:
     step = 'objects'
     if '-wmo' in a:
@@ -1434,6 +1463,29 @@ if log:
             toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
             "version 2 is newer\ntest Xcode build"
         );
+    }
+
+    #[test]
+    fn caches_generated_objc_headers_in_both_compilation_modes() {
+        for incremental in [false, true] {
+            let fixture = Fixture::new();
+            let mut graph = fixture.graph(serde_json::json!([]));
+            graph.modules[0].incremental = incremental;
+            let options = fixture.options("src", &["Base"]);
+            assert_eq!(fixture.build(&graph, &options).0.error, None);
+
+            graph.modules[0].emit_objc_header = true;
+            let (changed, calls) = fixture.build(&graph, &options);
+            assert_eq!(changed.error, None);
+            assert!(!calls.is_empty());
+            let header = options.out.join("Base/module/Base-Swift.h");
+            assert!(header.is_file());
+            std::fs::remove_file(&header).unwrap();
+            let (reused, calls) = fixture.build(&graph, &options);
+            assert_eq!(reused.error, None);
+            assert!(calls.is_empty());
+            assert!(header.is_file());
+        }
     }
 
     #[test]

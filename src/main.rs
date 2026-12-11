@@ -19,6 +19,7 @@ mod exec;
 mod governor;
 mod hygiene;
 mod integrate;
+mod ios_actions;
 mod ios_cache;
 mod lanes;
 mod lang;
@@ -448,6 +449,11 @@ enum Command {
         #[command(subcommand)]
         action: SwiftAction,
     },
+    /// Configured native compile actions for an iOS build.
+    Ios {
+        #[command(subcommand)]
+        action: IosAction,
+    },
     /// Run build commands with a leased host cache shared across worktrees.
     Cache {
         #[command(subcommand)]
@@ -645,6 +651,20 @@ enum SwiftAction {
         /// Show what would be built or reused without compiling.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum IosAction {
+    /// Execute compiler actions in a staged execroot and cache their outputs.
+    Compile {
+        plan: std::path::PathBuf,
+        #[arg(long)]
+        root: std::path::PathBuf,
+        #[arg(long)]
+        cache: Option<std::path::PathBuf>,
+        #[arg(long)]
+        jobs: Option<usize>,
     },
 }
 
@@ -1414,6 +1434,42 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
         Some(Command::Swift { action }) => return swift_command(action, json),
+        Some(Command::Ios {
+            action:
+                IosAction::Compile {
+                    plan,
+                    root,
+                    cache,
+                    jobs,
+                },
+        }) => {
+            let jobs = jobs.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(2).max(1))
+                    .unwrap_or(1)
+            });
+            let compile = |cache: &std::path::Path| ios_actions::compile(plan, root, cache, jobs);
+            let cache = cache.clone().or_else(|| {
+                std::env::var_os("CITRUS_IOS_ARTIFACT_CACHE").map(std::path::PathBuf::from)
+            });
+            let report = if let Some(cache) = cache {
+                compile(&cache)?
+            } else {
+                worktree_cache::with_data(worktree_cache::Kind::IosArtifacts, &[], 12, compile)?
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"schema": SCHEMA, "ios": report}))?
+                );
+            } else {
+                println!(
+                    "{} actions built · {} reused · {:.1}s",
+                    report.built, report.reused, report.seconds
+                );
+            }
+            return Ok(0);
+        }
         Some(Command::Cache { action }) => {
             return match action {
                 CacheAction::Run {
@@ -1886,6 +1942,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         | Command::Pool { .. }
         | Command::Lane { .. }
         | Command::Swift { .. }
+        | Command::Ios { .. }
         | Command::Cache { .. }
         | Command::Myself { .. } => {
             unreachable!("handled before the configuration")

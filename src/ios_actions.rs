@@ -1,0 +1,490 @@
+//! Execute configured iOS compile actions in a staged execroot.
+//!
+//! The exporter supplies a compiler and arguments for each action. Source
+//! files and the inputs that the previous migration stage still produces are
+//! staged before execution. Declared outputs are owned by this invocation.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::swiftbuild::{CACHE_LIMIT_BYTES, Store, field};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    /// An Xcode/SDK identifier supplied by the exporter.
+    toolchain: String,
+    actions: Vec<Action>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
+    label: String,
+    argv: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    inputs: Vec<PathBuf>,
+    outputs: Vec<PathBuf>,
+}
+
+#[derive(Serialize)]
+pub struct ActionReport {
+    pub label: String,
+    pub hit: bool,
+    pub seconds: f64,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub built: usize,
+    pub reused: usize,
+    pub seconds: f64,
+    pub cache_bytes: u64,
+    pub evicted: usize,
+    pub actions: Vec<ActionReport>,
+}
+
+fn relative(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
+    ensure!(
+        !plan.toolchain.is_empty(),
+        "the plan needs a toolchain identity"
+    );
+    let mut producers = HashMap::new();
+    for (index, action) in plan.actions.iter().enumerate() {
+        ensure!(
+            !action.argv.is_empty(),
+            "{}: empty compiler command",
+            action.label
+        );
+        ensure!(
+            Path::new(&action.argv[0]).is_absolute(),
+            "{}: compiler path must be absolute",
+            action.label
+        );
+        ensure!(!action.outputs.is_empty(), "{}: no outputs", action.label);
+        for output in &action.outputs {
+            ensure!(
+                relative(output),
+                "{}: invalid output {}",
+                action.label,
+                output.display()
+            );
+            ensure!(
+                producers.insert(output.as_path(), index).is_none(),
+                "{}: multiple producers",
+                output.display()
+            );
+        }
+    }
+    for output in producers.keys() {
+        ensure!(
+            !output
+                .ancestors()
+                .skip(1)
+                .any(|parent| producers.contains_key(parent)),
+            "{}: output has another output as an ancestor",
+            output.display()
+        );
+    }
+
+    let mut waits = vec![0; plan.actions.len()];
+    let mut dependents = vec![Vec::new(); plan.actions.len()];
+    for (index, action) in plan.actions.iter().enumerate() {
+        let mut dependencies = HashSet::new();
+        for input in &action.inputs {
+            ensure!(
+                relative(input),
+                "{}: invalid input {}",
+                action.label,
+                input.display()
+            );
+            if let Some(&producer) = producers.get(input.as_path()) {
+                dependencies.insert(producer);
+            }
+        }
+        waits[index] = dependencies.len();
+        for producer in dependencies {
+            dependents[producer].push(index);
+        }
+    }
+
+    let mut ready: Vec<_> = (0..waits.len()).filter(|&i| waits[i] == 0).collect();
+    let mut waves = Vec::new();
+    let mut finished = 0;
+    while !ready.is_empty() {
+        let mut next = Vec::new();
+        for &index in &ready {
+            for &dependent in &dependents[index] {
+                waits[dependent] -= 1;
+                if waits[dependent] == 0 {
+                    next.push(dependent);
+                }
+            }
+        }
+        finished += ready.len();
+        waves.push(std::mem::replace(&mut ready, next));
+    }
+    ensure!(
+        finished == plan.actions.len(),
+        "a compile action depends on itself or another action in a cycle"
+    );
+    Ok(waves)
+}
+
+fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32]> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("reading {}", path.display()))?;
+    let metadata = path.metadata()?;
+    let mut hasher = Sha256::new();
+    if metadata.is_dir() {
+        ensure!(
+            visiting.insert(path.clone()),
+            "directory input contains a symlink cycle: {}",
+            path.display()
+        );
+        field(&mut hasher, b"directory");
+        let mut entries: Vec<_> = std::fs::read_dir(&path)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            field(&mut hasher, entry.file_name().as_encoded_bytes());
+            field(&mut hasher, &hash_artifact(&entry.path(), visiting)?);
+        }
+        visiting.remove(&path);
+    } else {
+        ensure!(
+            metadata.is_file(),
+            "not a regular input file: {}",
+            path.display()
+        );
+        field(&mut hasher, b"file");
+        let mut reader = BufReader::new(File::open(&path)?);
+        loop {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                break;
+            }
+            hasher.update(buffer);
+            let len = buffer.len();
+            reader.consume(len);
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+struct Build<'a> {
+    root: &'a Path,
+    plan: &'a Plan,
+    cache: &'a Store,
+    hashes: Mutex<HashMap<PathBuf, [u8; 32]>>,
+}
+
+impl Build<'_> {
+    fn hash_input(&self, path: &Path) -> Result<[u8; 32]> {
+        let previous = self
+            .hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(path)
+            .copied();
+        if let Some(hash) = previous {
+            return Ok(hash);
+        }
+        let hash = hash_artifact(path, &mut HashSet::new())?;
+        self.hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.into(), hash);
+        Ok(hash)
+    }
+
+    fn key(&self, action: &Action) -> Result<String> {
+        let mut key = Sha256::new();
+        field(&mut key, b"citrus/ios-compile/1");
+        field(&mut key, self.root.as_os_str().as_encoded_bytes());
+        field(&mut key, self.plan.toolchain.as_bytes());
+        field(&mut key, &serde_json::to_vec(action)?);
+        field(&mut key, &self.hash_input(Path::new(&action.argv[0]))?);
+        for input in &action.inputs {
+            field(&mut key, &self.hash_input(&self.root.join(input))?);
+        }
+        Ok(hex::encode(key.finalize()))
+    }
+
+    fn output_path(&self, output: &Path) -> Result<PathBuf> {
+        let path = self.root.join(output);
+        let parent = path.parent().expect("a relative output has a parent");
+        // Resolve existing ancestors before creating directories. Staged
+        // source symlinks may read from outside, but cannot host outputs.
+        let mut current = self.root.to_owned();
+        for part in output
+            .parent()
+            .expect("relative paths have a parent")
+            .components()
+        {
+            current.push(part);
+            match current.symlink_metadata() {
+                Ok(metadata) => ensure!(
+                    metadata.is_dir() && !metadata.is_symlink(),
+                    "output parent is not an owned directory: {}",
+                    current.display()
+                ),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    match std::fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                            ensure!(
+                                current.symlink_metadata()?.is_dir(),
+                                "invalid output parent"
+                            );
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        debug_assert!(parent.is_dir());
+        if let Ok(metadata) = path.symlink_metadata() {
+            ensure!(
+                metadata.is_file(),
+                "output is not an owned regular file: {}",
+                path.display()
+            );
+        }
+        Ok(path)
+    }
+
+    fn run(&self, index: usize) -> Result<ActionReport> {
+        let started = Instant::now();
+        let action = &self.plan.actions[index];
+        let key = self.key(action)?;
+        let outputs = action
+            .outputs
+            .iter()
+            .map(|path| self.output_path(path))
+            .collect::<Result<Vec<_>>>()?;
+        let hit = self.cache.has(&key);
+        for path in &outputs {
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        if hit {
+            let entry = self.cache.entry(&key);
+            for (i, path) in outputs.iter().enumerate() {
+                std::fs::copy(entry.join(i.to_string()), path)?;
+            }
+            self.cache.touch(&key)?;
+        } else {
+            let output = Command::new(&action.argv[0])
+                .args(&action.argv[1..])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .envs(&action.env)
+                .current_dir(self.root)
+                .output()
+                .with_context(|| format!("starting {}", action.argv[0]))?;
+            if !output.status.success() {
+                bail!(
+                    "compiler exited {}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let scratch = self.cache.scratch(&key)?;
+            for (i, path) in outputs.iter().enumerate() {
+                let metadata = path
+                    .symlink_metadata()
+                    .with_context(|| format!("missing compiler output {}", path.display()))?;
+                ensure!(
+                    metadata.is_file(),
+                    "compiler output {} is not a regular file",
+                    path.display()
+                );
+                std::fs::copy(path, scratch.join(i.to_string()))?;
+            }
+            self.cache.commit(&key, &scratch)?;
+        }
+        Ok(ActionReport {
+            label: action.label.clone(),
+            hit,
+            seconds: started.elapsed().as_secs_f64(),
+        })
+    }
+
+    fn run_wave(&self, wave: &[usize], jobs: usize) -> Result<Vec<ActionReport>> {
+        let cursor = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..jobs.min(wave.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut results = Vec::new();
+                        while let Some(&index) = wave.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+                            let result = self
+                                .run(index)
+                                .with_context(|| self.plan.actions[index].label.clone());
+                            let failed = result.is_err();
+                            results.push((index, result));
+                            if failed {
+                                cursor.store(wave.len(), Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        results
+                    })
+                })
+                .collect();
+            let mut reports = Vec::new();
+            for worker in workers {
+                reports.extend(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow!("compile worker panicked"))?,
+                );
+            }
+            reports.sort_unstable_by_key(|(index, _)| *index);
+            reports.into_iter().map(|(_, result)| result).collect()
+        })
+    }
+}
+
+/// Compile within a staged execroot. The caller creates its marker once
+/// after populating the inputs. An ordinary checkout is never a stage.
+pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Report> {
+    let started = Instant::now();
+    let plan: Plan = serde_json::from_slice(&std::fs::read(plan)?)?;
+    let waves = compile_waves(&plan)?;
+    let root = root.canonicalize()?;
+    ensure!(
+        root.join(".citrus-ios-stage")
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file()),
+        "expected a staged iOS execroot at {}",
+        root.display()
+    );
+    let cache = Store {
+        dir: std::path::absolute(cache)?,
+    };
+    let _lease = cache.lock()?;
+    cache.clear_scratch()?;
+    let (_, mut evicted) = cache.prune(CACHE_LIMIT_BYTES)?;
+    let build = Build {
+        root: &root,
+        plan: &plan,
+        cache: &cache,
+        hashes: Mutex::new(HashMap::new()),
+    };
+    let result = waves.iter().try_fold(Vec::new(), |mut reports, wave| {
+        reports.extend(build.run_wave(wave, jobs.max(1))?);
+        Ok::<_, anyhow::Error>(reports)
+    });
+    cache.clear_scratch()?;
+    let (cache_bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
+    evicted += removed;
+    let actions = result?;
+    let reused = actions.iter().filter(|report| report.hit).count();
+    Ok(Report {
+        built: actions.len() - reused,
+        reused,
+        seconds: started.elapsed().as_secs_f64(),
+        cache_bytes,
+        evicted,
+        actions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn builds_a_compile_chain_and_reuses_the_declared_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        let source = root.join("source");
+        std::fs::write(&source, "first").unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test compiler",
+                "actions": [
+                    {"label": "consume", "argv": ["/bin/cp", "intermediate", "out/final"],
+                     "inputs": ["intermediate"], "outputs": ["out/final"]},
+                    {"label": "produce", "argv": ["/bin/cp", "source", "intermediate"],
+                     "inputs": ["source"], "outputs": ["intermediate"]},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let first = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!((first.built, first.reused), (2, 0));
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/final")).unwrap(),
+            "first"
+        );
+
+        std::fs::remove_file(root.join("out/final")).unwrap();
+        let second = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!((second.built, second.reused), (0, 2));
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/final")).unwrap(),
+            "first"
+        );
+
+        std::fs::write(source, "second").unwrap();
+        let third = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!((third.built, third.reused), (2, 0));
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/final")).unwrap(),
+            "second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_source_symlink_cannot_host_an_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("stage");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        std::fs::write(root.join("source"), "").unwrap();
+        std::os::unix::fs::symlink(temp.path(), root.join("outside")).unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test compiler",
+                "actions": [{"label": "compile", "argv": ["/bin/cp", "source", "outside/output"],
+                    "inputs": ["source"], "outputs": ["outside/output"]}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(compile(&plan, &root, &temp.path().join("cache"), 1).is_err());
+        assert!(!temp.path().join("output").exists());
+    }
+}
