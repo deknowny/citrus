@@ -636,6 +636,10 @@ enum LaneAction {
         #[arg(long)]
         bin: Option<std::path::PathBuf>,
     },
+    /// Install agent-only tool shims and print the zsh activation file.
+    InstallAgentShims,
+    /// List heavy processes outside a Citrus lane on this machine.
+    Outside,
     /// Claude Code PreToolUse hook: refuse heavy Mac commands outside the lane.
     #[command(hide = true)]
     Hook,
@@ -1010,6 +1014,21 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             });
             for path in lanes::install(&bin)? {
                 println!("{path}");
+            }
+            Ok(0)
+        }
+        LaneAction::InstallAgentShims => {
+            println!("{}", lanes::install_agent_shims()?.display());
+            Ok(0)
+        }
+        LaneAction::Outside => {
+            let outside = lanes::outside_heavy();
+            if json {
+                println!("{}", json!({"outside": outside}));
+            } else {
+                for (pid, tool) in outside {
+                    println!("{pid} {tool}");
+                }
             }
             Ok(0)
         }

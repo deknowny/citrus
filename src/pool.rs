@@ -1074,7 +1074,7 @@ impl LockedHeadroom {
 }
 
 #[cfg(target_os = "linux")]
-fn available_memory_gib() -> Option<u64> {
+pub(crate) fn available_memory_gib() -> Option<u64> {
     let stats = std::fs::read_to_string("/proc/meminfo").ok()?;
     let available = stats
         .lines()
@@ -1083,7 +1083,7 @@ fn available_memory_gib() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn available_memory_gib() -> Option<u64> {
+pub(crate) fn available_memory_gib() -> Option<u64> {
     let output = Command::new("/usr/bin/vm_stat")
         .env("LC_ALL", "C")
         .output()
@@ -1126,7 +1126,7 @@ fn vm_stat_available_gib(stats: &str) -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn available_memory_gib() -> Option<u64> {
+pub(crate) fn available_memory_gib() -> Option<u64> {
     None
 }
 
@@ -1192,7 +1192,7 @@ fn hostname() -> String {
     }
 }
 
-fn load_average() -> Option<f64> {
+pub(crate) fn load_average() -> Option<f64> {
     let mut value = 0.0;
     // SAFETY: getloadavg writes at most one double into value.
     let read = unsafe { libc::getloadavg(&mut value, 1) };

@@ -1,0 +1,131 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+fn executable(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn agent_shims_route_heavy_commands_and_preserve_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("agent-bin");
+    let real = dir.path().join("real");
+    fs::create_dir(&shim).unwrap();
+    fs::create_dir(&real).unwrap();
+    executable(
+        &dir.path().join("citrus"),
+        "#!/bin/sh\n[ \"$1 $2 $3 $CITRUS_NO_PIN\" = 'lane run heavy -- 1' ] || exit 98\nshift 3\nprintf 'queued\\n'\nexec \"$@\"\n",
+    );
+    for tool in [
+        "cargo",
+        "rustc",
+        "pnpm",
+        "npm",
+        "npx",
+        "node",
+        "xcodebuild",
+        "bazel",
+        "swift",
+        "docker",
+        "playwright",
+    ] {
+        executable(&shim.join(tool), include_str!("../scripts/agent-shim.sh"));
+        executable(
+            &real.join(tool),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n",
+        );
+    }
+    let run = |tool: &str, args: &[&str], agent: Option<&str>, lane: Option<&str>, queued| {
+        let mut cmd = Command::new(shim.join(tool));
+        cmd.env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", std::env::join_paths([&shim, &shim, &real]).unwrap())
+            .args(args);
+        if let Some(agent) = agent {
+            cmd.env(agent, "1");
+        }
+        if let Some(lane) = lane {
+            cmd.env("CITRUS_LANE", lane);
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "{tool} {args:?}: {output:?}"
+        );
+        let expected = if queued { "queued\n" } else { "" }.to_owned() + &args.join("\n") + "\n";
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{tool}"
+        );
+    };
+    for (tool, args) in [
+        ("cargo", &["+stable", "test", "--", "test with spaces"][..]),
+        ("rustc", &["source file.rs", "-o", "destination"]),
+        ("pnpm", &["--filter", "@garvis/app", "build"]),
+        ("npm", &["run", "e2e"]),
+        ("npx", &["playwright", "test"]),
+        ("node", &["node_modules/next/dist/bin/next", "build"]),
+        ("xcodebuild", &["-scheme", "Telenok", "test"]),
+        (
+            "bazel",
+            &["--output_base=/tmp/test target", "build", "//app"],
+        ),
+        ("swift", &["build"]),
+        ("docker", &["buildx", "build", "."]),
+        ("playwright", &["test"]),
+    ] {
+        run(tool, args, Some("CODEX_THREAD_ID"), None, true);
+        run(tool, args, Some("CLAUDECODE"), None, true);
+        run(tool, args, Some("CODEX_THREAD_ID"), Some("heavy"), false);
+        run(tool, args, None, None, false);
+    }
+    for (tool, args) in [
+        ("cargo", &["fmt", "--check"][..]),
+        ("cargo", &["metadata", "--no-deps"]),
+        ("cargo", &["--version"]),
+        ("pnpm", &["install", "--offline"]),
+        ("rustc", &["--print", "sysroot"]),
+        ("node", &["-e", "console.log('hello')"]),
+        ("docker", &["buildx", "version"]),
+        ("xcodebuild", &["-showsdks"]),
+        ("bazel", &["query", "//..."]),
+    ] {
+        run(tool, args, Some("CODEX_THREAD_ID"), None, false);
+    }
+}
+
+#[test]
+fn zsh_activation_is_agent_only_and_idempotent() {
+    if !Path::new("/bin/zsh").exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("agent-path.zsh");
+    fs::write(&script, include_str!("../scripts/agent-path.zsh")).unwrap();
+    for agent in [None, Some("CODEX_THREAD_ID"), Some("CLAUDECODE")] {
+        let mut cmd = Command::new("/bin/zsh");
+        cmd.env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-fc", ". \"$1\"; . \"$1\"; print -r -- \"$PATH\"", "zsh"])
+            .arg(&script);
+        if let Some(agent) = agent {
+            cmd.env(agent, "1");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let shim = dir.path().join(".local/lib/citrus/lane/agent-bin");
+        if agent.is_some() {
+            assert!(stdout.starts_with(&format!("{}:", shim.display())));
+            assert_eq!(stdout.matches(shim.to_str().unwrap()).count(), 1);
+        } else {
+            assert_eq!(stdout, "/usr/bin:/bin\n");
+        }
+    }
+}
