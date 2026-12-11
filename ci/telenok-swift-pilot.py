@@ -81,6 +81,14 @@ def compiler_flags(action, sources, sdk, developer_dir):
         if argv[position - 1] != "-Xfrontend" or argv[position + 1] != "-Xfrontend":
             raise ValueError("unexpected constant extraction arguments")
         del argv[position - 1:position + 3]
+    # These are Bazel's workspace and output roots. This graph has no
+    # non-SDK Clang headers. Drop the whole forwarding pair.
+    for include in ("-iquote.", "-iquotebazel-out/ios_sim_arm64-dbg/bin"):
+        if include in argv:
+            position = argv.index(include)
+            if argv[position - 1] != "-Xcc":
+                raise ValueError(f"unexpected Clang include argument: {include}")
+            del argv[position - 1:position + 1]
     flags = iter(argv[next(index for index, value in enumerate(argv) if value.startswith("-")):])
     result = []
     ordered_sources = []
