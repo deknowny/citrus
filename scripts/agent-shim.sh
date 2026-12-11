@@ -6,7 +6,7 @@ shim_dir=${0%/*}
 agent=${CODEX_THREAD_ID:-}${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}
 # Host lanes must use the installed version even in scratch directories or
 # projects pinned before this lane existed. Other Citrus commands keep the pin.
-if [ -n "$agent" ] && [ "$tool" = citrus ]; then
+if [ "$tool" = citrus ] && [ -n "$agent${CITRUS_POOL_RUN:-}" ]; then
     for arg do
         case "$arg" in
             --json|--text) continue ;;

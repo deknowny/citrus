@@ -6,7 +6,7 @@
 //! `~/.local/state/citrus/lanes` guarded by `flock`: it needs no network,
 //! survives any process, and every worktree on the machine sees the same one.
 //!
-//! - Order: a higher priority goes first (owner-build > release > integrate >
+//! - Order: a higher priority goes first (release > merge-queue > owner-build > integrate >
 //!   agent-check), equal ones in arrival order. A running command is never
 //!   interrupted.
 //! - A waiter or holder whose process is gone, or that stopped beating for
@@ -32,13 +32,16 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 const OWNER_BUILD: i32 = 30;
+pub const MERGE_QUEUE: i32 = 40;
+pub const RELEASE: i32 = 50;
 /// The note of a holder that waits for the legacy lock.
 const LEGACY_WAIT: &str = "waits for the legacy lock";
 
 /// Priorities, highest first.
 pub const PRIORITIES: &[(&str, i32)] = &[
-    ("owner-build", 30),
-    ("release", 20),
+    ("release", RELEASE),
+    ("merge-queue", MERGE_QUEUE),
+    ("owner-build", OWNER_BUILD),
     ("integrate", 10),
     ("agent-check", 0),
 ];
@@ -67,6 +70,9 @@ pub fn priority_value(name: &str) -> Result<i32> {
 }
 
 pub fn priority_name(value: i32) -> &'static str {
+    if (20..OWNER_BUILD).contains(&value) {
+        return "release";
+    }
     PRIORITIES
         .iter()
         .find(|(_, known)| value >= *known)
@@ -316,7 +322,7 @@ impl Queue {
             return;
         };
         let reason = self.entries.iter().find_map(|entry| {
-            if entry.started.is_none() && entry.priority >= OWNER_BUILD {
+            if entry.started.is_none() && entry.priority >= OWNER_BUILD && entry.note.is_empty() {
                 Some(format!("owner build {} waits", entry.label))
             } else if entry.started.is_some() && entry.note.starts_with(LEGACY_WAIT) {
                 Some(format!("{} waits for the legacy lock", entry.label))
@@ -641,6 +647,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
     SIGNAL.store(signal, Ordering::SeqCst);
 }
 
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub lane: &'a str,
     pub priority: i32,
@@ -710,11 +717,39 @@ pub fn run(request: &Request) -> Result<i32> {
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
+    let inherited = std::env::var("CITRUS_RUN_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or_default();
+    let priority = match inherited {
+        _ if std::env::var_os("CITRUS_RELEASE_ID").is_some() => request.priority.max(RELEASE),
+        20 => request.priority.max(RELEASE), // release gates from older requesters
+        value if value >= MERGE_QUEUE => request.priority.max(value),
+        _ => request.priority,
+    };
+    let request = &Request {
+        priority,
+        ..*request
+    };
+    // A native pool job already passed the agent's admission check. Blocking
+    // it here would hold a pool slot for the work it is waiting on.
+    let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
+    let gated_xcode = request.lane == "mac-xcode" && priority < MERGE_QUEUE && !in_batch;
+    if gated_xcode
+        && let Ok(repo) = crate::repo::Repo::discover_at(&here)
+        && let Ok(Some(entry)) = crate::queue::matching_lane_entry(&repo)
+    {
+        bail!(
+            "commit {} is being handled by the merge queue ({}); follow it with `citrus queue wait {}`",
+            &entry.commit[..12.min(entry.commit.len())],
+            entry.id,
+            entry.id
+        );
+    }
     // A pool batch's own command checks its slot's tree once it holds the
     // lane; anyone else in a slot's tree must hold the slot's lock, or a batch
     // checks out its commit under them (and theirs under a waiting batch).
     let guard = crate::slots::Guard::of(&here);
-    let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
     if !in_batch && let Some(why) = crate::slots::unheld(&here) {
         bail!("{why}");
     }
@@ -795,10 +830,19 @@ pub fn run(request: &Request) -> Result<i32> {
     let mut said = false;
     let mut legacy: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
+    let mut backlog = None;
+    let mut last_probe = None::<std::time::Instant>;
     let started = loop {
         if SIGNAL.load(Ordering::SeqCst) != 0 {
             leave("cancelled", None, None);
             return Ok(130);
+        }
+        if gated_xcode && last_probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
+            backlog = match crate::queue::priority_backlog() {
+                Ok(backlog) => backlog.map(|queue| format!("waiting for {queue}")),
+                Err(error) => Some(format!("delivery queue unavailable: {error:#}")),
+            };
+            last_probe = Some(std::time::Instant::now());
         }
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
@@ -820,7 +864,7 @@ pub fn run(request: &Request) -> Result<i32> {
             });
         }
         let first = queue.may_start(&id, capacity);
-        let mut blocked = None;
+        let mut blocked = backlog.as_deref();
         if first && gate_heavy {
             blocked = heavy_headroom(&here);
             if blocked.is_none()
@@ -1374,7 +1418,7 @@ pub fn hook(input: &str) -> (i32, String) {
     };
     record_violation(&what, command);
     let reason = format!(
-        "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, owner builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
+        "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
         shell_quote(command)
     );
     let output = serde_json::json!({
@@ -1804,7 +1848,7 @@ exec /usr/bin/xcrun "$@"
 "#;
 
 const CITRUS_LANE: &str = r#"#!/bin/sh
-# citrus-lane <lane> [--priority owner-build|release|integrate|agent-check] -- <command>
+# citrus-lane <lane> [--priority release|merge-queue|owner-build|integrate|agent-check] -- <command>
 # citrus-lane status
 if [ "$1" = status ]; then shift; CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane status "$@"; fi
 CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run "$@"

@@ -6448,6 +6448,99 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn the_queue_cancels_a_slow_combined_check_and_checks_both_halves() {
+    let project = Project::new(
+        r#"
+#[paths("src/*.txt")]
+#[cache(false)]
+check combined {
+    run!("sh -c 'if test -f src/first.txt && test -f src/second.txt && ! git cat-file -e origin/main:src/first.txt 2>/dev/null; then sleep 30; fi'")?;
+}
+"#,
+    );
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let first = branch_with(&project, "first", "src/first.txt", "first");
+    let second = branch_with(&project, "second", "src/second.txt", "second");
+    let settings = [("CITRUS_QUEUE_SPLIT_SECONDS", "1")];
+    let (a, code) = citrus_at_env(&first, queue_dir.path(), &["queue", "add"], &settings);
+    assert_eq!(code, 0, "{a}");
+    let (b, code) = citrus_at_env(&second, queue_dir.path(), &["queue", "add"], &settings);
+    assert_eq!(code, 0, "{b}");
+    let (settled, code) = citrus_at(&second, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{settled}");
+    let (settled, code) = citrus_at(&first, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{settled}");
+    let log = fs::read_to_string(queue_dir.path().join("queue.log")).unwrap();
+    let cancelled = log
+        .lines()
+        .find_map(|line| line.split_once("reached the batch check time limit; cancelling"))
+        .and_then(|(prefix, _)| prefix.split_whitespace().last())
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(log.contains("timed out; checking 1 and 1 apart"), "{log}");
+    let (run, _) = citrus_at(&first, queue_dir.path(), &["show", cancelled]);
+    assert_eq!(run["run"]["state"], "cancelled", "{run}");
+}
+
+#[test]
+fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let lanes = tempfile::tempdir().unwrap();
+    let branch = branch_with(&project, "lane-queued", "src/lane.txt", "queued");
+    fs::write(
+        lanes.path().join("priority-queues"),
+        project.dir.path().display().to_string(),
+    )
+    .unwrap();
+    let env = [("CITRUS_LANES_DIR", lanes.path().to_str().unwrap())];
+    let (queued, code) = citrus_at_env(&branch, queue_dir.path(), &["queue", "add"], &env);
+    assert_eq!(code, 0, "{queued}");
+    let id = queued["queue"]["id"].as_str().unwrap();
+    let (status, _) = citrus_at_env(&branch, queue_dir.path(), &["status"], &env);
+    assert_eq!(status["queue"]["oldest_entry_id"], id);
+    assert!(status["queue"]["oldest_wait_seconds"].is_i64());
+    let command = |dir: &Path| {
+        let mut command = citrus_command();
+        command
+            .current_dir(dir)
+            .envs(env)
+            .args(["--text", "lane", "run", "mac-xcode"]);
+        command
+    };
+    let duplicate = command(&branch).args(["--", "true"]).output().unwrap();
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains(&format!("citrus queue wait {id}"))
+    );
+
+    let marker = lanes.path().join("admitted");
+    let mut adhoc = command(project.dir.path())
+        .args(["--", "touch"])
+        .arg(&marker)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(adhoc.try_wait().unwrap().is_none());
+    assert!(!marker.exists());
+    let delivery = command(&branch)
+        .env("CITRUS_RUN_PRIORITY", "40")
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        delivery.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delivery.stderr)
+    );
+    let (settled, code) = citrus_at(&branch, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{settled}");
+    assert!(adhoc.wait().unwrap().success());
+    assert!(marker.exists());
+}
+
+#[test]
 fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
     let project = Project::new(
         r#"

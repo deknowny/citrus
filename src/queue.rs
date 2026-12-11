@@ -13,11 +13,11 @@
 //! same row, and a processor that stopped is replaced by the next caller.
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
@@ -27,7 +27,84 @@ use crate::manifest::now;
 use crate::state::QueueEntry;
 
 /// Branches merged into one batch at most.
-const BATCH: usize = 8;
+const BATCH: usize = 3;
+const SPLIT_SECONDS: u64 = 30 * 60;
+pub const READY_STATES: &[&str] = &["queued", "checking", "releasing"];
+
+/// The end-to-end age of the oldest entry still awaiting a merge or release.
+pub fn oldest(entries: &[QueueEntry], at: i64) -> Option<(&QueueEntry, i64)> {
+    entries
+        .iter()
+        .filter(|entry| READY_STATES.contains(&entry.state.as_str()))
+        .min_by_key(|entry| entry.added)
+        .map(|entry| (entry, at.saturating_sub(entry.added).max(0)))
+}
+
+/// The checkouts whose delivery queues share this host with ad hoc builds.
+pub fn priority_backlog() -> Result<Option<String>> {
+    let path = crate::lanes::root().join("priority-queues");
+    let list = match fs::read_to_string(&path) {
+        Ok(list) => list,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    for checkout in list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let repo = crate::repo::Repo::discover_at(Path::new(checkout))
+            .with_context(|| format!("delivery queue {checkout}"))?;
+        let store = crate::state::Store::open(&repo.state_dir())?;
+        if let Some(entry) = store.queue_in(READY_STATES)?.first() {
+            return Ok(Some(format!(
+                "{} queue ({} {})",
+                repo.root.display(),
+                entry.id,
+                entry.state
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// A clean checkout of a queued commit can follow the merge queue's build.
+pub fn matching_lane_entry(repo: &crate::repo::Repo) -> Result<Option<QueueEntry>> {
+    let commit = repo.git(&["rev-parse", "HEAD"])?;
+    if !repo
+        .git(&["status", "--porcelain", "--untracked-files=no"])?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let store = crate::state::Store::open(&repo.state_dir())?;
+    Ok(store
+        .queue_in(&["queued", "checking"])?
+        .into_iter()
+        .find(|entry| entry.commit == commit))
+}
+
+fn batch_size() -> usize {
+    std::env::var("CITRUS_QUEUE_BATCH_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|size| *size > 0)
+        .unwrap_or(BATCH)
+}
+
+fn split_after(context: &Context) -> Option<Duration> {
+    // A cold Xcode build can take hours even on a healthy runner.
+    let xcode = context.manifest.targets.values().any(|target| {
+        crate::pool::requirements(target, &[])
+            .iter()
+            .any(|label| label == "macos")
+    });
+    let seconds = std::env::var("CITRUS_QUEUE_SPLIT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(if xcode { 0 } else { SPLIT_SECONDS });
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
 /// A base that keeps moving under a green batch: integrate this often, then fail it.
 const PUSH_ATTEMPTS: usize = 6;
 /// Release levels, lowest first.
@@ -376,14 +453,26 @@ pub fn work(context: &Context) -> Result<()> {
     {
         std::thread::sleep(Duration::from_secs(seconds));
     }
-    // A processor that stopped mid-batch left its entries checking.
+    // A stopped processor left its entries checking. A replacement added
+    // while the old commit was checking takes precedence on restart.
+    let waiting = context.store.queue_in(&["queued"])?;
     for entry in context.store.queue_in(&["checking"])? {
-        context.store.queue_move(
-            &entry.id,
-            &["checking"],
-            "queued",
-            "the queue processor restarted; checking again",
-        )?;
+        let replacement = waiting.iter().find(|new| {
+            new.added >= entry.added
+                && new.worktree == entry.worktree
+                && new.base == entry.base
+                && new.commit != entry.commit
+        });
+        let (state, note) = match replacement {
+            Some(new) => ("cancelled", format!("replaced by {}", new.id)),
+            None => (
+                "queued",
+                "the queue processor restarted; checking again".to_owned(),
+            ),
+        };
+        context
+            .store
+            .queue_move(&entry.id, &["checking"], state, &note)?;
     }
     loop {
         let releasing = advance_releases(context)?;
@@ -399,7 +488,7 @@ pub fn work(context: &Context) -> Result<()> {
         let batch: Vec<QueueEntry> = queued
             .into_iter()
             .filter(|entry| entry.base == base)
-            .take(BATCH)
+            .take(batch_size())
             .collect();
         if let Err(error) = land(context, &base, batch.clone()) {
             log(&format!("batch failed outside its checks: {error:#}"));
@@ -521,6 +610,7 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
                 ),
             )?;
             store.queue_set(&entry.id, "batch", &batch)?;
+            store.queue_set(&entry.id, "run", "")?;
         }
         if let Err(error) = crate::batch::observe(context, base, &merged) {
             log(&format!("batch alert: {error:#}"));
@@ -533,10 +623,8 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
             }
         }
         let head = git_in(&tree, &["rev-parse", "HEAD"])?;
-        let outcome = check(context, &tree, &tip, &head, &units)?;
-        for entry in &merged {
-            store.queue_set(&entry.id, "run", &outcome.run)?;
-        }
+        let deadline = split_after(context).filter(|_| merged.len() > 1);
+        let outcome = check(context, &tree, &tip, &head, &units, &merged, deadline)?;
         log(&format!("{batch}: run {} {}", outcome.run, outcome.state));
         if outcome.state == "passed" {
             let pushed = push(&tree, &remote, &branch)?;
@@ -562,7 +650,7 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
         // Not landed: what its prebuild builds is never used (a later batch of the same
         // inputs finds it by key), so the builder is free for the next one.
         prebuild_cancel(Some(&head));
-        if outcome.state != "failed" && !retried {
+        if !matches!(outcome.state.as_str(), "failed" | "timed out") && !retried {
             // The run itself broke (lost worker, pool error): once more.
             retried = true;
             entries = merged;
@@ -584,7 +672,7 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
             )?;
             return Ok(());
         }
-        // Halve: the first half is checked now, the second waits its turn.
+        // Check both halves separately. The second keeps its place and cannot rejoin a big batch.
         let half = merged.len() / 2;
         let rest = merged.split_off(half);
         for entry in &rest {
@@ -592,15 +680,21 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
                 &entry.id,
                 &["checking"],
                 "queued",
-                &format!("batch {batch} failed; checked again in a smaller batch"),
+                &format!(
+                    "batch {batch} {}; checking again in a smaller batch",
+                    outcome.state
+                ),
             )?;
         }
         log(&format!(
-            "{batch}: failed; checking {} and {} apart",
+            "{batch}: {}; checking {} and {} apart",
+            outcome.state,
             merged.len(),
             rest.len()
         ));
-        return land(context, base, merged);
+        land(context, base, merged)?;
+        advance_releases(context)?;
+        return land(context, base, rest);
     }
     for entry in &entries {
         store.queue_move(
@@ -634,48 +728,64 @@ fn check(
     tip: &str,
     head: &str,
     units: &[String],
+    entries: &[QueueEntry],
+    deadline: Option<Duration>,
 ) -> Result<Outcome> {
     let mut command = citrus_in(tree)?;
-    command.args(["run", "--base", tip, "--json"]);
-    // A batch's checks go before agents' checks in the pool, as an integration's do: at
-    // agent-check priority a batch waited behind every agent run (2026-11-24: 10 min before its
-    // first check, 36 min in all, while 24 agent checks were queued).
-    if std::env::var_os("CITRUS_RUN_PRIORITY").is_none() {
-        command.env("CITRUS_RUN_PRIORITY", "10");
-    }
+    command.args(["run", "--base", tip, "--detach", "--json"]);
+    let priority = std::env::var("CITRUS_RUN_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or_default()
+        .max(crate::lanes::MERGE_QUEUE);
+    command.env("CITRUS_RUN_PRIORITY", priority.to_string());
     // The queue's checkout has no dependencies installed: checks go to the pool.
     if crate::pool::has_live_agent() {
         command.arg("--remote");
     }
-    let mut child = command
+    let started = command.stderr(Stdio::inherit()).output()?;
+    let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);
+    let run = value["run"]["id"]
+        .as_str()
+        .with_context(|| {
+            format!(
+                "start the batch's checks: {}",
+                String::from_utf8_lossy(&started.stdout)
+            )
+        })?
+        .to_owned();
+    for entry in entries {
+        context.store.queue_set(&entry.id, "run", &run)?;
+    }
+    let mut child = citrus_in(tree)?
+        .args(["wait", &run, "--json"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("start the batch's checks")?;
-    let stderr = child.stderr.take().context("stderr")?;
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            println!("  {line}");
-            text.push_str(&line);
-            text.push('\n');
-        }
-        text
-    });
-    let stdout = child.stdout.take().context("stdout")?;
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let mut stdout = child.stdout.take().context("stdout")?;
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            text.push_str(&line);
-            text.push('\n');
-        }
-        text
+        stdout.read_to_string(&mut text).map(|_| text)
     });
-    // Releases move on while the batch is checked, and its images build.
+    let started = Instant::now();
     let mut prebuild_started = units.is_empty() || !prebuild_enabled();
     let checking_since = now() as i64;
+    let mut timed_out = false;
     loop {
-        if !prebuild_started {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if !timed_out && deadline.is_some_and(|limit| started.elapsed() >= limit) {
+            let current = context.store.run(&run)?.context("batch run disappeared")?;
+            if !current.finished() {
+                log(&format!(
+                    "run {run} reached the batch check time limit; cancelling"
+                ));
+                context.cancel(&current)?;
+                timed_out = true;
+            }
+        }
+        if !prebuild_started && !timed_out {
             match prebuild_poll(context, tree, checking_since, head, units) {
                 Ok(started) => prebuild_started = started,
                 Err(error) => {
@@ -684,19 +794,23 @@ fn check(
                 }
             }
         }
-        if child.try_wait()?.is_some() {
-            break;
-        }
         if let Err(error) = advance_releases(context) {
             log(&format!("releases: {error:#}"));
         }
-        std::thread::sleep(Duration::from_secs(if prebuild_started { 10 } else { 3 }));
+        std::thread::sleep(Duration::from_secs(2));
     }
     let code = child.wait()?.code().unwrap_or(-1);
-    let text = reader.join().unwrap_or_default();
-    let stderr = errors.join().unwrap_or_default();
+    let text = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("batch result reader stopped"))??;
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    let run = value["run"]["id"].as_str().unwrap_or_default().to_owned();
+    if timed_out {
+        return Ok(Outcome {
+            state: "timed out".into(),
+            run,
+            error: "batch check time limit".into(),
+        });
+    }
     let state = match (value["run"]["state"].as_str(), code) {
         (Some(state), _) => state.to_owned(),
         (None, _) => "error".to_owned(),
@@ -724,7 +838,7 @@ fn check(
     } else if let Some(message) = value["error"].as_str() {
         message.to_owned()
     } else {
-        stderr.lines().last().unwrap_or("no result").to_owned()
+        "no result".to_owned()
     };
     Ok(Outcome { state, run, error })
 }

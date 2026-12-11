@@ -120,7 +120,7 @@ and matching host labels). Load and memory are sampled at admission.
 
 When an eligible check has been queued for 15 minutes and disk space permits,
 an idle agent waits in a blocking `flock` on the held file. It holds the lock
-for one batch from the oldest eligible run, then releases it and gives builds
+for one batch from the highest-priority eligible run, then releases it and gives builds
 another turn before requesting
 another handoff. The batch can use the normal executor, including Docker. Runs that declare a lane using
 one of the agent's locks wait for a normal slot so their checks can take that
@@ -212,6 +212,34 @@ citrus run --remote             # through the pool when one is configured
 4. Make the pool the default; delete the builder pool, coordinator, transport,
    snapshot proof, bundle and adapter.
 5. Release builds (`citrus apply`) take the same agents.
+
+### Release and merge-queue priority on the Mac
+
+Put the absolute checkout paths of the repositories served by the Mac in
+`~/.local/state/citrus/lanes/priority-queues`, one per line. The file is read
+from `CITRUS_LANES_DIR` when set. While any listed queue has entries awaiting
+checks, merge, or release, ordinary `mac-xcode` commands wait and the pool
+defers ordinary checks requiring `macos`. The lane status reports the
+queue holding admission. Queue and release commands inherit their priority
+from the requester through the pool worker. Install the agent shims on the Mac
+so native pool checks use the host lane dispatcher alongside pinned executors.
+
+For a clean checkout at a commit already in its merge queue, `citrus lane run
+mac-xcode` prints the matching `citrus queue wait <id>` command. The queue
+checks the branch in its merged context.
+
+The processor checks up to three branches at a time
+(`CITRUS_QUEUE_BATCH_SIZE`). If a combined check exceeds 30 minutes it cancels
+that run and checks both halves in order. Set `CITRUS_QUEUE_SPLIT_SECONDS` on
+the processor to use a different limit. A value of zero disables splitting
+on time. Projects with checks requiring `macos` default to zero because cold
+Xcode builds can exceed the limit. Single-branch checks keep their own timeouts.
+
+In `citrus status --json`, `queue.oldest_wait_seconds` measures time since
+submission of the oldest queued, checking, or releasing entry.
+`queue.oldest_entry_id` identifies that entry. Both fields are null when
+the queue is clear. `citrus queue list --json` exposes the same fields at
+the top level for monitors.
 
 ### One-off agent commands on the Mac
 
