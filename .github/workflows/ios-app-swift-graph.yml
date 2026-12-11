@@ -56,6 +56,8 @@ jobs:
         working-directory: snapshot
         run: |
           df -g .
+          cp ../ci/build-libvpx-bazel.sh third-party/libvpx/build-libvpx-bazel.sh
+          shasum -a 256 third-party/libvpx/build-libvpx-bazel.sh
           pinned="$GITHUB_WORKSPACE/control/ci/mthell.json"
           asset=$(jq -er .asset "$pinned")
           url=$(jq -er .url "$pinned")

@@ -377,6 +377,13 @@ def compare(plan, reference, stage):
             else:
                 original, replayed = artifact_contents(source), artifact_contents(built)
                 result = {"artifact_equal": original == replayed}
+                if not result["artifact_equal"]:
+                    for kind in ("children", "entries"):
+                        if kind in original and kind in replayed:
+                            old, new = original[kind], replayed[kind]
+                            result["different_entries"] = sorted(
+                                name for name in old.keys() | new.keys() if old.get(name) != new.get(name)
+                            )[:20]
                 if not result["artifact_equal"] and "execute_bits" in original and "execute_bits" in replayed:
                     result.update(
                         reference_execute_bits=original.pop("execute_bits"),
