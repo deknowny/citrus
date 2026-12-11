@@ -1033,7 +1033,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 for process in outside {
                     print!("{} {}", process.pid, process.tool);
                     if let Some(cwd) = process.cwd {
-                        print!(" · {}", cwd.display());
+                        print!(" · {cwd}");
                         if let Some(pid) = process.cwd_pid.filter(|pid| *pid != process.pid) {
                             print!(" (ancestor PID {pid})");
                         }

@@ -1458,7 +1458,7 @@ pub fn outside() -> Vec<(i64, String)> {
 fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
     let mut args = command.split_whitespace();
     let tool = args.next()?.rsplit('/').next()?;
-    let flags = args.clone();
+    let mut flags = args.clone();
     let subcommand = args.find(|arg| !arg.starts_with(['-', '+'])).unwrap_or("");
     match tool {
         "node" | "next-server" if cpu >= 25.0 => Some("node"),
@@ -1489,7 +1489,7 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
             Some("swift")
         }
         "swiftc" | "swift-build" | "swift-test" | "swift-frontend"
-            if !flags.into_iter().any(|arg| {
+            if !flags.any(|arg| {
                 matches!(
                     arg,
                     "--version"
@@ -1504,9 +1504,7 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
         {
             Some("swift")
         }
-        "xcodebuild" if !flags.into_iter().any(|arg| LIGHT_XCODEBUILD.contains(&arg)) => {
-            Some("xcodebuild")
-        }
+        "xcodebuild" if !flags.any(|arg| LIGHT_XCODEBUILD.contains(&arg)) => Some("xcodebuild"),
         "bazel" | "bazelisk"
             if matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0 =>
         {
@@ -1521,7 +1519,7 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
 pub struct OutsideProcess {
     pub pid: i64,
     pub tool: &'static str,
-    pub cwd: Option<PathBuf>,
+    pub cwd: Option<String>,
     /// The PID that supplied the cwd, which can be a surviving ancestor.
     pub cwd_pid: Option<i64>,
 }
@@ -1621,9 +1619,9 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
             }
             current = parent;
         }
-        let location = ancestry
-            .into_iter()
-            .find_map(|candidate| process_cwd(candidate).map(|cwd| (cwd, candidate)));
+        let location = ancestry.into_iter().find_map(|candidate| {
+            process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
+        });
         let (cwd, cwd_pid) = location.unzip();
         found.push(OutsideProcess {
             pid,

@@ -127,23 +127,27 @@ needs_lane() (
                     *) break ;;
                 esac
             done
-            tool=${1:-}; tool=${tool##*/}
+            tool=${1:-}
+            tool=${tool##*/}
             [ "$#" -gt 0 ] || return 1
             shift
             case "$tool" in
                 swift|swiftc|swift-frontend|xcodebuild) needs_lane "$@" ;;
                 simctl) [ "${1:-}" = boot ] ;;
                 *) return 1 ;;
-            esac ;;
+            esac
+            return ;;
         rustup)
             [ "$1" = run ] || return 1
             shift
             [ "${1:-}" != --install ] || shift
             [ "$#" -ge 2 ] || return 1
             shift
-            tool=${1:-}; tool=${tool##*/}
+            tool=${1:-}
+            tool=${tool##*/}
             shift
-            case "$tool" in cargo|rustc) needs_lane "$@" ;; *) return 1 ;; esac ;;
+            case "$tool" in cargo|rustc) needs_lane "$@" ;; *) return 1 ;; esac
+            return ;;
         docker)
             for arg do
                 case "$arg" in
