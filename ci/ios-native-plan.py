@@ -13,6 +13,7 @@ import tempfile
 import zipfile
 
 from bazel_action_graph import ActionGraph
+from ios_archive import archive_digest
 from ios_catalog import catalog_digest
 
 
@@ -299,6 +300,8 @@ def verify_pcm_consumers(plan, reference, stage):
 
 
 def digest(path):
+    if path.suffix == ".a":
+        return archive_digest(path)
     if path.suffix == ".car":
         return catalog_digest(path)
     if path.suffix == ".plist":
