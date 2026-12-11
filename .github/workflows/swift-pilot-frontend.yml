@@ -1,0 +1,54 @@
+name: Telenok Swift frontend trace
+on:
+  push:
+    branches: [codex-swift-pilot-hosted]
+    paths: [.github/workflows/swift-pilot-frontend.yml, ci/telenok-swift-trace.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  trace:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 3dc98bea5a9a1d4394a47cacb1d47e079ae2e508
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate
+      - name: Build the candidate
+        working-directory: candidate
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
+          path: snapshot
+          persist-credentials: false
+      - name: Replay Swift compiler actions with lifecycle tracing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 48764006795 --repo deknowny/citrus \
+            --name swift-pilot-evidence --dir "$RUNNER_TEMP/original"
+          python3 ci/telenok-swift-trace.py "$GITHUB_WORKSPACE/snapshot" \
+            "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
+            "$RUNNER_TEMP/original/aquery.json" "$RUNNER_TEMP/trace"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: swift-batch-frontend-trace
+          path: |
+            ${{ runner.temp }}/trace/*.log
+            ${{ runner.temp }}/trace/trace-*/**
+          if-no-files-found: warn
+          retention-days: 7
