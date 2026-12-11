@@ -101,7 +101,12 @@ needs_lane() (
                 esac
             done
             return 1 ;;
-        swift|swiftc|swift-frontend)
+        swift|swiftc|swift-*)
+            case "$tool" in
+                swift-demangle) return 1 ;;
+                swift-build|swift-test|swift-run|swift-package)
+                    set -- "${tool#swift-}" "$@" ;;
+            esac
             case "$1" in
                 -version|--print-target-info|-print-target-info|-help|-help-hidden) return 1 ;;
                 build|test|run)
@@ -132,7 +137,7 @@ needs_lane() (
             [ "$#" -gt 0 ] || return 1
             shift
             case "$tool" in
-                swift|swiftc|swift-frontend|xcodebuild) needs_lane "$@" ;;
+                swift|swiftc|swift-*|xcodebuild) needs_lane "$@" ;;
                 simctl) [ "${1:-}" = boot ] ;;
                 *) return 1 ;;
             esac

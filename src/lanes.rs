@@ -1488,7 +1488,8 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
         {
             Some("swift")
         }
-        "swiftc" | "swift-build" | "swift-test" | "swift-frontend"
+        "swiftc" | "swift-build" | "swift-test" | "swift-run" | "swift-driver"
+        | "swift-frontend"
             if !flags.any(|arg| {
                 matches!(
                     arg,
