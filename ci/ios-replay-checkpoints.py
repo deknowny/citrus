@@ -3,10 +3,12 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import time
@@ -30,6 +32,48 @@ def timed(command, log):
     return elapsed
 
 
+def paired_body_edit(baseline, candidate, reference, stage, ipa, output):
+    scenario = importlib.util.spec_from_file_location("swift_pilot", Path(__file__).with_name("swift-pilot.py"))
+    pilot = importlib.util.module_from_spec(scenario)
+    scenario.loader.exec_module(pilot)
+    name, expected, replacements = pilot.SCENARIOS["body"]
+    source = Path(name)
+    original_bytes = source.read_bytes()
+    original = original_bytes.decode()
+    if original.count(expected) != 1 or not source.samefile(stage / source):
+        raise ValueError(f"the configured app does not directly consume the pilot edit in {source}")
+    commands = {"bazel_app": baseline, "citrus_app": candidate}
+    rows = []
+    for index, replacement in enumerate(replacements):
+        order = list(commands) if index % 2 == 0 else list(reversed(commands))
+        edited = original.replace(expected, replacement).encode()
+        sample = {"source_sha256": hashlib.sha256(edited).hexdigest()}
+        try:
+            source.write_bytes(edited)
+            for builder in order:
+                sample[builder] = timed(commands[builder], output / f"body-{index}-{builder}.log")
+            bazel_log = (output / f"body-{index}-bazel_app.log").read_text()
+            if not re.search(r"\b[1-9]\d* worker\b", bazel_log) or any(
+                marker in bazel_log for marker in ("disk cache hit", "remote cache hit")
+            ):
+                raise ValueError("Bazel did not compile the body edit with its warm workers")
+            candidate_report = json.loads((output / f"body-{index}-citrus_app.log").read_text())["ios"]
+            if candidate_report["built"] == 0:
+                raise ValueError("Citrus did not build any actions for the body edit")
+            if native_plan.artifact_contents(reference / ipa) != native_plan.artifact_contents(stage / ipa):
+                raise ValueError("simulator IPA differs after the body edit")
+            sample["citrus_built"] = candidate_report["built"]
+            sample["citrus_reused"] = candidate_report["reused"]
+            rows.append(sample)
+        finally:
+            source.write_bytes(original_bytes)
+        for builder in order:
+            timed(commands[builder], output / f"reset-{index}-{builder}.log")
+    return {"source": name, "samples": rows, "median": {
+        builder: statistics.median(row[builder] for row in rows) for builder in commands
+    }}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture", required=True, type=Path)
@@ -39,7 +83,10 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--phase", action="append", choices=native_plan.PHASES)
     scope.add_argument("--combined", action="store_true", help="run all supported simulator IPA actions in one stage")
+    parser.add_argument("--body-edit", action="store_true", help="measure the pilot Swift edit in the combined app")
     args = parser.parse_args()
+    if args.body_edit and not args.combined:
+        parser.error("--body-edit requires --combined")
     if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
         parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
@@ -151,6 +198,12 @@ def main():
                 }, indent=2) + "\n")
         if any("error" in step or step.get("matched") != step.get("outputs") for step in results.values()):
             raise SystemExit("phase parity is incomplete; see report.json")
+        if args.body_edit:
+            report_path = output / "report.json"
+            report = json.loads(report_path.read_text())
+            ipa, = [name for action in plan["actions"] for name in action["outputs"] if name.endswith(".ipa")]
+            report["paired_warm_body_edit"] = paired_body_edit(baseline, candidate, reference, stage, ipa, output)
+            report_path.write_text(json.dumps(report, indent=2) + "\n")
         if not args.combined and phases == ["resources", "swift", "clang", "link", "bundles", "ipa"]:
             total = {"bazel_app": [], "citrus_checkpoints": []}
             for index in range(3):
