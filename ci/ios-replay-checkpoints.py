@@ -2,6 +2,7 @@
 """Check configured Citrus action groups against a warm unsigned Bazel app."""
 
 import argparse
+from collections import Counter
 import importlib.util
 import json
 import os
@@ -35,7 +36,9 @@ def main():
     parser.add_argument("--citrus", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--bazel-output-base", type=Path, help="reuse a reference build from a previous run")
-    parser.add_argument("--phase", action="append", choices=native_plan.PHASES)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--phase", action="append", choices=native_plan.PHASES)
+    scope.add_argument("--combined", action="store_true", help="run all supported simulator IPA actions in one stage")
     args = parser.parse_args()
     if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
         parser.error("run through citrus lane run heavy --priority agent-check")
@@ -55,23 +58,30 @@ def main():
     developer = os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
         ["/usr/bin/xcode-select", "-p"], text=True
     ).strip()
-    phases = args.phase or list(native_plan.PHASES)
+    phases = args.phase or ["resources", "swift", "clang", "link", "bundles", "ipa"]
+    groups = [("app", list(native_plan.PHASES))] if args.combined else [(phase, [phase]) for phase in phases]
     results, replacements, candidates = {}, {}, []
     try:
         initial = timed(baseline, output / "prime-bazel.log")
         reference = Path(subprocess.check_output([*startup, "info", "execution_root"], text=True).strip())
         print(f"Bazel simulator app ready in {initial:.1f} seconds", flush=True)
-        for phase in phases:
+        for phase, group in groups:
             stage = output / f"stage-{phase}"
             result = {}
             results[phase] = result
             try:
-                selected = native_plan.action_slice(graph, set(), [phase], app_target=inputs["target"])
+                selected = native_plan.action_slice(graph, set(), group, app_target=inputs["target"])
                 if not selected:
                     result["skipped"] = "no actions in the simulator IPA dependency graph"
                     continue
+                result["actions"] = len(selected)
+                if args.combined:
+                    remaining = native_plan.app_dependency_actions(graph, inputs["target"]) - set(selected)
+                    result["bazel_bootstrap_actions"] = dict(sorted(Counter(
+                        graph.actions[index]["mnemonic"] for index in remaining
+                    ).items()))
                 plan = native_plan.stage_plan(
-                    graph, reference, stage, set(), Path(developer), [phase], replacements,
+                    graph, reference, stage, set(), Path(developer), group, replacements,
                     app_target=inputs["target"],
                 )
                 plan_path = output / f"plan-{phase}.json"
@@ -89,7 +99,7 @@ def main():
                     for name, command in pairs:
                         measurements[name].append(timed(command, output / f"{phase}-{name}-{index}.log"))
                 comparisons = native_plan.compare(plan, reference, stage)
-                if phase == "bundles":
+                if phase in ("bundles", "app"):
                     result["extensions"] = {}
                     for index in selected:
                         action = graph.actions[index]
@@ -101,12 +111,12 @@ def main():
                         if len(baseline_extensions) != 1 or baseline_extensions != candidate_extensions:
                             raise ValueError(f"{graph.label(action)}: extension inventory differs")
                         result["extensions"][graph.label(action)] = candidate_extensions
-                if phase == "ipa":
+                if phase in ("ipa", "app"):
                     ipa, = [name for name in comparisons if name.endswith(".ipa")]
                     baseline_app, candidate_app = application(reference / ipa), application(stage / ipa)
                     if baseline_app != candidate_app:
                         raise ValueError(f"{ipa}: application or embedded extension inventory differs")
-                    built_extensions = results.get("bundles", {}).get("extensions", {})
+                    built_extensions = result.get("extensions", results.get("bundles", {}).get("extensions", {}))
                     embedded = {bundle["bundle_id"] for bundle in candidate_app["extensions"].values()}
                     for owner, inventory in built_extensions.items():
                         if not {bundle["bundle_id"] for bundle in inventory.values()} <= embedded:
@@ -132,7 +142,7 @@ def main():
                 }, indent=2) + "\n")
         if any("error" in step or step.get("matched") != step.get("outputs") for step in results.values()):
             raise SystemExit("phase parity is incomplete; see report.json")
-        if phases == list(native_plan.PHASES):
+        if not args.combined and phases == ["resources", "swift", "clang", "link", "bundles", "ipa"]:
             total = {"bazel_app": [], "citrus_checkpoints": []}
             for index in range(3):
                 order = [("bazel_app", [("app", baseline)]), ("citrus_checkpoints", candidates)]

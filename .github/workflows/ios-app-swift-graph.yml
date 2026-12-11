@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: cb856871bbe21810a31536d2b94c98fdc7e702a4
+          ref: 1a7a3204568fc087fc45b91a8a3306d133aba798
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -61,7 +61,13 @@ jobs:
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py --capture "$RUNNER_TEMP/app-graph" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --output "$RUNNER_TEMP/checkpoints" \
-            --phase resources --phase link --phase bundles --phase ipa --phase swift --phase clang
+            --phase resources --phase swift --phase clang --phase link --phase bundles --phase ipa
+      - name: Compare one combined Citrus graph and its simulator IPA
+        working-directory: snapshot
+        run: |
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
+            --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
+            --output "$RUNNER_TEMP/combined" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel" --combined
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -71,5 +77,8 @@ jobs:
             ${{ runner.temp }}/checkpoints/report.json
             ${{ runner.temp }}/checkpoints/parity-*.json
             ${{ runner.temp }}/checkpoints/*.log
+            ${{ runner.temp }}/combined/report.json
+            ${{ runner.temp }}/combined/parity-*.json
+            ${{ runner.temp }}/combined/*.log
           if-no-files-found: warn
           retention-days: 7

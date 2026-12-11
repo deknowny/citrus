@@ -59,6 +59,22 @@ def app_dependency_actions(graph, target):
     return seen
 
 
+def linker_filelists(graph, selected):
+    lists = {}
+    for index in selected:
+        action = graph.actions[index]
+        if action["mnemonic"] != "ObjcLink":
+            continue
+        argv = action.get("arguments", [])
+        if "-filelist" not in argv:
+            continue
+        filelist = argv[argv.index("-filelist") + 1]
+        for parameter in action.get("paramFiles", []):
+            if parameter["execPath"] == filelist:
+                lists[filelist] = "".join(f"{line}\n" for line in parameter["arguments"])
+    return lists
+
+
 def action_slice(graph, labels, phases, app_target=None):
     available = app_dependency_actions(graph, app_target) if app_target else range(len(graph.actions))
     main = app_target or "//Telegram:Telegram"
@@ -72,6 +88,13 @@ def action_slice(graph, labels, phases, app_target=None):
             for phase in phases
         )
     }
+    if "resources" in phases:
+        eligible.update(
+            index for index in available
+            if graph.actions[index]["mnemonic"] == "Action"
+            and graph.label(graph.actions[index]).endswith("//apple/internal:environment_plist_ios")
+            and simulator_action(graph, graph.actions[index])
+        )
     selected = {
         index for index in eligible
         if not labels or graph.label(graph.actions[index]) in labels
@@ -79,6 +102,7 @@ def action_slice(graph, labels, phases, app_target=None):
     missing = labels - {graph.label(graph.actions[index]) for index in selected}
     if missing:
         raise ValueError(f"no configured simulator actions for {sorted(missing)}")
+    filelists = linker_filelists(graph, selected)
     if "link" in phases:
         # rules_apple connects a link result to consumers through one or more
         # symlinks. Include those aliases so consumers see the staged binary.
@@ -105,22 +129,25 @@ def action_slice(graph, labels, phases, app_target=None):
             producer = graph.actions[index]
             if index in eligible or (
                 producer["mnemonic"] in GENERATORS
-                and ("fileContents" in producer or "templateContent" in producer)
+                and ("fileContents" in producer or "templateContent" in producer
+                     or any(str(output) in filelists for output in graph.outputs(producer)))
             ):
                 selected.add(index)
                 pending.append(index)
     return sorted(selected)
 
 
-def written_file(action, outputs, reference):
+def written_file(action, outputs, reference, filelists):
+    if len(outputs) != 1:
+        raise ValueError("the configured write must declare one output")
+    if outputs[0] in filelists:
+        return {"content": filelists[outputs[0]], "executable": False}
     if action["mnemonic"] == "FileWrite":
         content = action["fileContents"]
     else:
         content = action["templateContent"]
         for substitution in action.get("substitutions", []):
             content = content.replace(substitution["key"], substitution["value"])
-    if len(outputs) != 1:
-        raise ValueError("the configured write must declare one output")
     executable = bool((reference / outputs[0]).stat().st_mode & 0o111)
     return {"content": content, "executable": executable}
 
@@ -161,13 +188,14 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     ).strip()
     actions = []
     inputs_to_stage = set()
+    filelists = linker_filelists(graph, selected)
     for index in selected:
         action = graph.actions[index]
         inputs = set(graph.inputs(action))
         outputs = sorted(map(str, graph.outputs(action)))
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
-            record["write"] = written_file(action, outputs, reference)
+            record["write"] = written_file(action, outputs, reference, filelists)
         elif action["mnemonic"] in LINK_ALIASES:
             target, = inputs
             record["link"] = str(target)
@@ -179,7 +207,12 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 argv[0] = str(stage / program)
             env = action_environment(action)
             env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
-            record.update(argv=argv, env=env)
+            execute_bits = {}
+            for name in outputs:
+                original = reference / name
+                if original.is_file() and not original.is_symlink():
+                    execute_bits[name] = stat.S_IMODE(original.stat().st_mode) & 0o111
+            record.update(argv=argv, env=env, execute_bits=execute_bits)
         inputs_to_stage.update(path for path in inputs
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
         record["inputs"] = sorted(map(str, inputs))
@@ -265,9 +298,16 @@ def compare(plan, reference, stage):
                     and original_target.relative_to(reference.resolve()) == replayed_target.relative_to(stage.resolve())
                     and artifact_contents(original_target) == artifact_contents(replayed_target)
                 )
+                result = {"artifact_equal": equal}
             else:
-                equal = artifact_contents(source) == artifact_contents(built)
-            result = {"artifact_equal": equal}
+                original, replayed = artifact_contents(source), artifact_contents(built)
+                result = {"artifact_equal": original == replayed}
+                if not result["artifact_equal"] and "execute_bits" in original and "execute_bits" in replayed:
+                    result.update(
+                        reference_execute_bits=original.pop("execute_bits"),
+                        citrus_execute_bits=replayed.pop("execute_bits"),
+                        payload_equal=original == replayed,
+                    )
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
