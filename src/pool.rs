@@ -202,7 +202,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -275,6 +275,7 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
+        alter table citrus.agents add column if not exists lock_status text not null default '';
         alter table citrus.events add column if not exists tx xid8 not null default pg_current_xact_id();
         create index if not exists events_by_run on citrus.events (run, id);
         create index if not exists jobs_queued on citrus.jobs (state) where state = 'queued';
@@ -922,6 +923,7 @@ pub struct AgentRow {
     pub load: f32,
     pub budget: f32,
     pub throttle: String,
+    pub lock_status: String,
     pub version: String,
     pub seen_seconds: f64,
 }
@@ -940,7 +942,7 @@ pub fn overview() -> Result<Overview> {
     let agents = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
-                    extract(epoch from now() - seen)::float8, budget, throttle
+                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status
              from citrus.agents order by name",
             &[],
         )?
@@ -959,6 +961,7 @@ pub fn overview() -> Result<Overview> {
             seen_seconds: row.get(10),
             budget: row.get(11),
             throttle: row.get(12),
+            lock_status: row.get(13),
         })
         .collect();
     let queued: i64 = client
@@ -982,6 +985,24 @@ pub fn overview() -> Result<Overview> {
         queued,
         running,
     })
+}
+
+/// Active lock handoffs for `citrus status` (including paused agents).
+pub fn lock_status() -> Vec<(String, String)> {
+    let Some(mut client) = url().and_then(|url| connect(&url).ok()) else {
+        return Vec::new();
+    };
+    client
+        .query(
+            "select name, lock_status from citrus.agents
+             where state = 'ready' and seen > now() - make_interval(secs => $1)
+               and lock_status <> '' order by name",
+            &[&(STALE_SECONDS as f64)],
+        )
+        .unwrap_or_default()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
 }
 
 /// `citrus pool drain NAME` / `resume NAME`.
@@ -1012,6 +1033,7 @@ pub struct AgentOptions {
     pub idle_exit: Option<u64>,
     /// Locks that pause or limit new checks (a release build owning this machine).
     pub pause_while_locked: Vec<PathBuf>,
+    pub lock_wait_seconds: u32,
     pub locked_headroom: Option<LockedHeadroom>,
     /// Keep the share fixed instead of adapting to the machine's other load.
     pub fixed: bool,
@@ -1259,7 +1281,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
         "insert into citrus.agents (name, labels, container, cpus, share, slots, version, state, running, seen, started)
          values ($1, $2, $3, $4, $5, $6, $7, 'ready', 0, now(), now())
          on conflict (name) do update set labels = $2, container = $3, cpus = $4, share = $5,
-             slots = $6, version = $7, running = 0, seen = now(), started = now()",
+             slots = $6, version = $7, running = 0, seen = now(), started = now(), lock_status = ''",
         &[
             &machine.name,
             &machine.labels,
@@ -1511,7 +1533,8 @@ fn serve(
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
-    let mut paused = false;
+    let mut handoff = LockHandoff::default();
+    let mut lock_status = String::new();
     let mut disk_waiting = false;
     // Batch names must not repeat after a restart of the agent: the state schema
     // and the container of a stopped batch are still being removed while the
@@ -1546,32 +1569,38 @@ fn serve(
         }
         // Drained: connected, taking no work until `citrus pool resume`.
         if draining.load(Ordering::SeqCst) {
+            handoff.discard_ready();
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
-        let locked = options.pause_while_locked.iter().find(|path| held(path));
-        if let Some(path) = locked
-            && !options.locked_headroom.is_some_and(|headroom| {
-                workers.is_empty()
-                    && headroom.allows(machine.cpus, load_average(), available_memory_gib())
-            })
+        if handoff.running && workers.is_empty() {
+            handoff.running = false;
+            handoff.released = Some(Instant::now());
+            eprintln!(
+                "citrus agent {}: released the build lock after one batch",
+                machine.name
+            );
+            set_lock_status(client, machine, &mut lock_status, String::new())?;
+        }
+        if handoff.running
+            || handoff
+                .released
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
-            if !paused {
-                eprintln!(
-                    "citrus agent {}: paused while {} is held",
-                    machine.name,
-                    path.display()
-                );
-                paused = true;
-            }
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        paused = false;
         // A batch never starts on a disk that cannot hold it: a full disk
         // fails checks with errors that look like their own (an aborted
         // transaction), so the agent waits, trims and says why instead.
         if let Some(short) = disk_short(&machine.cache, disk_waiting) {
+            handoff.discard_ready();
+            let status = if options.pause_while_locked.iter().any(|path| held(path)) {
+                "flock handoff deferred while disk is low".into()
+            } else {
+                String::new()
+            };
+            set_lock_status(client, machine, &mut lock_status, status)?;
             if !disk_waiting {
                 eprintln!(
                     "citrus agent {}: {short}; trimming caches, taking no checks",
@@ -1594,6 +1623,79 @@ fn serve(
             eprintln!("citrus agent {}: disk has room again", machine.name);
             disk_waiting = false;
         }
+        let mut lease = Vec::new();
+        if let Some((path, result)) = handoff.ready() {
+            match result
+                .and_then(|file| acquire_other_locks(&options.pause_while_locked, &path, file))
+            {
+                Ok(files) => lease = files,
+                Err(error) => eprintln!(
+                    "citrus agent {}: {}: {error:#}",
+                    machine.name,
+                    path.display()
+                ),
+            }
+            // Even when another agent took the work or another lock is busy,
+            // yield before retrying so a waiting build can get its turn.
+            if lease.is_empty() {
+                handoff.released = Some(Instant::now());
+            }
+        }
+        let locked = if lease.is_empty() {
+            options.pause_while_locked.iter().find(|path| held(path))
+        } else {
+            None
+        };
+        if let Some(path) = locked
+            && handoff.pending.is_none()
+            && workers.is_empty()
+            && allowed.load(Ordering::SeqCst) > 0
+            && handoff.released.is_none_or(|at| {
+                at.elapsed() >= Duration::from_secs(u64::from(options.lock_wait_seconds.max(5)))
+            })
+            && aged_work(client, machine, options.lock_wait_seconds)?
+        {
+            if let Err(error) = handoff.enqueue(path) {
+                eprintln!(
+                    "citrus agent {}: could not queue for {}: {error:#}",
+                    machine.name,
+                    path.display()
+                );
+                handoff.released = Some(Instant::now());
+            }
+        }
+        if let Some((path, _)) = &handoff.pending {
+            set_lock_status(
+                client,
+                machine,
+                &mut lock_status,
+                format!(
+                    "queued for flock on {} (pool work waited {}s)",
+                    path.display(),
+                    options.lock_wait_seconds
+                ),
+            )?;
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if let Some(path) = locked
+            && !options.locked_headroom.is_some_and(|headroom| {
+                workers.is_empty()
+                    && headroom.allows(machine.cpus, load_average(), available_memory_gib())
+            })
+        {
+            set_lock_status(
+                client,
+                machine,
+                &mut lock_status,
+                format!("paused while {} is held", path.display()),
+            )?;
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+        if lease.is_empty() {
+            set_lock_status(client, machine, &mut lock_status, String::new())?;
+        }
         let free_now = free.load(Ordering::SeqCst);
         // The governor lowers how many checks run at once beside production.
         let in_use = machine.slots - free_now;
@@ -1610,11 +1712,31 @@ fn serve(
                 limit,
                 if reserved { 20 } else { i32::MIN },
                 locked.is_some(),
+                if lease.is_empty() {
+                    0
+                } else {
+                    options.lock_wait_seconds
+                },
             )?
         } else {
             None
         };
         if let Some((run, checks)) = claimed {
+            if !lease.is_empty() {
+                handoff.running = true;
+                let paths = options
+                    .pause_while_locked
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                set_lock_status(
+                    client,
+                    machine,
+                    &mut lock_status,
+                    format!("holding {paths} for {} ({})", run.id, checks.join(", ")),
+                )?;
+            }
             free.fetch_sub(checks.len(), Ordering::SeqCst);
             batches += 1;
             let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
@@ -1626,6 +1748,7 @@ fn serve(
             let (free, fatal) = (free.clone(), fatal.clone());
             workers.push(std::thread::spawn(move || {
                 let result = work(&url, &machine, &run, &checks, &batch, &free);
+                drop(lease);
                 ACTIVE
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1636,6 +1759,10 @@ fn serve(
             }));
             idle_since = Instant::now();
             continue;
+        }
+        if !lease.is_empty() {
+            handoff.released = Some(Instant::now());
+            drop(lease);
         }
         if workers.is_empty()
             && let Some(limit) = options.idle_exit
@@ -1818,19 +1945,122 @@ fn retry_connect(url: &str) -> Result<Client> {
     }
 }
 
+/// The blocking syscall lives on its own thread so the agent still handles drain and stop.
+/// Dropping the receiver leaves the thread with nowhere to send its lock, so it releases it.
+#[derive(Default)]
+struct LockHandoff {
+    pending: Option<(PathBuf, mpsc::Receiver<std::io::Result<std::fs::File>>)>,
+    running: bool,
+    released: Option<Instant>,
+}
+
+impl LockHandoff {
+    fn enqueue(&mut self, path: &Path) -> Result<()> {
+        let (send, receive) = mpsc::channel();
+        let file = std::fs::File::open(path)?;
+        let turn = crate::lanes::open_pool_turn(path).ok();
+        std::thread::Builder::new()
+            .name("pool-flock".into())
+            .spawn(move || {
+                // Cooperating lanes yield even if the kernel has woken this
+                // waiter and hasn't scheduled it to take the build lock yet.
+                if let Some(turn) = &turn {
+                    let _ = flock(turn, libc::LOCK_EX);
+                }
+                let result = flock(&file, libc::LOCK_EX).map(|()| file);
+                drop(turn);
+                let _ = send.send(result);
+            })?;
+        self.pending = Some((path.to_owned(), receive));
+        Ok(())
+    }
+
+    fn ready(&mut self) -> Option<(PathBuf, std::io::Result<std::fs::File>)> {
+        let (_, receive) = self.pending.as_ref()?;
+        let result = match receive.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("lock waiter stopped"))
+            }
+        };
+        self.pending.take().map(|(path, _)| (path, result))
+    }
+
+    fn discard_ready(&mut self) {
+        if self.ready().is_some() {
+            self.released = Some(Instant::now());
+        }
+    }
+}
+
+fn flock(file: &std::fs::File, flags: libc::c_int) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: flock on a descriptor borrowed for this call.
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Acquire other configured locks without waiting while holding the first lock.
+fn acquire_other_locks(
+    paths: &[PathBuf],
+    acquired: &Path,
+    file: std::fs::File,
+) -> std::io::Result<Vec<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files = vec![file];
+    let mut seen = BTreeSet::new();
+    let metadata = files[0].metadata()?;
+    seen.insert((metadata.dev(), metadata.ino()));
+    for path in paths.iter().filter(|path| *path != acquired) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if seen.insert((metadata.dev(), metadata.ino())) {
+            if let Err(error) = flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(Vec::new());
+                }
+                return Err(error);
+            }
+            files.push(file);
+        }
+    }
+    Ok(files)
+}
+
+fn set_lock_status(
+    client: &mut Client,
+    machine: &Machine,
+    current: &mut String,
+    status: String,
+) -> Result<()> {
+    if *current != status {
+        if !status.is_empty() {
+            eprintln!("citrus agent {}: {status}", machine.name);
+        }
+        client.execute(
+            "update citrus.agents set lock_status = $2 where name = $1",
+            &[&machine.name, &status],
+        )?;
+        *current = status;
+    }
+    Ok(())
+}
+
 /// Whether another process holds a `flock` on `path` (a missing file is free).
 fn held(path: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    // SAFETY: flock on a descriptor this function owns.
-    let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    if free {
-        // SAFETY: as above; releases the probe lock at once.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    }
-    !free
+    std::fs::File::open(path).is_ok_and(|file| flock(&file, libc::LOCK_EX | libc::LOCK_NB).is_err())
 }
 
 #[derive(Debug, Clone)]
@@ -1846,6 +2076,19 @@ struct RunRow {
     low_priority: bool,
 }
 
+// Keep eligibility identical when looking for aged work and claiming it.
+const CLAIM_FITS: &str = "(case when r.image is null then j.requires <@ $1::text[]
+    else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)";
+
+fn aged_work(client: &mut Client, machine: &Machine, seconds: u32) -> Result<bool> {
+    Ok(client.query_one(
+        &format!("select exists (select 1 from citrus.jobs j join citrus.runs r on r.id = j.run
+          where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+            and not (j.check_name like any($5::text[])) and r.created <= now() - make_interval(secs => $6))"),
+        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &machine.decline, &f64::from(seconds)],
+    )?.get(0))
+}
+
 /// Take up to `limit` checks of the oldest run this machine can run.
 fn claim(
     client: &mut Client,
@@ -1853,19 +2096,19 @@ fn claim(
     limit: usize,
     min_priority: i32,
     low_priority: bool,
+    min_age: u32,
 ) -> Result<Option<(RunRow, Vec<String>)>> {
-    let fits = "case when r.image is null then j.requires <@ $1::text[]
-                     else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end";
     let query = format!(
         "with oldest as (
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
-             where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and ({fits})
+             where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
+               and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[]))
              order by r.priority desc, r.created limit 1),
          picked as (
              select j.run, j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
-             where j.run = (select run from oldest) and j.state = 'queued' and ({fits})
+             where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
                and not (j.check_name like any($8::text[]))
              order by coalesce(d.seconds, 90) desc, j.check_name limit $5 for update of j skip locked)
          update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
@@ -1886,6 +2129,7 @@ fn claim(
                 &machine.name,
                 &min_priority,
                 &machine.decline,
+                &f64::from(min_age),
             ],
         )
     })?;

@@ -118,6 +118,15 @@ higher-priority processes when they compete. Image-backed checks are eligible
 only when the agent can execute them natively (for example with `--native`
 and matching host labels). Load and memory are sampled at admission.
 
+When an eligible check has been queued for 15 minutes and disk space permits,
+an idle agent waits in a blocking `flock` on the held file. It holds the lock
+for one batch, then releases it and gives builds another turn before requesting
+another handoff. The batch can use the normal executor, including Docker.
+Set `--lock-wait-seconds SECONDS` to change the threshold and the interval
+between handoffs (the interval is at least five seconds). The agent log,
+`citrus pool` and `citrus status` show when the agent is paused, has joined the
+lock queue, or holds the lock for a batch.
+
 ### Keeping the disk small
 
 An agent trims its own caches once an hour (no timer or script on the machine):

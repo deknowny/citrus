@@ -125,6 +125,11 @@ fn agent_with(
     .stderr(Stdio::null())
     .spawn()
     .unwrap();
+    wait_for_agent(pool, name);
+    child
+}
+
+fn wait_for_agent(pool: &str, name: &str) {
     // In the pool before the test goes on: a run sent to the pool stays here when no live agent
     // fits a check, so an agent still starting would take nothing.
     let started = std::time::Instant::now();
@@ -149,7 +154,6 @@ fn agent_with(
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    child
 }
 
 fn json(output: &Output) -> Value {
@@ -989,6 +993,146 @@ fn project_with(work: &Path, config: &str) -> std::path::PathBuf {
     git(&project, &["push", "-q", "-u", "origin", "main"]);
     fs::write(project.join("src/a.txt"), "two\n").unwrap();
     project
+}
+
+#[test]
+fn aged_pool_work_takes_the_build_lock_for_one_batch() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let project = project_with(
+        work.path(),
+        r#"#![citrus(2)]
+#[paths("src/**")]
+check first { run!("sleep 3")?; }
+#[paths("src/**")]
+check second { run!("sleep 3")?; }
+"#,
+    );
+    let path = work.path().join("build.lock");
+    let build = fs::File::create(&path).unwrap();
+    let try_build_lock = || {
+        // SAFETY: the test owns this descriptor until the end of the test.
+        unsafe { libc::flock(build.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
+    };
+    assert_eq!(try_build_lock(), 0);
+    let cache = work.path().join("cache");
+    let mut agent = citrus(
+        &project,
+        &pool,
+        &cache,
+        &[
+            "agent",
+            "--name",
+            "lock-handoff",
+            "--fixed",
+            "--slots",
+            "1",
+            "--pause-while-locked",
+            path.to_str().unwrap(),
+            "--lock-wait-seconds",
+            "2",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        wait_for_agent(&pool, "lock-handoff");
+        let pool_status = || {
+            json(
+                &citrus(&project, &pool, &cache, &["pool", "--json"])
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let wait_until = |predicate: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !predicate() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "timed out: {}",
+                    pool_status()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let agent_status = || {
+            pool_status()["pool"]["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "lock-handoff")
+                .unwrap()["lock_status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(agent_status().contains("paused while"));
+        let waiter_log = work.path().join("waiter.log");
+        let mut waiter = citrus(&project, &pool, &cache, &["run", "--remote", "--json"])
+            .stderr(fs::File::create(&waiter_log).unwrap())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until(&|| agent_status().contains("queued for flock"));
+        let status = json(
+            &citrus(&project, &pool, &cache, &["status", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            status["pool_locks"]
+                .to_string()
+                .contains("queued for flock")
+        );
+        let process = Command::new("ps")
+            .args(["-o", "args=", "-p", &waiter.id().to_string()])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&process.stdout).contains("await-state run"));
+        // SAFETY: the test owns this descriptor until the end of the test.
+        assert_eq!(unsafe { libc::flock(build.as_raw_fd(), libc::LOCK_UN) }, 0);
+        wait_until(&|| agent_status().starts_with("holding "));
+        assert_eq!(
+            try_build_lock(),
+            -1,
+            "the agent must hold the actual build lock"
+        );
+        wait_until(&|| try_build_lock() == 0);
+        assert!(
+            waiter.try_wait().unwrap().is_none(),
+            "the build got a turn before the second check"
+        );
+        assert!(pool_status()["pool"]["queued"].as_i64().unwrap() >= 1);
+        // SAFETY: as above. Let the remaining check finish.
+        assert_eq!(unsafe { libc::flock(build.as_raw_fd(), libc::LOCK_UN) }, 0);
+        wait_until(&|| {
+            let overview = pool_status();
+            overview["pool"]["queued"] == 0
+                && overview["pool"]["running"].as_array().unwrap().is_empty()
+        });
+        let output = waiter.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            fs::read_to_string(waiter_log).unwrap()
+        );
+        let run = json(&output);
+        assert_eq!(result(&run, "first")["result"], "passed");
+        assert_eq!(result(&run, "second")["result"], "passed");
+    });
+    let _ = agent.kill();
+    let _ = agent.wait();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// One pool run of `project` with an agent of its own (`env` its environment),

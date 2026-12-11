@@ -584,7 +584,26 @@ fn descendant_takes(table: &BTreeMap<i64, (i64, String)>, root_pid: i64, path: &
     })
 }
 
+/// A short admission lock shared by lane starters and held exclusively by a
+/// pool agent waiting to take its turn on the legacy lock. Keep the inode stable.
+pub fn open_pool_turn(path: &Path) -> std::io::Result<File> {
+    let mut turn = path.as_os_str().to_os_string();
+    turn.push(".citrus-pool-turn");
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(turn)
+}
+
 fn try_flock(path: &str) -> Option<File> {
+    let turn = open_pool_turn(Path::new(path)).ok();
+    // SAFETY: the admission descriptor stays open through the try on the legacy lock.
+    if let Some(turn) = &turn
+        && unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
+    {
+        return None;
+    }
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -820,7 +839,7 @@ pub fn run(request: &Request) -> Result<i32> {
                 }
                 if !said && !request.quiet {
                     eprintln!(
-                        "citrus lane {}: waiting for {path}, held by a script outside the lane",
+                        "citrus lane {}: waiting for {path} (build or pool turn)",
                         request.lane
                     );
                     said = true;
