@@ -222,6 +222,11 @@ iOS build lock and starts with at least two idle CPUs by one-minute load,
 3 GiB of available RAM, and 28 GiB free on the working and home volumes.
 `citrus lane status` shows the reason for a wait.
 
+On GitHub-hosted Actions VMs, the same lane keeps its lock and priority
+ordering. It allows the job to use all available cores and requires
+3 GiB of available RAM and 8 GiB of disk. This applies when Actions reports
+`RUNNER_ENVIRONMENT=github-hosted`.
+
 Run `citrus lane install-agent-shims` to install PATH shims. Source the
 printed zsh file at the end of both `~/.zshenv` and `~/.zprofile`. It
 prepends the shims in Codex and Claude Code shells. The shims forward
