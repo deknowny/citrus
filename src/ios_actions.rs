@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -673,13 +673,23 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     let (cache_bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
     evicted += removed;
     let actions = result?;
-    let mut snapshot = tempfile::NamedTempFile::new_in(&state_dir)?;
     let state = receipts
         .current
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
-    if serde_json::to_writer(&mut snapshot, &state).is_ok() {
-        snapshot.persist(&state_path)?;
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        let temporary = state_path.with_extension("tmp");
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?
+            .write_all(&bytes)?;
+        std::fs::rename(temporary, state_path)?;
     }
     let reused = actions.iter().filter(|report| report.hit).count();
     Ok(Report {
