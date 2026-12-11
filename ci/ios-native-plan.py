@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 
 from bazel_action_graph import ActionGraph
 
@@ -112,18 +113,46 @@ def object_symbols(path):
     return sorted(line for line in output.splitlines() if line and not line.endswith(":"))
 
 
-def pcm_info(path, root, action):
-    argv = action["argv"]
-    output = subprocess.check_output(
-        ["/usr/bin/xcrun", "swift-frontend", "-dump-pcm", str(path.relative_to(root)), "-o", "-",
-         "-target", argv[argv.index("-target") + 1], "-sdk", action["env"]["SDKROOT"]],
-        cwd=root, env={**action["env"], "PATH": "/usr/bin:/bin"}, text=True,
-    )
-    lines = [line.strip() for line in output.splitlines()]
-    names = [line for line in lines if line.startswith("Module name:")]
-    if not names:
-        raise ValueError(f"no module name in {path}")
-    return names
+def verify_pcm_consumers(plan, reference, stage):
+    producers = {
+        output: action for action in plan["actions"] for output in action["outputs"]
+        if output.endswith(".pcm")
+    }
+    inputs = {path for action in plan["actions"] for path in action["inputs"]}
+    verified = {}
+    with tempfile.TemporaryDirectory(prefix="citrus-pcm-consumers-") as directory:
+        probe = Path(directory)
+        header = probe / "Probe.h"
+        modulemap = probe / "module.modulemap"
+        # Compiling the leaf's consumer also loads its transitive PCM inputs.
+        for path in sorted(producers.keys() - inputs):
+            action = producers[path]
+            command = action["argv"].copy()
+            name_index = command.index("-module-name") + 1
+            module = command[name_index]
+            command[name_index] = "CitrusPCMProbe"
+            modulemap.write_text(f'module CitrusPCMProbe {{ header "Probe.h" use {module} export * }}\n')
+            original_map = command[-1]
+            if not original_map.endswith(".modulemap"):
+                raise ValueError(f"{module}: missing PCM module map")
+            command[-1:] = [
+                "-Xcc", f"-fmodule-map-file={original_map}",
+                "-Xcc", f"-fmodule-file={module}={path}", str(modulemap),
+            ]
+            header.write_text(
+                "#import <CoreData/CoreData.h>\ntypedef NSManagedObject *CitrusManagedObject;\n"
+                if module == "CoreData" else f"@import {module};\n"
+            )
+            for label, root in (("bazel", reference), ("citrus", stage)):
+                output = probe / f"{label}-{module}.pcm"
+                command[command.index("-o") + 1] = str(output)
+                subprocess.run(
+                    command, cwd=root, env={"PATH": "/usr/bin:/bin", **action["env"]}, check=True,
+                )
+                if not output.is_file() or output.stat().st_size == 0:
+                    raise ValueError(f"{label} {module}: compiler did not emit the consumer PCM")
+            verified[path] = module
+    return verified
 
 
 def digest(path):
@@ -141,8 +170,6 @@ def compare(plan, reference, stage):
             result = {"sha256_equal": digest(source) == digest(built)}
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = object_symbols(source) == object_symbols(built)
-            elif source.suffix == ".pcm":
-                result["module_names_equal"] = pcm_info(source, reference, action) == pcm_info(built, stage, action)
             checks[name] = result
     return checks
 

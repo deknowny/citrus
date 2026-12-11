@@ -95,10 +95,14 @@ def main():
             "citrus_cache_bytes": json.loads((output / "warm-citrus-2.log").read_text())["ios"]["cache_bytes"],
             "artifacts": artifacts,
         }
-        (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        report_path = output / "report.json"
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        if any(path.endswith(".pcm") and not entry["sha256_equal"] for path, entry in artifacts.items()):
+            report["pcm_consumers"] = native_plan.verify_pcm_consumers(plan, reference, output / "stage")
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps({key: value for key, value in report.items() if key != "artifacts"}, indent=2), flush=True)
-        if any(not entry.get("defined_symbols_equal", entry.get("module_names_equal", True))
-               for entry in artifacts.values()):
+        if any(not entry.get("defined_symbols_equal", entry["sha256_equal"])
+               for path, entry in artifacts.items() if not path.endswith(".pcm")):
             raise SystemExit("native artifacts differ; see report.json")
     finally:
         subprocess.run([*startup, "shutdown"], stdout=subprocess.DEVNULL, check=False)

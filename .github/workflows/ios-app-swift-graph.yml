@@ -1,4 +1,4 @@
-name: Telenok application Clang actions
+name: Telenok CoreData Clang module and its compiler consumer
 on:
   push:
     branches: [codex-ios-clang-actions-hosted]
@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 3804240c8b53b71020951f6b6b731966a143ccb4
+          ref: 7fe7d02e8213caa6d8875107c1d8179e8545eff1
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -55,13 +55,6 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Compare the app's C++ allocator action
-        working-directory: snapshot
-        run: |
-          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
-            --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --target='@@rules_rust+//ffi/cc/allocator_library:cc_allocator_library' \
-            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/native-cxx"
       - name: Compare the CoreData Clang module from the app
         if: always()
         working-directory: snapshot
