@@ -103,6 +103,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
+    tools_env = {"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer_dir)}
+    sdk = subprocess.check_output(
+        ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"],
+        env=tools_env, text=True,
+    ).strip()
     actions = []
     inputs_to_stage = set()
     for index in selected:
@@ -119,7 +124,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 inputs.add(program)
                 argv[0] = str(stage / program)
             env = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
-            env["DEVELOPER_DIR"] = str(developer_dir)
+            env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             record.update(argv=argv, env=env)
         inputs_to_stage.update(inputs - staged_outputs)
         record["inputs"] = sorted(map(str, inputs))
@@ -130,7 +135,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         link_input(artifact, reference, stage, replacements or {})
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
-        env={"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer_dir)},
+        env=tools_env,
         text=True,
     ).strip()
     (stage / ".citrus-ios-stage").write_text("configured iOS native actions\n")
