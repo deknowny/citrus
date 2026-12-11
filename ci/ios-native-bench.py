@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Measure warm Bazel and Citrus on configured simulator Clang actions."""
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import time
+
+from bazel_action_graph import ActionGraph
+
+
+spec = importlib.util.spec_from_file_location("native_plan", Path(__file__).with_name("ios-native-plan.py"))
+native_plan = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(native_plan)
+
+
+def timed(command, log):
+    with log.open("wb") as stream:
+        start = time.monotonic()
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT)
+        elapsed = time.monotonic() - start
+    if result.returncode:
+        raise RuntimeError(f"{command[0]} exited {result.returncode}; see {log}")
+    return elapsed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", type=Path, required=True)
+    parser.add_argument("--citrus", type=Path, required=True)
+    parser.add_argument("--target", action="append", required=True, help="configured Bazel target to compile")
+    parser.add_argument("--ios-minimum-os", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        parser.error("run on an isolated GitHub-hosted machine")
+    output = args.output.resolve()
+    output.mkdir(mode=0o700)
+    version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
+    binary = Path(f"build-input/bazel-{version}-darwin-arm64").resolve(strict=True)
+    startup = [str(binary), f"--output_base={output / 'bazel'}"]
+    flags = [
+        *json.loads(args.capture.read_text())["options"],
+        "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
+        "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
+        f"--ios_minimum_os={args.ios_minimum_os}", "--jobs=2", "--disk_cache=", "--remote_cache=",
+    ]
+    baseline = [*startup, "build", *args.target, *flags]
+    candidate = [
+        "/usr/bin/env", "CITRUS_NO_PIN=1", str(args.citrus.resolve(strict=True)), "--json",
+        "ios", "compile", str(output / "plan.json"), "--root", str(output / "stage"),
+        "--cache", str(output / "cache"), "--jobs", "2",
+    ]
+    developer = os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
+        ["/usr/bin/xcode-select", "-p"], text=True
+    ).strip()
+    try:
+        # Keep the Bazel output base and its worker state warm. The action
+        # graph captures the same flags as the timed builds below.
+        query = f"mnemonic('(CppCompile|ObjcCompile|SwiftPrecompileCModule)',{' union '.join(f'deps({target})' for target in args.target)})"
+        with (output / "aquery.json").open("wb") as stream, (output / "aquery.log").open("wb") as log:
+            subprocess.run(
+                [*startup, "aquery", query, *flags, "--output=jsonproto", "--include_param_files"],
+                stdout=stream, stderr=log, check=True,
+            )
+        first_bazel = timed(baseline, output / "prime-bazel.log")
+        reference = Path(subprocess.check_output([*startup, "info", "execution_root"], text=True).strip())
+        graph = ActionGraph(json.loads((output / "aquery.json").read_text()))
+        plan = native_plan.stage_plan(graph, reference, output / "stage", set(), Path(developer))
+        (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+        first_citrus = timed(candidate, output / "prime-citrus.log")
+        warm = {"bazel": [], "citrus": []}
+        for index in range(3):
+            order = [("bazel", baseline), ("citrus", candidate)]
+            if index % 2:
+                order.reverse()
+            for name, command in order:
+                warm[name].append(timed(command, output / f"warm-{name}-{index}.log"))
+        artifacts = native_plan.compare(plan, reference, output / "stage")
+        report = {
+            "actions": len(plan["actions"]), "targets": args.target,
+            "first_seconds": {"bazel": first_bazel, "citrus": first_citrus},
+            "warm_seconds": warm,
+            "warm_medians": {name: statistics.median(values) for name, values in warm.items()},
+            "artifacts": artifacts,
+        }
+        (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps({key: value for key, value in report.items() if key != "artifacts"}, indent=2), flush=True)
+        if any(not entry.get("defined_symbols_equal", entry.get("module_names_equal", True))
+               for entry in artifacts.values()):
+            raise SystemExit("native artifacts differ; see report.json")
+    finally:
+        subprocess.run([*startup, "shutdown"], stdout=subprocess.DEVNULL, check=False)
+
+
+if __name__ == "__main__":
+    main()
