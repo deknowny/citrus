@@ -56,13 +56,16 @@ def describe_swift_action(graph, action):
     module = option(argv, "-module-name")
     if len(output) != 1 or module != output[0].stem:
         return None, "nonstandard Swift module output"
-    dependencies = {
-        graph.producers.get(inputs_by_path[path])
+    imports = [
+        graph.producers.get(inputs_by_path[path], [])
         for path in inputs_by_path
         if path.suffix == ".swiftmodule"
-    }
+    ]
+    if any(len(producers) != 1 for producers in imports):
+        return None, "imported Swift module has no unique producer"
+    dependencies = {producers[0] for producers in imports}
     return {
-        "module": module, "dependencies": dependencies, "sources": len(sources),
+        "module": module, "dependencies": dependencies, "sources": len(sources), "triple": triple,
     }, None
 
 
@@ -70,6 +73,12 @@ def load_app_slice(path):
     graph = ActionGraph(json.loads(path.read_text()))
     candidates = {}
     excluded = Counter()
+    libraries = {
+        (graph.label(action), action.get("configurationId"))
+        for action in graph.actions
+        if action["mnemonic"] == "CppArchive"
+        and any(path.suffix == ".a" for path in graph.outputs(action))
+    }
     for index, action in enumerate(graph.actions):
         if action["mnemonic"] != "SwiftCompile":
             continue
@@ -77,7 +86,11 @@ def load_app_slice(path):
         if reason:
             excluded[reason] += 1
         else:
-            candidates[index] = (graph.label(action), description)
+            label = graph.label(action)
+            if (label, action.get("configurationId")) in libraries:
+                candidates[index] = (label, description)
+            else:
+                excluded["no configured static library output"] += 1
 
     label_counts = Counter(label for label, _ in candidates.values())
     module_counts = Counter(item["module"] for _, item in candidates.values())
@@ -102,6 +115,7 @@ def load_app_slice(path):
     return roots, modules, {
         **graph.inventory(),
         "swift_slice_modules": len(modules),
+        "swift_slice_targets": sorted({candidates[index][1]["triple"] for index in selected}),
         "swift_slice_sources": sum(candidates[index][1]["sources"] for index in selected),
         "swift_slice_roots": roots,
         "swift_exclusions": dict(sorted((reason, count) for reason, count in excluded.items() if count)),

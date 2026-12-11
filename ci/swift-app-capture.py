@@ -43,7 +43,7 @@ def main():
     (output / "capture.json").write_text(json.dumps({
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "target": "//Telegram:Telegram",
-        "build": [*invoked[:index], "build", "//Telegram:Telegram", *options],
+        "options": options,
     }, indent=2) + "\n")
 
 

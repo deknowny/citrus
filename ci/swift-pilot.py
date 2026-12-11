@@ -78,7 +78,8 @@ def run(command, *, capture=False, log=None):
 
 
 def compiler_flags(action, sources, sdk, developer_dir):
-    argv = ActionGraph.argv(action)
+    # rules_swift's worker unquotes strings from Make.py's copt values.
+    argv = [arg[1:-1] if arg.startswith('"') and arg.endswith('"') else arg for arg in ActionGraph.argv(action)]
     # The executable prefix is swift_worker [xcrun] swiftc. The first flag
     # starts the compiler's own arguments.
     if "-const-gather-protocols-file" in argv:
@@ -88,7 +89,8 @@ def compiler_flags(action, sources, sdk, developer_dir):
         del argv[position - 1:position + 3]
     # These are Bazel's workspace and output roots. This graph has no
     # non-SDK Clang headers. Drop the whole forwarding pair.
-    for include in ("-iquote.", "-iquotebazel-out/ios_sim_arm64-dbg/bin"):
+    compile_roots = [flag for flag in argv if re.fullmatch(r"-iquotebazel-out/[^/]+/bin", flag)]
+    for include in ("-iquote.", *compile_roots):
         if include in argv:
             position = argv.index(include)
             if argv[position - 1] != "-Xcc":
@@ -193,8 +195,20 @@ def main():
     modules = MODULES | EXTRA_MODULES if args.expanded else MODULES
     roots = [FILES, *(EXTRA_MODULES if args.expanded else [])]
     app_inventory = None
+    bazel_flags = BAZEL_FLAGS
     if args.app_actions:
+        capture = json.loads(args.app_actions.with_name("capture.json").read_text())
+        if capture.get("target") != "//Telegram:Telegram":
+            parser.error("capture must come from the Telegram application target")
+        # Top-level swift_library builds need the simulator platform
+        # explicitly. Keep the app's compiler and configuration options.
+        bazel_flags = [*capture["options"], *BAZEL_FLAGS]
         roots, modules, app_inventory = load_app_slice(args.app_actions)
+        triples = app_inventory["swift_slice_targets"]
+        if len(triples) != 1:
+            parser.error(f"the selected libraries need one simulator target, found {triples}")
+        minimum = triples[0].removeprefix("arm64-apple-ios").removesuffix("-simulator")
+        bazel_flags.append(f"--ios_minimum_os={minimum}")
         if FILES not in modules or MODEL not in modules:
             parser.error("the application action graph omitted the established Swift pilot modules")
         (output / "application-inventory.json").write_text(json.dumps(app_inventory, indent=2) + "\n")
@@ -211,11 +225,15 @@ def main():
         local_startup = [str(bazel), f"--output_base={scratch / 'bazel-local'}"]
         try:
             aquery = run(
-                startup + ["aquery", f"mnemonic(SwiftCompile,{expression})", *BAZEL_FLAGS,
+                startup + ["aquery", f"mnemonic(SwiftCompile,{expression})", *bazel_flags,
                            "--output=jsonproto", "--include_param_files"], capture=True
             )
             queried = json.loads(aquery)
             graph = export_graph(queried, developer_dir, modules)
+            if app_inventory:
+                triples = {module["flags"][module["flags"].index("-target") + 1] for module in graph["modules"]}
+                if triples != set(app_inventory["swift_slice_targets"]):
+                    raise ValueError(f"Bazel library targets use {triples}, expected {app_inventory['swift_slice_targets']}")
             if args.diagnostics:
                 graph["toolchain"]["swiftc"] = [
                     sys.executable, str(Path(__file__).with_name("swift-pilot-profile.py").resolve()),
@@ -224,14 +242,14 @@ def main():
             graph_path = scratch / "graph.json"
             graph_path.write_text(json.dumps(graph, indent=2))
             commands = {
-                "bazel": startup + ["build", *bazel_targets, *BAZEL_FLAGS],
+                "bazel": startup + ["build", *bazel_targets, *bazel_flags],
                 "citrus": ["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--json", "swift", "build", str(graph_path), *roots,
                            "--out", str(scratch / "out"), "--cache", str(scratch / "cache")],
             }
             if candidate:
                 commands["bazel-global"] = global_startup + [
                     "build", *bazel_targets, *(flag if flag != "--features=-swift.use_global_module_cache"
-                                      else "--features=swift.use_global_module_cache" for flag in BAZEL_FLAGS)
+                                      else "--features=swift.use_global_module_cache" for flag in bazel_flags)
                 ]
                 if args.bazel_local:
                     commands["bazel-local"] = [
@@ -383,7 +401,7 @@ def main():
                 "commit": run(["git", "rev-parse", "HEAD"], capture=True).strip(),
                 "toolchain": graph["toolchain"]["identity"],
                 "citrus": run(["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--version"], capture=True).strip(),
-                "bazel_flags": BAZEL_FLAGS,
+                "bazel_flags": bazel_flags,
                 "roots": roots,
                 "app_inventory": app_inventory,
                 "diagnostic_instrumentation": args.diagnostics,

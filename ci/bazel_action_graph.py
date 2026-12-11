@@ -57,9 +57,7 @@ class ActionGraph:
         producers = {}
         for index, action in enumerate(self.actions):
             for artifact_id in action.get("outputIds", []):
-                if artifact_id in producers:
-                    raise ValueError(f"multiple producers of {self.artifact(artifact_id)}")
-                producers[artifact_id] = index
+                producers.setdefault(artifact_id, []).append(index)
         return producers
 
     @staticmethod
