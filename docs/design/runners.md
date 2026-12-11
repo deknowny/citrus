@@ -120,7 +120,8 @@ and matching host labels). Load and memory are sampled at admission.
 
 When an eligible check has been queued for 15 minutes and disk space permits,
 an idle agent waits in a blocking `flock` on the held file. It holds the lock
-for one batch, then releases it and gives builds another turn before requesting
+for one batch from the oldest eligible run, then releases it and gives builds
+another turn before requesting
 another handoff. The batch can use the normal executor, including Docker. Runs that declare a lane using
 one of the agent's locks wait for a normal slot so their checks can take that
 lock themselves. Use `--lock-handoff-decline` with check name patterns for

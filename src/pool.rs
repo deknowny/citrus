@@ -2139,7 +2139,8 @@ fn claim(
              where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
-             order by r.priority desc, r.created limit 1),
+             order by (case when cardinality($10::text[]) = 0 then r.priority else 0 end) desc,
+                      r.created limit 1),
          picked as (
              select j.run, j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
