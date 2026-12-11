@@ -1,7 +1,7 @@
-name: Telenok application Swift graph
+name: Telenok application Swift optimized
 on:
   push:
-    branches: [codex-ios-app-graph-hosted]
+    branches: [codex-ios-app-graph-optimized-hosted]
 permissions:
   contents: read
 jobs:
@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: b9ed4b9664e9a233252bca445dbce0b27c096cfe
+          ref: 98e51672c16f491a80a184eb9eab374a39c50171
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -25,7 +25,7 @@ jobs:
           workspaces: candidate
       - name: Build Citrus
         working-directory: candidate
-        run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked
+        run: cargo build --release --locked
       - uses: actions/checkout@v7
         with:
           repository: deknowny/telenok-ios
@@ -55,10 +55,10 @@ jobs:
       - name: Benchmark the application Swift slice
         working-directory: snapshot
         run: |
-          binary="$GITHUB_WORKSPACE/candidate/target/debug/citrus"
+          binary="$GITHUB_WORKSPACE/candidate/target/release/citrus"
           python3 ../ci/swift-pilot.py --citrus "$binary" --candidate "$binary" \
             --app-actions "$RUNNER_TEMP/app-graph/aquery.json" \
-            --variant default --verify-artifacts --output "$RUNNER_TEMP/app-report"
+            --variant default --global-bazel-only --verify-artifacts --output "$RUNNER_TEMP/app-report"
       - name: Diagnostics
         if: failure()
         run: |
