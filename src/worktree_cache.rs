@@ -134,12 +134,19 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
     crate::repo::private_dir(&data)?;
     let used = File::create(path.join(".used"))?;
     let mut command = Command::new(program);
-    command.args(args);
     match kind {
         Kind::Pnpm => {
+            if Path::new(program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some("pnpm")
+            {
+                bail!("the pnpm cache expects a direct pnpm command");
+            }
             command
-                .env("npm_config_store_dir", &data)
-                .env("npm_config_package_import_method", "hardlink");
+                .arg("--store-dir")
+                .arg(&data)
+                .arg("--package-import-method=hardlink");
         }
         Kind::Cargo => {
             command.env("CARGO_TARGET_DIR", &data);
@@ -184,7 +191,10 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
             command.env("NEXT_DIST_DIR", relative);
         }
     }
-    let status = command.status().with_context(|| format!("run {program:?}"));
+    let status = command
+        .args(args)
+        .status()
+        .with_context(|| format!("run {program:?}"));
     used.set_modified(std::time::SystemTime::now())?;
     evict(&root, limit)?;
     drop(lease);
