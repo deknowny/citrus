@@ -44,5 +44,7 @@ jobs:
           path: |
             ${{ runner.temp }}/icon-evidence/report.json
             ${{ runner.temp }}/icon-evidence/*.log
+            ${{ runner.temp }}/icon-evidence/*-catalog.json
+            ${{ runner.temp }}/icon-evidence/*-output/Assets.car
           if-no-files-found: warn
           retention-days: 7

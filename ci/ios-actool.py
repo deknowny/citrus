@@ -19,7 +19,7 @@ def main(reference, output):
             plan.stage_input(path, reference, output / kind, {}, materialize=kind == "materialized")
     report = {}
     for kind, source in (("original", reference), ("symlink", output / "symlink"),
-                         ("materialized", output / "materialized")):
+                         ("materialized", output / "materialized"), ("original-repeat", reference)):
         destination = output / f"{kind}-output"
         destination.mkdir()
         start = time.monotonic()
@@ -36,9 +36,13 @@ def main(reference, output):
             str(path.relative_to(destination)): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in destination.rglob("*") if path.is_file()
         }}
+        car = destination / "Assets.car"
+        if car.is_file():
+            with (output / f"{kind}-catalog.json").open("wb") as stream:
+                subprocess.run(["/usr/bin/xcrun", "assetutil", "--info", str(car)], stdout=stream, check=False)
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     assert report["symlink"]["status"] and b"must be a regular file" in (output / "symlink.log").read_bytes()
-    assert report["original"]["status"] == report["materialized"]["status"] == 0
+    assert report["original"]["status"] == report["materialized"]["status"] == report["original-repeat"]["status"] == 0
     assert report["original"]["files"] == report["materialized"]["files"]
 
 
