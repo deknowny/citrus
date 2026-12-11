@@ -4,10 +4,15 @@
 //! The first stage of a Citrus builder for an iOS app that Bazel builds today
 //! (the Telenok fork). It reads a module graph (JSON: modules, their sources,
 //! dependencies and flags; an exporter on the project's side writes it) and
-//! builds the closure of the requested modules in two steps per module:
+//! builds the closure of the requested modules. Split compilation uses two steps:
 //!
 //! - **module**: `swiftc -emit-module`, the `.swiftmodule` dependents import;
 //! - **objects**: `swiftc -c`, the object files the link needs.
+//!
+//! An opt-in incremental batch runs one driver invocation for both outputs.
+//! Its mutable workspace is scoped to the checkout and invalidated by changes
+//! to compiler options or imported interfaces. The immutable result still
+//! uses the exact source digests.
 //!
 //! A dependent's module step waits only for its dependencies' module steps,
 //! not for their objects, so the long chain of large modules is pipelined.
@@ -18,11 +23,12 @@
 //! above it. Results live in a content-addressed store (`--cache`, default
 //! `~/.cache/citrus/swift`) shared by every checkout of the machine and are
 //! copied into `--out` (APFS clones on macOS). The store retains up to 6 GB
-//! after a build, evicting least recently used steps. One build per store
+//! after a build, evicting least recently used entries, including driver
+//! workspaces and the optional shared SDK module cache. One build per store
 //! holds the lease through materialization and eviction; compiler jobs within
 //! that build still run in parallel. Worktree outputs are outside the budget.
 //!
-//! Not yet: incremental compilation inside a module, C/Objective-C modules,
+//! Not yet: C/Objective-C modules,
 //! resources, linking, bundling and signing, a shared remote store. The
 //! design and the stages to replacing Bazel are in the Telenok fork's
 //! documentation (garvis `docs/telenok/citrus-ios-builder.md`).
@@ -40,7 +46,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Bumped when the meaning of a key changes: old entries are never reused.
-const KEY_VERSION: &str = "citrus-swift/1";
+const SPLIT_KEY_VERSION: &str = "citrus-swift/1";
+const BATCH_KEY_VERSION: &str = "citrus-swift-batch/1";
 const CACHE_LIMIT_BYTES: u64 = 6_000_000_000;
 
 /// The module graph an exporter writes.
@@ -68,6 +75,9 @@ pub struct Toolchain {
     /// compiler's `--version` is always part of the key.
     #[serde(default)]
     pub identity: String,
+    /// Keep Swift/Clang's SDK module cache in the Citrus cache budget.
+    #[serde(default)]
+    pub share_module_cache: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +101,9 @@ pub struct Module {
     /// Whole-module objects (`-wmo`, one object file): the release build.
     #[serde(default)]
     pub wmo: bool,
+    /// Use one incremental driver invocation for the module and its objects.
+    #[serde(default)]
+    pub incremental: bool,
 }
 
 pub struct Options {
@@ -112,6 +125,8 @@ pub struct StepReport {
     pub outcome: &'static str,
     pub key: String,
     pub seconds: f64,
+    pub key_seconds: f64,
+    pub compiler_seconds: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,6 +136,7 @@ pub struct Report {
     pub built: usize,
     pub failed: usize,
     pub seconds: f64,
+    pub toolchain_seconds: f64,
     pub steps: Vec<StepReport>,
     pub cache_bytes: Option<u64>,
     pub evicted: usize,
@@ -230,12 +246,46 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// The compiler's identity: its `--version` plus the graph's `identity`.
-fn toolchain_identity(toolchain: &Toolchain) -> Result<String> {
+/// Cache the compiler probe for a pinned, directly invoked toolchain. A
+/// wrapper or a command from PATH still supplies its version on every run.
+fn toolchain_identity(toolchain: &Toolchain, store: Option<&Store>) -> Result<String> {
     let (program, args) = toolchain
         .swiftc
         .split_first()
         .ok_or_else(|| anyhow!("toolchain.swiftc is empty"))?;
+    let executable = Path::new(program);
+    let Some(store) = store.filter(|_| {
+        executable.is_absolute()
+            && executable.ends_with("XcodeDefault.xctoolchain/usr/bin/swiftc")
+            && args.is_empty()
+            && !toolchain.identity.is_empty()
+    }) else {
+        return probe_toolchain(program, args, &toolchain.identity);
+    };
+    let executable = executable.canonicalize()?;
+    let metadata = executable.metadata()?;
+    let key = sha256_hex(&serde_json::to_vec(&(
+        "citrus/Swift-toolchain/1",
+        executable,
+        metadata.len(),
+        metadata.modified()?,
+        metadata.created().ok(),
+        std::env::var("DEVELOPER_DIR").ok(),
+        &toolchain.identity,
+    ))?);
+    if store.has(&key) {
+        let identity = std::fs::read_to_string(store.entry(&key).join("version"))?;
+        store.touch(&key)?;
+        return Ok(identity);
+    }
+    let identity = probe_toolchain(program, args, &toolchain.identity)?;
+    let dir = store.scratch(&key)?;
+    std::fs::write(dir.join("version"), &identity)?;
+    store.commit(&key, &dir)?;
+    Ok(identity)
+}
+
+fn probe_toolchain(program: &str, args: &[String], identity: &str) -> Result<String> {
     let output = Command::new(program)
         .args(args)
         .arg("--version")
@@ -250,15 +300,48 @@ fn toolchain_identity(toolchain: &Toolchain) -> Result<String> {
     Ok(format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout).trim(),
-        toolchain.identity
+        identity
     ))
 }
 
-/// The key of a module's steps: everything the compiler reads but the
-/// dependencies' interfaces, which `module_key` adds.
-fn inputs_digest(root: &Path, module: &Module, flags: &[String]) -> Result<Sha256> {
+#[derive(Deserialize, Serialize)]
+struct SourceStamp {
+    digest: String,
+    modified: SystemTime,
+}
+
+fn read_sources<'a>(root: &Path, module: &'a Module) -> Result<BTreeMap<&'a str, SourceStamp>> {
+    module
+        .srcs
+        .iter()
+        .map(|src| {
+            let path = root.join(src);
+            let stamp = SourceStamp {
+                modified: std::fs::metadata(&path)?.modified()?,
+                digest: sha256_hex(&std::fs::read(&path)?),
+            };
+            Ok((src.as_str(), stamp))
+        })
+        .collect::<Result<_>>()
+        .with_context(|| format!("reading {} sources", module.name))
+}
+
+/// Hash the inputs that determine the driver workspace. Split compilation
+/// also hashes the source contents here, keeping the existing cache keys.
+fn inputs_digest(
+    root: &Path,
+    module: &Module,
+    flags: &[String],
+    sources: &BTreeMap<&str, SourceStamp>,
+    step: Step,
+) -> Result<Sha256> {
     let mut hasher = Sha256::new();
-    field(&mut hasher, KEY_VERSION.as_bytes());
+    let version = if step == Step::Batch {
+        BATCH_KEY_VERSION
+    } else {
+        SPLIT_KEY_VERSION
+    };
+    field(&mut hasher, version.as_bytes());
     field(&mut hasher, module.name.as_bytes());
     field(&mut hasher, if module.wmo { b"wmo" } else { b"files" });
     for flag in flags.iter().chain(&module.flags) {
@@ -266,13 +349,13 @@ fn inputs_digest(root: &Path, module: &Module, flags: &[String]) -> Result<Sha25
     }
     field(&mut hasher, b"srcs");
     for src in &module.srcs {
-        let bytes = std::fs::read(root.join(src))
-            .with_context(|| format!("{}: reading {src}", module.name))?;
         field(&mut hasher, src.as_bytes());
-        field(&mut hasher, sha256_hex(&bytes).as_bytes());
+        if step == Step::Module {
+            field(&mut hasher, sources[src.as_str()].digest.as_bytes());
+        }
     }
     field(&mut hasher, b"inputs");
-    let mut inputs: Vec<&String> = module.inputs.iter().collect();
+    let mut inputs: Vec<_> = module.inputs.iter().collect();
     inputs.sort();
     for input in inputs {
         let bytes = std::fs::read(root.join(input))
@@ -348,6 +431,15 @@ impl Store {
             }
         }
         Ok((total, evicted))
+    }
+
+    // Mutable entries share the same LRU budget as immutable build outputs.
+    // The store lease protects this creation and the subsequent build.
+    fn workspace(&self, key: &str) -> Result<PathBuf> {
+        let dir = self.entry(key);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(".done"), key)?;
+        Ok(dir)
     }
 
     fn touch(&self, key: &str) -> Result<()> {
@@ -431,6 +523,32 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Leave byte-identical interfaces in place so the driver sees a stable input mtime.
+fn copy_if_changed(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for item in std::fs::read_dir(to)? {
+        let item = item?;
+        if !from.join(item.file_name()).is_file() {
+            if item.file_type()?.is_dir() {
+                std::fs::remove_dir_all(item.path())?;
+            } else {
+                std::fs::remove_file(item.path())?;
+            }
+        }
+    }
+    for item in std::fs::read_dir(from)? {
+        let item = item?;
+        if item.file_name() == ".done" {
+            continue;
+        }
+        let target = to.join(item.file_name());
+        if !target.is_file() || std::fs::read(item.path())? != std::fs::read(&target)? {
+            std::fs::copy(item.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Replaces `to` with a copy of `from`.
 fn materialize(from: &Path, to: &Path) -> Result<()> {
     if to.exists() {
@@ -443,6 +561,7 @@ fn materialize(from: &Path, to: &Path) -> Result<()> {
 enum Step {
     Module,
     Objects,
+    Batch,
 }
 
 impl Step {
@@ -450,6 +569,7 @@ impl Step {
         match self {
             Step::Module => "module",
             Step::Objects => "objects",
+            Step::Batch => "batch",
         }
     }
 }
@@ -462,6 +582,7 @@ struct Build<'a> {
     store: Store,
     identity: String,
     dry_run: bool,
+    module_cache: Option<PathBuf>,
     /// For each module: the hash of its `.swiftmodule` once its module step is done.
     interfaces: Mutex<HashMap<usize, String>>,
     /// Module keys, computed by the module step and reused by the objects step.
@@ -486,6 +607,9 @@ impl Build<'_> {
         let mut command = Command::new(&toolchain.swiftc[0]);
         command.args(&toolchain.swiftc[1..]);
         command.args(&toolchain.flags);
+        if let Some(cache) = &self.module_cache {
+            command.arg("-module-cache-path").arg(cache);
+        }
         // The checkout's path stays out of the outputs: one store serves every worktree.
         command
             .arg("-file-prefix-map")
@@ -496,7 +620,8 @@ impl Build<'_> {
         command
     }
 
-    fn run_compiler(&self, mut command: Command, i: usize, step: Step) -> Result<()> {
+    fn run_compiler(&self, mut command: Command, i: usize, step: Step) -> Result<f64> {
+        let started = Instant::now();
         let output = command
             .output()
             .with_context(|| format!("{}: starting the compiler", self.graph.modules[i].name))?;
@@ -512,7 +637,7 @@ impl Build<'_> {
                 tail.join("\n")
             );
         }
-        Ok(())
+        Ok(started.elapsed().as_secs_f64())
     }
 
     fn run_step(&self, i: usize, step: Step, index: &HashMap<&str, usize>) -> Result<StepReport> {
@@ -520,109 +645,110 @@ impl Build<'_> {
         let module = &self.graph.modules[i];
         let deps = self.dep_indices(i, index);
         let toolchain = &self.graph.toolchain;
-        let key = match step {
-            Step::Module => {
-                let mut hasher = inputs_digest(&self.root, module, &toolchain.flags)?;
-                field(&mut hasher, self.identity.as_bytes());
-                field(&mut hasher, b"module-flags");
-                for flag in &toolchain.module_flags {
-                    field(&mut hasher, flag.as_bytes());
+        let mut batch = None;
+        let key = if step == Step::Objects {
+            let keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+            sha256_hex(format!("objects\n{}", keys[&i]).as_bytes())
+        } else {
+            let sources = read_sources(&self.root, module)?;
+            let mut context = inputs_digest(&self.root, module, &toolchain.flags, &sources, step)?;
+            if toolchain.share_module_cache {
+                field(&mut context, b"shared-module-cache");
+            }
+            field(&mut context, self.identity.as_bytes());
+            field(&mut context, b"module-flags");
+            for flag in &toolchain.module_flags {
+                field(&mut context, flag.as_bytes());
+            }
+            field(&mut context, b"deps");
+            let interfaces = self.interfaces.lock().unwrap_or_else(|p| p.into_inner());
+            let named: BTreeMap<_, _> = deps
+                .iter()
+                .map(|&d| (self.graph.modules[d].name.as_str(), &interfaces[&d]))
+                .collect();
+            for (name, interface) in named {
+                field(&mut context, name.as_bytes());
+                field(&mut context, interface.as_bytes());
+            }
+            drop(interfaces);
+            let mut exact = context.clone();
+            if step == Step::Batch {
+                for src in &module.srcs {
+                    field(&mut exact, sources[src.as_str()].digest.as_bytes());
                 }
-                field(&mut hasher, b"deps");
-                let interfaces = self.interfaces.lock().unwrap_or_else(|p| p.into_inner());
-                let mut named: BTreeMap<&str, String> = BTreeMap::new();
-                for &d in &deps {
-                    let interface = interfaces.get(&d).cloned().unwrap_or_default();
-                    named.insert(self.graph.modules[d].name.as_str(), interface);
-                }
-                drop(interfaces);
-                for (name, interface) in named {
-                    field(&mut hasher, name.as_bytes());
-                    field(&mut hasher, interface.as_bytes());
-                }
-                let key = hex::encode(hasher.finalize());
+            }
+            let key = hex::encode(exact.finalize());
+            if step == Step::Batch {
+                field(&mut context, b"workspace");
+                field(&mut context, self.root.as_os_str().as_encoded_bytes());
+                field(&mut context, self.out.as_os_str().as_encoded_bytes());
+                batch = Some((hex::encode(context.finalize()), sources));
+            } else {
                 self.keys
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(i, key.clone());
-                key
             }
-            Step::Objects => {
-                let module_key = self
-                    .keys
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&i)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("{}: objects before its module step", module.name))?;
-                sha256_hex(format!("objects\n{module_key}").as_bytes())
-            }
+            key
         };
-        let report = |outcome: &'static str| StepReport {
+        let key_seconds = started.elapsed().as_secs_f64();
+        let report = |outcome: &'static str, compiler_seconds| StepReport {
             module: module.name.clone(),
             step: step.name(),
             outcome,
             key: key[..16].to_owned(),
             seconds: started.elapsed().as_secs_f64(),
+            key_seconds,
+            compiler_seconds,
         };
         let hit = self.store.has(&key);
         if self.dry_run {
-            if step == Step::Module {
+            if step != Step::Objects {
                 // Without a build the interface is unknown: the module's own key stands in.
                 self.interfaces
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(i, key.clone());
             }
-            return Ok(report(if hit { "hit" } else { "planned" }));
+            return Ok(report(if hit { "hit" } else { "planned" }, 0.0));
         }
-        if !hit {
+        let compiler_seconds = if hit {
+            0.0
+        } else {
             let scratch = self.store.scratch(&key)?;
-            let mut command = self.base_command(&deps);
-            command.arg("-module-name").arg(&module.name);
-            command.args(&module.flags);
-            match step {
-                Step::Module => {
-                    command.args(&toolchain.module_flags);
-                    command
-                        .arg("-emit-module")
-                        .arg("-emit-module-path")
-                        .arg(scratch.join(format!("{}.swiftmodule", module.name)));
-                }
-                Step::Objects => {
-                    // The objects step reads the module's own interface only through its sources.
-                    command.arg("-c");
-                    if module.wmo {
-                        command
-                            .arg("-wmo")
-                            .arg("-o")
-                            .arg(scratch.join(format!("{}.o", module.name)));
-                    } else {
-                        let map = output_file_map(&self.root, module, &scratch)?;
-                        let map_path = scratch.join("output-file-map.json");
-                        std::fs::write(&map_path, map)?;
-                        command.arg("-output-file-map").arg(&map_path);
-                    }
-                }
+            let seconds = if let Some((workspace_key, sources)) = batch {
+                self.run_batch(i, &deps, &workspace_key, sources, &scratch)?
+            } else {
+                self.run_split(i, step, &deps, &scratch)?
+            };
+            if step == Step::Module
+                && !scratch
+                    .join(format!("{}.swiftmodule", module.name))
+                    .is_file()
+            {
+                bail!("{}: swiftc did not emit a .swiftmodule", module.name);
             }
-            for src in &module.srcs {
-                command.arg(self.root.join(src));
-            }
-            command.current_dir(&scratch);
-            if let Err(error) = self.run_compiler(command, i, step) {
-                let _ = std::fs::remove_dir_all(&scratch);
-                return Err(error);
-            }
-            let _ = std::fs::remove_file(scratch.join("output-file-map.json"));
             self.store.commit(&key, &scratch)?;
-        }
+            seconds
+        };
         let entry = self.store.entry(&key);
         let target = self.module_dir(i).join(step.name());
-        materialize(&entry, &target)?;
+        let target = if step == Step::Batch {
+            copy_if_changed(&entry.join("module"), &self.module_dir(i).join("module"))?;
+            materialize(&entry.join("objects"), &self.module_dir(i).join("objects"))?;
+            self.module_dir(i).join("module")
+        } else {
+            if step == Step::Module {
+                copy_if_changed(&entry, &target)?;
+            } else {
+                materialize(&entry, &target)?;
+            }
+            target
+        };
         if hit {
             self.store.touch(&key)?;
         }
-        if step == Step::Module {
+        if step != Step::Objects {
             let path = target.join(format!("{}.swiftmodule", module.name));
             let bytes = std::fs::read(&path).with_context(|| {
                 format!(
@@ -636,7 +762,135 @@ impl Build<'_> {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(i, sha256_hex(&bytes));
         }
-        Ok(report(if hit { "hit" } else { "built" }))
+        Ok(report(if hit { "hit" } else { "built" }, compiler_seconds))
+    }
+
+    fn run_split(&self, i: usize, step: Step, deps: &[usize], scratch: &Path) -> Result<f64> {
+        let module = &self.graph.modules[i];
+        let toolchain = &self.graph.toolchain;
+        let mut command = self.base_command(deps);
+        command.arg("-module-name").arg(&module.name);
+        command.args(&module.flags);
+        match step {
+            Step::Module => {
+                command.args(&toolchain.module_flags);
+                command
+                    .arg("-emit-module")
+                    .arg("-emit-module-path")
+                    .arg(scratch.join(format!("{}.swiftmodule", module.name)));
+            }
+            Step::Objects => {
+                // The objects step reads the module's own interface only through its sources.
+                command.arg("-c");
+                if module.wmo {
+                    command
+                        .arg("-wmo")
+                        .arg("-o")
+                        .arg(scratch.join(format!("{}.o", module.name)));
+                } else {
+                    let map = output_file_map(&self.root, module, scratch)?;
+                    let map_path = scratch.join("output-file-map.json");
+                    std::fs::write(&map_path, map)?;
+                    command.arg("-output-file-map").arg(&map_path);
+                }
+            }
+            Step::Batch => unreachable!("batch is a separate compiler invocation"),
+        }
+        command.args(module.srcs.iter().map(|src| self.root.join(src)));
+        command.current_dir(scratch);
+        let seconds = self.run_compiler(command, i, step)?;
+        let _ = std::fs::remove_file(scratch.join("output-file-map.json"));
+        Ok(seconds)
+    }
+
+    fn run_batch(
+        &self,
+        i: usize,
+        deps: &[usize],
+        workspace_key: &str,
+        sources: BTreeMap<&str, SourceStamp>,
+        scratch: &Path,
+    ) -> Result<f64> {
+        let module = &self.graph.modules[i];
+        let workspace = self.store.workspace(workspace_key)?;
+        let stamp_path = workspace.join("sources.json");
+        let state = workspace.join("driver");
+        let previous = std::fs::read(&stamp_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, SourceStamp>>(&bytes).ok());
+        // Swift's incremental record uses mtimes. A changed input with a
+        // preserved or backdated mtime must invalidate the driver's state.
+        let reusable = previous.is_some_and(|previous| {
+            sources.iter().all(|(src, stamp)| {
+                previous
+                    .get(*src)
+                    .is_some_and(|old| old.digest == stamp.digest || old.modified < stamp.modified)
+            })
+        });
+        if stamp_path.exists() {
+            std::fs::remove_file(&stamp_path)?;
+        }
+        if !reusable && state.exists() {
+            std::fs::remove_dir_all(&state)?;
+        }
+        let fragments = state.join("fragments");
+        let modules = state.join("module");
+        std::fs::create_dir_all(&fragments)?;
+        std::fs::create_dir_all(&modules)?;
+        let mut map = BTreeMap::new();
+        map.insert(
+            PathBuf::new(),
+            serde_json::json!({
+                "swift-dependencies": state.join("module.swiftdeps"),
+            }),
+        );
+        let objects = scratch.join("objects");
+        std::fs::create_dir_all(&objects)?;
+        for src in &module.srcs {
+            let stem = sha256_hex(src.as_bytes());
+            map.insert(
+                self.root.join(src),
+                serde_json::json!({
+                    "object": fragments.join(format!("{stem}.o")),
+                    "swift-dependencies": fragments.join(format!("{stem}.swiftdeps")),
+                }),
+            );
+        }
+        let map_path = state.join("output-file-map.json");
+        std::fs::write(&map_path, serde_json::to_vec(&map)?)?;
+        let mut command = self.base_command(deps);
+        command
+            .args(&module.flags)
+            .args([
+                "-module-name",
+                &module.name,
+                "-c",
+                "-emit-module",
+                "-incremental",
+                "-enable-batch-mode",
+                "-output-file-map",
+            ])
+            .arg(map_path)
+            .arg("-emit-module-path")
+            .arg(modules.join(format!("{}.swiftmodule", module.name)))
+            .args(module.srcs.iter().map(|src| self.root.join(src)))
+            .current_dir(&state);
+        let seconds = self.run_compiler(command, i, Step::Batch)?;
+        for src in &module.srcs {
+            let stem = sha256_hex(src.as_bytes());
+            let name = format!("{stem}.o");
+            std::fs::copy(fragments.join(&name), objects.join(&name))
+                .with_context(|| format!("missing Swift object for {src}"))?;
+        }
+        if !modules
+            .join(format!("{}.swiftmodule", module.name))
+            .is_file()
+        {
+            bail!("{}: swiftc did not emit a .swiftmodule", module.name);
+        }
+        copy_tree(&modules, &scratch.join("module"))?;
+        std::fs::write(stamp_path, serde_json::to_vec(&sources)?)?;
+        Ok(seconds)
     }
 }
 
@@ -672,10 +926,9 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
     // compiler gets them as `root/path`.
     let root = std::fs::canonicalize(&options.root)
         .with_context(|| format!("root {}", options.root.display()))?;
-    let identity = toolchain_identity(&graph.toolchain)?;
     std::fs::create_dir_all(&options.out)?;
     let store = Store {
-        dir: options.cache.clone(),
+        dir: std::path::absolute(&options.cache)?,
     };
     let _lease = if options.dry_run {
         None
@@ -687,7 +940,27 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         store.clear_scratch()?;
         evicted = store.prune(CACHE_LIMIT_BYTES)?.1;
     }
+    let toolchain_started = Instant::now();
+    let identity = toolchain_identity(&graph.toolchain, (!options.dry_run).then_some(&store))?;
+    let toolchain_seconds = toolchain_started.elapsed().as_secs_f64();
     let out = std::fs::canonicalize(&options.out)?;
+    let module_cache = if graph.toolchain.share_module_cache && !options.dry_run {
+        let mut key = Sha256::new();
+        field(&mut key, b"citrus/SDK-module-cache/1");
+        field(&mut key, identity.as_bytes());
+        Some(store.workspace(&hex::encode(key.finalize()))?)
+    } else {
+        None
+    };
+    for &i in &order {
+        let module = &graph.modules[i];
+        if module.incremental && (module.wmo || !graph.toolchain.module_flags.is_empty()) {
+            bail!(
+                "{}: incremental compilation requires file objects and common compiler flags",
+                module.name
+            );
+        }
+    }
     let build = Build {
         graph,
         root: root.clone(),
@@ -695,6 +968,7 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         store,
         identity,
         dry_run: options.dry_run,
+        module_cache,
         interfaces: Mutex::new(HashMap::new()),
         keys: Mutex::new(HashMap::new()),
     };
@@ -721,8 +995,10 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         for d in deps {
             unblocks.entry((d, 0)).or_default().push((i, 0));
         }
-        waits.insert((i, 1), 1);
-        unblocks.entry((i, 0)).or_default().push((i, 1));
+        if !graph.modules[i].incremental {
+            waits.insert((i, 1), 1);
+            unblocks.entry((i, 0)).or_default().push((i, 1));
+        }
     }
     struct Queue {
         ready: Vec<(usize, u8)>,
@@ -781,7 +1057,13 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
                         signal.notify_all();
                         return;
                     };
-                    let step = if s == 0 { Step::Module } else { Step::Objects };
+                    let step = if s == 1 {
+                        Step::Objects
+                    } else if graph.modules[i].incremental {
+                        Step::Batch
+                    } else {
+                        Step::Module
+                    };
                     let result = build.run_step(i, step, &index);
                     let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
                     q.running -= 1;
@@ -808,6 +1090,8 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
                                 outcome: "failed",
                                 key: String::new(),
                                 seconds: 0.0,
+                                key_seconds: 0.0,
+                                compiler_seconds: 0.0,
                             });
                             if q.error.is_none() {
                                 q.error = Some(format!("{error:#}"));
@@ -835,6 +1119,7 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         built: count("built"),
         failed: count("failed"),
         seconds: started.elapsed().as_secs_f64(),
+        toolchain_seconds,
         steps: q.reports.clone(),
         cache_bytes,
         evicted,
@@ -873,14 +1158,18 @@ if '-emit-module' in a:
     iface = sorted(l for t in text.values() for l in t.splitlines() if l.startswith('public '))
     open(opt('-emit-module-path'), 'w').write('\n'.join(iface))
     step = 'module'
-else:
+if '-c' in a:
+    step = 'objects'
     if '-wmo' in a:
         open(opt('-o'), 'w').write('wmo')
     else:
         m = json.load(open(opt('-output-file-map')))
+        if '-incremental' in a:
+            record = m['']['swift-dependencies']
+            step = 'batch-warm' if os.path.isfile(record) else 'batch-cold'
+            open(record, 'w').close()
         for s in srcs:
             open(m[s]['object'], 'w').write(hashlib.sha256(text[s].encode()).hexdigest())
-    step = 'objects'
 log = opt('--fake-log')
 if log:
     open(log, 'a').write(opt('-module-name') + ' ' + step + '\n')
@@ -991,6 +1280,95 @@ if log:
         store.clear_scratch().unwrap();
         assert!(!partial.exists());
         assert_eq!(store.prune(0).unwrap(), (0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_xcode_version_is_reused_and_refreshed_when_the_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let store = Store {
+            dir: fixture.dir.path().join("cache"),
+        };
+        let _lease = store.lock().unwrap();
+        let compiler = fixture
+            .dir
+            .path()
+            .join("XcodeDefault.xctoolchain/usr/bin/swiftc");
+        let script = format!(
+            "#!/bin/sh\nprintf 'version 1\\n'\nprintf x >> '{}'\n",
+            fixture.log.display()
+        );
+        std::fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+        std::fs::write(&compiler, script).unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut graph = fixture.graph(serde_json::json!([]));
+        graph.toolchain.swiftc = vec![compiler.display().to_string()];
+        graph.toolchain.identity = "test Xcode build".to_owned();
+        assert_eq!(
+            toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
+            "version 1\ntest Xcode build"
+        );
+        assert_eq!(
+            toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
+            "version 1\ntest Xcode build"
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.log).unwrap(), "x");
+
+        std::fs::write(&compiler, "#!/bin/sh\nprintf 'version 2 is newer\\n'\n").unwrap();
+        assert_eq!(
+            toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
+            "version 2 is newer\ntest Xcode build"
+        );
+    }
+
+    #[test]
+    fn incremental_state_reuses_interfaces_and_checks_preserved_source_times() {
+        let fixture = Fixture::new();
+        let mut graph = fixture.graph(serde_json::json!([]));
+        graph.modules[0].incremental = true;
+        graph.modules[1].incremental = true;
+        graph.toolchain.share_module_cache = true;
+        let options = fixture.options("src", &["Mid"]);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(calls, ["Base batch-cold", "Mid batch-cold"]);
+        assert_eq!(fixture.build(&graph, &options).0.hits, 2);
+
+        let source = options.root.join("Base/a.swift");
+        let initial_mtime = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let interface = options.out.join("Base/module/Base.swiftmodule");
+        let interface_mtime = std::fs::metadata(&interface).unwrap().modified().unwrap();
+        let set_time = |time| {
+            File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+        };
+
+        fixture.write("src/Base/a.swift", "public func base() {}\nlet body = 2\n");
+        let edited_at = initial_mtime + std::time::Duration::from_secs(2);
+        set_time(edited_at);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!((report.built, report.hits), (1, 1));
+        assert_eq!(calls, ["Base batch-warm"]);
+        assert_eq!(
+            std::fs::metadata(interface).unwrap().modified().unwrap(),
+            interface_mtime
+        );
+
+        fixture.write("src/Base/a.swift", "public func base() {}\nlet body = 3\n");
+        set_time(edited_at);
+        assert_eq!(fixture.build(&graph, &options).1, ["Base batch-cold"]);
+
+        fixture.write("src/Base/a.swift", "public func changed() {}\n");
+        set_time(edited_at + std::time::Duration::from_secs(2));
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(calls, ["Base batch-warm", "Mid batch-cold"]);
     }
 
     #[test]
