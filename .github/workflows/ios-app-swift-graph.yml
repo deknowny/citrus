@@ -10,6 +10,9 @@ jobs:
     timeout-minutes: 180
     env:
       CITRUS_NO_PIN: '1'
+      CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
+      CITRUS_IOS_CANDIDATE: 1a7a3204568fc087fc45b91a8a3306d133aba798
+      TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
@@ -17,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 1a7a3204568fc087fc45b91a8a3306d133aba798
+          ref: ${{ env.CITRUS_IOS_CANDIDATE }}
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -36,10 +39,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: deknowny/telenok-ios
-          ref: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
+          ref: ${{ env.TELENOK_PUBLIC_SNAPSHOT }}
           path: snapshot
           submodules: recursive
           persist-credentials: false
+      - name: Restore managed simulator artifacts
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CITRUS_WORKTREE_CACHE }}
+          key: telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_CANDIDATE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-${{ hashFiles('ci/ios-*.py') }}
       - name: Capture the unsigned simulator app graph
         timeout-minutes: 8
         working-directory: snapshot
