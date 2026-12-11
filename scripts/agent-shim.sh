@@ -34,7 +34,7 @@ fi
 
 needs_lane() {
     case "${1:-}" in
-        -V|-v|--version|--help|-h|version|help|'') return 1 ;;
+        -V|--version|--help|-h|version|help|'') return 1 ;;
     esac
     case "$tool" in
         cargo)
@@ -47,6 +47,7 @@ needs_lane() {
             case "$1" in --print|--print=*|--explain|--explain=*|-vV) return 1 ;; esac
             return 0 ;;
         pnpm|npm|npx)
+            case "$1" in -v) return 1 ;; esac
             # Cached installs may still contain lifecycle scripts, which keep
             # this PATH and are intercepted if they invoke a heavy tool.
             for arg do
@@ -57,6 +58,11 @@ needs_lane() {
             done
             [ "$tool" != npm ] ;;
         node)
+            case "$1" in
+                -v) return 1 ;;
+                --run) case "${2:-}" in build|test|e2e|build:*|test:*|e2e:*) return 0 ;; esac ;;
+                --run=build|--run=test|--run=e2e|--run=build:*|--run=test:*|--run=e2e:*) return 0 ;;
+            esac
             # Also catches shebangs such as node_modules/.bin/next.
             for arg do
                 case "${arg##*/}" in
@@ -94,11 +100,14 @@ needs_lane() {
                 esac
             done
             return 1 ;;
-        playwright|next) return 0 ;;
+        playwright|next) case "$1" in -v) return 1 ;; esac; return 0 ;;
     esac
     return 1
 }
 if needs_lane "$@"; then
-    CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run heavy -- "$real" "$@"
+    if [ -z "${CITRUS_NO_PIN:-}" ]; then
+        CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run heavy --label "$tool ${1:-}" -- /usr/bin/env -u CITRUS_NO_PIN "$real" "$@"
+    fi
+    exec "$shim_dir/../citrus" lane run heavy -- "$real" "$@"
 fi
 exec "$real" "$@"

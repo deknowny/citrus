@@ -17,7 +17,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
     fs::create_dir(&real).unwrap();
     executable(
         &dir.path().join("citrus"),
-        "#!/bin/sh\n[ \"$1 $2 $3 $CITRUS_NO_PIN\" = 'lane run heavy -- 1' ] || exit 98\nshift 3\nprintf 'queued\\n'\nexec \"$@\"\n",
+        "#!/bin/sh\n[ \"$1 $2 $3 $CITRUS_NO_PIN\" = 'lane run heavy --label 1' ] || exit 98\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nprintf 'queued\\n'\nexec \"$@\"\n",
     );
     for tool in [
         "cargo",
@@ -35,7 +35,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         executable(&shim.join(tool), include_str!("../scripts/agent-shim.sh"));
         executable(
             &real.join(tool),
-            "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n",
+            "#!/bin/sh\n[ -z \"$CITRUS_NO_PIN\" ] || exit 97\nprintf '%s\\n' \"$@\"\nexit 23\n",
         );
     }
     let run = |tool: &str, args: &[&str], agent: Option<&str>, lane: Option<&str>, queued| {
@@ -70,6 +70,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("npm", &["run", "e2e"]),
         ("npx", &["playwright", "test"]),
         ("node", &["node_modules/next/dist/bin/next", "build"]),
+        ("node", &["--run", "build"]),
         ("xcodebuild", &["-scheme", "Telenok", "test"]),
         (
             "bazel",

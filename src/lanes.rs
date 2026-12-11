@@ -661,7 +661,7 @@ fn new_id() -> String {
 /// The command's argv: one argument with a space is a shell command line.
 fn argv(command: &[String]) -> Vec<String> {
     match command {
-        [line] if line.contains(char::is_whitespace) => {
+        [line] if line.contains(char::is_whitespace) && !Path::new(line).is_file() => {
             vec!["/bin/sh".into(), "-c".into(), line.clone()]
         }
         _ => command.to_vec(),
