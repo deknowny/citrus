@@ -71,6 +71,13 @@ def action_slice(graph, labels, phases, app_target=None):
             for phase in phases
         )
     }
+    if "resources" in phases:
+        eligible.update(
+            index for index in available
+            if graph.actions[index]["mnemonic"] == "Action"
+            and graph.label(graph.actions[index]).endswith("//apple/internal:environment_plist_ios")
+            and simulator_action(graph, graph.actions[index])
+        )
     selected = {
         index for index in eligible
         if not labels or graph.label(graph.actions[index]) in labels
@@ -159,7 +166,12 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 argv[0] = str(stage / program)
             env = action_environment(action)
             env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
-            record.update(argv=argv, env=env)
+            execute_bits = {}
+            for name in outputs:
+                original = reference / name
+                if original.is_file() and not original.is_symlink():
+                    execute_bits[name] = stat.S_IMODE(original.stat().st_mode) & 0o111
+            record.update(argv=argv, env=env, execute_bits=execute_bits)
         inputs_to_stage.update(path for path in inputs
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
         record["inputs"] = sorted(map(str, inputs))
@@ -237,7 +249,14 @@ def compare(plan, reference, stage):
             source, built = reference / name, stage / name
             if not source.exists() or not built.exists():
                 raise ValueError(f"missing compiler output {name}")
-            result = {"artifact_equal": artifact_contents(source) == artifact_contents(built)}
+            original, replayed = artifact_contents(source), artifact_contents(built)
+            result = {"artifact_equal": original == replayed}
+            if not result["artifact_equal"] and "execute_bits" in original and "execute_bits" in replayed:
+                result.update(
+                    reference_execute_bits=original.pop("execute_bits"),
+                    citrus_execute_bits=replayed.pop("execute_bits"),
+                    payload_equal=original == replayed,
+                )
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
