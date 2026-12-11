@@ -29,9 +29,20 @@ struct Plan {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct WrittenFile {
+    content: String,
+    #[serde(default)]
+    executable: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Action {
     label: String,
+    #[serde(default)]
     argv: Vec<String>,
+    #[serde(default)]
+    write: Option<WrittenFile>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     inputs: Vec<PathBuf>,
@@ -69,16 +80,24 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
     );
     let mut producers = HashMap::new();
     for (index, action) in plan.actions.iter().enumerate() {
-        ensure!(
-            !action.argv.is_empty(),
-            "{}: empty compiler command",
-            action.label
-        );
-        ensure!(
-            Path::new(&action.argv[0]).is_absolute(),
-            "{}: compiler path must be absolute",
-            action.label
-        );
+        if action.write.is_some() {
+            ensure!(
+                action.argv.is_empty() && action.env.is_empty() && action.outputs.len() == 1,
+                "{}: a write needs one output and no process invocation",
+                action.label
+            );
+        } else {
+            ensure!(
+                !action.argv.is_empty(),
+                "{}: empty tool command",
+                action.label
+            );
+            ensure!(
+                Path::new(&action.argv[0]).is_absolute(),
+                "{}: tool path must be absolute",
+                action.label
+            );
+        }
         ensure!(!action.outputs.is_empty(), "{}: no outputs", action.label);
         for output in &action.outputs {
             ensure!(
@@ -190,6 +209,42 @@ fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32
     Ok(hasher.finalize().into())
 }
 
+fn copy_artifact(from: &Path, to: &Path) -> Result<()> {
+    let metadata = from.symlink_metadata()?;
+    if metadata.is_file() {
+        std::fs::copy(from, to)?;
+    } else if metadata.is_dir() {
+        std::fs::create_dir(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_artifact(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(to, metadata.permissions())?;
+    } else if metadata.is_symlink() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(from.read_link()?, to)?;
+        #[cfg(not(unix))]
+        bail!("cannot materialize a symlink on this host");
+    } else {
+        bail!("unsupported artifact type: {}", from.display());
+    }
+    Ok(())
+}
+
+fn write_artifact(output: &Path, file: &WrittenFile) -> Result<()> {
+    std::fs::write(output, &file.content)?;
+    if file.executable {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        bail!("cannot set executable permission on this host");
+    }
+    Ok(())
+}
+
 struct Build<'a> {
     root: &'a Path,
     plan: &'a Plan,
@@ -218,11 +273,13 @@ impl Build<'_> {
 
     fn key(&self, action: &Action) -> Result<String> {
         let mut key = Sha256::new();
-        field(&mut key, b"citrus/ios-compile/1");
+        field(&mut key, b"citrus/ios-action/1");
         field(&mut key, self.root.as_os_str().as_encoded_bytes());
         field(&mut key, self.plan.toolchain.as_bytes());
         field(&mut key, &serde_json::to_vec(action)?);
-        field(&mut key, &self.hash_input(Path::new(&action.argv[0]))?);
+        if let Some(program) = action.argv.first() {
+            field(&mut key, &self.hash_input(Path::new(program))?);
+        }
         for input in &action.inputs {
             field(&mut key, &self.hash_input(&self.root.join(input))?);
         }
@@ -263,13 +320,6 @@ impl Build<'_> {
             }
         }
         debug_assert!(parent.is_dir());
-        if let Ok(metadata) = path.symlink_metadata() {
-            ensure!(
-                metadata.is_file(),
-                "output is not an owned regular file: {}",
-                path.display()
-            );
-        }
         Ok(path)
     }
 
@@ -284,43 +334,43 @@ impl Build<'_> {
             .collect::<Result<Vec<_>>>()?;
         let hit = self.cache.has(&key);
         for path in &outputs {
-            if path.exists() {
-                std::fs::remove_file(path)?;
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path)?,
+                Ok(_) => std::fs::remove_file(path)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         if hit {
             let entry = self.cache.entry(&key);
             for (i, path) in outputs.iter().enumerate() {
-                std::fs::copy(entry.join(i.to_string()), path)?;
+                copy_artifact(&entry.join(i.to_string()), path)?;
             }
             self.cache.touch(&key)?;
         } else {
-            let output = Command::new(&action.argv[0])
-                .args(&action.argv[1..])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .envs(&action.env)
-                .current_dir(self.root)
-                .output()
-                .with_context(|| format!("starting {}", action.argv[0]))?;
-            if !output.status.success() {
-                bail!(
-                    "compiler exited {}\n{}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                );
+            if let Some(file) = &action.write {
+                write_artifact(&outputs[0], file)?;
+            } else {
+                let output = Command::new(&action.argv[0])
+                    .args(&action.argv[1..])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                    .envs(&action.env)
+                    .current_dir(self.root)
+                    .output()
+                    .with_context(|| format!("starting {}", action.argv[0]))?;
+                if !output.status.success() {
+                    bail!(
+                        "tool exited {}\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
             }
             let scratch = self.cache.scratch(&key)?;
             for (i, path) in outputs.iter().enumerate() {
-                let metadata = path
-                    .symlink_metadata()
-                    .with_context(|| format!("missing compiler output {}", path.display()))?;
-                ensure!(
-                    metadata.is_file(),
-                    "compiler output {} is not a regular file",
-                    path.display()
-                );
-                std::fs::copy(path, scratch.join(i.to_string()))?;
+                copy_artifact(path, &scratch.join(i.to_string()))
+                    .with_context(|| format!("saving tool output {}", path.display()))?;
             }
             self.cache.commit(&key, &scratch)?;
         }
@@ -461,6 +511,32 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("out/final")).unwrap(),
             "second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generates_executable_scripts_and_reuses_directory_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(&plan, serde_json::to_vec(&json!({
+            "toolchain": "test tools",
+            "actions": [
+                {"label": "generate", "write": {"content": "#!/bin/sh\nmkdir tree\nprintf asset > tree/result\n",
+                  "executable": true}, "inputs": [], "outputs": ["generate.sh"]},
+                {"label": "tool", "argv": [root.join("generate.sh")],
+                  "inputs": ["generate.sh"], "outputs": ["tree"]},
+            ],
+        })).unwrap()).unwrap();
+        assert_eq!(compile(&plan, root, &cache, 3).unwrap().built, 2);
+        std::fs::remove_dir_all(root.join("tree")).unwrap();
+        assert_eq!(compile(&plan, root, &cache, 3).unwrap().reused, 2);
+        assert_eq!(
+            std::fs::read_to_string(root.join("tree/result")).unwrap(),
+            "asset"
         );
     }
 
