@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: f6b41403cb03d751a2eb94ca9293b6ca126241e5
+          ref: 574a44e827b444b9627f2ff7ad57b582cf6b6e97
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -25,7 +25,7 @@ jobs:
           workspaces: candidate
       - name: Build Citrus
         working-directory: candidate
-        run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked
+        run: cargo build --locked --release
       - uses: actions/checkout@v7
         with:
           repository: deknowny/telenok-ios
@@ -50,13 +50,13 @@ jobs:
           mkdir -p "$(dirname "$archive")"
           curl --fail --silent --show-error --location --retry 3 "$url/$asset" --output "$archive"
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
-          python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
       - name: Compare the app's C++ allocator action
         working-directory: snapshot
         run: |
-          python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
-            --citrus "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
+            --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --target='@@rules_rust+//ffi/cc/allocator_library:cc_allocator_library' \
             --ios-minimum-os 15.0 --output "$RUNNER_TEMP/native-cxx"
       - name: Compare the CoreData Clang module from the app
@@ -72,8 +72,8 @@ jobs:
           PY
           )
           test -n "$target"
-          python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
-            --citrus "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
+            --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --target="$target" --ios-minimum-os 27.0 --output "$RUNNER_TEMP/native-pcm"
       - uses: actions/upload-artifact@v7
         if: always()

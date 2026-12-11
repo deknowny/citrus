@@ -36,8 +36,8 @@ def main():
     parser.add_argument("--ios-minimum-os", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        parser.error("run on an isolated GitHub-hosted machine")
+    if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
+        parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
@@ -59,7 +59,7 @@ def main():
     candidate = [
         "/usr/bin/env", "CITRUS_NO_PIN=1", str(args.citrus.resolve(strict=True)), "--json",
         "ios", "compile", str(output / "plan.json"), "--root", str(output / "stage"),
-        "--cache", str(output / "cache"), "--jobs", "2",
+        "--jobs", "2",
     ]
     developer = os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
         ["/usr/bin/xcode-select", "-p"], text=True
@@ -92,6 +92,7 @@ def main():
             "first_seconds": {"bazel": first_bazel, "citrus": first_citrus},
             "warm_seconds": warm,
             "warm_medians": {name: statistics.median(values) for name, values in warm.items()},
+            "citrus_cache_bytes": json.loads((output / "warm-citrus-2.log").read_text())["ios"]["cache_bytes"],
             "artifacts": artifacts,
         }
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

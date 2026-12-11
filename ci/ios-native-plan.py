@@ -16,7 +16,7 @@ COMPILE = {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"}
 def simulator_compile(graph, action):
     if action["mnemonic"] not in COMPILE:
         return False
-    environment = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
+    environment = {entry["key"]: entry.get("value", "") for entry in action.get("environmentVariables", [])}
     if environment.get("APPLE_SDK_PLATFORM") == "iPhoneSimulator":
         return True
     return any("-apple-ios" in arg and arg.endswith("-simulator") for arg in graph.argv(action))
@@ -84,7 +84,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir):
         if not program.is_absolute():
             inputs.add(program)
             argv[0] = str(stage / program)
-        env = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
+        env = {entry["key"]: entry.get("value", "") for entry in action.get("environmentVariables", [])}
         env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
         inputs_to_stage.update(inputs - staged_outputs)
         actions.append({
@@ -112,9 +112,12 @@ def object_symbols(path):
     return sorted(line for line in output.splitlines() if line and not line.endswith(":"))
 
 
-def pcm_info(path):
+def pcm_info(path, root, action):
+    argv = action["argv"]
     output = subprocess.check_output(
-        ["/usr/bin/xcrun", "clang", "-module-file-info", str(path)], text=True,
+        ["/usr/bin/xcrun", "swift-frontend", "-dump-pcm", str(path.relative_to(root)), "-o", "-",
+         "-target", argv[argv.index("-target") + 1], "-sdk", action["env"]["SDKROOT"]],
+        cwd=root, env={**action["env"], "PATH": "/usr/bin:/bin"}, text=True,
     )
     lines = [line.strip() for line in output.splitlines()]
     names = [line for line in lines if line.startswith("Module name:")]
@@ -139,7 +142,7 @@ def compare(plan, reference, stage):
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
-                result["module_names_equal"] = pcm_info(source) == pcm_info(built)
+                result["module_names_equal"] = pcm_info(source, reference, action) == pcm_info(built, stage, action)
             checks[name] = result
     return checks
 
