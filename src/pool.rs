@@ -649,10 +649,24 @@ pub fn run(
         .transpose()?;
     let profile = context.repo.config.plan.profile.clone().unwrap_or_default();
     let prepare = context.repo.config.run.prepare.clone();
+    let services: &[crate::model::Service] = context
+        .project
+        .as_ref()
+        .map_or(&[], |project| project.services.as_slice());
+    let needs_macos = checks.iter().any(|name| {
+        context.manifest.targets.get(name).is_some_and(|target| {
+            requirements(target, services)
+                .iter()
+                .any(|label| label == "macos")
+        })
+    });
     let build_locks = context
         .project
         .iter()
         .flat_map(|project| &project.lanes)
+        // A shared policy may advertise Xcode even for a run consisting only
+        // of Linux checks. Those checks can use a handoff without retaking it.
+        .filter(|lane| lane.name != "mac-xcode" || needs_macos)
         .filter_map(|lane| lane.legacy_lock.as_deref())
         .collect::<Vec<_>>();
     // CITRUS_RUN_PRIORITY: a release's gate (above 0) goes before other runs.
@@ -673,10 +687,6 @@ pub fn run(
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             &[&id, &repo, &commit, &refname, &VERSION, &profile, &image, &crate::exec::agent(), &prepare, &priority, &build_locks],
         )?;
-        let services: &[crate::model::Service] = context
-            .project
-            .as_ref()
-            .map_or(&[], |project| project.services.as_slice());
         for check in checks {
             let needs = context
                 .manifest
