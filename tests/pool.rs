@@ -1075,6 +1075,37 @@ check second { run!("sleep 3")?; }
                 .to_owned()
         };
         assert!(agent_status().contains("paused while"));
+        let lane_work = tempfile::tempdir().unwrap();
+        let lane_project = project_with(
+            lane_work.path(),
+            &format!(
+                r#"#![citrus(2)]
+#![lane(name = "handoff-test", capacity = 1, legacy_lock = "{}")]
+#[paths("src/**")]
+check needs_build_lock {{ run!("true")?; }}
+"#,
+                path.display()
+            ),
+        );
+        let lane_status = citrus(
+            &lane_project,
+            &pool,
+            &cache,
+            &[
+                "run",
+                "--remote",
+                "--detach",
+                "--priority",
+                "owner-build",
+                "--json",
+            ],
+        )
+        .env("CITRUS_LANES", lane_work.path().join("lanes"))
+        .output()
+        .unwrap();
+        let lane_run = json(&lane_status);
+        let lane_id = lane_run["run"]["id"].as_str().unwrap();
+        wait_until(&|| pool_status()["pool"]["queued"].as_i64().unwrap() >= 1);
         let waiter_log = work.path().join("waiter.log");
         let mut waiter = citrus(&project, &pool, &cache, &["run", "--remote", "--json"])
             .stderr(fs::File::create(&waiter_log).unwrap())
@@ -1100,6 +1131,10 @@ check second { run!("sleep 3")?; }
         // SAFETY: the test owns this descriptor until the end of the test.
         assert_eq!(unsafe { libc::flock(build.as_raw_fd(), libc::LOCK_UN) }, 0);
         wait_until(&|| agent_status().starts_with("holding "));
+        assert!(
+            !agent_status().contains(lane_id),
+            "the higher priority run needs the same build lock"
+        );
         assert_eq!(
             try_build_lock(),
             -1,

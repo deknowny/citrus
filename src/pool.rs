@@ -202,7 +202,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -272,6 +272,7 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- Readers follow by transaction, not by id: an id taken by a
         -- transaction that commits later would otherwise be skipped.
         alter table citrus.runs add column if not exists prepare text[] not null default '{}';
+        alter table citrus.runs add column if not exists build_locks text[] not null default '{}';
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
@@ -648,6 +649,12 @@ pub fn run(
         .transpose()?;
     let profile = context.repo.config.plan.profile.clone().unwrap_or_default();
     let prepare = context.repo.config.run.prepare.clone();
+    let build_locks = context
+        .project
+        .iter()
+        .flat_map(|project| &project.lanes)
+        .filter_map(|lane| lane.legacy_lock.as_deref())
+        .collect::<Vec<_>>();
     // CITRUS_RUN_PRIORITY: a release's gate (above 0) goes before other runs.
     let priority: i32 = std::env::var("CITRUS_RUN_PRIORITY")
         .ok()
@@ -656,9 +663,9 @@ pub fn run(
     {
         let mut tx = client.transaction()?;
         tx.execute(
-            "insert into citrus.runs (id, repo, commit_sha, ref_name, version, profile, image, requester, prepare, priority)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            &[&id, &repo, &commit, &refname, &VERSION, &profile, &image, &crate::exec::agent(), &prepare, &priority],
+            "insert into citrus.runs (id, repo, commit_sha, ref_name, version, profile, image, requester, prepare, priority, build_locks)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            &[&id, &repo, &commit, &refname, &VERSION, &profile, &image, &crate::exec::agent(), &prepare, &priority, &build_locks],
         )?;
         let services: &[crate::model::Service] = context
             .project
@@ -1034,6 +1041,7 @@ pub struct AgentOptions {
     /// Locks that pause or limit new checks (a release build owning this machine).
     pub pause_while_locked: Vec<PathBuf>,
     pub lock_wait_seconds: u32,
+    pub lock_handoff_decline: Vec<String>,
     pub locked_headroom: Option<LockedHeadroom>,
     /// Keep the share fixed instead of adapting to the machine's other load.
     pub fixed: bool,
@@ -1536,6 +1544,26 @@ fn serve(
     let mut handoff = LockHandoff::default();
     let mut lock_status = String::new();
     let mut disk_waiting = false;
+    // A check that uses a lane protected by one of these locks could wait
+    // for the agent itself. Older requesters can be excluded by check name.
+    let handoff_filter = ClaimFilter {
+        min_age: options.lock_wait_seconds,
+        build_locks: options
+            .pause_while_locked
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        decline: machine
+            .decline
+            .iter()
+            .chain(&options.lock_handoff_decline)
+            .cloned()
+            .collect(),
+    };
+    let normal_filter = ClaimFilter {
+        decline: machine.decline.clone(),
+        ..ClaimFilter::default()
+    };
     // Batch names must not repeat after a restart of the agent: the state schema
     // and the container of a stopped batch are still being removed while the
     // requeued checks run again under the next process.
@@ -1653,16 +1681,15 @@ fn serve(
             && handoff.released.is_none_or(|at| {
                 at.elapsed() >= Duration::from_secs(u64::from(options.lock_wait_seconds.max(5)))
             })
-            && aged_work(client, machine, options.lock_wait_seconds)?
+            && aged_work(client, machine, &handoff_filter)?
+            && let Err(error) = handoff.enqueue(path)
         {
-            if let Err(error) = handoff.enqueue(path) {
-                eprintln!(
-                    "citrus agent {}: could not queue for {}: {error:#}",
-                    machine.name,
-                    path.display()
-                );
-                handoff.released = Some(Instant::now());
-            }
+            eprintln!(
+                "citrus agent {}: could not queue for {}: {error:#}",
+                machine.name,
+                path.display()
+            );
+            handoff.released = Some(Instant::now());
         }
         if let Some((path, _)) = &handoff.pending {
             set_lock_status(
@@ -1713,9 +1740,9 @@ fn serve(
                 if reserved { 20 } else { i32::MIN },
                 locked.is_some(),
                 if lease.is_empty() {
-                    0
+                    &normal_filter
                 } else {
-                    options.lock_wait_seconds
+                    &handoff_filter
                 },
             )?
         } else {
@@ -2080,12 +2107,20 @@ struct RunRow {
 const CLAIM_FITS: &str = "(case when r.image is null then j.requires <@ $1::text[]
     else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)";
 
-fn aged_work(client: &mut Client, machine: &Machine, seconds: u32) -> Result<bool> {
+#[derive(Default)]
+struct ClaimFilter {
+    min_age: u32,
+    build_locks: Vec<String>,
+    decline: Vec<String>,
+}
+
+fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Result<bool> {
     Ok(client.query_one(
         &format!("select exists (select 1 from citrus.jobs j join citrus.runs r on r.id = j.run
           where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
-            and not (j.check_name like any($5::text[])) and r.created <= now() - make_interval(secs => $6))"),
-        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &machine.decline, &f64::from(seconds)],
+            and not (j.check_name like any($5::text[])) and r.created <= now() - make_interval(secs => $6)
+            and not (r.build_locks && $7::text[]))"),
+        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks],
     )?.get(0))
 }
 
@@ -2096,14 +2131,14 @@ fn claim(
     limit: usize,
     min_priority: i32,
     low_priority: bool,
-    min_age: u32,
+    filter: &ClaimFilter,
 ) -> Result<Option<(RunRow, Vec<String>)>> {
     let query = format!(
         "with oldest as (
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
              where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
                and r.created <= now() - make_interval(secs => $9)
-               and not (j.check_name like any($8::text[]))
+               and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
              order by r.priority desc, r.created limit 1),
          picked as (
              select j.run, j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
@@ -2128,8 +2163,9 @@ fn claim(
                 &slots,
                 &machine.name,
                 &min_priority,
-                &machine.decline,
-                &f64::from(min_age),
+                &filter.decline,
+                &f64::from(filter.min_age),
+                &filter.build_locks,
             ],
         )
     })?;

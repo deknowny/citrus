@@ -394,6 +394,9 @@ enum Command {
         /// After this many seconds in the pool, wait for the lock and run one batch.
         #[arg(long, default_value_t = 900, value_name = "SECONDS", value_parser = clap::value_parser!(u32))]
         lock_wait_seconds: u32,
+        /// Skip check names (SQL LIKE patterns) while taking a turn with the build lock.
+        #[arg(long, value_delimiter = ',', requires = "pause_while_locked")]
+        lock_handoff_decline: Vec<String>,
         /// Minimum idle logical CPUs (CPU count minus 1-minute load) while locked (default: 4).
         #[arg(long, value_name = "CPUS", value_parser = clap::value_parser!(u32).range(2..), requires = "locked_min_free_gib")]
         locked_min_idle_cpus: Option<u32>,
@@ -1284,6 +1287,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             idle_exit,
             pause_while_locked,
             lock_wait_seconds,
+            lock_handoff_decline,
             locked_min_idle_cpus,
             locked_min_free_gib,
             fixed,
@@ -1304,6 +1308,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 idle_exit: *idle_exit,
                 pause_while_locked: pause_while_locked.clone(),
                 lock_wait_seconds: *lock_wait_seconds,
+                lock_handoff_decline: lock_handoff_decline.clone(),
                 locked_headroom: locked_min_free_gib.map(|free_gib| pool::LockedHeadroom {
                     idle_cpus: locked_min_idle_cpus.unwrap_or(4),
                     free_gib,
