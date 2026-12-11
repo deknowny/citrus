@@ -643,8 +643,11 @@ enum LaneAction {
 
 #[derive(Subcommand, Debug)]
 enum QueueAction {
-    /// Queue this worktree's commit to land on the base; asking again returns the same entry.
+    /// Queue a committed worktree or an open GitHub PR to land on its base.
     Add {
+        /// PR number on the GitHub origin; land through GitHub's PR merge API.
+        #[arg(long, conflicts_with_all = ["base", "release", "wait_release", "task"])]
+        pr: Option<u64>,
         /// Release this unit after landing (`unit[:minor|major]`), repeatable.
         #[arg(long = "release", value_name = "UNIT")]
         release: Vec<String>,
@@ -3014,6 +3017,7 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
     };
     match action.unwrap_or(QueueAction::List { all: false }) {
         QueueAction::Add {
+            pr,
             release,
             base: given,
             wait,
@@ -3021,6 +3025,18 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             retry,
             task,
         } => {
+            if let Some(pr) = pr {
+                let (entry, _) = queue::add_pr(context, pr, retry)?;
+                if wait {
+                    return await_state(context, WaitKind::Queue, &entry.id, json);
+                }
+                emit_queue(
+                    &entry,
+                    vec![format!("citrus queue wait {}", entry.id)],
+                    json,
+                )?;
+                return Ok(queue_exit_code(&entry));
+            }
             let releases = queue::parse_releases(context, &release)?;
             let base = given.unwrap_or(base);
             // The task first: a closed or unknown one queues nothing.
@@ -3146,6 +3162,7 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
                 );
             }
             let entry = entry_of(context, Some(entry.id))?;
+            queue::publish_pr_status(context, &entry);
             emit_queue(&entry, Vec::new(), json)?;
             Ok(0)
         }
