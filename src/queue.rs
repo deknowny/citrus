@@ -870,18 +870,7 @@ fn advance_releases(context: &Context) -> Result<bool> {
             }
         };
         for entry in &entries {
-            let mut started = entry.started_releases.clone();
-            if !started.is_empty() {
-                started.push(',');
-            }
-            started.push_str(&format!("{unit}={id}"));
-            store.queue_set(&entry.id, "started_releases", &started)?;
-            store.queue_move(
-                &entry.id,
-                &["releasing"],
-                "releasing",
-                &format!("release of {unit}: {id}"),
-            )?;
+            store.queue_link_release(&entry.id, &unit, &id)?;
         }
     }
     Ok(pending)
