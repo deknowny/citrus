@@ -79,7 +79,7 @@ struct Cli {
     /// Text output even when stdout is not a terminal.
     #[arg(long, global = true, conflicts_with = "json")]
     text: bool,
-    /// Plan checks of this profile (citrus.ci `project { profiles = [...] }`).
+    /// Plan checks using the named profile from citrus.hrs.
     #[arg(long, global = true)]
     profile: Option<String>,
     /// Without a command: what Citrus can do in this repository.
@@ -4499,7 +4499,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                 return Ok(0);
             }
             if rows.is_empty() {
-                println!("no release blocks in citrus.ci");
+                println!("no releases declared in citrus.hrs");
             }
             for (name, unit, last, holder) in rows {
                 let steps: Vec<String> = unit
@@ -4887,7 +4887,11 @@ fn emit_release(context: &Context, item: &crate::state::Release, json: bool) -> 
 
 fn test_command(context: &Context, filter: Option<&str>, json: bool) -> Result<i32> {
     let started = std::time::Instant::now();
-    let outcomes = citrus_lang_tests(&context.repo.root, filter)?;
+    let outcomes = if context.project.is_some() {
+        lang::hrust_config::run_tests(&context.repo.root, filter).map_err(anyhow::Error::msg)?
+    } else {
+        Vec::new()
+    };
     let failed = outcomes
         .iter()
         .filter(|outcome| outcome.failure.is_some())
@@ -4936,10 +4940,8 @@ fn test_command(context: &Context, filter: Option<&str>, json: bool) -> Result<i
 fn fmt_command(context: &Context, check: bool, json: bool) -> Result<i32> {
     let root = &context.repo.root;
     let mut changed = Vec::new();
-    let mut files = lang::config_files(root);
-    if files.is_empty()
-        && let Some(project) = &context.project
-    {
+    let mut files = Vec::new();
+    if let Some(project) = &context.project {
         files.extend(project.files.iter().cloned());
         files.sort();
         files.dedup();
@@ -4948,11 +4950,8 @@ fn fmt_command(context: &Context, check: bool, json: bool) -> Result<i32> {
     for file in files {
         let path = root.join(&file);
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {file}"))?;
-        let formatted = if file.ends_with(".hrs") {
-            lang::layout::format_hrust(&text).map_err(|error| anyhow::anyhow!("{file}: {error}"))?
-        } else {
-            lang::layout::format(&text)
-        };
+        let formatted = lang::layout::format_hrust(&text)
+            .map_err(|error| anyhow::anyhow!("{file}: {error}"))?;
         if formatted != text {
             edits.push((path, formatted));
             changed.push(file);
@@ -5041,21 +5040,12 @@ fn deps_command(
     Ok(i32::from(!report.missing.is_empty()))
 }
 
-fn citrus_lang_tests(
-    root: &std::path::Path,
-    filter: Option<&str>,
-) -> Result<Vec<lang::TestOutcome>> {
-    lang::run_tests(root, filter).map_err(|rendered| anyhow::anyhow!("{rendered}"))
-}
-
 fn check_command(context: &Context, json: bool) -> Result<i32> {
     let Some(project) = &context.project else {
         if json {
             println!("{}", json!({"schema": SCHEMA, "ok": true, "file": null}));
         } else {
-            println!(
-                "no Citrus configuration here (citrus.ci, .citrus/*.ci, or citrus.hrs); nothing to check"
-            );
+            println!("no citrus.hrs here; nothing to check");
         }
         return Ok(0);
     };

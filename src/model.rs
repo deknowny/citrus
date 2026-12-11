@@ -614,11 +614,10 @@ pub fn execute_env(
                 },
             )
         }
-        Work::Script {
-            item, args, env, ..
-        } => {
-            let env: Vec<(String, String)> = env.iter().chain(extra).cloned().collect();
-            Ok(crate::lang::run_item(root, item, args, &env))
+        Work::Script { item, .. } => {
+            anyhow::bail!(
+                "Cannot execute legacy Citrus script {item}; migrate the project to citrus.hrs and rerun the check"
+            );
         }
         Work::LinksCheck { pattern } => {
             let files = crate::repo::Repo::discover_at(root)?.files()?;
@@ -693,17 +692,11 @@ pub fn load_at(root: &Path, revision: Option<&str>) -> Result<Option<(Project, S
             .status()
             .is_ok_and(|status| status.success()),
     };
-    let single = exists("citrus.ci");
-    let split = !crate::lang::files(root, ".citrus", revision).is_empty();
-    match (single, split) {
-        (true, true) => Err(
-            "error: both citrus.ci and .citrus/ hold a configuration; keep one\nhelp: a small project uses citrus.ci, a larger one .citrus/*.ci\n".into(),
-        ),
-        (true, false) => crate::lang::load(root, "citrus.ci", revision).map(Some),
-        (false, true) => crate::lang::load(root, ".citrus", revision).map(Some),
-        (false, false) if exists(crate::lang::hrust_config::FILE) => {
-            crate::lang::hrust_config::load(root, revision).map(Some)
-        }
-        (false, false) => Ok(None),
+    if exists(crate::lang::hrust_config::FILE) {
+        return crate::lang::hrust_config::load(root, revision).map(Some);
     }
+    if exists("citrus.ci") || !crate::lang::files(root, ".citrus", revision).is_empty() {
+        return Err("Citrus configuration now uses citrus.hrs. Run citrus migrate to convert the old .ci configuration.".into());
+    }
+    Ok(None)
 }

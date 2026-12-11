@@ -188,7 +188,7 @@ impl Generator<'_> {
         }
         for attr in &item.attrs {
             match attr.name.as_str() {
-                field @ ("paths" | "reads") => {
+                field @ ("paths" | "reads" | "outputs") => {
                     for (_, expr) in &attr.args {
                         self.path_expr(expr, field, handle, 0, false);
                     }
@@ -228,7 +228,7 @@ impl Generator<'_> {
                         }
                     }
                 }
-                "covers" => {
+                name @ ("covers" | "replaces") => {
                     let names = attr
                         .args
                         .iter()
@@ -246,7 +246,7 @@ impl Generator<'_> {
                             }
                         })
                         .collect::<Vec<_>>();
-                    self.call(format_args!("ci::covers({handle}, {})", list(&names)));
+                    self.call(format_args!("ci::{name}({handle}, {})", list(&names)));
                 }
                 "cache" => match attr.args.as_slice() {
                     [] => self.call(format_args!("ci::cache({handle}, true)")),
@@ -357,8 +357,8 @@ impl Generator<'_> {
                 self.attrs(
                     &item.attrs,
                     &[
-                        "paths", "reads", "cache", "needs", "profile", "env", "env_file", "when",
-                        "meta", "covers",
+                        "paths", "reads", "outputs", "cache", "needs", "profile", "env",
+                        "env_file", "when", "meta", "covers", "replaces",
                     ],
                 );
                 if let Some(check) = self.project.checks.iter().find(|check| check.name == name) {
@@ -994,7 +994,16 @@ mod tests {
         let repo = Repo::discover_at(root).unwrap();
         std::fs::write(
             root.join("citrus.ci"),
-            include_str!("../tests/fixtures/hrust/ported-body.ci"),
+            r#"#![citrus(2)]
+
+fn text() -> str { "demo" }
+
+#[paths("src/**")]
+check demo {
+    let line = text();
+    run!("printf %s {line}")?;
+}
+"#,
         )
         .unwrap();
         std::fs::write(
@@ -1052,9 +1061,69 @@ fn main() -> Result<(), String> {
         let ci = format!(
             "{}\n{}",
             concat!(
-                include_str!("../tests/fixtures/hrust/profiled.ci"),
-                include_str!("../tests/fixtures/hrust/path-exclusions.ci"),
-                include_str!("../tests/fixtures/hrust/project-options.ci")
+                r#"#![citrus(2)]
+#![cache(false)]
+
+#[env(MODE = "fast")]
+profile fast;
+
+#[env(MODE = "service")]
+profile with_service;
+
+#[limit(1)]
+service demo_service {
+    start { run!("sh checks.sh start")?; }
+    ready { run!("sh checks.sh ready")?; }
+    stop { run!("sh checks.sh stop")?; }
+}
+
+#[paths("src/**")]
+#[reads("checks.sh", "settings.txt")]
+#[profile(fast)]
+#[cache]
+group api {
+    check unit {
+        run!("sh checks.sh unit")?;
+    }
+
+    #[profile(with_service)]
+    #[needs(demo_service)]
+    #[cache(false)]
+    check integration {
+        run!("sh checks.sh integration")?;
+    }
+}
+
+#[paths("*.md")]
+check lint {
+    run!("echo lint")?;
+}
+"#,
+                r#"
+const ASSETS = ["assets/**"];
+const DRAFTS = ["assets/draft/**"];
+const PUBLISHED = ASSETS - DRAFTS;
+
+#[paths(PUBLISHED)]
+#[reads(ASSETS - DRAFTS)]
+check assets {
+    run!("echo assets")?;
+}
+"#,
+                r#"#![work_board(origin = "https://example.invalid/team/demo.git")]
+#![command("task", "citrus do prepare", "Prepare a checkout")]
+#![label("source", touched(["src/**"]))]
+
+#[paths("src/**")]
+group config_example {
+    check small { run!("echo small")?; }
+
+    #[env_file("test.env")]
+    #[meta(requires = ["demo"], local = true, size = 2)]
+    #[covers(small)]
+    check large { run!("echo large")?; }
+}
+"#
             ),
             r#"
 #[paths("src/**")]
@@ -1083,7 +1152,13 @@ fn resume(r: Release) -> Result<()> { run!("touch recover") }
         );
         let ci = format!(
             "{ci}\n{}",
-            include_str!("../tests/fixtures/hrust/group-inputs.ci")
+            r#"#[paths(library)]
+#[reads(library, std::paths::cargo("library", "utility"))]
+check compile_libs { run!("echo build")?; }
+
+#[paths("src/**")]
+group library {}
+"#
         );
         std::fs::write(
             root.join("Cargo.toml"),
@@ -1138,7 +1213,17 @@ fn resume(r: Release) -> Result<()> { run!("touch recover") }
         let repo = Repo::discover_at(root).unwrap();
         std::fs::write(
             root.join("citrus.ci"),
-            include_str!("../tests/fixtures/hrust/private-lanes.ci"),
+            r#"#![citrus(2)]
+#![private("local-settings/**", ["scratch/*.key"])]
+#![private(".credentials")]
+#![lane("device", capacity = 1, ttl = 120, legacy_lock = "/tmp/example-device.lock", legacy_priority = "/tmp/example-device.priority", about = "Shared test device")]
+#![lane("renderer", capacity = 2)]
+
+#[paths("src/**")]
+check smoke {
+    run!("echo smoke")?;
+}
+"#,
         )
         .unwrap();
         let (program, sources, mut ci) = legacy(root).unwrap();

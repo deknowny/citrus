@@ -195,25 +195,6 @@ impl TestPlanner {
     }
 }
 
-/// Plans changes for `std::plan` in the checkout at `root`: the project is
-/// loaded on first use, and a change without a profile is planned in the
-/// project's first one, whatever the caller's environment says.
-pub fn planner(root: &std::path::Path) -> impl Fn(&Change) -> Result<Plan> + '_ {
-    let loaded: std::cell::OnceCell<std::result::Result<TestPlanner, String>> =
-        std::cell::OnceCell::new();
-    move |change| {
-        let planner = loaded.get_or_init(|| {
-            let (project, sources) = crate::model::load(root)?
-                .ok_or_else(|| "no Citrus configuration here".to_owned())?;
-            TestPlanner::new(root, &project, &sources).map_err(|error| format!("{error:#}"))
-        });
-        planner
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?
-            .plan(change)
-    }
-}
-
 /// The plan of `change` as `citrus plan --paths-file` would make it.
 pub fn for_change(repo: &Repo, manifest: &Manifest, change: &Change, before: &str) -> Result<Plan> {
     let mut repo = repo.clone();

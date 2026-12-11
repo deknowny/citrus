@@ -1,78 +1,26 @@
 # Configuration
 
-A project describes itself in `citrus.ci` at the repository root, or, when
-it grows, in `.citrus/*.ci`: `.citrus/project.ci` for shared settings and one
-file per product. The language — items, attributes, conditions, commands,
-types — is described in [design/language.md](design/language.md); this page
-is a whole configuration at a glance and how Citrus uses it. Unknown items,
-attributes and names are errors with a suggestion. `citrus check` validates
-the configuration; `citrus doctor` checks it against the repository.
+Citrus loads `citrus.hrs` at the repository root. Its Hrust `main`
+registers checks, tasks, services, profiles, artifacts and release steps.
+Citrus validates declarations with `citrus check` and runs registered check
+commands during execution. Move legacy `.ci` configuration with
+`citrus migrate`. The conversion command reports declarations that need a
+manual port.
 
 ```rust
-#![citrus(2)]
-#![main("origin/main")]                 // "changed" is measured from the fork point with this ref
-#![toolchain("rust-toolchain.toml")]    // files every check's fingerprint depends on
-#![signals(cmd!("scripts/classify"))]   // prints SIGNAL, CLAIM and OWN lines (docs/design/planner.md)
-#![after_merge(cmd!("scripts/after-merge {{before}}"))]   // after `citrus integrate` merged
-#![logs(".validation/logs")]            // run logs in the tree (default: .git/citrus/logs)
-#![receipts("citrus/receipts")]         // PASS receipts, relative to the Git directory
-#![cache(false)]                        // reuse a pass only where a check or group says #[cache]
-#![runner(cmd!("make remote-check"), status = cmd!("make builders-status"))]
-#![label("scope-api", only(api))]
-#![command("release", "make deploy", "Roll out the verified release")]
-
-/// Fast checks read committed SQLx metadata.
-#[env(SQLX_OFFLINE = "true")]
-profile fast;
-
-profile e2e;
-
-/// PostgreSQL for the e2e checks.
-service database {
-    start { run!("docker compose up -d postgres")?; }
-    ready { std::wait::tcp("localhost:5432", 60s)?; }
-}
-
-/// Headless browsers; at most two at a time.
-#[limit(2)]
-service browser;
-
-/// The API.
-#[paths(std::paths::cargo("api") + ["migrations/**"])]
-#[env(RUST_LOG = "warn")]
-group api {
-    check unit {
-        run!("cargo test --locked -p api")?;
-    }
-
-    #[profile(e2e)]
-    #[needs(database)]
-    check database {
-        run!("make test-api-db")?;
-    }
-}
-
-#[paths("**/*.md")]
-check links {
-    std::docs::check_links("**/*.md")?;
-}
-
-/// Start the database and apply migrations.
-task seed_db {
-    run!("docker compose up -d db")?;
-    std::wait::tcp("localhost:5432", 60s)?;
-    run!("make migrate")?;
+fn main() -> Result<(), String> {
+    ci::project_string("main", "origin/main")?;
+    let api = ci::group("api")?;
+    ci::paths(api, vec!["crates/api/**".to_string(), "migrations/**".to_string()])?;
+    let unit = ci::check("unit")?;
+    ci::in_group(unit, api)?;
+    ci::command(unit, "cargo test --locked -p api")?;
+    let docs = ci::check("docs")?;
+    ci::paths(docs, vec!["docs/**".to_string()])?;
+    ci::command(docs, "make lint-docs")?;
+    Ok(())
 }
 ```
-
-Releases, artifacts and environments: docs/releases.md and
-docs/design/declarative.md.
-
-## Configuration in hrust
-
-Citrus loads a root `citrus.hrs` when the repository has neither a root
-`citrus.ci` nor split `.citrus/*.ci` configuration. The hrust `main` function
-registers declarations. Citrus runs check and service commands during execution.
 
 - `ci::profile(name)` declares a profile. The first declared profile is the
   default. Use `ci::in_profile(check_or_group, profile)` to assign a check or
@@ -99,11 +47,11 @@ See the [Make example](../examples/make/citrus.hrs) for `run!` and the
 
 ## Values Citrus fills in
 
-`{{before}}` in `#![after_merge]` (the commit before a merge), and in
+`{before}` in `ci::after_merge` (the commit before a merge), and in
 artifacts and environments `{{release}}`, `{{artifact}}`, `{{key}}`,
 `{{tag}}`, `{{short}}`, `{{commit}}`: values Citrus knows only while running,
-written with double braces so the language leaves them as text. Release
-steps get them as `r: Release` instead.
+substituted when Citrus runs the command. Hrust release bodies read arguments such as
+`ci::arg("version")`.
 
 The runner gets `CITRUS_CHECKS`, the path of a JSON file with the declared
 checks (docs/manifest.md), so it never parses the configuration.
