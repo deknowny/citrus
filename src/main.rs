@@ -1038,6 +1038,9 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                             print!(" (ancestor PID {pid})");
                         }
                     }
+                    if let Some(workspace) = process.workspace {
+                        print!(" · Bazel workspace {workspace}");
+                    }
                     println!();
                 }
             }

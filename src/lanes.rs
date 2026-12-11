@@ -1491,11 +1491,15 @@ fn legacy_ios_holders() -> Vec<i64> {
     Vec::new()
 }
 
+fn bazel_server_flag<'a>(command: &'a str, flag: &str) -> Option<&'a str> {
+    let (_, args) = command.split_once(flag)?;
+    args.split(" --").next()
+}
+
 /// Bazel records its local gRPC endpoint in this server's output base. Verify
 /// the PID too, since an old output base can retain files from a previous server.
 fn bazel_server_endpoint(pid: i64, command: &str) -> Option<String> {
-    let (_, args) = command.split_once(" --output_base=")?;
-    let base = args.split(" --").next()?;
+    let base = bazel_server_flag(command, " --output_base=")?;
     let server = Path::new(base).join("server");
     let recorded = std::fs::read_to_string(server.join("server.pid.txt")).ok()?;
     if recorded.trim().parse::<i64>().ok()? != pid {
@@ -1617,6 +1621,9 @@ pub struct OutsideProcess {
     pub cwd: Option<String>,
     /// The PID that supplied the cwd, which can be a surviving ancestor.
     pub cwd_pid: Option<i64>,
+    /// For a Bazel worker, the checkout behind the server's execroot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1750,6 +1757,14 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
         if in_lane(&ancestry) || ancestry.iter().any(|pid| covered_servers.contains(pid)) {
             continue;
         }
+        let workspace = ancestry.iter().find_map(|pid| {
+            let command = table[pid].3;
+            tool_name(command)
+                .starts_with("bazel(")
+                .then(|| bazel_server_flag(command, " --workspace_directory="))
+                .flatten()
+                .map(str::to_owned)
+        });
         let location = ancestry.into_iter().find_map(|candidate| {
             process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
         });
@@ -1759,6 +1774,7 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
             tool,
             cwd,
             cwd_pid,
+            workspace,
         });
     }
     found
@@ -1891,6 +1907,10 @@ mod tests {
         assert!(!connected.contains(bazel_server_endpoint(21, &second).unwrap().as_str()));
         assert_eq!(bazel_server_endpoint(21, &first), None);
         assert!(bazel_client("bazel-9.2.0-darwin-arm64"));
+        assert_eq!(
+            bazel_server_flag(&first, " --workspace_directory="),
+            Some("/repo")
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
