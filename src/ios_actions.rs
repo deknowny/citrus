@@ -47,6 +47,8 @@ struct Action {
     env: BTreeMap<String, String>,
     inputs: Vec<PathBuf>,
     outputs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    execute_bits: BTreeMap<PathBuf, u32>,
 }
 
 #[derive(Serialize)]
@@ -99,6 +101,14 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
             );
         }
         ensure!(!action.outputs.is_empty(), "{}: no outputs", action.label);
+        for (output, &bits) in &action.execute_bits {
+            ensure!(
+                action.outputs.contains(output) && bits & !0o111 == 0,
+                "{}: invalid execute bits for {}",
+                action.label,
+                output.display()
+            );
+        }
         for output in &action.outputs {
             ensure!(
                 relative(output),
@@ -245,6 +255,25 @@ fn write_artifact(output: &Path, file: &WrittenFile) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn set_execute_bits(path: &Path, bits: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata = path.symlink_metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "not a regular output: {}",
+        path.display()
+    );
+    let mode = (metadata.permissions().mode() & !0o111) | bits;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_execute_bits(_: &Path, _: u32) -> Result<()> {
+    bail!("cannot set executable permission on this host");
+}
+
 struct Build<'a> {
     root: &'a Path,
     plan: &'a Plan,
@@ -366,6 +395,9 @@ impl Build<'_> {
                         String::from_utf8_lossy(&output.stderr)
                     );
                 }
+            }
+            for (relative, &bits) in &action.execute_bits {
+                set_execute_bits(&self.root.join(relative), bits)?;
             }
             let scratch = self.cache.scratch(&key)?;
             for (i, path) in outputs.iter().enumerate() {
@@ -530,12 +562,16 @@ mod tests {
                 {"label": "tool", "argv": [root.join("generate.sh")],
                   "inputs": ["generate.sh"], "outputs": ["tree"]},
                 {"label": "consume", "argv": ["/bin/cp", "tree/result", "copy"],
-                  "inputs": ["tree/result"], "outputs": ["copy"]},
+                  "inputs": ["tree/result"], "outputs": ["copy"], "execute_bits": {"copy": 73}},
             ],
         })).unwrap()).unwrap();
         assert_eq!(compile(&plan, root, &cache, 3).unwrap().built, 3);
         std::fs::remove_dir_all(root.join("tree")).unwrap();
+        std::fs::remove_file(root.join("copy")).unwrap();
         assert_eq!(compile(&plan, root, &cache, 3).unwrap().reused, 3);
+        use std::os::unix::fs::PermissionsExt as _;
+        let permissions = root.join("copy").metadata().unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o111, 0o111);
         assert_eq!(
             std::fs::read_to_string(root.join("tree/result")).unwrap(),
             "asset"

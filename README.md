@@ -149,3 +149,22 @@ and the receipt format are kept stable; see [CHANGELOG.md](CHANGELOG.md).
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+### Host build caches
+
+Run `citrus cache status` for category totals, managed bytes, limits, and extra
+legacy per-slot Docker volumes. The volume duplicate count groups by repository
+and target. It does not imply identical bytes on disk; host block counts also
+include APFS shared extents.
+
+`citrus cache gc --limit-gib 24 --min-free-gib 35` applies a shared budget to the
+host and managed Docker stores. Override per-kind budgets with
+`CITRUS_CACHE_DEPS_GIB`, `CITRUS_CACHE_CARGO_GIB`, `CITRUS_CACHE_NEXT_GIB`,
+`CITRUS_CACHE_BAZEL_GIB`, or `CITRUS_CACHE_DOCKER_GIB`. The free-space floor
+also lets the Mac agent archive and retire idle orphaned iOS output bases.
+Mounted volumes and held slot caches stay available until their owners finish.
+
+On macOS, use `citrus cache ios-run -- citrus lane run mac-xcode -- <command>`
+to run from a stable pool slot. Keep artifact installation and publishing
+outside the slot, using the versioned handoff produced by the build. Acquiring
+the slot before the Xcode lane avoids lock inversion with remote checks.

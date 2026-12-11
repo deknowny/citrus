@@ -54,8 +54,18 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
     field(format!("{kind:?}").as_bytes());
     field(std::env::consts::OS.as_bytes());
     field(std::env::consts::ARCH.as_bytes());
-    if !matches!(kind, Kind::Pnpm) {
-        field(repo.common.as_os_str().as_encoded_bytes());
+    match kind {
+        Kind::Pnpm => {}
+        Kind::Bazel => {
+            if let Ok(origin) = repo.git(&["remote", "get-url", "origin"]) {
+                field(origin.as_bytes());
+            } else {
+                field(repo.common.as_os_str().as_encoded_bytes());
+            }
+        }
+        Kind::Cargo | Kind::Next | Kind::IosArtifacts => {
+            field(repo.common.as_os_str().as_encoded_bytes())
+        }
     }
     // Cargo and Next embed absolute source paths and maintain mutable build
     // state. Bazel's disk cache and pnpm's store already address blobs by content.
@@ -69,8 +79,69 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
     Ok(hex::encode(hash.finalize()))
 }
 
-fn evict(root: &Path, limit: u64) -> Result<()> {
-    let mut total = 0u64;
+const GIB: u64 = 1 << 30;
+
+const KINDS: &[(&str, u64)] = &[
+    ("deps", 10),
+    ("cargo", 12),
+    ("next", 6),
+    ("bazel", 10),
+    ("docker", 12),
+    ("ios", 16),
+    ("ios_artifacts", 6),
+    ("other", 12),
+];
+
+fn category_limit(category: &str) -> u64 {
+    let name = format!("CITRUS_CACHE_{}_GIB", category.to_ascii_uppercase());
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            KINDS
+                .iter()
+                .find(|(kind, _)| *kind == category)
+                .map_or(12, |(_, limit)| *limit)
+        })
+        .saturating_mul(GIB)
+}
+
+fn class(path: &Path) -> &'static str {
+    if let Ok(value) = fs::read_to_string(path.join(".kind"))
+        && let Some((kind, _)) = KINDS.iter().find(|(kind, _)| *kind == value.trim())
+    {
+        return kind;
+    }
+    let data = path.join("data");
+    if ["v10", "v11", "files"]
+        .iter()
+        .any(|name| data.join(name).is_dir())
+    {
+        "deps"
+    } else if ["ac", "cas"].iter().any(|name| data.join(name).is_dir()) {
+        "bazel"
+    } else if ["server", "standalone"]
+        .iter()
+        .any(|name| data.join(name).is_dir())
+    {
+        "next"
+    } else if ["debug", "release"]
+        .iter()
+        .any(|name| data.join(name).is_dir())
+    {
+        "cargo"
+    } else {
+        "other"
+    }
+}
+
+fn last_used(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path.join(".used"))
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+fn host_entries(root: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -83,39 +154,263 @@ fn evict(root: &Path, limit: u64) -> Result<()> {
             continue;
         }
         let path = entry.path();
-        let bytes = crate::hygiene::size(&path);
-        total = total.saturating_add(bytes);
-        entries.push((
-            fs::metadata(path.join(".used"))
-                .and_then(|meta| meta.modified())
-                .ok(),
+        entries.push(Entry {
+            category: class(&path),
+            bytes: crate::hygiene::size(&path),
+            used: last_used(&path),
             path,
-            bytes,
-        ));
+        });
     }
-    entries.sort_unstable();
-    for (last_used, path, bytes) in entries {
-        if total <= limit {
-            break;
+    Ok(entries)
+}
+
+struct Entry {
+    category: &'static str,
+    bytes: u64,
+    used: Option<std::time::SystemTime>,
+    path: PathBuf,
+}
+
+fn evict(root: &Path, limit: u64, include_docker: bool) -> Result<()> {
+    let mut total = 0u64;
+    let mut categories = std::collections::BTreeMap::new();
+    let mut entries = host_entries(root)?;
+    if include_docker && let Some(volumes) = docker_volumes() {
+        entries.extend(
+            volumes
+                .into_iter()
+                .filter(|(volume, _)| managed_docker(volume))
+                .map(|(volume, bytes)| {
+                    let path = root.join(volume);
+                    Entry {
+                        category: "docker",
+                        bytes,
+                        used: docker_used(&path),
+                        path,
+                    }
+                }),
+        );
+    }
+    for item in &entries {
+        total = total.saturating_add(item.bytes);
+        *categories.entry(item.category).or_insert(0u64) += item.bytes;
+    }
+    entries.sort_unstable_by(|a, b| (&a.used, &a.path).cmp(&(&b.used, &b.path)));
+    for Entry {
+        category,
+        bytes,
+        used,
+        path,
+    } in entries
+    {
+        let used_by_kind = categories.get_mut(category).context("cache category")?;
+        if total <= limit && *used_by_kind <= category_limit(category) {
+            continue;
         }
         let _lease = match lock(&path.with_extension("lock"), true) {
             Ok(lease) => lease,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
             Err(error) => return Err(error.into()),
         };
-        let current = fs::metadata(path.join(".used"))
-            .and_then(|meta| meta.modified())
-            .ok();
-        if current != last_used {
+        if category == "docker" {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if docker_used(&path) == used
+                && crate::slots::volume_unused(name)
+                && Command::new("docker")
+                    .args(["volume", "rm", name])
+                    .output()?
+                    .status
+                    .success()
+            {
+                total = total.saturating_sub(bytes);
+                *used_by_kind = used_by_kind.saturating_sub(bytes);
+            }
+            continue;
+        }
+        if last_used(&path) != used {
             continue;
         }
         match fs::remove_dir_all(&path) {
-            Ok(()) => total = total.saturating_sub(bytes),
+            Ok(()) => {
+                total = total.saturating_sub(bytes);
+                *used_by_kind = used_by_kind.saturating_sub(bytes);
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
     Ok(())
+}
+
+pub fn docker_lease(volume: &str, nonblocking: bool) -> io::Result<File> {
+    let root = root().map_err(io::Error::other)?;
+    lock(&root.join(format!("{volume}.lock")), nonblocking)
+}
+
+fn docker_bytes(text: &str) -> Option<u64> {
+    let pos = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (value, units) = text.split_at(pos);
+    let scale = match units {
+        "B" => 1.0,
+        "kB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        _ => return None,
+    };
+    Some((value.parse::<f64>().ok()? * scale) as u64)
+}
+
+fn docker_volumes() -> Option<Vec<(String, u64)>> {
+    let output = Command::new("docker")
+        .args(["system", "df", "-v"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (_, volumes) = text.split_once("Local Volumes space usage:")?;
+    Some(
+        volumes
+            .lines()
+            .skip_while(|line| !line.starts_with("VOLUME NAME"))
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let name = fields.next()?;
+                fields.next()?;
+                Some((name.to_owned(), docker_bytes(fields.next()?)?))
+            })
+            .collect(),
+    )
+}
+
+pub fn status(json: bool) -> Result<i32> {
+    let mut stats = serde_json::Map::new();
+    for (kind, _) in KINDS {
+        stats.insert(
+            (*kind).to_owned(),
+            serde_json::json!({"entries": 0, "bytes": 0, "managed_bytes": 0,
+            "limit_bytes": category_limit(kind)}),
+        );
+    }
+    let mut add = |kind: &str, bytes: u64, managed: bool| {
+        let item = &mut stats[kind];
+        item["bytes"] = (item["bytes"].as_u64().unwrap_or_default() + bytes).into();
+        item["entries"] = (item["entries"].as_u64().unwrap_or_default() + 1).into();
+        if managed {
+            item["managed_bytes"] =
+                (item["managed_bytes"].as_u64().unwrap_or_default() + bytes).into();
+        }
+    };
+    for entry in host_entries(&root()?)? {
+        add(entry.category, entry.bytes, true);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
+    for (kind, path) in [
+        ("cargo", ".cache/sccache"),
+        ("ios", ".cache/citrus/swift"),
+        ("bazel", "Library/Caches/telenok-bazel-disk"),
+    ] {
+        let path = home.join(path);
+        if path.is_dir() {
+            add(kind, crate::hygiene::size(&path), false);
+        }
+    }
+    let mut ios_bases = 0;
+    let bazel = home.join("Library/Caches/bazel");
+    if let Ok(roots) = fs::read_dir(bazel) {
+        for entry in roots
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("_bazel_"))
+        {
+            for item in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                if item.path().join("DO_NOT_BUILD_HERE").is_file() {
+                    ios_bases += 1;
+                    add("ios", crate::hygiene::size(&item.path()), false);
+                } else {
+                    add("bazel", crate::hygiene::size(&item.path()), false);
+                }
+            }
+        }
+    }
+    let docker = docker_volumes();
+    let mut legacy_groups: std::collections::BTreeMap<_, Vec<_>> =
+        std::collections::BTreeMap::new();
+    for (name, bytes) in docker.iter().flatten() {
+        let managed = managed_docker(name);
+        let legacy = name.strip_prefix("citrus-slot-").and_then(|value| {
+            let (repo, rest) = value.split_once('-')?;
+            let (_, target) = rest.split_once('-')?;
+            target.starts_with("cargo-target").then_some((repo, target))
+        });
+        if let Some(key) = legacy {
+            legacy_groups.entry(key).or_default().push(*bytes);
+        }
+        // Exclude databases, source volumes and application data.
+        if managed
+            || legacy.is_some()
+            || name.starts_with("citrus-cache-")
+            || matches!(name.as_str(), "citrus-cargo-registry" | "citrus-cargo-git")
+        {
+            add("docker", *bytes, managed);
+        }
+    }
+    let duplicates = legacy_groups
+        .values()
+        .map(|sizes| sizes.len().saturating_sub(1))
+        .sum::<usize>();
+    let parallel_bytes = legacy_groups
+        .values()
+        .map(|sizes| sizes.iter().sum::<u64>() - sizes.iter().max().copied().unwrap_or_default())
+        .sum::<u64>();
+    let total = stats
+        .values()
+        .map(|value| value["bytes"].as_u64().unwrap_or_default())
+        .sum::<u64>();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"kinds": stats, "total_bytes": total,
+            "legacy_docker_parallel_copies": duplicates, "legacy_docker_parallel_bytes": parallel_bytes,
+                "ios_output_bases": ios_bases,
+            "docker_available": docker.is_some()})
+        );
+    } else {
+        for (kind, value) in stats {
+            println!(
+                "{kind:>8} {:>12} bytes  {:>3} entries  {:>12} managed (limit {} GiB)",
+                value["bytes"],
+                value["entries"],
+                value["managed_bytes"],
+                category_limit(&kind) >> 30
+            );
+        }
+        println!("total: {total} bytes; iOS Bazel output bases: {ios_bases}");
+        if docker.is_some() {
+            println!(
+                "legacy Docker parallel copies by repo/target: {duplicates}, {parallel_bytes} bytes in extra volumes"
+            );
+        } else {
+            println!("Docker volume usage unavailable");
+        }
+    }
+    Ok(0)
+}
+
+fn managed_docker(name: &str) -> bool {
+    name.strip_prefix("citrus-cargo-")
+        .is_some_and(|key| key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn docker_used(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path.with_extension("lock"))
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 /// A large dependency store can contain hundreds of thousands of files.
@@ -134,13 +429,17 @@ fn periodic_gc(root: &Path, limit: u64) -> Result<()> {
     {
         return Ok(());
     }
-    evict(root, limit)?;
+    evict(root, limit, false)?;
     File::create(stamp)?;
     Ok(())
 }
 
-pub fn gc(limit_gib: u64) -> Result<i32> {
-    evict(&root()?, limit_gib.saturating_mul(1 << 30))?;
+pub fn gc(limit_gib: u64, min_free_gib: u64) -> Result<i32> {
+    evict(&root()?, limit_gib.saturating_mul(GIB), true)?;
+    if min_free_gib > 0 {
+        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
+        crate::ios_cache::gc(&home, min_free_gib.saturating_mul(GIB));
+    }
     Ok(0)
 }
 
@@ -157,6 +456,16 @@ pub(crate) fn with_data<T>(
     let lease = lock(&path.with_extension("lock"), false)?;
     let data = path.join("data");
     crate::repo::private_dir(&data)?;
+    fs::write(
+        path.join(".kind"),
+        match kind {
+            Kind::Pnpm => "deps",
+            Kind::Cargo => "cargo",
+            Kind::Bazel => "bazel",
+            Kind::Next => "next",
+            Kind::IosArtifacts => "ios_artifacts",
+        },
+    )?;
     let used = File::create(path.join(".used"))?;
     let result = action(&data);
     used.set_modified(std::time::SystemTime::now())?;
@@ -403,13 +712,14 @@ mod tests {
         evict(
             root.path(),
             crate::hygiene::size(&leased) + crate::hygiene::size(&recent),
+            false,
         )
         .unwrap();
         assert!(leased.exists());
         assert!(!old.exists());
         assert!(recent.exists());
         drop(lease);
-        evict(root.path(), 0).unwrap();
+        evict(root.path(), 0, false).unwrap();
         assert!(!leased.exists());
         assert!(!recent.exists());
     }
