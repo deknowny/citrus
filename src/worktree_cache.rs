@@ -117,6 +117,27 @@ fn evict(root: &Path, limit: u64) -> Result<()> {
     Ok(())
 }
 
+/// A large dependency store can contain hundreds of thousands of files.
+/// Bound the cost of measuring it across concurrent worktrees.
+fn periodic_gc(root: &Path, limit: u64) -> Result<()> {
+    let _guard = match lock(&root.join(".gc.lock"), true) {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let stamp = root.join(format!(".gc-{limit}"));
+    if fs::metadata(&stamp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .is_some_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() < 900))
+    {
+        return Ok(());
+    }
+    evict(root, limit)?;
+    File::create(stamp)?;
+    Ok(())
+}
+
 pub fn gc(limit_gib: u64) -> Result<i32> {
     evict(&root()?, limit_gib.saturating_mul(1 << 30))?;
     Ok(0)
@@ -127,7 +148,6 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
     let repo = crate::repo::Repo::discover()?;
     let root = root()?;
     let limit = limit_gib.saturating_mul(1 << 30);
-    evict(&root, limit)?;
     let path = root.join(key(kind, &repo, inputs)?);
     let lease = lock(&path.with_extension("lock"), false)?;
     let data = path.join("data");
@@ -196,7 +216,7 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
         .status()
         .with_context(|| format!("run {program:?}"));
     used.set_modified(std::time::SystemTime::now())?;
-    evict(&root, limit)?;
+    periodic_gc(&root, limit)?;
     drop(lease);
     let status = status?;
     use std::os::unix::process::ExitStatusExt;
@@ -254,7 +274,6 @@ pub fn share(directory: &Path) -> Result<i32> {
     }
     let root = root()?;
     let key = hex::encode(Sha256::digest(b"citrus-apfs-git-blobs-v1"));
-    evict(&root, 12 << 30)?;
     let entry = root.join(key);
     let _lease = lock(&entry.with_extension("lock"), false)?;
     let objects = entry.join("data");
@@ -324,7 +343,7 @@ pub fn share(directory: &Path) -> Result<i32> {
         }
     }
     File::create(entry.join(".used"))?;
-    evict(&root, 12 << 30)?;
+    periodic_gc(&root, 12 << 30)?;
     eprintln!(
         "Citrus: APFS shared {shared} files in {}",
         directory.display()
