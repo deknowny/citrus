@@ -797,7 +797,10 @@ mod tests {
             if let Some(lock) = try_lock(&root.join("0.lock")).unwrap() {
                 break lock;
             }
-            assert!(Instant::now() < deadline, "slot lock stayed held after drop");
+            assert!(
+                Instant::now() < deadline,
+                "slot lock stayed held after drop"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(unheld(&tree).is_none());
