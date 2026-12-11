@@ -191,11 +191,35 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
 }
 
 fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    if path
+        .symlink_metadata()
+        .with_context(|| format!("reading {}", path.display()))?
+        .is_symlink()
+    {
+        // A bundler can preserve a link, so its target spelling is an input
+        // in addition to the file or directory the link resolves to.
+        let parent = path
+            .parent()
+            .context("missing symlink parent")?
+            .canonicalize()?;
+        let link = parent.join(path.file_name().context("missing symlink name")?);
+        ensure!(
+            visiting.insert(link.clone()),
+            "input symlink cycle: {}",
+            link.display()
+        );
+        let target = link.read_link()?;
+        field(&mut hasher, b"symlink");
+        field(&mut hasher, target.as_os_str().as_encoded_bytes());
+        field(&mut hasher, &hash_artifact(&parent.join(target), visiting)?);
+        visiting.remove(&link);
+        return Ok(hasher.finalize().into());
+    }
     let path = path
         .canonicalize()
         .with_context(|| format!("reading {}", path.display()))?;
     let metadata = path.metadata()?;
-    let mut hasher = Sha256::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -334,7 +358,7 @@ impl Build<'_> {
 
     fn key(&self, action: &Action) -> Result<String> {
         let mut key = Sha256::new();
-        field(&mut key, b"citrus/ios-action/1");
+        field(&mut key, b"citrus/ios-action/2");
         // Compiler and linker outputs can contain absolute execroot paths.
         // The filesystem operations produce only bytes or relative links.
         if !action.argv.is_empty() {
@@ -344,9 +368,17 @@ impl Build<'_> {
         field(&mut key, &serde_json::to_vec(action)?);
         if let Some(program) = action.argv.first() {
             field(&mut key, &self.hash_input(Path::new(program))?);
-        }
-        for input in &action.inputs {
-            field(&mut key, &self.hash_input(&self.root.join(input))?);
+            for input in &action.inputs {
+                field(&mut key, &self.hash_input(&self.root.join(input))?);
+            }
+        } else {
+            // Typed writes and relative links derive their bytes from their
+            // recipe. Their dependencies are only needed for ordering.
+            for input in &action.inputs {
+                let path = self.root.join(input);
+                path.metadata()
+                    .with_context(|| format!("reading {}", path.display()))?;
+            }
         }
         Ok(hex::encode(key.finalize()))
     }
@@ -654,6 +686,41 @@ mod tests {
         assert_eq!(
             root.join("solib/lib.dylib").canonicalize().unwrap(),
             root.join("lib/framework.dylib").canonicalize().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_bundle_symlink_invalidates_a_cached_consumer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        std::fs::create_dir(root.join("framework")).unwrap();
+        for name in ["first", "second"] {
+            std::fs::write(root.join("framework").join(name), "same content").unwrap();
+        }
+        let link = root.join("framework/library");
+        std::os::unix::fs::symlink("first", &link).unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test bundler",
+                "actions": [{"label": "bundle", "argv": ["/bin/sh", "-c", "readlink framework/library > bundle"],
+                    "inputs": ["framework"], "outputs": ["bundle"]}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().built, 1);
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().reused, 1);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("second", &link).unwrap();
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().built, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("bundle")).unwrap(),
+            "second\n"
         );
     }
 
