@@ -254,9 +254,12 @@ fn toolchain_identity(toolchain: &Toolchain, store: Option<&Store>) -> Result<St
         .split_first()
         .ok_or_else(|| anyhow!("toolchain.swiftc is empty"))?;
     let executable = Path::new(program);
-    let Some(store) = store
-        .filter(|_| executable.is_absolute() && args.is_empty() && !toolchain.identity.is_empty())
-    else {
+    let Some(store) = store.filter(|_| {
+        executable.is_absolute()
+            && executable.ends_with("XcodeDefault.xctoolchain/usr/bin/swiftc")
+            && args.is_empty()
+            && !toolchain.identity.is_empty()
+    }) else {
         return probe_toolchain(program, args, &toolchain.identity);
     };
     let executable = executable.canonicalize()?;
@@ -267,10 +270,11 @@ fn toolchain_identity(toolchain: &Toolchain, store: Option<&Store>) -> Result<St
         metadata.len(),
         metadata.modified()?,
         metadata.created().ok(),
+        std::env::var("DEVELOPER_DIR").ok(),
         &toolchain.identity,
     ))?);
-    let path = store.entry(&key).join("version");
-    if let Ok(identity) = std::fs::read_to_string(path) {
+    if store.has(&key) {
+        let identity = std::fs::read_to_string(store.entry(&key).join("version"))?;
         store.touch(&key)?;
         return Ok(identity);
     }
@@ -717,6 +721,13 @@ impl Build<'_> {
             } else {
                 self.run_split(i, step, &deps, &scratch)?
             };
+            if step == Step::Module
+                && !scratch
+                    .join(format!("{}.swiftmodule", module.name))
+                    .is_file()
+            {
+                bail!("{}: swiftc did not emit a .swiftmodule", module.name);
+            }
             self.store.commit(&key, &scratch)?;
             seconds
         };
@@ -870,6 +881,12 @@ impl Build<'_> {
             let name = format!("{stem}.o");
             std::fs::copy(fragments.join(&name), objects.join(&name))
                 .with_context(|| format!("missing Swift object for {src}"))?;
+        }
+        if !modules
+            .join(format!("{}.swiftmodule", module.name))
+            .is_file()
+        {
+            bail!("{}: swiftc did not emit a .swiftmodule", module.name);
         }
         copy_tree(&modules, &scratch.join("module"))?;
         std::fs::write(stamp_path, serde_json::to_vec(&sources)?)?;
