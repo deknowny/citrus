@@ -55,6 +55,15 @@ use report::age;
 use state::{Run, RunTarget};
 
 const SCHEMA: &str = "citrus/v1";
+const AWAIT_STATE: &str = "await-state";
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum WaitKind {
+    Run,
+    Queue,
+    QueueRelease,
+    Release,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -126,6 +135,8 @@ enum Command {
     },
     /// Wait for a run (id, unique prefix or `last`) and print its result.
     Wait { run: String },
+    #[command(name = AWAIT_STATE, hide = true)]
+    AwaitState { kind: WaitKind, id: String },
     /// Current state of a run.
     Show { run: String },
     /// First error of a failed run; `--target` for one target, `--full` for everything.
@@ -380,6 +391,12 @@ enum Command {
         /// (repeatable), e.g. a release build that owns the machine.
         #[arg(long, value_name = "FILE")]
         pause_while_locked: Vec<std::path::PathBuf>,
+        /// After this many seconds in the pool, wait for the lock and run one batch.
+        #[arg(long, default_value_t = 900, value_name = "SECONDS", value_parser = clap::value_parser!(u32))]
+        lock_wait_seconds: u32,
+        /// Skip check names (SQL LIKE patterns) while taking a turn with the build lock.
+        #[arg(long, value_delimiter = ',', requires = "pause_while_locked")]
+        lock_handoff_decline: Vec<String>,
         /// Minimum idle logical CPUs (CPU count minus 1-minute load) while locked (default: 4).
         #[arg(long, value_name = "CPUS", value_parser = clap::value_parser!(u32).range(2..), requires = "locked_min_free_gib")]
         locked_min_idle_cpus: Option<u32>,
@@ -1156,6 +1173,9 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             },
             agent.labels.join(",")
         );
+        if agent.seen_seconds < 60.0 && !agent.lock_status.is_empty() {
+            println!("    {}", agent.lock_status);
+        }
     }
     if overview.agents.is_empty() {
         println!("  no agents: `citrus agent` on a machine joins it");
@@ -1172,7 +1192,10 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
 }
 
 fn main() {
-    if let Err(error) = pin::handover() {
+    // A continuation must use the same binary and leave the child's pin environment intact.
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(AWAIT_STATE))
+        && let Err(error) = pin::handover()
+    {
         eprintln!("citrus: {error:#}");
         std::process::exit(2);
     }
@@ -1231,6 +1254,21 @@ fn dashed(command: Option<Command>) -> Option<Command> {
 }
 
 fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Result<i32> {
+    if let Some(Command::AwaitState { kind, id }) = command {
+        let context = Context::open_waiter(profile)?;
+        return match kind {
+            WaitKind::Run => follow(&context, &id, json),
+            WaitKind::Queue | WaitKind::QueueRelease => {
+                let entry = queue::wait(&context, &id, matches!(kind, WaitKind::QueueRelease))?;
+                emit_queue(&entry, Vec::new(), json)?;
+                Ok(queue_exit_code(&entry))
+            }
+            WaitKind::Release => {
+                let finished = wait_release(&context, &id, json)?;
+                emit_release(&context, &finished, json)
+            }
+        };
+    }
     // A parallel worker's child needs no configuration: its steps are given.
     if let Some(Command::ExecSteps { file }) = &command {
         return exec::exec_steps(file);
@@ -1248,6 +1286,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             native,
             idle_exit,
             pause_while_locked,
+            lock_wait_seconds,
+            lock_handoff_decline,
             locked_min_idle_cpus,
             locked_min_free_gib,
             fixed,
@@ -1267,6 +1307,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 native: *native,
                 idle_exit: *idle_exit,
                 pause_while_locked: pause_while_locked.clone(),
+                lock_wait_seconds: *lock_wait_seconds,
+                lock_handoff_decline: lock_handoff_decline.clone(),
                 locked_headroom: locked_min_free_gib.map(|free_gib| pool::LockedHeadroom {
                     idle_cpus: locked_min_idle_cpus.unwrap_or(4),
                     free_gib,
@@ -1384,11 +1426,11 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 "citrus: {} {} — Ctrl-C leaves it running; `citrus wait {}` to follow",
                 run.id, run.mode, run.id
             );
-            follow(&context, &run.id, json)
+            await_state(&context, WaitKind::Run, &run.id, json)
         }
         Command::Wait { run } => {
             let run = context.store.resolve(&run, &context.worktree())?;
-            follow(&context, &run.id, json)
+            await_state(&context, WaitKind::Run, &run.id, json)
         }
         Command::Show { run } => {
             let run = context.reconcile(context.store.resolve(&run, &context.worktree())?)?;
@@ -1705,8 +1747,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 "citrus: {} — Ctrl-C leaves it running; `citrus release wait {}` to follow",
                 started.id, started.id
             );
-            let finished = wait_release(&context, &started.id, json)?;
-            emit_release(&context, &finished, json)
+            await_state(&context, WaitKind::Release, &started.id, json)
         }
         Command::ApplyWorker { release } => {
             apply::work(&context, &release)?;
@@ -1752,7 +1793,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         | Command::Myself { .. } => {
             unreachable!("handled before the configuration")
         }
-        Command::Ports { .. } => unreachable!("handled before the configuration is read"),
+        Command::AwaitState { .. } | Command::Ports { .. } => {
+            unreachable!("handled before the configuration is read")
+        }
         Command::Worker { run } => {
             context.work(&run)?;
             Ok(0)
@@ -1762,6 +1805,24 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             Ok(0)
         }
     }
+}
+
+/// Replace the planning process so the wait does not retain the configuration compiler's heap.
+fn await_state(context: &Context, kind: WaitKind, id: &str, json: bool) -> Result<i32> {
+    use clap::ValueEnum as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args([
+        AWAIT_STATE,
+        kind.to_possible_value().unwrap().get_name(),
+        id,
+        if json { "--json" } else { "--text" },
+    ]);
+    if let Some(profile) = &context.repo.config.plan.profile {
+        command.args(["--profile", profile]);
+    }
+    Err(command.exec()).context("start the Citrus waiter")
 }
 
 /// Wait for the worker, reporting target results on stderr as they land.
@@ -1962,6 +2023,7 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
     }
     let mut warnings = Vec::new();
     let mut next = Vec::new();
+    let pool_locks = pool::lock_status();
     // Lanes are this machine's, shown where the project declares them.
     let declares_lanes = context
         .project
@@ -2015,6 +2077,7 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
             "resources": shared,
             "tasks": others,
             "lanes": lane_states,
+            "pool_locks": pool_locks,
             "queue": {"entries": queued, "mine": own_entry, "processing": queue::processing(context)},
             "warnings": warnings,
             "next": next,
@@ -2101,6 +2164,9 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
         }
     }
     print_lanes(&lane_states);
+    for (agent, status) in &pool_locks {
+        println!("pool agent {agent}: {status}");
+    }
     if !queued.is_empty() || own_entry.is_some() {
         println!(
             "merge queue ({} waiting or checked, processor {}):",
@@ -2906,6 +2972,27 @@ fn integrate_through_queue(
     Ok(if landed { 0 } else { 1 })
 }
 
+fn emit_queue(entry: &state::QueueEntry, next: Vec<String>, json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"schema": SCHEMA, "queue": entry, "next": next}))?
+        );
+    } else {
+        println!("{}", queue::describe(entry));
+        print_next(&next);
+    }
+    Ok(())
+}
+
+fn queue_exit_code(entry: &state::QueueEntry) -> i32 {
+    match entry.state.as_str() {
+        "failed" | "conflict" | "release_failed" => 1,
+        "cancelled" => 3,
+        _ => 0,
+    }
+}
+
 fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool) -> Result<i32> {
     let base = context.repo.config.plan.base.clone();
     let here = context.worktree();
@@ -2920,25 +3007,6 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
                 .queue_of(&here)?
                 .context("this worktree queued nothing yet: citrus queue add"),
         }
-    };
-    let emit = |entry: &state::QueueEntry, next: Vec<String>| -> Result<()> {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &json!({"schema": SCHEMA, "queue": entry, "next": next})
-                )?
-            );
-        } else {
-            println!("{}", queue::describe(entry));
-            print_next(&next);
-        }
-        Ok(())
-    };
-    let code = |entry: &state::QueueEntry| match entry.state.as_str() {
-        "failed" | "conflict" | "release_failed" => 1,
-        "cancelled" => 3,
-        _ => 0,
     };
     match action.unwrap_or(QueueAction::List { all: false }) {
         QueueAction::Add {
@@ -2995,18 +3063,22 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
                 println!("already queued (the same commit):");
             }
             if wait || wait_release {
-                let entry = queue::wait(context, &entry.id, wait_release)?;
-                emit(&entry, Vec::new())?;
-                return Ok(code(&entry));
+                let kind = if wait_release {
+                    WaitKind::QueueRelease
+                } else {
+                    WaitKind::Queue
+                };
+                return await_state(context, kind, &entry.id, json);
             }
-            emit(
+            emit_queue(
                 &entry,
                 vec![
                     format!("citrus queue wait {}", entry.id),
                     "citrus status".into(),
                 ],
+                json,
             )?;
-            Ok(code(&entry))
+            Ok(queue_exit_code(&entry))
         }
         QueueAction::List { all } => {
             let since = now() as i64 - if all { 7 * 86400 } else { 86400 };
@@ -3043,9 +3115,12 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
         }
         QueueAction::Wait { entry, release } => {
             let entry = entry_of(context, entry)?;
-            let entry = queue::wait(context, &entry.id, release)?;
-            emit(&entry, Vec::new())?;
-            Ok(code(&entry))
+            let kind = if release {
+                WaitKind::QueueRelease
+            } else {
+                WaitKind::Queue
+            };
+            await_state(context, kind, &entry.id, json)
         }
         QueueAction::Cancel { entry } => {
             let entry = entry_of(context, entry)?;
@@ -3062,7 +3137,7 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
                 );
             }
             let entry = entry_of(context, Some(entry.id))?;
-            emit(&entry, Vec::new())?;
+            emit_queue(&entry, Vec::new(), json)?;
             Ok(0)
         }
         QueueAction::Work => {
@@ -4597,8 +4672,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
         }
         ReleaseAction::Wait { release } => {
             let found = context.store.resolve_release(&release, &here)?;
-            let finished = wait_release(context, &found.id, json)?;
-            emit_release(context, &finished, json)
+            await_state(context, WaitKind::Release, &found.id, json)
         }
         ReleaseAction::Show { release } => {
             let found =

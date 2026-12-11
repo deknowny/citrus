@@ -791,7 +791,18 @@ mod tests {
             "the holder goes with the claim"
         );
         // The caller holds it (`lockf -k 0.lock …`): allowed, and a batch waits.
-        let by_hand = try_lock(&root.join("0.lock")).unwrap().unwrap();
+        // A subprocess forked by another test can briefly hold the dropped descriptor.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let by_hand = loop {
+            if let Some(lock) = try_lock(&root.join("0.lock")).unwrap() {
+                break lock;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "slot lock stayed held after drop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(unheld(&tree).is_none());
         let error = claim_within(&root, 1, "a", Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");

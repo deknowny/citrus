@@ -165,6 +165,21 @@ impl Context {
         })
     }
 
+    /// Following an existing ID needs state and paths. Recovery starts a worker
+    /// with the same profile to load the configuration in its own process.
+    pub fn open_waiter(profile: Option<String>) -> Result<Self> {
+        let mut repo = Repo::discover()?;
+        repo.config.plan.profile = profile;
+        let store = Store::open(&repo.state_dir())?;
+        Ok(Self {
+            repo,
+            store,
+            manifest: Manifest::default(),
+            project: None,
+            board: std::cell::OnceCell::new(),
+        })
+    }
+
     /// The store tracked work lives in: the board `#![work_board]` names,
     /// else this repository's own.
     pub fn board(&self) -> Result<&Store> {
