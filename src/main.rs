@@ -43,6 +43,7 @@ mod tasks;
 mod tz;
 mod versions;
 mod work;
+mod worktree_cache;
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -452,6 +453,11 @@ enum Command {
         #[command(subcommand)]
         action: IosAction,
     },
+    /// Run build commands with a leased host cache shared across worktrees.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// The Citrus build this repository runs (`#![pin(…)]`)
     #[command(name = "self")]
     Myself {
@@ -586,6 +592,29 @@ enum ReleaseAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum CacheAction {
+    /// Set cache paths for the given tool and run a command.
+    Run {
+        #[arg(value_enum)]
+        kind: worktree_cache::Kind,
+        /// File whose contents affect the cache key (repeat for multiple files).
+        #[arg(long = "input")]
+        inputs: Vec<std::path::PathBuf>,
+        #[arg(long, default_value_t = 12)]
+        limit_gib: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Share a clean tracked directory between Mac worktrees with APFS copy-on-write.
+    Share { directory: std::path::PathBuf },
+    /// Evict old entries until the cache fits the limit.
+    Gc {
+        #[arg(long, default_value_t = 12)]
+        limit_gib: u64,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum SwiftAction {
     /// Build the modules of GRAPH (JSON: toolchain and modules) and their dependencies:
     /// an emit-module step and an objects step per module, each reused from the store
@@ -656,6 +685,10 @@ enum LaneAction {
         #[arg(long)]
         bin: Option<std::path::PathBuf>,
     },
+    /// Install agent-only tool shims and print the zsh activation file.
+    InstallAgentShims,
+    /// List heavy processes outside a Citrus lane on this machine.
+    Outside,
     /// Claude Code PreToolUse hook: refuse heavy Mac commands outside the lane.
     #[command(hide = true)]
     Hook,
@@ -1033,6 +1066,35 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             }
             Ok(0)
         }
+        LaneAction::InstallAgentShims => {
+            println!("{}", lanes::install_agent_shims()?.display());
+            Ok(0)
+        }
+        LaneAction::Outside => {
+            let outside = lanes::outside_heavy();
+            if json {
+                let pairs: Vec<_> = outside
+                    .iter()
+                    .map(|process| (process.pid, process.tool))
+                    .collect();
+                println!("{}", json!({"outside": pairs, "details": outside}));
+            } else {
+                for process in outside {
+                    print!("{} {}", process.pid, process.tool);
+                    if let Some(cwd) = process.cwd {
+                        print!(" · {cwd}");
+                        if let Some(pid) = process.cwd_pid.filter(|pid| *pid != process.pid) {
+                            print!(" (ancestor PID {pid})");
+                        }
+                    }
+                    if let Some(workspace) = process.workspace {
+                        print!(" · Bazel workspace {workspace}");
+                    }
+                    println!();
+                }
+            }
+            Ok(0)
+        }
         LaneAction::Hook => {
             let input = std::io::read_to_string(std::io::stdin()).unwrap_or_default();
             let (code, output) = lanes::hook(&input);
@@ -1373,12 +1435,15 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     .map(|n| n.get().saturating_sub(2).max(1))
                     .unwrap_or(1)
             });
-            let report = ios_actions::compile(
-                plan,
-                root,
-                &cache.clone().unwrap_or_else(swiftbuild::default_cache),
-                jobs,
-            )?;
+            let compile = |cache: &std::path::Path| ios_actions::compile(plan, root, cache, jobs);
+            let cache = cache.clone().or_else(|| {
+                std::env::var_os("CITRUS_IOS_ARTIFACT_CACHE").map(std::path::PathBuf::from)
+            });
+            let report = if let Some(cache) = cache {
+                compile(&cache)?
+            } else {
+                worktree_cache::with_data(worktree_cache::Kind::IosArtifacts, &[], 12, compile)?
+            };
             if json {
                 println!(
                     "{}",
@@ -1391,6 +1456,18 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 );
             }
             return Ok(0);
+        }
+        Some(Command::Cache { action }) => {
+            return match action {
+                CacheAction::Run {
+                    kind,
+                    inputs,
+                    limit_gib,
+                    command,
+                } => worktree_cache::run(*kind, inputs, *limit_gib, command),
+                CacheAction::Gc { limit_gib } => worktree_cache::gc(*limit_gib),
+                CacheAction::Share { directory } => worktree_cache::share(directory),
+            };
         }
         Some(Command::Myself { action }) => {
             match action {
@@ -1848,6 +1925,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         | Command::Lane { .. }
         | Command::Swift { .. }
         | Command::Ios { .. }
+        | Command::Cache { .. }
         | Command::Myself { .. } => {
             unreachable!("handled before the configuration")
         }

@@ -2,6 +2,7 @@ fn rust_inputs() -> Vec<String> {
     vec![
         "src/**".to_string(),
         "tests/**".to_string(),
+        "scripts/agent-*".to_string(),
         "Cargo.toml".to_string(),
         "Cargo.lock".to_string(),
         "build.rs".to_string(),
@@ -15,11 +16,11 @@ fn main() -> Result<(), String> {
 
     let test = ci::check("test")?;
     ci::describe(test, "Unit and integration tests on throwaway Git repositories with state in throwaway Postgres.")?;
-    ci::paths(test, vec!["examples/**".to_string()])?;
+    ci::paths(test, vec!["examples/**".to_string(), "scripts/agent-*".to_string()])?;
     ci::env(test, "RUST_TEST_THREADS", "32")?;
     ci::env(test, "CITRUS_POOL_RUN", "${CITRUS_POOL_RUN}")?;
     ci::env(test, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
-    ci::inputs_command(test, "cargo test --locked --bins --test cli")?;
+    ci::inputs_command(test, "cargo test --locked --bins --test cli --test agent_shims")?;
     ci::body(test, "ci/hrust/test.hrs", 1800)?;
 
     let pool = ci::check("pool")?;

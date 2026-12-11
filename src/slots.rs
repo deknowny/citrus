@@ -311,10 +311,8 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
     // SAFETY: flock on a descriptor this process owns.
     let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if status == 0 {
-        // `remove_idle` unlinks the lock file of a slot it deleted while it
-        // holds it: whoever opened that file before the unlink would now lock
-        // a file nobody else sees, beside a holder of the new one. Only a lock
-        // on the file the path names now counts.
+        // An external cleanup may have replaced the inode since we opened it.
+        // Only a lock on the file the path names now counts.
         return Ok(same_file(&file, path).then_some(file));
     }
     let error = std::io::Error::last_os_error();
@@ -380,8 +378,8 @@ fn claim_within(root: &Path, count: usize, work: &str, wait: Duration) -> Result
         });
         for index in order {
             let dir = root.join(index.to_string());
-            std::fs::create_dir_all(&dir)?;
             if let Some(lock) = try_lock(&root.join(format!("{index}.lock")))? {
+                std::fs::create_dir_all(&dir)?;
                 let _ = std::fs::write(dir.join("last-work"), work);
                 // `remove_idle` reads idleness from the lock file's time: a
                 // slot in use every hour is not idle for a day.
@@ -439,11 +437,9 @@ fn remove_idle_slots(root: &Path, days: u64, remove_volumes: impl Fn(usize)) -> 
         if !idle() {
             continue;
         }
-        // The lock file goes while it is held: a claim that opened it before
-        // sees it is no longer the file at the path (`try_lock`).
+        // Keep the lock inode stable across cleanup and reuse of the slot.
         if std::fs::remove_dir_all(root.join(index.to_string())).is_ok() {
             remove_volumes(index);
-            let _ = std::fs::remove_file(entry.path());
             removed.push(index);
         }
     }
@@ -902,6 +898,10 @@ mod tests {
         let removed = remove_idle(dir.path(), 0);
         assert_eq!(removed, vec![1]);
         assert!(!other.exists());
+        assert!(
+            dir.path().join("1.lock").exists(),
+            "cleanup keeps the lock inode"
+        );
         assert!(dir.path().join("0").exists(), "a held slot stays");
         drop(held);
     }
@@ -927,7 +927,7 @@ mod tests {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("0.lock");
-        // A claim opens the file, then `remove_idle` unlinks it and lets go.
+        // A claim opens the file, then external cleanup unlinks it.
         let early = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

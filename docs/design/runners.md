@@ -212,3 +212,37 @@ citrus run --remote             # through the pool when one is configured
 4. Make the pool the default; delete the builder pool, coordinator, transport,
    snapshot proof, bundle and adapter.
 5. Release builds (`citrus apply`) take the same agents.
+
+### One-off agent commands on the Mac
+
+Run ad hoc builds, benchmarks and end-to-end tests with
+`citrus lane run heavy -- <command> [args...]`. It works outside a Citrus
+project and shares one priority queue across worktrees. On macOS it holds the
+iOS build lock and starts with at least two idle CPUs by one-minute load,
+3 GiB of available RAM, and 28 GiB free on the working and home volumes.
+`citrus lane status` shows the reason for a wait.
+
+Run `citrus lane install-agent-shims` to install PATH shims. Source the
+printed zsh file at the end of both `~/.zshenv` and `~/.zprofile`. It
+prepends the shims in Codex and Claude Code shells. The shims forward
+light commands and commands already admitted by a lane directly to
+the underlying tool. Use the wrapper explicitly for custom runners
+and invocations by absolute path. `citrus lane outside --json` reports
+heavy processes found outside live leases for the local build watchdog.
+
+The agent shims also cover Swift compiler drivers, `xcrun` Swift and Xcode
+commands, and `rustup run … cargo` or `rustc`. Lookups such as
+`xcrun --find swiftc` still return the tool's actual path. Wrap scripts that
+execute absolute paths (for example `/usr/bin/swift` or a Cargo executable
+under `~/.rustup/toolchains`) in a lane or call the tool by name through
+PATH. The `details` array in `citrus lane outside --json` includes the
+working directory and its source PID. When the detected process exits during
+the scan, Citrus tries its surviving ancestors.
+
+Agent Bazel commands that can start a server, including `info` and `query`,
+enter a lane. The outside-process scan associates detached Bazel servers
+and their workers with the active client connected to that output base.
+The client must be in a Citrus lane or descend from the holder of the
+legacy iOS build lock. For an uncovered worker the report includes its
+Bazel workspace as well as its execroot cwd. Keep `startup --max_idle_secs` short in
+`~/.bazelrc`, or shut the server down once its build is complete.
