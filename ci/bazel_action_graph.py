@@ -9,6 +9,8 @@ class ActionGraph:
     def __init__(self, data):
         self.actions = data["actions"]
         self.targets = {entry["id"]: entry["label"] for entry in data["targets"]}
+        self.target_rules = {entry["id"]: entry.get("ruleClassId") for entry in data["targets"]}
+        self.rules = {entry["id"]: entry["name"] for entry in data.get("ruleClasses", [])}
         self.fragments = {entry["id"]: entry for entry in data["pathFragments"]}
         self.artifacts = {entry["id"]: entry for entry in data["artifacts"]}
         self.sets = {entry["id"]: entry for entry in data["depSetOfFiles"]}
@@ -31,6 +33,9 @@ class ActionGraph:
 
     def label(self, action):
         return self.targets[action["targetId"]]
+
+    def rule(self, action):
+        return self.rules.get(self.target_rules[action["targetId"]])
 
     def input_ids(self, action):
         visited = set()
@@ -67,6 +72,13 @@ class ActionGraph:
         for arg in action["arguments"]:
             command.extend(params.get(arg[1:], [arg]) if arg.startswith("@") else [arg])
         return command
+
+    @staticmethod
+    def swift_argv(action):
+        # Bazel's Swift response-file parser removes the quotes retained in
+        # aquery's Make.py compiler options, such as "-j" and "2".
+        return [arg[1:-1] if arg.startswith('"') and arg.endswith('"') else arg
+                for arg in ActionGraph.argv(action)]
 
     def inventory(self):
         return {

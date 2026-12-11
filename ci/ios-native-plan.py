@@ -6,11 +6,14 @@ import hashlib
 import json
 import plistlib
 from pathlib import Path
+import shutil
 import stat
 import subprocess
+import tempfile
 import zipfile
 
 from bazel_action_graph import ActionGraph
+from ios_catalog import catalog_digest
 
 
 PHASES = {
@@ -137,22 +140,27 @@ def action_slice(graph, labels, phases, app_target=None):
     return sorted(selected)
 
 
-def written_file(action, outputs, reference, filelists):
+def written_content(action, outputs, filelists):
     if len(outputs) != 1:
         raise ValueError("the configured write must declare one output")
     if outputs[0] in filelists:
-        return {"content": filelists[outputs[0]], "executable": False}
+        return filelists[outputs[0]]
     if action["mnemonic"] == "FileWrite":
-        content = action["fileContents"]
-    else:
-        content = action["templateContent"]
-        for substitution in action.get("substitutions", []):
-            content = content.replace(substitution["key"], substitution["value"])
+        return action["fileContents"]
+    content = action["templateContent"]
+    for substitution in action.get("substitutions", []):
+        # Bazel's protobuf JSON omits empty replacement strings.
+        content = content.replace(substitution["key"], substitution.get("value", ""))
+    return content
+
+
+def written_file(action, outputs, reference, filelists):
+    content = written_content(action, outputs, filelists)
     executable = bool((reference / outputs[0]).stat().st_mode & 0o111)
     return {"content": content, "executable": executable}
 
 
-def link_input(relative, reference, stage, replacements):
+def stage_input(relative, reference, stage, replacements, materialize=False):
     source = reference / relative
     for parent in (relative, *relative.parents):
         if parent in replacements:
@@ -171,7 +179,10 @@ def link_input(relative, reference, stage, replacements):
         if parent.is_symlink():
             raise ValueError(f"cannot add {relative} under an existing input symlink")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.symlink_to(source)
+    if materialize and source.is_file():
+        shutil.copy2(source, destination)
+    else:
+        destination.symlink_to(source)
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
                app_target=None):
@@ -188,10 +199,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     ).strip()
     actions = []
     inputs_to_stage = set()
+    catalog_files = set()
     filelists = linker_filelists(graph, selected)
     for index in selected:
         action = graph.actions[index]
         inputs = set(graph.inputs(action))
+        if action["mnemonic"] == "AssetCatalogCompile":
+            # actool's Icon Composer reader requires regular files inside
+            # .icon packages. Use the same layout for asset catalogs.
+            catalog_files.update(path for path in inputs if any(
+                parent.suffix in {".icon", ".xcassets"} for parent in path.parents
+            ))
         outputs = sorted(map(str, graph.outputs(action)))
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
@@ -200,7 +218,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             target, = inputs
             record["link"] = str(target)
         else:
-            argv = graph.argv(action)
+            argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
             program = Path(argv[0])
             if not program.is_absolute():
                 inputs.add(program)
@@ -220,7 +238,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
 
     stage.mkdir(mode=0o700)
     for artifact in sorted(inputs_to_stage, key=lambda path: (len(path.parts), path)):
-        link_input(artifact, reference, stage, replacements or {})
+        stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
         env=tools_env,
@@ -235,21 +253,51 @@ def object_symbols(path):
     return sorted(line for line in output.splitlines() if line and not line.endswith(":"))
 
 
-def pcm_info(path, root, action):
-    argv = action["argv"]
-    output = subprocess.check_output(
-        ["/usr/bin/xcrun", "swift-frontend", "-dump-pcm", str(path.relative_to(root)), "-o", "-",
-         "-target", argv[argv.index("-target") + 1], "-sdk", action["env"]["SDKROOT"]],
-        cwd=root, env={**action["env"], "PATH": "/usr/bin:/bin"}, text=True,
-    )
-    lines = [line.strip() for line in output.splitlines()]
-    names = [line for line in lines if line.startswith("Module name:")]
-    if not names:
-        raise ValueError(f"no module name in {path}")
-    return names
+def verify_pcm_consumers(plan, reference, stage):
+    producers = {
+        output: action for action in plan["actions"] for output in action["outputs"]
+        if output.endswith(".pcm")
+    }
+    inputs = {path for action in plan["actions"] for path in action["inputs"]}
+    verified = {}
+    with tempfile.TemporaryDirectory(prefix="citrus-pcm-consumers-") as directory:
+        probe = Path(directory)
+        header = probe / "Probe.h"
+        modulemap = probe / "module.modulemap"
+        # Compiling the leaf's consumer also loads its transitive PCM inputs.
+        for path in sorted(producers.keys() - inputs):
+            action = producers[path]
+            command = action["argv"].copy()
+            name_index = command.index("-module-name") + 1
+            module = command[name_index]
+            command[name_index] = "CitrusPCMProbe"
+            modulemap.write_text(f'module CitrusPCMProbe {{ header "Probe.h" use {module} export * }}\n')
+            original_map = command[-1]
+            if not original_map.endswith(".modulemap"):
+                raise ValueError(f"{module}: missing PCM module map")
+            command[-1:] = [
+                "-Xcc", f"-fmodule-map-file={original_map}",
+                "-Xcc", f"-fmodule-file={module}={path}", str(modulemap),
+            ]
+            header.write_text(
+                "#import <CoreData/CoreData.h>\ntypedef NSManagedObject *CitrusManagedObject;\n"
+                if module == "CoreData" else f"@import {module};\n"
+            )
+            for label, root in (("bazel", reference), ("citrus", stage)):
+                output = probe / f"{label}-{module}.pcm"
+                command[command.index("-o") + 1] = str(output)
+                subprocess.run(
+                    command, cwd=root, env={"PATH": "/usr/bin:/bin", **action["env"]}, check=True,
+                )
+                if not output.is_file() or output.stat().st_size == 0:
+                    raise ValueError(f"{label} {module}: compiler did not emit the consumer PCM")
+            verified[path] = module
+    return verified
 
 
 def digest(path):
+    if path.suffix == ".car":
+        return catalog_digest(path)
     if path.suffix == ".plist":
         with path.open("rb") as stream:
             value = plistlib.load(stream)
@@ -273,14 +321,35 @@ def artifact_contents(path):
                 if entry.filename in entries:
                     raise ValueError(f"{path.name}: duplicate archive entry {entry.filename}")
                 with archive.open(entry) as stream:
-                    entries[entry.filename] = (
-                        entry.external_attr >> 16, hashlib.file_digest(stream, "sha256").hexdigest()
-                    )
+                    if entry.filename.endswith(".car"):
+                        with tempfile.NamedTemporaryFile(suffix=".car") as catalog:
+                            shutil.copyfileobj(stream, catalog)
+                            catalog.flush()
+                            file_digest = catalog_digest(catalog.name)
+                    else:
+                        file_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    entries[entry.filename] = (entry.external_attr >> 16, file_digest)
             return {
                 "execute_bits": executable,
                 "entries": entries,
             }
     return {"execute_bits": executable, "sha256": digest(path)}
+
+
+def binary_difference(source, built):
+    position = 0
+    with source.open("rb") as reference, built.open("rb") as candidate:
+        while True:
+            old, new = reference.read(64 * 1024), candidate.read(64 * 1024)
+            if old != new:
+                position += next((index for index, (a, b) in enumerate(zip(old, new)) if a != b),
+                                 min(len(old), len(new)))
+                break
+            if not old:
+                return None
+            position += len(old)
+    return {"first_different_byte": position, "reference_size": source.stat().st_size,
+            "citrus_size": built.stat().st_size}
 
 
 def compare(plan, reference, stage):
@@ -310,10 +379,8 @@ def compare(plan, reference, stage):
                     )
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
-            elif source.suffix == ".pcm":
-                result["module_names_equal"] = result["artifact_equal"] or (
-                    pcm_info(source, reference, action) == pcm_info(built, stage, action)
-                )
+            if result.get("payload_equal") is False and (source.suffix == ".a" or source.name.endswith("_bin")):
+                result["binary_difference"] = binary_difference(source, built)
             checks[name] = result
     return checks
 

@@ -51,7 +51,7 @@ def main():
     # value the same while removing Make.py's literal response-file quotes.
     flags = [
         *(swift_copt + arg.removeprefix(swift_copt)[1:-1]
-          if arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
+          if args.phase == "clang" and arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
           for arg in captured),
         "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
         "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
