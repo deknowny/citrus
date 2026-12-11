@@ -1038,7 +1038,7 @@ check second { run!("sleep 3")?; }
             "--pause-while-locked",
             path.to_str().unwrap(),
             "--lock-wait-seconds",
-            "2",
+            "60",
         ],
     )
     .env("CITRUS_LANES_DIR", work.path().join("lanes"))
@@ -1114,6 +1114,21 @@ check needs_build_lock {{ run!("true")?; }}
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        wait_until(&|| pool_status()["pool"]["queued"].as_i64().unwrap() >= 3);
+        assert!(
+            agent_status().contains("paused while"),
+            "fresh checks must wait their configured threshold"
+        );
+        let logs = fs::read_to_string(&waiter_log).unwrap();
+        let run_id = logs
+            .split_whitespace()
+            .find(|word| word.starts_with("r-"))
+            .unwrap();
+        let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+        assert_eq!(client.execute(
+            "update citrus.runs set created = now() - interval '61 seconds' where id in ($1, $2)",
+            &[&run_id, &lane_id],
+        ).unwrap(), 2);
         wait_until(&|| agent_status().contains("queued for flock"));
         let status = json(
             &citrus(&project, &pool, &cache, &["status", "--json"])
