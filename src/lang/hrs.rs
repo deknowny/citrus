@@ -13,8 +13,10 @@
 //! | `ci::status(level: &str, message: &str) -> Result<(), String>` | report: `ok`, `warn` or `fail`; any `fail` fails the check |
 //!
 //! Permissions: `std::fs` inside the checkout only (`--allow-fs=ROOT`);
-//! no network, no processes except through `ci::run`/`ci::exec`, no
-//! environment except `ci::var`. Budget: the wall time given to
+//! no network, and no environment except `ci::var`. Native process use
+//! requires a leading `// citrus-allow-run: program,other-program` declaration;
+//! it gets the check's working directory and environment plus PATH. The
+//! host functions `ci::run` and `ci::exec` are available independently. Budget: the wall time given to
 //! `std::hrust::run` (fuel unlimited, 1 GiB of memory). The program's stdout
 //! and stderr go to the check's log; it fails the check by a non-zero exit
 //! (`panic!`, `process::exit`, `main` returning `Err`) or a `fail` status.
@@ -438,6 +440,19 @@ pub fn run_body(
     run_program(root, env, script, budget, Some(args), stderr)
 }
 
+fn native_run_grant(source: &str) -> Option<String> {
+    let programs = source
+        .lines()
+        .map(str::trim)
+        .take_while(|line| line.is_empty() || line.starts_with("//"))
+        .filter_map(|line| line.strip_prefix("// citrus-allow-run:"))
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|program| !program.is_empty())
+        .collect::<Vec<_>>();
+    (!programs.is_empty()).then(|| format!("--allow-run={}", programs.join(",")))
+}
+
 fn run_program(
     root: &Path,
     env: &[(String, String)],
@@ -462,6 +477,20 @@ fn run_program(
                 register_runtime(&mut engine, &root, budget);
             }
             let base = root.canonicalize().map_err(|error| error.to_string())?;
+            if let Some(grant) = native_run_grant(&source) {
+                let mut perms = hrust::perms::Permissions::default();
+                perms.parse_flag(&format!("--allow-fs={}", base.display()))?;
+                perms.parse_flag(&grant)?;
+                let mut child_env = env.clone();
+                if !child_env.iter().any(|(name, _)| name == "PATH") {
+                    if let Ok(path) = std::env::var("PATH") {
+                        child_env.push(("PATH".to_string(), path));
+                    }
+                }
+                engine
+                    .permissions(perms)
+                    .process_context(base.clone(), child_env);
+            }
             // `mod name;` files come from the checkout only
             let read = |path: &Path| {
                 inside(&base, &path.to_string_lossy())
@@ -551,6 +580,35 @@ mod tests {
         assert!(failed.contains("exited with 101"), "{failed}");
         let failed = script(&dir, "fn main() { std::process::exit(3); }").unwrap_err();
         assert!(failed.contains("exited with 3"), "{failed}");
+    }
+
+    #[test]
+    fn native_commands_require_a_body_grant_and_get_the_checkout_context() {
+        let dir = checkout();
+        let body = r#"
+use std::process::{Command, Stdio};
+
+fn main() -> Result<(), std::io::Error> {
+    let mut command = Command::new("sh");
+    command.args(["-c", "test -f README.md && printf '%s' \"$STAGE\""])
+        .stdout(Stdio::piped());
+    let mut child = command.spawn()?;
+    let result = child.wait_with_output()?;
+    child.close()?;
+    assert!(result.status.success());
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "test");
+
+    let mut denied = Command::new("git");
+    assert!(denied.spawn().is_err());
+    Ok(())
+}
+"#;
+        let failure = script(&dir, body).unwrap_err();
+        assert!(failure.contains("requires --allow-run"), "{failure}");
+        assert_eq!(
+            script(&dir, &format!("// citrus-allow-run: sh\n{body}")),
+            Ok(())
+        );
     }
 
     #[test]

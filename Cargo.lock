@@ -280,7 +280,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -405,7 +405,10 @@ dependencies = [
 [[package]]
 name = "hrust"
 version = "0.1.0"
-source = "git+https://github.com/deknowny/hrust?rev=1b2d0fed8f29961e336babfa302d887c35560f77#1b2d0fed8f29961e336babfa302d887c35560f77"
+source = "git+https://github.com/deknowny/hrust?rev=4863ca064d081b51f2de7f69e46b9643df17b139#4863ca064d081b51f2de7f69e46b9643df17b139"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -693,7 +696,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -910,7 +913,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
