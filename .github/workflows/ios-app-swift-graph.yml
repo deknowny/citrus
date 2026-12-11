@@ -1,0 +1,77 @@
+name: Telenok application Swift graph
+on:
+  push:
+    branches: [codex-ios-app-graph-hosted]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: b9ed4b9664e9a233252bca445dbce0b27c096cfe
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate
+      - name: Build Citrus
+        working-directory: candidate
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
+          path: snapshot
+          submodules: recursive
+          persist-credentials: false
+      - name: Capture the unsigned simulator app graph
+        working-directory: snapshot
+        run: |
+          pinned="$GITHUB_WORKSPACE/control/ci/mthell.json"
+          asset=$(jq -er .asset "$pinned")
+          url=$(jq -er .url "$pinned")
+          digest=$(jq -er .sha256 "$pinned")
+          archive=third-party/mthell-engine/prebuilt/aarch64-apple-ios-sim/libmthell_engine_ffi.a
+          mkdir -p "$(dirname "$archive")"
+          curl --fail --silent --show-error --location --retry 3 "$url/$asset" --output "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
+          python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
+            --output "$RUNNER_TEMP/app-graph"
+      - name: Benchmark the application Swift slice
+        working-directory: snapshot
+        run: |
+          binary="$GITHUB_WORKSPACE/candidate/target/debug/citrus"
+          python3 ../ci/swift-pilot.py --citrus "$binary" --candidate "$binary" \
+            --app-actions "$RUNNER_TEMP/app-graph/aquery.json" \
+            --variant default --verify-artifacts --output "$RUNNER_TEMP/app-report"
+      - name: Diagnostics
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/app-graph/{make,aquery}.log "$RUNNER_TEMP"/app-report/*.log; do
+            if test -f "$f"; then tail -n 25 "$f"; fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: app-swift-graph-evidence
+          path: |
+            ${{ runner.temp }}/app-graph
+            ${{ runner.temp }}/app-report/*.json
+            ${{ runner.temp }}/app-report/*.log
+          if-no-files-found: warn
+          retention-days: 7
