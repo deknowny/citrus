@@ -7066,7 +7066,10 @@ release app {{
         "build.sh",
         &format!("echo \"$1 $2\" >> {kube}/builds\necho IMAGE=registry.example/$1@sha256:$2\n"),
     );
-    project.write("login.sh", &format!("echo \"$PWD\" >> {kube}/logins\n"));
+    project.write(
+        "login.sh",
+        &format!("printf '%s\\t%s\\n' \"$DOCKER_CONFIG\" \"$PWD\" >> {kube}/logins\n"),
+    );
     project.write(
         "kubectl.py",
         &FAKE_KUBECTL.replace(".kube/", &format!("{kube}/")),
@@ -7111,6 +7114,12 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
     let project = queue_release_project(kube.path());
     with_origin(&project);
     let queue_dir = tempfile::tempdir().unwrap();
+    let docker_config = tempfile::tempdir().unwrap();
+    let docker_config = docker_config.path().to_str().unwrap();
+    let release_env = [
+        PREBUILD_ON[0],
+        ("CITRUS_RELEASE_DOCKER_CONFIG", docker_config),
+    ];
     let builds = || -> Vec<(String, String)> {
         fs::read_to_string(kube.path().join("builds"))
             .unwrap_or_default()
@@ -7137,7 +7146,7 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
         &broken,
         queue_dir.path(),
         &["queue", "add", "--release", "app", "--wait-release"],
-        PREBUILD_ON,
+        &release_env,
     );
     assert_eq!(code, 1, "{failed}");
     assert_eq!(failed["queue"]["state"], "failed", "{failed}");
@@ -7158,7 +7167,7 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
         &good,
         queue_dir.path(),
         &["queue", "add", "--release", "app", "--wait-release"],
-        PREBUILD_ON,
+        &release_env,
     );
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["queue"]["state"], "released", "{done}");
@@ -7191,10 +7200,16 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
     );
     // The prebuild ran the unit's steps before production (its credentials) in its checkout.
     let logins = fs::read_to_string(kube.path().join("logins")).unwrap();
-    assert!(
-        logins.lines().any(|line| line.ends_with("/prebuild")),
-        "{logins}"
-    );
+    for checkout in ["/prebuild", "/release-app"] {
+        assert!(
+            logins.lines().any(|line| {
+                line.split_once('\t').is_some_and(|(config, worktree)| {
+                    config == docker_config && worktree.ends_with(checkout)
+                })
+            }),
+            "{logins}"
+        );
+    }
     let started = done["queue"]["started_releases"].as_str().unwrap();
     let id = started.strip_prefix("app=").unwrap();
     let (release, _) = project.json(&["release", "show", id]);
