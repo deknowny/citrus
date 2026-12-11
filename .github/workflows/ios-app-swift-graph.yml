@@ -71,5 +71,6 @@ jobs:
             ${{ runner.temp }}/app-graph
             ${{ runner.temp }}/swift/*.json
             ${{ runner.temp }}/swift/*.log
+            ${{ runner.temp }}/swift/differences/*.o
           if-no-files-found: warn
           retention-days: 7
