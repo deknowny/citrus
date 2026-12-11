@@ -304,23 +304,75 @@ fn probe_toolchain(program: &str, args: &[String], identity: &str) -> Result<Str
     ))
 }
 
-#[derive(Deserialize, Serialize)]
-struct SourceStamp {
-    digest: String,
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+struct FileStamp {
+    size: u64,
     modified: SystemTime,
+    #[cfg(unix)]
+    change: (u64, u64, i64, i64),
 }
 
-fn read_sources<'a>(root: &Path, module: &'a Module) -> Result<BTreeMap<&'a str, SourceStamp>> {
+impl FileStamp {
+    fn read(path: &Path, follow: bool) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = if follow {
+            path.metadata()?
+        } else {
+            path.symlink_metadata()?
+        };
+        anyhow::ensure!(
+            metadata.is_file(),
+            "not a regular Swift artifact: {}",
+            path.display()
+        );
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            change: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+
+    fn matches(&self, stamp: &Self) -> bool {
+        cfg!(unix) && self == stamp
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SourceStamp {
+    digest: String,
+    metadata: FileStamp,
+}
+
+fn previous_sources(path: &Path) -> Option<BTreeMap<String, SourceStamp>> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn read_sources<'a>(
+    root: &Path,
+    module: &'a Module,
+    previous: Option<&BTreeMap<String, SourceStamp>>,
+) -> Result<BTreeMap<&'a str, SourceStamp>> {
     module
         .srcs
         .iter()
         .map(|src| {
             let path = root.join(src);
-            let stamp = SourceStamp {
-                modified: std::fs::metadata(&path)?.modified()?,
-                digest: sha256_hex(&std::fs::read(&path)?),
+            let metadata = FileStamp::read(&path, true)?;
+            let digest = match previous.and_then(|previous| previous.get(src)) {
+                Some(old) if metadata.matches(&old.metadata) => old.digest.clone(),
+                _ => sha256_hex(&std::fs::read(&path)?),
             };
-            Ok((src.as_str(), stamp))
+            Ok((src.as_str(), SourceStamp { metadata, digest }))
         })
         .collect::<Result<_>>()
         .with_context(|| format!("reading {} sources", module.name))
@@ -413,7 +465,15 @@ impl Store {
                     continue;
                 }
                 let used = std::fs::metadata(path.join(".done"))?.modified()?;
-                let bytes = tree_bytes(&path)?;
+                let done = std::fs::read_to_string(path.join(".done"))?;
+                let bytes = match done
+                    .lines()
+                    .nth(1)
+                    .and_then(|size| size.parse::<u64>().ok())
+                {
+                    Some(size) => size + done.len() as u64,
+                    None => tree_bytes(&path)?,
+                };
                 total += bytes;
                 entries.push((used, path, bytes));
             }
@@ -476,7 +536,8 @@ impl Store {
     /// Moves a finished scratch directory into the store. Another process
     /// that stored the same key first wins; both results are the same step.
     fn commit(&self, key: &str, scratch: &Path) -> Result<()> {
-        std::fs::write(scratch.join(".done"), key)?;
+        let bytes = tree_bytes(scratch)?;
+        std::fs::write(scratch.join(".done"), format!("{key}\n{bytes}"))?;
         let entry = self.entry(key);
         std::fs::create_dir_all(entry.parent().expect("an entry has a parent"))?;
         if std::fs::rename(scratch, &entry).is_err() {
@@ -549,12 +610,60 @@ fn copy_if_changed(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `to` with a copy of `from`.
-fn materialize(from: &Path, to: &Path) -> Result<()> {
-    if to.exists() {
-        std::fs::remove_dir_all(to)?;
+#[derive(Deserialize, Serialize)]
+struct Materialized {
+    key: String,
+    files: BTreeMap<String, FileStamp>,
+    interface: Option<String>,
+}
+
+fn artifact_stamps(dir: &Path) -> Result<BTreeMap<String, FileStamp>> {
+    std::fs::read_dir(dir)?
+        .map(|item| {
+            let item = item?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow!("invalid Swift output name"))?;
+            Ok((name, FileStamp::read(&item.path(), false)?))
+        })
+        .collect()
+}
+
+fn materialize(from: &Path, to: &Path, key: &str, module: Option<&str>) -> Result<Option<String>> {
+    let path = to.with_extension("citrus-cache");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(previous) = serde_json::from_slice::<Materialized>(&bytes)
+        && previous.key == key
+        && let Ok(files) = artifact_stamps(to)
+        && cfg!(unix)
+        && files == previous.files
+    {
+        return Ok(previous.interface);
     }
-    copy_tree(from, to)
+
+    let interface = if let Some(module) = module {
+        copy_if_changed(from, to)?;
+        let interface = to.join(format!("{module}.swiftmodule"));
+        let bytes = std::fs::read(&interface)
+            .with_context(|| format!("reading {}", interface.display()))?;
+        Some(sha256_hex(&bytes))
+    } else {
+        if to.exists() {
+            std::fs::remove_dir_all(to)?;
+        }
+        copy_tree(from, to)?;
+        None
+    };
+    if let Ok(files) = artifact_stamps(to) {
+        let receipt = Materialized {
+            key: key.to_owned(),
+            files,
+            interface: interface.clone(),
+        };
+        std::fs::write(path, serde_json::to_vec(&receipt)?)?;
+    }
+    Ok(interface)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -650,7 +759,11 @@ impl Build<'_> {
             let keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
             sha256_hex(format!("objects\n{}", keys[&i]).as_bytes())
         } else {
-            let sources = read_sources(&self.root, module)?;
+            let sources = if step == Step::Module {
+                read_sources(&self.root, module, None)?
+            } else {
+                BTreeMap::new()
+            };
             let mut context = inputs_digest(&self.root, module, &toolchain.flags, &sources, step)?;
             if toolchain.share_module_cache {
                 field(&mut context, b"shared-module-cache");
@@ -671,25 +784,27 @@ impl Build<'_> {
                 field(&mut context, interface.as_bytes());
             }
             drop(interfaces);
-            let mut exact = context.clone();
             if step == Step::Batch {
+                let mut workspace = context.clone();
+                field(&mut workspace, b"workspace");
+                field(&mut workspace, self.root.as_os_str().as_encoded_bytes());
+                field(&mut workspace, self.out.as_os_str().as_encoded_bytes());
+                let workspace = hex::encode(workspace.finalize());
+                let previous = previous_sources(&self.store.entry(&workspace).join("sources.json"));
+                let sources = read_sources(&self.root, module, previous.as_ref())?;
                 for src in &module.srcs {
-                    field(&mut exact, sources[src.as_str()].digest.as_bytes());
+                    field(&mut context, sources[src.as_str()].digest.as_bytes());
                 }
-            }
-            let key = hex::encode(exact.finalize());
-            if step == Step::Batch {
-                field(&mut context, b"workspace");
-                field(&mut context, self.root.as_os_str().as_encoded_bytes());
-                field(&mut context, self.out.as_os_str().as_encoded_bytes());
-                batch = Some((hex::encode(context.finalize()), sources));
+                batch = Some((workspace, sources, previous));
+                hex::encode(context.finalize())
             } else {
+                let key = hex::encode(context.finalize());
                 self.keys
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(i, key.clone());
+                key
             }
-            key
         };
         let key_seconds = started.elapsed().as_secs_f64();
         let report = |outcome: &'static str, compiler_seconds| StepReport {
@@ -716,8 +831,8 @@ impl Build<'_> {
             0.0
         } else {
             let scratch = self.store.scratch(&key)?;
-            let seconds = if let Some((workspace_key, sources)) = batch {
-                self.run_batch(i, &deps, &workspace_key, sources, &scratch)?
+            let seconds = if let Some((workspace_key, sources, previous)) = batch {
+                self.run_batch(i, &deps, &workspace_key, sources, previous, &scratch)?
             } else {
                 self.run_split(i, step, &deps, &scratch)?
             };
@@ -732,35 +847,36 @@ impl Build<'_> {
             seconds
         };
         let entry = self.store.entry(&key);
-        let target = self.module_dir(i).join(step.name());
-        let target = if step == Step::Batch {
-            copy_if_changed(&entry.join("module"), &self.module_dir(i).join("module"))?;
-            materialize(&entry.join("objects"), &self.module_dir(i).join("objects"))?;
-            self.module_dir(i).join("module")
-        } else {
-            if step == Step::Module {
-                copy_if_changed(&entry, &target)?;
-            } else {
-                materialize(&entry, &target)?;
+        let module_dir = self.module_dir(i);
+        let interface = match step {
+            Step::Batch => {
+                let interface = materialize(
+                    &entry.join("module"),
+                    &module_dir.join("module"),
+                    &key,
+                    Some(&module.name),
+                )?;
+                materialize(
+                    &entry.join("objects"),
+                    &module_dir.join("objects"),
+                    &key,
+                    None,
+                )?;
+                interface
             }
-            target
+            Step::Module => {
+                materialize(&entry, &module_dir.join("module"), &key, Some(&module.name))?
+            }
+            Step::Objects => materialize(&entry, &module_dir.join("objects"), &key, None)?,
         };
         if hit {
             self.store.touch(&key)?;
         }
-        if step != Step::Objects {
-            let path = target.join(format!("{}.swiftmodule", module.name));
-            let bytes = std::fs::read(&path).with_context(|| {
-                format!(
-                    "{}: the module step wrote no {}",
-                    module.name,
-                    path.display()
-                )
-            })?;
+        if let Some(interface) = interface {
             self.interfaces
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(i, sha256_hex(&bytes));
+                .insert(i, interface);
         }
         Ok(report(if hit { "hit" } else { "built" }, compiler_seconds))
     }
@@ -809,22 +925,20 @@ impl Build<'_> {
         deps: &[usize],
         workspace_key: &str,
         sources: BTreeMap<&str, SourceStamp>,
+        previous: Option<BTreeMap<String, SourceStamp>>,
         scratch: &Path,
     ) -> Result<f64> {
         let module = &self.graph.modules[i];
         let workspace = self.store.workspace(workspace_key)?;
         let stamp_path = workspace.join("sources.json");
         let state = workspace.join("driver");
-        let previous = std::fs::read(&stamp_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, SourceStamp>>(&bytes).ok());
         // Swift's incremental record uses mtimes. A changed input with a
         // preserved or backdated mtime must invalidate the driver's state.
         let reusable = previous.is_some_and(|previous| {
             sources.iter().all(|(src, stamp)| {
-                previous
-                    .get(*src)
-                    .is_some_and(|old| old.digest == stamp.digest || old.modified < stamp.modified)
+                previous.get(*src).is_some_and(|old| {
+                    old.digest == stamp.digest || old.metadata.modified < stamp.metadata.modified
+                })
             })
         });
         if stamp_path.exists() {
@@ -938,7 +1052,6 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
     let mut evicted = 0;
     if !options.dry_run {
         store.clear_scratch()?;
-        evicted = store.prune(CACHE_LIMIT_BYTES)?.1;
     }
     let toolchain_started = Instant::now();
     let identity = toolchain_identity(&graph.toolchain, (!options.dry_run).then_some(&store))?;
@@ -1321,6 +1434,35 @@ if log:
             toolchain_identity(&graph.toolchain, Some(&store)).unwrap(),
             "version 2 is newer\ntest Xcode build"
         );
+    }
+
+    #[test]
+    fn exact_hits_repair_modified_materialized_objects() {
+        let fixture = Fixture::new();
+        let mut graph = fixture.graph(serde_json::json!([]));
+        graph.modules[0].incremental = true;
+        let options = fixture.options("src", &["Base"]);
+        assert_eq!(fixture.build(&graph, &options).0.error, None);
+
+        let objects = options.out.join("Base/objects");
+        let object = std::fs::read_dir(objects)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let result = std::fs::read(&object).unwrap();
+        let stamp = std::fs::metadata(&object).unwrap().modified().unwrap();
+        let file = File::options().write(true).open(&object).unwrap();
+        std::fs::write(&object, vec![b'x'; result.len()]).unwrap();
+        file.set_times(FileTimes::new().set_modified(stamp))
+            .unwrap();
+
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(report.hits, 1);
+        assert!(calls.is_empty());
+        assert_eq!(std::fs::read(object).unwrap(), result);
     }
 
     #[test]
