@@ -7023,18 +7023,17 @@ fn a_queued_branch_marked_for_release_is_released_after_it_lands() {
 /// src/ takes a few seconds and fails on a file that says `broken`. Builds are logged in
 /// `kube/builds` as `<artifact> <key>`.
 fn queue_release_project(kube: &Path) -> Project {
-    let exe = env!("CARGO_BIN_EXE_citrus");
-    let project = Project::new(&format!(
+    let project = Project::new(
         r#"#![main("main")]
 #![free_version(cmd!("sh free.sh"))]
 
 #[paths("src/**")]
-check guard {{
+check guard {
     run!("sh guard.sh")?;
-}}
+}
 
 #[inputs("src/**")]
-#[build(provider = "command", run = cmd!("sh build.sh {{{{artifact}}}} {{{{key}}}}"))]
+#[build(provider = "command", run = cmd!("sh build.sh {{artifact}} {{key}}"))]
 artifact api;
 
 #[kubernetes(kubectl = "./kubectl.py", namespace = "shop")]
@@ -7044,18 +7043,18 @@ environment prod;
 
 #[environment(prod)]
 #[version(initial = "1.0.0")]
-release app {{
-    step login(r: Release) {{
+release app {
+    step login(r: Release) {
         run!("sh login.sh")?;
-    }}
+    }
 
     #[production]
-    step apply(r: Release) {{
-        run!("{exe} apply prod --approve")?;
-    }}
-}}
-"#
-    ));
+    step apply(r: Release) {
+        run!("citrus apply prod --approve")?;
+    }
+}
+"#,
+    );
     let kube = kube.display().to_string();
     project.write("free.sh", "echo RELEASE=$CITRUS_VERSION\n");
     project.write(
@@ -7116,9 +7115,24 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
     let queue_dir = tempfile::tempdir().unwrap();
     let docker_config = tempfile::tempdir().unwrap();
     let docker_config = docker_config.path().to_str().unwrap();
+    let launcher = tempfile::tempdir().unwrap();
+    let stale = launcher.path().join("citrus");
+    fs::write(
+        &stale,
+        "#!/bin/sh\necho 'no environment prod' >&2\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stale, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(launcher.path().to_path_buf()).chain(std::env::split_paths(&current_path)),
+    )
+    .unwrap();
     let release_env = [
         PREBUILD_ON[0],
         ("CITRUS_RELEASE_DOCKER_CONFIG", docker_config),
+        ("PATH", path.to_str().unwrap()),
+        ("CITRUS_NO_PIN", "1"),
     ];
     let builds = || -> Vec<(String, String)> {
         fs::read_to_string(kube.path().join("builds"))

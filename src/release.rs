@@ -1037,12 +1037,24 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
                 }
             }
         } else {
-            for work in &works {
-                let step = crate::model::Step {
+            for work in works {
+                let mut step = crate::model::Step {
                     span: Default::default(),
                     label: work.label(),
-                    work: work.clone(),
+                    work,
                 };
+                // A release step resolves Citrus in the same build that
+                // loaded its environments, even if PATH has an older launcher.
+                if let crate::model::Work::Process { argv, .. } = &mut step.work
+                    && argv.first().is_some_and(|program| program == "citrus")
+                {
+                    argv[0] = std::env::current_exe()?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|path| {
+                            anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}")
+                        })?;
+                }
                 // A step may run `citrus apply`: it releases under this
                 // release's lock and records this version.
                 code = i64::from(crate::model::execute_env(
