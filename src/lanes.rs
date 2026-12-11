@@ -1598,6 +1598,7 @@ pub fn install_agent_shims() -> Result<PathBuf> {
     let bin = dir.join("agent-bin");
     std::fs::create_dir_all(&bin)?;
     for name in [
+        "citrus",
         "cargo",
         "rustc",
         "pnpm",

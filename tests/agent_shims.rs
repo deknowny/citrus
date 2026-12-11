@@ -17,9 +17,10 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
     fs::create_dir(&real).unwrap();
     executable(
         &dir.path().join("citrus"),
-        "#!/bin/sh\n[ \"$1 $2 $3 $4 $CITRUS_NO_PIN\" = 'lane run heavy --label 1' ] || exit 98\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nprintf 'queued\\n'\nexec \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1 $2 $3 $CITRUS_NO_PIN\" = '--text lane status 1' ]; then printf 'installed lane\\n'; exit 0; fi\n[ \"$1 $2 $3 $4 $CITRUS_NO_PIN\" = 'lane run heavy --label 1' ] || exit 98\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nprintf 'queued\\n'\nexec \"$@\"\n",
     );
     for tool in [
+        "citrus",
         "cargo",
         "rustc",
         "pnpm",
@@ -98,6 +99,16 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
     ] {
         run(tool, args, Some("CODEX_THREAD_ID"), None, false);
     }
+    let lanes = Command::new(shim.join("citrus"))
+        .env_clear()
+        .env("CODEX_THREAD_ID", "1")
+        .args(["--text", "lane", "status"])
+        .output()
+        .unwrap();
+    assert!(lanes.status.success(), "{lanes:?}");
+    assert_eq!(lanes.stdout, b"installed lane\n");
+    run("citrus", &["check"], Some("CODEX_THREAD_ID"), None, false);
+    run("citrus", &["lane", "status"], None, None, false);
 }
 
 #[test]

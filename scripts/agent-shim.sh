@@ -3,6 +3,18 @@
 set -eu
 tool=${0##*/}
 shim_dir=${0%/*}
+agent=${CODEX_THREAD_ID:-}${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}
+# Host lanes must use the installed version even in scratch directories or
+# projects pinned before this lane existed. Other Citrus commands keep the pin.
+if [ -n "$agent" ] && [ "$tool" = citrus ]; then
+    for arg do
+        case "$arg" in
+            --json|--text) continue ;;
+            lane) CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" "$@" ;;
+            *) break ;;
+        esac
+    done
+fi
 # Resolve against the caller's PATH, skipping this directory even if repeated.
 search_path=
 separator=
@@ -20,7 +32,7 @@ real=$(PATH=$search_path command -v "$tool") || {
     exit 127
 }
 
-if [ -z "${CODEX_THREAD_ID:-}${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
+if [ -z "$agent" ]; then
     exec "$real" "$@"
 fi
 # This Mac already has an owner-facing Citrus Xcode shim. Avoid a second
