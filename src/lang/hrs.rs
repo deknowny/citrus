@@ -482,10 +482,11 @@ fn run_program(
                 perms.parse_flag(&format!("--allow-fs={}", base.display()))?;
                 perms.parse_flag(&grant)?;
                 let mut child_env = env.clone();
-                if !child_env.iter().any(|(name, _)| name == "PATH") {
-                    if let Ok(path) = std::env::var("PATH") {
-                        child_env.push(("PATH".to_string(), path));
-                    }
+                if let Some(path) = std::env::var("PATH")
+                    .ok()
+                    .filter(|_| !child_env.iter().any(|(name, _)| name == "PATH"))
+                {
+                    child_env.push(("PATH".to_string(), path));
                 }
                 engine
                     .permissions(perms)
