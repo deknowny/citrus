@@ -49,7 +49,9 @@ fi
 
 needs_lane() (
     case "${1:-}" in
-        -V|--version|--help|-h|version|help) return 1 ;;
+        -V|--version|--help|-h) return 1 ;;
+        version|help)
+            case "$tool" in bazel|bazelisk) return 0 ;; *) return 1 ;; esac ;;
         '') [ "$tool" = xcodebuild ]; return ;;
     esac
     case "$tool" in
@@ -94,10 +96,12 @@ needs_lane() (
             esac
             return 0 ;;
         bazel|bazelisk)
+            # Even info and query can start a persistent Bazel server.
             for arg do
                 case "$arg" in
-                    build|test|run|coverage|mobile-install) return 0 ;;
-                    version|help|info|query|cquery|aquery|shutdown) return 1 ;;
+                    --version|--help|-h|shutdown) return 1 ;;
+                    -*) continue ;;
+                    *) return 0 ;;
                 esac
             done
             return 1 ;;

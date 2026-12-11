@@ -238,3 +238,10 @@ under `~/.rustup/toolchains`) in a lane or call the tool by name through
 PATH. The `details` array in `citrus lane outside --json` includes the
 working directory and its source PID. When the detected process exits during
 the scan, Citrus tries its surviving ancestors.
+
+Agent Bazel commands that can start a server, including `info` and `query`,
+enter a lane. The outside-process scan associates detached Bazel servers
+and their workers with the active client connected to that output base.
+The client must be in a Citrus lane or descend from the holder of the
+legacy iOS build lock. Keep `startup --max_idle_secs` short in
+`~/.bazelrc`, or shut the server down once its build is complete.

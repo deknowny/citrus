@@ -82,6 +82,8 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
             "bazel",
             &["--output_base=/tmp/test target", "build", "//app"],
         ),
+        ("bazel", &["query", "//..."]),
+        ("bazel", &["info", "output_base"]),
         ("swift", &["build"]),
         ("swift", &["test", "--package-path", "fixture with spaces"]),
         ("swift", &["script.swift", "argument"]),
@@ -146,7 +148,8 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
             "rustup",
             &["run", "stable", "cargo", "metadata", "--no-deps"],
         ),
-        ("bazel", &["query", "//..."]),
+        ("bazel", &["--version"]),
+        ("bazel", &["--output_base=/tmp/example", "shutdown"]),
     ] {
         run(tool, args, Some("CODEX_THREAD_ID"), None, false);
     }

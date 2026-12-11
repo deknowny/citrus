@@ -232,7 +232,7 @@ pub fn policies() -> BTreeMap<String, Policy> {
                 known
                     .get("mac-xcode")
                     .and_then(|lane| lane.legacy_lock.clone())
-                    .or_else(|| Some("/tmp/telenok-xc-build.lock".into()))
+                    .or_else(|| Some(IOS_BUILD_LOCK.into()))
             } else {
                 None
             },
@@ -1453,6 +1453,100 @@ pub fn outside() -> Vec<(i64, String)> {
     found
 }
 
+const IOS_BUILD_LOCK: &str = "/tmp/telenok-xc-build.lock";
+
+fn bazel_client(tool: &str) -> bool {
+    matches!(tool, "bazel" | "bazelisk") || tool.starts_with("bazel-")
+}
+
+fn tool_name(command: &str) -> &str {
+    command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_ios_holders() -> Vec<i64> {
+    let Ok(file) = File::open(IOS_BUILD_LOCK) else {
+        return Vec::new();
+    };
+    // SAFETY: this only tries the existing lock, and the descriptor is closed
+    // immediately. A queue waiter holding the pool-turn lock is not enough.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+    drop(file);
+    if locked {
+        holders(IOS_BUILD_LOCK)
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn legacy_ios_holders() -> Vec<i64> {
+    Vec::new()
+}
+
+/// Bazel records its local gRPC endpoint in this server's output base. Verify
+/// the PID too, since an old output base can retain files from a previous server.
+fn bazel_server_endpoint(pid: i64, command: &str) -> Option<String> {
+    let (_, args) = command.split_once(" --output_base=")?;
+    let base = args.split(" --").next()?;
+    let server = Path::new(base).join("server");
+    let recorded = std::fs::read_to_string(server.join("server.pid.txt")).ok()?;
+    if recorded.trim().parse::<i64>().ok()? != pid {
+        return None;
+    }
+    let endpoint = std::fs::read_to_string(server.join("command_port")).ok()?;
+    Some(endpoint.trim().to_owned())
+}
+
+fn bazel_connected_endpoints(lsof: &str) -> std::collections::BTreeSet<&str> {
+    lsof.lines()
+        .filter_map(|line| line.strip_prefix('n')?.split_once("->"))
+        .filter(|(local, remote)| {
+            let loopback = |endpoint: &str| {
+                endpoint.starts_with("[::1]:") || endpoint.starts_with("127.0.0.1:")
+            };
+            loopback(local) && loopback(remote)
+        })
+        .map(|(_, remote)| remote)
+        .collect()
+}
+
+fn bazel_client_connections(clients: &[i64]) -> String {
+    if clients.is_empty() {
+        return String::new();
+    }
+    let pids = clients
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    Command::new(if cfg!(target_os = "macos") {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    })
+    .args([
+        "-nP",
+        "-a",
+        "-p",
+        &pids,
+        "-iTCP",
+        "-sTCP:ESTABLISHED",
+        "-Fn",
+    ])
+    .stderr(Stdio::null())
+    .output()
+    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    .unwrap_or_default()
+}
+
 /// Process titles can become generic (Node) or survive their clients (Bazel).
 /// Require CPU activity for those rather than reporting an idle daemon.
 fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
@@ -1506,8 +1600,8 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
             Some("swift")
         }
         "xcodebuild" if !flags.any(|arg| LIGHT_XCODEBUILD.contains(&arg)) => Some("xcodebuild"),
-        "bazel" | "bazelisk"
-            if matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0 =>
+        name if bazel_client(name)
+            && (matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0) =>
         {
             Some("bazel")
         }
@@ -1575,7 +1669,8 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
     else {
         return Vec::new();
     };
-    let table: BTreeMap<i64, _> = String::from_utf8_lossy(&output.stdout)
+    let snapshot = String::from_utf8_lossy(&output.stdout);
+    let table: BTreeMap<i64, _> = snapshot
         .lines()
         .filter_map(|line| {
             // ps pads each numeric column. Parse it without splitting argv.
@@ -1589,7 +1684,7 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
             let parent = next()?.parse::<i64>().ok()?;
             let group = next()?.parse::<i64>().ok()?;
             let cpu = next()?.parse().ok()?;
-            Some((pid, (parent, group, heavy_process(rest, cpu))))
+            Some((pid, (parent, group, heavy_process(rest, cpu), rest)))
         })
         .collect();
     let here = host();
@@ -1605,20 +1700,55 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
         .map(|entry| entry.child)
         .filter(|pid| *pid > 1)
         .collect();
-    let mut found = Vec::new();
-    'process: for (&pid, &(_, _, tool)) in &table {
-        let Some(tool) = tool else { continue };
+    let ancestry = |pid| {
         let mut current = pid;
-        let mut ancestry = Vec::new();
-        while let Some(&(parent, group, _)) = table.get(&current) {
-            if holders.contains(&current) || groups.contains(&group) {
-                continue 'process;
-            }
-            ancestry.push(current);
-            if parent <= 1 || parent == current || ancestry.len() == 64 {
+        let mut path = Vec::new();
+        while let Some(&(parent, _, _, _)) = table.get(&current) {
+            path.push(current);
+            if parent <= 1 || parent == current || path.len() == 64 {
                 break;
             }
             current = parent;
+        }
+        path
+    };
+    let in_lane = |path: &[i64]| {
+        path.iter()
+            .any(|pid| holders.contains(pid) || groups.contains(&table[pid].1))
+    };
+    let servers: Vec<_> = table
+        .iter()
+        .filter(|(_, (_, _, _, cmd))| tool_name(cmd).starts_with("bazel("))
+        .collect();
+    let mut covered_servers = BTreeSet::new();
+    if !servers.is_empty() {
+        let lock_holders = legacy_ios_holders();
+        let clients: Vec<_> = table
+            .iter()
+            .filter(|(_, (_, _, _, cmd))| bazel_client(tool_name(cmd)))
+            .filter(|(pid, _)| {
+                let path = ancestry(**pid);
+                in_lane(&path) || path.iter().any(|pid| lock_holders.contains(pid))
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        let sockets = bazel_client_connections(&clients);
+        let connected = bazel_connected_endpoints(&sockets);
+        for (&pid, (_, _, _, command)) in servers {
+            if bazel_server_endpoint(pid, command)
+                .is_some_and(|endpoint| connected.contains(endpoint.as_str()))
+            {
+                covered_servers.insert(pid);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for (&pid, &(_, _, tool, _)) in &table {
+        let Some(tool) = tool else { continue };
+        let ancestry = ancestry(pid);
+        if in_lane(&ancestry) || ancestry.iter().any(|pid| covered_servers.contains(pid)) {
+            continue;
         }
         let location = ancestry.into_iter().find_map(|candidate| {
             process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
@@ -1737,6 +1867,31 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
+        let root = tempfile::tempdir().unwrap();
+        let create_server = |base: &str, pid: i64, endpoint: &str| {
+            let directory = root.path().join(base);
+            let server = directory.join("server");
+            std::fs::create_dir_all(&server).unwrap();
+            std::fs::write(server.join("server.pid.txt"), pid.to_string()).unwrap();
+            std::fs::write(server.join("command_port"), endpoint).unwrap();
+            format!(
+                "bazel(ios) --output_base={} --workspace_directory=/repo",
+                directory.display()
+            )
+        };
+        let first = create_server("first base", 20, "[::1]:62593");
+        let second = create_server("second", 21, "127.0.0.1:62594");
+        let connected = bazel_connected_endpoints(
+            "p30\nf8\nn[::1]:62595->[::1]:62593\nn127.0.0.1:62597->192.0.2.1:62594\n",
+        );
+        assert!(connected.contains(bazel_server_endpoint(20, &first).unwrap().as_str()));
+        assert!(!connected.contains(bazel_server_endpoint(21, &second).unwrap().as_str()));
+        assert_eq!(bazel_server_endpoint(21, &first), None);
+        assert!(bazel_client("bazel-9.2.0-darwin-arm64"));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
