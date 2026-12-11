@@ -52,7 +52,10 @@ needs_lane() (
         -V|--version|--help|-h) return 1 ;;
         version|help)
             case "$tool" in bazel|bazelisk) return 0 ;; *) return 1 ;; esac ;;
-        '') [ "$tool" = xcodebuild ]; return ;;
+        '')
+            [ "$tool" = xcodebuild ] || return 1
+            printf 'mac-xcode\n'
+            return ;;
     esac
     case "$tool" in
         cargo)
@@ -94,7 +97,8 @@ needs_lane() (
             case "$1" in
                 -version|-list|-showsdks|-showBuildSettings|-showdestinations|-help|-usage|-find|-checkFirstLaunchStatus) return 1 ;;
             esac
-            return 0 ;;
+            printf 'mac-xcode\n'
+            return ;;
         bazel|bazelisk)
             # Even info and query can start a persistent Bazel server.
             for arg do
@@ -142,7 +146,9 @@ needs_lane() (
             shift
             case "$tool" in
                 swift|swiftc|swift-*|xcodebuild) needs_lane "$@" ;;
-                simctl) [ "${1:-}" = boot ] ;;
+                simctl)
+                    [ "${1:-}" = boot ] || return 1
+                    printf 'mac-xcode\n' ;;
                 *) return 1 ;;
             esac
             return ;;
@@ -170,10 +176,11 @@ needs_lane() (
     esac
     return 1
 )
-if needs_lane "$@"; then
+if lane=$(needs_lane "$@"); then
+    lane=${lane:-heavy}
     if [ -z "${CITRUS_NO_PIN:-}" ]; then
-        CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run heavy --label "$tool ${1:-}" -- /usr/bin/env -u CITRUS_NO_PIN "$real" "$@"
+        CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run "$lane" --label "$tool ${1:-}" -- /usr/bin/env -u CITRUS_NO_PIN "$real" "$@"
     fi
-    exec "$shim_dir/../citrus" lane run heavy -- "$real" "$@"
+    exec "$shim_dir/../citrus" lane run "$lane" -- "$real" "$@"
 fi
 exec "$real" "$@"
