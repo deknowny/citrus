@@ -2299,36 +2299,59 @@ fn checkout(
         git_at(&mirror, &["fetch", "-q", "--no-tags", &run.repo, &spec])?;
     }
     let tree = slot.tree();
-    if tree.join(".git").exists() {
-        // Unchanged files keep their times, so Cargo rebuilds what changed.
-        git_at(
-            &tree,
-            &["checkout", "-q", "--force", "--detach", &run.commit],
-        )?;
-        // Whatever the previous run left behind, ignored files included.
-        git_at(&tree, &["clean", "-ffdxq"])?;
-    } else {
-        let _ = std::fs::remove_dir_all(&tree);
-        std::fs::create_dir_all(tree.parent().context("slot dir")?)?;
-        let _ = git_at(&mirror, &["worktree", "prune"]);
-        let target = tree.to_string_lossy().into_owned();
-        git_at(
-            &mirror,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--force",
-                "--detach",
-                &target,
-                &run.commit,
-            ],
-        )?;
-    }
+    checkout_tree(&mirror, &tree, &run.commit)?;
     let files = machine_files(&run.repo);
     overlay(&files, &tree)?;
     exclude_overlaid(&files, &tree)?;
     Ok((mirror, tree))
+}
+
+/// The caller holds the slot's lock throughout checkout and execution.
+fn checkout_tree(mirror: &Path, tree: &Path, commit: &str) -> Result<()> {
+    match std::fs::symlink_metadata(tree) {
+        Ok(metadata) if metadata.is_dir() => {
+            // Keep unchanged files and their timestamps in a healthy checkout.
+            let refreshed = (|| -> Result<()> {
+                let common = git_at(
+                    tree,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )?;
+                if Path::new(&common).canonicalize()? != mirror.canonicalize()? {
+                    bail!("the checkout belongs to another repository");
+                }
+                git_at(tree, &["checkout", "-q", "--force", "--detach", commit])?;
+                git_at(tree, &["clean", "-ffdxq"])?;
+                Ok(())
+            })();
+            match refreshed {
+                Ok(()) => return Ok(()),
+                Err(error) => eprintln!(
+                    "citrus agent: rebuilding slot tree {}: {error:#}",
+                    tree.display()
+                ),
+            }
+            std::fs::remove_dir_all(tree)
+                .with_context(|| format!("remove damaged slot tree {}", tree.display()))?;
+        }
+        Ok(_) => std::fs::remove_file(tree)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::create_dir_all(tree.parent().context("slot dir")?)?;
+    // --force reuses this missing worktree registration without pruning other slots.
+    git_at(
+        mirror,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--force",
+            "--detach",
+            &tree.to_string_lossy(),
+            commit,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Files this machine adds to every tree of a repository (`#![private]`
@@ -4048,6 +4071,41 @@ Pages purgeable:                                 848.
                 .unwrap()
                 .contains("241cb0b7feec0ca6f4ac82f3070e357c30afbb88")
         );
+    }
+
+    #[test]
+    fn damaged_slot_checkout_is_recreated_under_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git_at(&source, &["init", "-q"]).unwrap();
+        std::fs::write(source.join("input"), "source").unwrap();
+        git_at(&source, &["add", "input"]).unwrap();
+        git_at(
+            &source,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "input",
+            ],
+        )
+        .unwrap();
+        let commit = git_at(&source, &["rev-parse", "HEAD"]).unwrap();
+        let slot = crate::slots::claim(&dir.path().join("slots"), 1, "check").unwrap();
+        let tree = slot.tree();
+        checkout_tree(&source.join(".git"), &tree, &commit).unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: missing").unwrap();
+        std::fs::remove_file(tree.join("input")).unwrap();
+        checkout_tree(&source.join(".git"), &tree, &commit).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tree.join("input")).unwrap(),
+            "source"
+        );
+        assert!(crate::slots::hold(slot.dir()).unwrap().is_none());
     }
 
     #[test]
