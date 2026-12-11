@@ -38,15 +38,21 @@ def main():
     parser.add_argument("--ios-minimum-os", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if "mac-xcode" not in os.environ.get("CITRUS_LANE", "").split(","):
-        parser.error("run through citrus lane run mac-xcode")
+    if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
+        parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
     binary = Path(f"build-input/bazel-{version}-darwin-arm64").resolve(strict=True)
     startup = [str(binary), f"--output_base={output / 'bazel'}"]
+    captured = json.loads(args.capture.read_text())["options"]
+    swift_copt = "--@build_bazel_rules_swift//swift:copt="
+    # The hermetic PCM provider invokes the driver directly. Keep each copt
+    # value the same while removing Make.py's literal response-file quotes.
     flags = [
-        *json.loads(args.capture.read_text())["options"],
+        *(swift_copt + arg.removeprefix(swift_copt)[1:-1]
+          if arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
+          for arg in captured),
         "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
         "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
         f"--ios_minimum_os={args.ios_minimum_os}", "--jobs=2", "--disk_cache=", "--remote_cache=",
@@ -55,7 +61,7 @@ def main():
     candidate = [
         "/usr/bin/env", "CITRUS_NO_PIN=1", str(args.citrus.resolve(strict=True)), "--json",
         "ios", "compile", str(output / "plan.json"), "--root", str(output / "stage"),
-        "--cache", str(output / "cache"), "--jobs", "2",
+        "--jobs", "2",
     ]
     developer = os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
         ["/usr/bin/xcode-select", "-p"], text=True
@@ -93,6 +99,7 @@ def main():
             "first_seconds": {"bazel": first_bazel, "citrus": first_citrus},
             "warm_seconds": warm,
             "warm_medians": {name: statistics.median(values) for name, values in warm.items()},
+            "citrus_cache_bytes": json.loads((output / "warm-citrus-2.log").read_text())["ios"]["cache_bytes"],
             "artifacts": artifacts,
         }
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

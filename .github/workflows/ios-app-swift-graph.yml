@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 8fb79f220536ba453280002a368ac0223fabc279
+          ref: 00631835312b2b17159f107f0b6931543c46a181
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -50,12 +50,12 @@ jobs:
           mkdir -p "$(dirname "$archive")"
           curl --fail --silent --show-error --location --retry 3 "$url/$asset" --output "$archive"
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
-          python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
       - name: Compare the app's version and localization generators
         working-directory: snapshot
         run: |
-          python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --phase resources --only-targets \
             --target='//Telegram:VersionInfoPlist' \

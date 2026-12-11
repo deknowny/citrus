@@ -6,6 +6,7 @@ import hashlib
 import json
 import plistlib
 from pathlib import Path
+import stat
 import subprocess
 import zipfile
 
@@ -13,8 +14,8 @@ from bazel_action_graph import ActionGraph
 
 
 PHASES = {
-    "clang": {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"},
     "swift": {"SwiftCompile", "SwiftCompileModuleInterface"},
+    "clang": {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"},
     "resources": {"AssetCatalogCompile", "MetalCompile", "MetallibCompile", "XibCompile", "CopyPng",
                   "CompileInfoPlist", "CompileRootInfoPlist", "IntentGenerate", "Genrule",
                   "ProcessEntitlementsFiles", "ProcessSimulatorEntitlementsFile", "ProcessDEREntitlements"},
@@ -181,9 +182,12 @@ def object_symbols(path):
     return sorted(line for line in output.splitlines() if line and not line.endswith(":"))
 
 
-def pcm_info(path):
+def pcm_info(path, root, action):
+    argv = action["argv"]
     output = subprocess.check_output(
-        ["/usr/bin/xcrun", "clang", "-module-file-info", str(path)], text=True,
+        ["/usr/bin/xcrun", "swift-frontend", "-dump-pcm", str(path.relative_to(root)), "-o", "-",
+         "-target", argv[argv.index("-target") + 1], "-sdk", action["env"]["SDKROOT"]],
+        cwd=root, env={**action["env"], "PATH": "/usr/bin:/bin"}, text=True,
     )
     lines = [line.strip() for line in output.splitlines()]
     names = [line for line in lines if line.startswith("Module name:")]
@@ -204,22 +208,26 @@ def digest(path):
 def artifact_contents(path):
     if path.is_symlink():
         return {"link": str(path.readlink())}
+    executable = stat.S_IMODE(path.stat().st_mode) & 0o111
     if path.is_dir():
         return {
-            str(child.relative_to(path)): {"directory": True} if child.is_dir() and not child.is_symlink() else artifact_contents(child)
-            for child in sorted(path.rglob("*"))
+            "children": {child.name: artifact_contents(child) for child in sorted(path.iterdir())},
         }
     if path.suffix in (".zip", ".ipa"):
         with zipfile.ZipFile(path) as archive:
-            return {
-                "entries": {
-                    item.filename: (
-                        item.external_attr >> 16, hashlib.file_digest(archive.open(item), "sha256").hexdigest()
+            entries = {}
+            for entry in archive.infolist():
+                if entry.filename in entries:
+                    raise ValueError(f"{path.name}: duplicate archive entry {entry.filename}")
+                with archive.open(entry) as stream:
+                    entries[entry.filename] = (
+                        entry.external_attr >> 16, hashlib.file_digest(stream, "sha256").hexdigest()
                     )
-                    for item in archive.infolist()
-                }
+            return {
+                "execute_bits": executable,
+                "entries": entries,
             }
-    return {"sha256": digest(path)}
+    return {"execute_bits": executable, "sha256": digest(path)}
 
 
 def compare(plan, reference, stage):
@@ -231,9 +239,11 @@ def compare(plan, reference, stage):
                 raise ValueError(f"missing compiler output {name}")
             result = {"artifact_equal": artifact_contents(source) == artifact_contents(built)}
             if source.suffix == ".o":
-                result["defined_symbols_equal"] = object_symbols(source) == object_symbols(built)
+                result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
-                result["module_names_equal"] = pcm_info(source) == pcm_info(built)
+                result["module_names_equal"] = result["artifact_equal"] or (
+                    pcm_info(source, reference, action) == pcm_info(built, stage, action)
+                )
             checks[name] = result
     return checks
 
