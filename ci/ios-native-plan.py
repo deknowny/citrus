@@ -24,6 +24,7 @@ PHASES = {
     "ipa": {"BundleApp", "ProcessAndSign", "SwiftStdlibCopy"},
 }
 GENERATORS = {"FileWrite", "TemplateExpand"}
+LINK_ALIASES = {"Symlink", "SolibSymlink"}
 
 
 def simulator_action(graph, action):
@@ -78,6 +79,22 @@ def action_slice(graph, labels, phases, app_target=None):
     missing = labels - {graph.label(graph.actions[index]) for index in selected}
     if missing:
         raise ValueError(f"no configured simulator actions for {sorted(missing)}")
+    if "link" in phases:
+        # rules_apple connects a link result to consumers through one or more
+        # symlinks. Include those aliases so consumers see the staged binary.
+        generated = {
+            artifact for index in selected for artifact in graph.actions[index].get("outputIds", [])
+        }
+        aliases = {
+            index: graph.input_ids(graph.actions[index]) for index in available
+            if graph.actions[index]["mnemonic"] in LINK_ALIASES
+            and simulator_action(graph, graph.actions[index])
+        }
+        while added := {index for index, inputs in aliases.items() if len(inputs) == 1 and inputs <= generated}:
+            for index in added:
+                del aliases[index]
+                selected.add(index)
+                generated.update(graph.actions[index].get("outputIds", []))
     pending = list(selected)
     while pending:
         for artifact in graph.input_ids(graph.actions[pending.pop()]):
@@ -151,6 +168,9 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
             record["write"] = written_file(action, outputs, reference)
+        elif action["mnemonic"] in LINK_ALIASES:
+            target, = inputs
+            record["link"] = str(target)
         else:
             argv = graph.argv(action)
             program = Path(argv[0])
@@ -237,7 +257,17 @@ def compare(plan, reference, stage):
             source, built = reference / name, stage / name
             if not source.exists() or not built.exists():
                 raise ValueError(f"missing compiler output {name}")
-            result = {"artifact_equal": artifact_contents(source) == artifact_contents(built)}
+            if "link" in action:
+                original_target = source.resolve(strict=True)
+                replayed_target = built.resolve(strict=True)
+                equal = (
+                    source.is_symlink() and built.is_symlink()
+                    and original_target.relative_to(reference.resolve()) == replayed_target.relative_to(stage.resolve())
+                    and artifact_contents(original_target) == artifact_contents(replayed_target)
+                )
+            else:
+                equal = artifact_contents(source) == artifact_contents(built)
+            result = {"artifact_equal": equal}
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
