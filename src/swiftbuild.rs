@@ -784,7 +784,7 @@ impl Build<'_> {
                 field(&mut context, interface.as_bytes());
             }
             drop(interfaces);
-            let key = if step == Step::Batch {
+            if step == Step::Batch {
                 let mut workspace = context.clone();
                 field(&mut workspace, b"workspace");
                 field(&mut workspace, self.root.as_os_str().as_encoded_bytes());
@@ -804,8 +804,7 @@ impl Build<'_> {
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(i, key.clone());
                 key
-            };
-            key
+            }
         };
         let key_seconds = started.elapsed().as_secs_f64();
         let report = |outcome: &'static str, compiler_seconds| StepReport {
