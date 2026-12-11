@@ -223,8 +223,8 @@ iOS build lock and starts with at least two idle CPUs by one-minute load,
 `citrus lane status` shows the reason for a wait.
 
 On GitHub-hosted Actions VMs, the same lane keeps its lock and priority
-ordering. It allows the job to use all available cores and requires
-3 GiB of available RAM and 8 GiB of disk. This applies when Actions reports
+ordering. It allows the job to use the VM's CPU and RAM and requires
+8 GiB of available disk. This applies when Actions reports
 `RUNNER_ENVIRONMENT=github-hosted`.
 
 Run `citrus lane install-agent-shims` to install PATH shims. Source the
