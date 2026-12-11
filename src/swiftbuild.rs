@@ -260,36 +260,61 @@ fn toolchain_identity(toolchain: &Toolchain) -> Result<String> {
     ))
 }
 
-/// The key of a module's steps: everything the compiler reads but the
-/// dependencies' interfaces, which `module_key` adds.
-fn digest(
+#[derive(Deserialize, Serialize)]
+struct SourceStamp {
+    digest: String,
+    modified: SystemTime,
+}
+
+fn read_sources<'a>(root: &Path, module: &'a Module) -> Result<BTreeMap<&'a str, SourceStamp>> {
+    module
+        .srcs
+        .iter()
+        .map(|src| {
+            let path = root.join(src);
+            let stamp = SourceStamp {
+                modified: std::fs::metadata(&path)?.modified()?,
+                digest: sha256_hex(&std::fs::read(&path)?),
+            };
+            Ok((src.as_str(), stamp))
+        })
+        .collect::<Result<_>>()
+        .with_context(|| format!("reading {} sources", module.name))
+}
+
+/// The batch workspace key excludes Swift source contents. The immutable
+/// result key adds them after the other inputs have been hashed.
+fn inputs_digest(
     root: &Path,
     module: &Module,
     flags: &[String],
     sources: &BTreeMap<&str, SourceStamp>,
     mut context: Sha256,
 ) -> Result<(Sha256, Sha256)> {
-    let mut hasher = Sha256::new();
-    field(&mut hasher, KEY_VERSION.as_bytes());
-    field(&mut hasher, module.name.as_bytes());
-    field(&mut hasher, if module.wmo { b"wmo" } else { b"files" });
+    field(&mut context, KEY_VERSION.as_bytes());
+    field(&mut context, module.name.as_bytes());
+    field(&mut context, if module.wmo { b"wmo" } else { b"files" });
     for flag in flags.iter().chain(&module.flags) {
-        field(&mut hasher, flag.as_bytes());
+        field(&mut context, flag.as_bytes());
     }
-    field(&mut hasher, b"srcs");
+    field(&mut context, b"srcs");
     for src in &module.srcs {
-        field(&mut hasher, src.as_bytes());
+        field(&mut context, src.as_bytes());
     }
-    field(&mut hasher, b"inputs");
-    let mut inputs: Vec<&String> = module.inputs.iter().collect();
+    field(&mut context, b"inputs");
+    let mut inputs: Vec<_> = module.inputs.iter().collect();
     inputs.sort();
     for input in inputs {
         let bytes = std::fs::read(root.join(input))
             .with_context(|| format!("{}: reading {input}", module.name))?;
-        field(&mut hasher, input.as_bytes());
-        field(&mut hasher, sha256_hex(&bytes).as_bytes());
+        field(&mut context, input.as_bytes());
+        field(&mut context, sha256_hex(&bytes).as_bytes());
     }
-    Ok(hasher)
+    let mut exact = context.clone();
+    for src in &module.srcs {
+        field(&mut exact, sources[src.as_str()].digest.as_bytes());
+    }
+    Ok((exact, context))
 }
 
 /// The content-addressed store: `<cache>/v1/<key>/` holds a finished step's files.
@@ -595,7 +620,7 @@ impl Build<'_> {
             }
             drop(interfaces);
             let (exact, mut context) =
-                digest(&self.root, module, &toolchain.flags, &sources, context)?;
+                inputs_digest(&self.root, module, &toolchain.flags, &sources, context)?;
             let key = hex::encode(exact.finalize());
             if step == Step::Batch {
                 field(&mut context, b"workspace");
@@ -829,7 +854,7 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
     let identity = toolchain_identity(&graph.toolchain)?;
     std::fs::create_dir_all(&options.out)?;
     let store = Store {
-        dir: options.cache.clone(),
+        dir: std::path::absolute(&options.cache)?,
     };
     let _lease = if options.dry_run {
         None
