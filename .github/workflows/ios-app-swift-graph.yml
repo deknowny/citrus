@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 1a7a3204568fc087fc45b91a8a3306d133aba798
+          ref: a1e76b7d728d3d03e0e5cbd4e677dd91d211800e
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
