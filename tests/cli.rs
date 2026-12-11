@@ -6926,6 +6926,53 @@ fn a_queued_branch_marked_for_release_is_released_after_it_lands() {
     );
 }
 
+#[test]
+fn the_queue_starts_each_requested_release_once() {
+    let project = release_project();
+    project.extend_hrs(
+        r#"    ci::environment("worker_env", "null")?;
+    let worker = ci::release("worker", "worker_env", "The test worker.", "proven")?;
+    ci::version(worker, "1.0.0-worker", vec![])?;
+    let deploy = ci::step(worker, "deploy", false)?;
+    ci::step_command(deploy, "echo deployed {version}")?;
+"#,
+    );
+    project.commit("add worker release");
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let branch = branch_with(&project, "two-releases", "src/release.txt", "two units\n");
+    let (done, code) = citrus_at(
+        &branch,
+        queue_dir.path(),
+        &[
+            "queue",
+            "add",
+            "--release",
+            "app",
+            "--release",
+            "worker",
+            "--wait-release",
+        ],
+    );
+    let log = fs::read_to_string(queue_dir.path().join("queue.log")).unwrap();
+    assert_eq!(code, 0, "{done}\n{log}");
+    assert_eq!(done["queue"]["state"], "released", "{done}");
+    let links = done["queue"]["started_releases"].as_str().unwrap();
+    for unit in ["app", "worker"] {
+        let starts = log.matches(&format!(" of {unit} from ")).count();
+        assert_eq!(starts, 1, "{unit} started {starts} times\n{log}");
+        let (name, id) = links
+            .split(',')
+            .filter_map(|link| link.split_once('='))
+            .find(|(name, _)| *name == unit)
+            .unwrap_or_else(|| panic!("missing {unit} in {links}"));
+        let (release, code) = project.json(&["release", "show", id]);
+        assert_eq!(code, 0, "{release}");
+        assert_eq!(release["release"]["unit"], name, "{release}");
+        assert_eq!(release["release"]["commit"], done["queue"]["merged"]);
+    }
+}
+
 /// A project whose release `app` logs in and applies `prod`, a fake cluster in `kube`; its check of
 /// src/ takes a few seconds and fails on a file that says `broken`. Builds are logged in
 /// `kube/builds` as `<artifact> <key>`.

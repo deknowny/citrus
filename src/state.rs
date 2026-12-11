@@ -1646,12 +1646,35 @@ impl Store {
 
     pub fn queue_set(&self, id: &str, field: &str, value: &str) -> Result<()> {
         anyhow::ensure!(
-            matches!(field, "batch" | "run" | "merged" | "started_releases"),
+            matches!(field, "batch" | "run" | "merged"),
             "not a queue field: {field}"
         );
         self.conn.execute(
             &format!("UPDATE queue SET {field} = ?2, updated = ?3 WHERE id = ?1"),
             params![id, value, now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Record a release on the current row. A pass of the queue can start
+    /// several units for the same entry, all from one snapshot of that entry.
+    pub fn queue_link_release(&self, entry: &str, unit: &str, release: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE queue
+             SET started_releases = concat_ws(',', nullif(started_releases, ''), $2 || '=' || $3),
+                 note = $4, updated = $5
+             WHERE id = $1 AND state = 'releasing'
+               AND NOT EXISTS (
+                   SELECT 1 FROM unnest(string_to_array(started_releases, ',')) AS links(link)
+                   WHERE split_part(link, '=', 1) = $2
+               )",
+            params![
+                entry,
+                unit,
+                release,
+                format!("release of {unit}: {release}"),
+                now() as i64
+            ],
         )?;
         Ok(())
     }
