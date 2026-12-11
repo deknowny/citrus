@@ -13,6 +13,7 @@ import tempfile
 import zipfile
 
 from bazel_action_graph import ActionGraph
+from ios_catalog import catalog_digest
 
 
 PHASES = {
@@ -295,6 +296,8 @@ def verify_pcm_consumers(plan, reference, stage):
 
 
 def digest(path):
+    if path.suffix == ".car":
+        return catalog_digest(path)
     if path.suffix == ".plist":
         with path.open("rb") as stream:
             value = plistlib.load(stream)
@@ -318,9 +321,14 @@ def artifact_contents(path):
                 if entry.filename in entries:
                     raise ValueError(f"{path.name}: duplicate archive entry {entry.filename}")
                 with archive.open(entry) as stream:
-                    entries[entry.filename] = (
-                        entry.external_attr >> 16, hashlib.file_digest(stream, "sha256").hexdigest()
-                    )
+                    if entry.filename.endswith(".car"):
+                        with tempfile.NamedTemporaryFile(suffix=".car") as catalog:
+                            shutil.copyfileobj(stream, catalog)
+                            catalog.flush()
+                            file_digest = catalog_digest(catalog.name)
+                    else:
+                        file_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    entries[entry.filename] = (entry.external_attr >> 16, file_digest)
             return {
                 "execute_bits": executable,
                 "entries": entries,
