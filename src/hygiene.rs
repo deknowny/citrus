@@ -278,6 +278,18 @@ mod tests {
         std::fs::File::open(path).unwrap().sync_all().unwrap();
     }
 
+    fn prune_until_removed(cache: &Path, limits: Limits, expected: &Path) {
+        // Other tests spawn processes in parallel. A child can briefly inherit
+        // a slot lock between fork and exec, so pruning may skip it for a pass.
+        for _ in 0..50 {
+            prune(cache, limits);
+            if !expected.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn old_incremental_sessions_and_artifacts_go_fresh_ones_stay() {
         let dir = tempfile::tempdir().unwrap();
@@ -321,7 +333,7 @@ mod tests {
             per_target: 300_000,
             total: 250_000,
         };
-        prune(dir.path(), limits);
+        prune_until_removed(dir.path(), limits, &a.join("debug/deps/liba.rlib"));
         assert!(!a.join("debug/incremental").exists(), "over its own cap");
         // Slot 0 is the older one: its build directory is emptied, slot 1's stays.
         assert!(!a.join("debug/deps/liba.rlib").exists());
@@ -353,7 +365,7 @@ mod tests {
             per_target: 100_000,
             total: 100_000,
         };
-        prune(dir.path(), limits);
+        prune_until_removed(dir.path(), limits, &b.join("debug/deps/libb.rlib"));
         assert!(
             a.join("debug/incremental/misc/s-working/dep-graph.part.bin")
                 .exists()
