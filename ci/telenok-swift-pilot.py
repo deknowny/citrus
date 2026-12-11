@@ -14,6 +14,7 @@ from pathlib import Path
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -217,6 +218,11 @@ def main():
             graph = export_graph(json.loads(aquery), developer_dir)
             if args.skip_module_bodies:
                 graph["toolchain"]["module_flags"] = ["-experimental-skip-non-inlinable-function-bodies"]
+            if os.environ.get("SWIFT_PILOT_PROFILE") == "1":
+                graph["toolchain"]["swiftc"] = [
+                    sys.executable, str(Path(__file__).with_name("swift-profile.py").resolve()),
+                    *graph["toolchain"]["swiftc"], str(output / "profile"),
+                ]
             graph_path = scratch / "graph.json"
             graph_path.write_text(json.dumps(graph, indent=2))
             commands = {

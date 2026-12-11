@@ -10,7 +10,8 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: "2"
+      SWIFT_PILOT_PROFILE: "1"
+      SWIFT_PROFILE_JOBS: "1"
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
@@ -53,7 +54,7 @@ jobs:
         run: |
           python3 ../ci/telenok-swift-pilot.py \
             --citrus "$RUNNER_TEMP/citrus" \
-            --skip-module-bodies --output "$RUNNER_TEMP/swift-pilot"
+            --output "$RUNNER_TEMP/swift-pilot"
       - name: Compiler diagnostics
         if: failure()
         run: |
