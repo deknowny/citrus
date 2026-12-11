@@ -273,6 +273,9 @@ mod tests {
     fn file(path: &Path, bytes: usize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, vec![7u8; bytes]).unwrap();
+        // These tests cap allocated blocks. Flush delayed allocation before
+        // asking stat how much space the fixture consumes.
+        std::fs::File::open(path).unwrap().sync_all().unwrap();
     }
 
     #[test]
