@@ -74,6 +74,17 @@ jobs:
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --output "$RUNNER_TEMP/checkpoints" \
             --phase resources --phase link --phase bundles --phase ipa
+      - name: Publish packaging and link checkpoints
+        if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-packaging-evidence
+          path: |
+            ${{ runner.temp }}/checkpoints/report.json
+            ${{ runner.temp }}/checkpoints/parity-*.json
+            ${{ runner.temp }}/checkpoints/*.log
+          if-no-files-found: warn
+          retention-days: 7
       - name: Compare the staged Swift and simulator app chain
         if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
         working-directory: snapshot
@@ -100,9 +111,6 @@ jobs:
           name: ios-checkpoint-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/checkpoints/report.json
-            ${{ runner.temp }}/checkpoints/parity-*.json
-            ${{ runner.temp }}/checkpoints/*.log
             ${{ runner.temp }}/combined/report.json
             ${{ runner.temp }}/combined/parity-*.json
             ${{ runner.temp }}/combined/*.log
