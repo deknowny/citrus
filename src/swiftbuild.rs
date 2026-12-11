@@ -124,6 +124,8 @@ pub struct StepReport {
     pub outcome: &'static str,
     pub key: String,
     pub seconds: f64,
+    pub key_seconds: f64,
+    pub compiler_seconds: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,6 +135,7 @@ pub struct Report {
     pub built: usize,
     pub failed: usize,
     pub seconds: f64,
+    pub toolchain_seconds: f64,
     pub steps: Vec<StepReport>,
     pub cache_bytes: Option<u64>,
     pub evicted: usize,
@@ -577,7 +580,8 @@ impl Build<'_> {
         command
     }
 
-    fn run_compiler(&self, mut command: Command, i: usize, step: Step) -> Result<()> {
+    fn run_compiler(&self, mut command: Command, i: usize, step: Step) -> Result<f64> {
+        let started = Instant::now();
         let output = command
             .output()
             .with_context(|| format!("{}: starting the compiler", self.graph.modules[i].name))?;
@@ -593,7 +597,7 @@ impl Build<'_> {
                 tail.join("\n")
             );
         }
-        Ok(())
+        Ok(started.elapsed().as_secs_f64())
     }
 
     fn run_step(&self, i: usize, step: Step, index: &HashMap<&str, usize>) -> Result<StepReport> {
@@ -641,12 +645,15 @@ impl Build<'_> {
             }
             key
         };
-        let report = |outcome: &'static str| StepReport {
+        let key_seconds = started.elapsed().as_secs_f64();
+        let report = |outcome: &'static str, compiler_seconds| StepReport {
             module: module.name.clone(),
             step: step.name(),
             outcome,
             key: key[..16].to_owned(),
             seconds: started.elapsed().as_secs_f64(),
+            key_seconds,
+            compiler_seconds,
         };
         let hit = self.store.has(&key);
         if self.dry_run {
@@ -657,17 +664,20 @@ impl Build<'_> {
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(i, key.clone());
             }
-            return Ok(report(if hit { "hit" } else { "planned" }));
+            return Ok(report(if hit { "hit" } else { "planned" }, 0.0));
         }
-        if !hit {
+        let compiler_seconds = if hit {
+            0.0
+        } else {
             let scratch = self.store.scratch(&key)?;
-            if let Some((workspace_key, sources)) = batch {
-                self.run_batch(i, &deps, &workspace_key, sources, &scratch)?;
+            let seconds = if let Some((workspace_key, sources)) = batch {
+                self.run_batch(i, &deps, &workspace_key, sources, &scratch)?
             } else {
-                self.run_split(i, step, &deps, &scratch)?;
-            }
+                self.run_split(i, step, &deps, &scratch)?
+            };
             self.store.commit(&key, &scratch)?;
-        }
+            seconds
+        };
         let entry = self.store.entry(&key);
         let target = self.module_dir(i).join(step.name());
         let target = if step == Step::Batch {
@@ -699,10 +709,10 @@ impl Build<'_> {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(i, sha256_hex(&bytes));
         }
-        Ok(report(if hit { "hit" } else { "built" }))
+        Ok(report(if hit { "hit" } else { "built" }, compiler_seconds))
     }
 
-    fn run_split(&self, i: usize, step: Step, deps: &[usize], scratch: &Path) -> Result<()> {
+    fn run_split(&self, i: usize, step: Step, deps: &[usize], scratch: &Path) -> Result<f64> {
         let module = &self.graph.modules[i];
         let toolchain = &self.graph.toolchain;
         let mut command = self.base_command(deps);
@@ -735,9 +745,9 @@ impl Build<'_> {
         }
         command.args(module.srcs.iter().map(|src| self.root.join(src)));
         command.current_dir(scratch);
-        self.run_compiler(command, i, step)?;
+        let seconds = self.run_compiler(command, i, step)?;
         let _ = std::fs::remove_file(scratch.join("output-file-map.json"));
-        Ok(())
+        Ok(seconds)
     }
 
     fn run_batch(
@@ -747,7 +757,7 @@ impl Build<'_> {
         workspace_key: &str,
         sources: BTreeMap<&str, SourceStamp>,
         scratch: &Path,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         let module = &self.graph.modules[i];
         let workspace = self.store.workspace(workspace_key)?;
         let stamp_path = workspace.join("sources.json");
@@ -812,7 +822,7 @@ impl Build<'_> {
             .arg(modules.join(format!("{}.swiftmodule", module.name)))
             .args(module.srcs.iter().map(|src| self.root.join(src)))
             .current_dir(&state);
-        self.run_compiler(command, i, Step::Batch)?;
+        let seconds = self.run_compiler(command, i, Step::Batch)?;
         for src in &module.srcs {
             let stem = sha256_hex(src.as_bytes());
             let name = format!("{stem}.o");
@@ -821,7 +831,7 @@ impl Build<'_> {
         }
         copy_tree(&modules, &scratch.join("module"))?;
         std::fs::write(stamp_path, serde_json::to_vec(&sources)?)?;
-        Ok(())
+        Ok(seconds)
     }
 }
 
@@ -857,7 +867,9 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
     // compiler gets them as `root/path`.
     let root = std::fs::canonicalize(&options.root)
         .with_context(|| format!("root {}", options.root.display()))?;
+    let toolchain_started = Instant::now();
     let identity = toolchain_identity(&graph.toolchain)?;
+    let toolchain_seconds = toolchain_started.elapsed().as_secs_f64();
     std::fs::create_dir_all(&options.out)?;
     let store = Store {
         dir: std::path::absolute(&options.cache)?,
@@ -1019,6 +1031,8 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
                                 outcome: "failed",
                                 key: String::new(),
                                 seconds: 0.0,
+                                key_seconds: 0.0,
+                                compiler_seconds: 0.0,
                             });
                             if q.error.is_none() {
                                 q.error = Some(format!("{error:#}"));
@@ -1046,6 +1060,7 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         built: count("built"),
         failed: count("failed"),
         seconds: started.elapsed().as_secs_f64(),
+        toolchain_seconds,
         steps: q.reports.clone(),
         cache_bytes,
         evicted,
