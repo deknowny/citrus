@@ -37,14 +37,17 @@ if [ -z "$agent" ]; then
 fi
 # This Mac already has an owner-facing Citrus Xcode shim. Avoid a second
 # lease when the agent shim is responsible for admitting the invocation.
-if [ "$tool" = xcodebuild ] && [ "$real" = "$HOME/.local/bin/xcodebuild" ] && [ -x /usr/bin/xcodebuild ]; then
-    real=/usr/bin/xcodebuild
-fi
+case "$tool" in
+    xcodebuild|xcrun)
+        if [ "$real" = "$HOME/.local/bin/$tool" ] && [ -x "/usr/bin/$tool" ]; then
+            real=/usr/bin/$tool
+        fi ;;
+esac
 if [ -n "${CITRUS_LANE:-}" ]; then
     exec "$real" "$@"
 fi
 
-needs_lane() {
+needs_lane() (
     case "${1:-}" in
         -V|--version|--help|-h|version|help) return 1 ;;
         '') [ "$tool" = xcodebuild ]; return ;;
@@ -98,12 +101,49 @@ needs_lane() {
                 esac
             done
             return 1 ;;
-        swift)
+        swift|swiftc|swift-frontend)
             case "$1" in
-                package) [ "${2:-}" = archive-source ] ;;
-                build|test|run|repl) return 0 ;;
+                -version|--print-target-info|-print-target-info|-help|-help-hidden) return 1 ;;
+                build|test|run)
+                    shift
+                    for arg do
+                        case "$arg" in --show-bin-path|--help|-h) return 1 ;; --) break ;; esac
+                    done ;;
+                package)
+                    case "${2:-}" in
+                        describe|dump-package|show-dependencies|--help|-h|'') return 1 ;;
+                    esac ;;
+            esac
+            return 0 ;;
+        xcrun)
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -f|--find|--show-*) return 1 ;;
+                    -sdk|--sdk|-toolchain|--toolchain)
+                        [ "$#" -ge 2 ] || return 1
+                        shift 2 ;;
+                    -r|--run|-v|--verbose|-l|--log|-n|--no-cache|-k|--kill-cache|--sdk=*|--toolchain=*) shift ;;
+                    --) shift; break ;;
+                    *) break ;;
+                esac
+            done
+            tool=${1:-}; tool=${tool##*/}
+            [ "$#" -gt 0 ] || return 1
+            shift
+            case "$tool" in
+                swift|swiftc|swift-frontend|xcodebuild) needs_lane "$@" ;;
+                simctl) [ "${1:-}" = boot ] ;;
                 *) return 1 ;;
             esac ;;
+        rustup)
+            [ "$1" = run ] || return 1
+            shift
+            [ "${1:-}" != --install ] || shift
+            [ "$#" -ge 2 ] || return 1
+            shift
+            tool=${1:-}; tool=${tool##*/}
+            shift
+            case "$tool" in cargo|rustc) needs_lane "$@" ;; *) return 1 ;; esac ;;
         docker)
             for arg do
                 case "$arg" in
@@ -116,7 +156,7 @@ needs_lane() {
         playwright|next) case "$1" in -v) return 1 ;; esac; return 0 ;;
     esac
     return 1
-}
+)
 if needs_lane "$@"; then
     if [ -z "${CITRUS_NO_PIN:-}" ]; then
         CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run heavy --label "$tool ${1:-}" -- /usr/bin/env -u CITRUS_NO_PIN "$real" "$@"

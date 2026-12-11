@@ -1024,10 +1024,21 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
         LaneAction::Outside => {
             let outside = lanes::outside_heavy();
             if json {
-                println!("{}", json!({"outside": outside}));
+                let pairs: Vec<_> = outside
+                    .iter()
+                    .map(|process| (process.pid, process.tool))
+                    .collect();
+                println!("{}", json!({"outside": pairs, "details": outside}));
             } else {
-                for (pid, tool) in outside {
-                    println!("{pid} {tool}");
+                for process in outside {
+                    print!("{} {}", process.pid, process.tool);
+                    if let Some(cwd) = process.cwd {
+                        print!(" · {}", cwd.display());
+                        if let Some(pid) = process.cwd_pid.filter(|pid| *pid != process.pid) {
+                            print!(" (ancestor PID {pid})");
+                        }
+                    }
+                    println!();
                 }
             }
             Ok(0)

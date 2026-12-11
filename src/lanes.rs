@@ -1458,6 +1458,7 @@ pub fn outside() -> Vec<(i64, String)> {
 fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
     let mut args = command.split_whitespace();
     let tool = args.next()?.rsplit('/').next()?;
+    let flags = args.clone();
     let subcommand = args.find(|arg| !arg.starts_with(['-', '+'])).unwrap_or("");
     match tool {
         "node" | "next-server" if cpu >= 25.0 => Some("node"),
@@ -1481,8 +1482,31 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
             Some("cargo")
         }
         "rustc" if cpu >= 10.0 => Some("rustc"),
-        "swift" if matches!(subcommand, "build" | "test" | "run") => Some("swift"),
-        "swift-build" | "swift-test" | "swift-frontend" if cpu >= 10.0 => Some("swift"),
+        "swift"
+            if matches!(subcommand, "build" | "test" | "run")
+                || (subcommand.ends_with(".swift") && cpu >= 10.0) =>
+        {
+            Some("swift")
+        }
+        "swiftc" | "swift-build" | "swift-test" | "swift-frontend"
+            if !flags.into_iter().any(|arg| {
+                matches!(
+                    arg,
+                    "--version"
+                        | "-version"
+                        | "--help"
+                        | "-help"
+                        | "-print-target-info"
+                        | "--print-target-info"
+                        | "--show-bin-path"
+                )
+            }) =>
+        {
+            Some("swift")
+        }
+        "xcodebuild" if !flags.into_iter().any(|arg| LIGHT_XCODEBUILD.contains(&arg)) => {
+            Some("xcodebuild")
+        }
         "bazel" | "bazelisk"
             if matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0 =>
         {
@@ -1493,7 +1517,57 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
     }
 }
 
-pub fn outside_heavy() -> Vec<(i64, &'static str)> {
+#[derive(Debug, serde::Serialize)]
+pub struct OutsideProcess {
+    pub pid: i64,
+    pub tool: &'static str,
+    pub cwd: Option<PathBuf>,
+    /// The PID that supplied the cwd, which can be a surviving ancestor.
+    pub cwd_pid: Option<i64>,
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: i64) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo gets a buffer of the size and type required by the flavor.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: a full successful read initialized the complete structure.
+    let info = unsafe { info.assume_init() };
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as u8)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: i64) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cwd(_pid: i64) -> Option<PathBuf> {
+    None
+}
+
+pub fn outside_heavy() -> Vec<OutsideProcess> {
     use std::collections::BTreeSet;
     let Ok(output) = Command::new("/bin/ps")
         .args(["-A", "-o", "pid=,ppid=,pgid=,pcpu=,command="])
@@ -1536,16 +1610,27 @@ pub fn outside_heavy() -> Vec<(i64, &'static str)> {
     'process: for (&pid, &(_, _, tool)) in &table {
         let Some(tool) = tool else { continue };
         let mut current = pid;
+        let mut ancestry = Vec::new();
         while let Some(&(parent, group, _)) = table.get(&current) {
             if holders.contains(&current) || groups.contains(&group) {
                 continue 'process;
             }
-            if parent <= 1 || parent == current {
+            ancestry.push(current);
+            if parent <= 1 || parent == current || ancestry.len() == 64 {
                 break;
             }
             current = parent;
         }
-        found.push((pid, tool));
+        let location = ancestry
+            .into_iter()
+            .find_map(|candidate| process_cwd(candidate).map(|cwd| (cwd, candidate)));
+        let (cwd, cwd_pid) = location.unzip();
+        found.push(OutsideProcess {
+            pid,
+            tool,
+            cwd,
+            cwd_pid,
+        });
     }
     found
 }
@@ -1601,14 +1686,18 @@ pub fn install_agent_shims() -> Result<PathBuf> {
         "citrus",
         "cargo",
         "rustc",
+        "rustup",
         "pnpm",
         "npm",
         "npx",
         "node",
         "xcodebuild",
+        "xcrun",
         "bazel",
         "bazelisk",
         "swift",
+        "swiftc",
+        "swift-frontend",
         "docker",
         "playwright",
         "next",
@@ -1650,6 +1739,14 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reads_cwd_of_a_live_process() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let process = process_cwd(i64::from(std::process::id())).unwrap();
+        assert_eq!(process.canonicalize().unwrap(), cwd);
+    }
+
     #[test]
     fn identifies_heavy_workers_but_ignores_queries_and_idle_servers() {
         assert_eq!(
@@ -1662,6 +1759,25 @@ mod tests {
             Some("node")
         );
         assert_eq!(heavy_process("node server.js", 0.1), None);
+        assert_eq!(
+            heavy_process(
+                "/toolchain/bin/swift-frontend -frontend -emit-module a.swift",
+                0.0
+            ),
+            Some("swift")
+        );
+        assert_eq!(
+            heavy_process("/toolchain/bin/swiftc -print-target-info", 50.0),
+            None
+        );
+        assert_eq!(
+            heavy_process("/usr/bin/xcodebuild -version -sdk", 0.0),
+            None
+        );
+        assert_eq!(
+            heavy_process("/toolchain/bin/cargo check", 0.0),
+            Some("cargo")
+        );
         assert_eq!(heavy_process("/usr/bin/swift build", 0.0), Some("swift"));
         assert_eq!(heavy_process("bazel(ios) --server", 1.0), None);
         assert_eq!(heavy_process("bazel(ios) --server", 95.0), Some("bazel"));
