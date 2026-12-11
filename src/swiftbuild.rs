@@ -17,7 +17,10 @@
 //! interface as it was (a function body) rebuilds that module and nothing
 //! above it. Results live in a content-addressed store (`--cache`, default
 //! `~/.cache/citrus/swift`) shared by every checkout of the machine and are
-//! copied into `--out` (APFS clones on macOS).
+//! copied into `--out` (APFS clones on macOS). The store retains up to 6 GB
+//! after a build, evicting least recently used steps. One build per store
+//! holds the lease through materialization and eviction; compiler jobs within
+//! that build still run in parallel. Worktree outputs are outside the budget.
 //!
 //! Not yet: incremental compilation inside a module, C/Objective-C modules,
 //! resources, linking, bundling and signing, a shared remote store. The
@@ -25,10 +28,12 @@
 //! documentation (garvis `docs/telenok/citrus-ios-builder.md`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, FileTimes, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,7 @@ use sha2::{Digest, Sha256};
 
 /// Bumped when the meaning of a key changes: old entries are never reused.
 const KEY_VERSION: &str = "citrus-swift/1";
+const CACHE_LIMIT_BYTES: u64 = 6_000_000_000;
 
 /// The module graph an exporter writes.
 #[derive(Debug, Deserialize)]
@@ -116,6 +122,8 @@ pub struct Report {
     pub failed: usize,
     pub seconds: f64,
     pub steps: Vec<StepReport>,
+    pub cache_bytes: Option<u64>,
+    pub evicted: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -281,6 +289,75 @@ struct Store {
 }
 
 impl Store {
+    fn lock(&self) -> Result<File> {
+        std::fs::create_dir_all(&self.dir)?;
+        let lease = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(".lock"))?;
+        lease.lock().context("taking the Swift cache lock")?;
+        Ok(lease)
+    }
+
+    fn clear_scratch(&self) -> Result<()> {
+        // Every builder holds the lease. Only an interrupted build can leave scratch here.
+        match std::fs::remove_dir_all(self.dir.join("tmp")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn prune(&self, limit: u64) -> Result<(u64, usize)> {
+        let version = self.dir.join("v1");
+        let buckets = match std::fs::read_dir(&version) {
+            Ok(buckets) => buckets,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+            Err(error) => return Err(error.into()),
+        };
+        let mut entries = Vec::new();
+        let mut total = 0;
+        for bucket in buckets {
+            let bucket = bucket?;
+            if !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(bucket.path())? {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_dir() || !path.join(".done").is_file() {
+                    continue;
+                }
+                let used = std::fs::metadata(path.join(".done"))?.modified()?;
+                let bytes = tree_bytes(&path)?;
+                total += bytes;
+                entries.push((used, path, bytes));
+            }
+        }
+        let mut evicted = 0;
+        if total > limit {
+            entries.sort_unstable();
+            for (_, path, bytes) in entries {
+                std::fs::remove_dir_all(path)?;
+                total -= bytes;
+                evicted += 1;
+                if total <= limit {
+                    break;
+                }
+            }
+        }
+        Ok((total, evicted))
+    }
+
+    fn touch(&self, key: &str) -> Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .open(self.entry(key).join(".done"))?
+            .set_times(FileTimes::new().set_modified(SystemTime::now()))?;
+        Ok(())
+    }
+
     fn entry(&self, key: &str) -> PathBuf {
         self.dir.join("v1").join(&key[..2]).join(key)
     }
@@ -319,6 +396,19 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn tree_bytes(path: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            total += tree_bytes(&entry.path())?;
+        } else {
+            total += entry.metadata()?.len();
+        }
+    }
+    Ok(total)
 }
 
 /// Copies a directory tree (`std::fs::copy` clones files on APFS).
@@ -529,6 +619,9 @@ impl Build<'_> {
         let entry = self.store.entry(&key);
         let target = self.module_dir(i).join(step.name());
         materialize(&entry, &target)?;
+        if hit {
+            self.store.touch(&key)?;
+        }
         if step == Step::Module {
             let path = target.join(format!("{}.swiftmodule", module.name));
             let bytes = std::fs::read(&path).with_context(|| {
@@ -581,15 +674,25 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         .with_context(|| format!("root {}", options.root.display()))?;
     let identity = toolchain_identity(&graph.toolchain)?;
     std::fs::create_dir_all(&options.out)?;
-    std::fs::create_dir_all(&options.cache)?;
+    let store = Store {
+        dir: options.cache.clone(),
+    };
+    let _lease = if options.dry_run {
+        None
+    } else {
+        Some(store.lock()?)
+    };
+    let mut evicted = 0;
+    if !options.dry_run {
+        store.clear_scratch()?;
+        evicted = store.prune(CACHE_LIMIT_BYTES)?.1;
+    }
     let out = std::fs::canonicalize(&options.out)?;
     let build = Build {
         graph,
         root: root.clone(),
         out,
-        store: Store {
-            dir: options.cache.clone(),
-        },
+        store,
         identity,
         dry_run: options.dry_run,
         interfaces: Mutex::new(HashMap::new()),
@@ -717,6 +820,14 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         }
     });
     let q = queue.into_inner().unwrap_or_else(|p| p.into_inner());
+    let cache_bytes = if options.dry_run {
+        None
+    } else {
+        build.store.clear_scratch()?;
+        let (bytes, removed) = build.store.prune(CACHE_LIMIT_BYTES)?;
+        evicted += removed;
+        Some(bytes)
+    };
     let count = |outcome: &str| q.reports.iter().filter(|r| r.outcome == outcome).count();
     Ok(Report {
         modules: order.len(),
@@ -725,6 +836,8 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         failed: count("failed"),
         seconds: started.elapsed().as_secs_f64(),
         steps: q.reports.clone(),
+        cache_bytes,
+        evicted,
         error: q.error.clone(),
     })
 }
@@ -846,6 +959,38 @@ if log:
             calls.sort();
             (report, calls)
         }
+    }
+
+    #[test]
+    fn pruning_keeps_recently_used_entries_and_clears_interrupted_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            dir: dir.path().into(),
+        };
+        let _lease = store.lock().unwrap();
+        let old = "aa-old";
+        let recent = "aa-recent";
+        for key in [recent, old] {
+            let scratch = store.scratch(key).unwrap();
+            std::fs::write(scratch.join("object"), [0; 128]).unwrap();
+            store.commit(key, &scratch).unwrap();
+        }
+        let marker = OpenOptions::new()
+            .write(true)
+            .open(store.entry(old).join(".done"))
+            .unwrap();
+        marker
+            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        store.touch(recent).unwrap();
+        let partial = store.scratch("aa-interrupted").unwrap();
+        let latest_size = tree_bytes(&store.entry(recent)).unwrap();
+        assert_eq!(store.prune(latest_size).unwrap(), (latest_size, 1));
+        assert!(store.has(recent));
+        assert!(!store.has(old));
+        store.clear_scratch().unwrap();
+        assert!(!partial.exists());
+        assert_eq!(store.prune(0).unwrap(), (0, 1));
     }
 
     #[test]
