@@ -5,8 +5,8 @@
 //! staged before execution. Declared outputs are owned by this invocation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::swiftbuild::{CACHE_LIMIT_BYTES, Store, field};
+use crate::swiftbuild::{CACHE_LIMIT_BYTES, FileStamp, Store, field};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +58,8 @@ pub struct ActionReport {
     pub label: String,
     pub hit: bool,
     pub seconds: f64,
+    pub key_seconds: f64,
+    pub kept_outputs: bool,
 }
 
 #[derive(Serialize)]
@@ -76,6 +78,8 @@ fn relative(path: &Path) -> bool {
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
 }
+
+const STAGE_STATE: &str = ".citrus-ios-state";
 
 fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
     ensure!(
@@ -123,7 +127,7 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
         }
         for output in &action.outputs {
             ensure!(
-                relative(output),
+                relative(output) && !output.starts_with(STAGE_STATE),
                 "{}: invalid output {}",
                 action.label,
                 output.display()
@@ -152,7 +156,7 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
         let mut dependencies = HashSet::new();
         for input in &action.inputs {
             ensure!(
-                relative(input),
+                relative(input) && !input.starts_with(STAGE_STATE),
                 "{}: invalid input {}",
                 action.label,
                 input.display()
@@ -190,7 +194,83 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
     Ok(waves)
 }
 
-fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32]> {
+type ArtifactDigest = [u8; 32];
+
+#[derive(Deserialize, Serialize)]
+struct FileDigest {
+    stamp: FileStamp,
+    digest: ArtifactDigest,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct StageState {
+    files: HashMap<PathBuf, FileDigest>,
+    outputs: HashMap<String, Vec<ArtifactDigest>>,
+}
+
+struct Receipts {
+    previous: StageState,
+    current: Mutex<StageState>,
+}
+
+impl Receipts {
+    fn hash_file(&self, path: PathBuf, mut hasher: Sha256) -> Result<ArtifactDigest> {
+        let stamp = FileStamp::read(&path, false)?;
+        if let Some(current) = self
+            .current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .files
+            .get(&path)
+            && stamp.matches(&current.stamp)
+        {
+            return Ok(current.digest);
+        }
+        let digest = match self.previous.files.get(&path) {
+            Some(previous) if stamp.matches(&previous.stamp) => previous.digest,
+            _ => {
+                let mut reader = BufReader::new(File::open(&path)?);
+                loop {
+                    let buffer = reader.fill_buf()?;
+                    if buffer.is_empty() {
+                        break;
+                    }
+                    hasher.update(buffer);
+                    let len = buffer.len();
+                    reader.consume(len);
+                }
+                hasher.finalize().into()
+            }
+        };
+        self.current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .files
+            .insert(path, FileDigest { stamp, digest });
+        Ok(digest)
+    }
+
+    fn output_digests(&self, outputs: &[PathBuf]) -> Result<Vec<ArtifactDigest>> {
+        outputs
+            .iter()
+            .map(|path| hash_artifact(path, &mut HashSet::new(), self))
+            .collect()
+    }
+
+    fn remember_outputs(&self, key: String, outputs: Vec<ArtifactDigest>) {
+        self.current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .outputs
+            .insert(key, outputs);
+    }
+}
+
+fn hash_artifact(
+    path: &Path,
+    visiting: &mut HashSet<PathBuf>,
+    receipts: &Receipts,
+) -> Result<ArtifactDigest> {
     let mut hasher = Sha256::new();
     if path
         .symlink_metadata()
@@ -212,7 +292,10 @@ fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32
         let target = link.read_link()?;
         field(&mut hasher, b"symlink");
         field(&mut hasher, target.as_os_str().as_encoded_bytes());
-        field(&mut hasher, &hash_artifact(&parent.join(target), visiting)?);
+        field(
+            &mut hasher,
+            &hash_artifact(&parent.join(target), visiting, receipts)?,
+        );
         visiting.remove(&link);
         return Ok(hasher.finalize().into());
     }
@@ -236,7 +319,10 @@ fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             field(&mut hasher, entry.file_name().as_encoded_bytes());
-            field(&mut hasher, &hash_artifact(&entry.path(), visiting)?);
+            field(
+                &mut hasher,
+                &hash_artifact(&entry.path(), visiting, receipts)?,
+            );
         }
         visiting.remove(&path);
     } else {
@@ -246,16 +332,7 @@ fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32
             path.display()
         );
         field(&mut hasher, b"file");
-        let mut reader = BufReader::new(File::open(&path)?);
-        loop {
-            let buffer = reader.fill_buf()?;
-            if buffer.is_empty() {
-                break;
-            }
-            hasher.update(buffer);
-            let len = buffer.len();
-            reader.consume(len);
-        }
+        return receipts.hash_file(path, hasher);
     }
     Ok(hasher.finalize().into())
 }
@@ -334,6 +411,7 @@ struct Build<'a> {
     root: &'a Path,
     plan: &'a Plan,
     cache: &'a Store,
+    receipts: &'a Receipts,
     hashes: Mutex<HashMap<PathBuf, [u8; 32]>>,
 }
 
@@ -348,7 +426,7 @@ impl Build<'_> {
         if let Some(hash) = previous {
             return Ok(hash);
         }
-        let hash = hash_artifact(path, &mut HashSet::new())?;
+        let hash = hash_artifact(path, &mut HashSet::new(), self.receipts)?;
         self.hashes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -424,12 +502,28 @@ impl Build<'_> {
         let started = Instant::now();
         let action = &self.plan.actions[index];
         let key = self.key(action)?;
+        let key_seconds = started.elapsed().as_secs_f64();
         let outputs = action
             .outputs
             .iter()
             .map(|path| self.output_path(path))
             .collect::<Result<Vec<_>>>()?;
         let hit = self.cache.has(&key);
+        if hit
+            && let Some(previous) = self.receipts.previous.outputs.get(&key)
+            && let Ok(current) = self.receipts.output_digests(&outputs)
+            && previous == &current
+        {
+            self.cache.touch(&key)?;
+            self.receipts.remember_outputs(key, current);
+            return Ok(ActionReport {
+                label: action.label.clone(),
+                hit,
+                seconds: started.elapsed().as_secs_f64(),
+                key_seconds,
+                kept_outputs: true,
+            });
+        }
         for path in &outputs {
             match path.symlink_metadata() {
                 Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path)?,
@@ -476,10 +570,15 @@ impl Build<'_> {
             }
             self.cache.commit(&key, &scratch)?;
         }
+        if let Ok(digests) = self.receipts.output_digests(&outputs) {
+            self.receipts.remember_outputs(key, digests);
+        }
         Ok(ActionReport {
             label: action.label.clone(),
             hit,
             seconds: started.elapsed().as_secs_f64(),
+            key_seconds,
+            kept_outputs: false,
         })
     }
 
@@ -533,6 +632,26 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
         "expected a staged iOS execroot at {}",
         root.display()
     );
+    let state_dir = root.join(STAGE_STATE);
+    std::fs::create_dir_all(&state_dir)?;
+    ensure!(
+        state_dir.symlink_metadata()?.is_dir(),
+        "invalid iOS stage state directory"
+    );
+    let stage_lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir.join("lock"))?;
+    stage_lock.lock().context("locking the iOS stage")?;
+    let state_path = state_dir.join("receipts-v2.json");
+    let receipts = Receipts {
+        previous: std::fs::read(&state_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default(),
+        current: Mutex::new(StageState::default()),
+    };
     let cache = Store {
         dir: std::path::absolute(cache)?,
     };
@@ -543,6 +662,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
         root: &root,
         plan: &plan,
         cache: &cache,
+        receipts: &receipts,
         hashes: Mutex::new(HashMap::new()),
     };
     let result = waves.iter().try_fold(Vec::new(), |mut reports, wave| {
@@ -553,6 +673,24 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     let (cache_bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
     evicted += removed;
     let actions = result?;
+    let state = receipts
+        .current
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        let temporary = state_path.with_extension("tmp");
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?
+            .write_all(&bytes)?;
+        std::fs::rename(temporary, state_path)?;
+    }
     let reused = actions.iter().filter(|report| report.hit).count();
     Ok(Report {
         built: actions.len() - reused,
@@ -599,20 +737,41 @@ mod tests {
             "first"
         );
 
-        std::fs::remove_file(root.join("out/final")).unwrap();
+        std::fs::write(root.join("out/final"), "wrong").unwrap();
         let second = compile(&plan, root, &cache, 3).unwrap();
         assert_eq!((second.built, second.reused), (0, 2));
+        assert!(
+            second
+                .actions
+                .iter()
+                .find(|action| action.label == "produce")
+                .unwrap()
+                .kept_outputs
+        );
+        assert!(
+            !second
+                .actions
+                .iter()
+                .find(|action| action.label == "consume")
+                .unwrap()
+                .kept_outputs
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("out/final")).unwrap(),
             "first"
         );
 
-        std::fs::write(source, "second").unwrap();
+        let modified = source.metadata().unwrap().modified().unwrap();
+        std::fs::write(&source, "other").unwrap();
+        File::open(source)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         let third = compile(&plan, root, &cache, 3).unwrap();
         assert_eq!((third.built, third.reused), (2, 0));
         assert_eq!(
             std::fs::read_to_string(root.join("out/final")).unwrap(),
-            "second"
+            "other"
         );
     }
 

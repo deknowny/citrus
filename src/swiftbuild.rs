@@ -308,7 +308,7 @@ fn probe_toolchain(program: &str, args: &[String], identity: &str) -> Result<Str
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -316,7 +316,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn read(path: &Path, follow: bool) -> Result<Self> {
+    pub(crate) fn read(path: &Path, follow: bool) -> Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
 
@@ -327,7 +327,7 @@ impl FileStamp {
         };
         anyhow::ensure!(
             metadata.is_file(),
-            "not a regular Swift artifact: {}",
+            "not a regular artifact: {}",
             path.display()
         );
         Ok(Self {
@@ -343,7 +343,7 @@ impl FileStamp {
         })
     }
 
-    fn matches(&self, stamp: &Self) -> bool {
+    pub(crate) fn matches(&self, stamp: &Self) -> bool {
         cfg!(unix) && self == stamp
     }
 }
