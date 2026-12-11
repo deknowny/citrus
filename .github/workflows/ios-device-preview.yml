@@ -41,7 +41,7 @@ jobs:
           path: snapshot
           submodules: recursive
           persist-credentials: false
-      - name: Analyze unsigned arm64 and dSYM recipes
+      - name: Analyze arm64 and dSYM recipes without signing
         working-directory: snapshot
         run: |
           # Analysis needs the source label but cannot execute a link or packaging action.
