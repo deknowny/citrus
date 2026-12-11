@@ -1,0 +1,55 @@
+name: Telenok Swift pilot
+on:
+  push:
+    branches: [codex-swift-pilot-hosted]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
+          path: snapshot
+          submodules: recursive
+          persist-credentials: false
+      - name: Confirm the two source trees and prepare Bazel
+        working-directory: snapshot
+        run: |
+          test "$(git rev-parse HEAD:submodules/TlkModel)" = 47bb0b4971e51895ee11e416289475bc33f1728e
+          test "$(git rev-parse HEAD:submodules/TlkFiles)" = 17b7d422432a1b7244b00cafd6de4a405aa6b663
+          xcodebuild -version
+          df -h .
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "build-system/Make")
+          from BazelLocation import locate_bazel
+          locate_bazel(str(Path.cwd()), None, None)
+          local = Path("build-input/configuration-repository")
+          local.mkdir(parents=True, exist_ok=True)
+          (local / "MODULE.bazel").write_text('module(name = "build_configuration")\n')
+          PY
+      - name: Compare warm Bazel and Citrus
+        working-directory: snapshot
+        run: |
+          python3 ../ci/telenok-swift-pilot.py \
+            --citrus ../target/debug/citrus \
+            --output "$RUNNER_TEMP/swift-pilot"
+      - name: Compiler diagnostics
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/swift-pilot/*.log; do
+            if test -f "$f"; then tail -n 40 "$f"; fi
+          done

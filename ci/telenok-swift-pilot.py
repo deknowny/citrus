@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Compare compile-only iOS simulator subgraphs with warm caches under mac-xcode.
+
+Run in a dedicated clean worktree after setup-worktree. Run Make.py query once
+to prepare its build-input configuration repository and pinned Bazel binary.
+The worktree and scratch directory are private to the run.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import statistics
+import subprocess
+import tempfile
+import time
+
+MODEL = "//submodules/TlkModel:TlkModel"
+FILES = "//submodules/TlkFiles:TlkFiles"
+MODULES = {MODEL: ("TlkModel", []), FILES: ("TlkFiles", [MODEL])}
+SCENARIOS = {
+    "body": (
+        "submodules/TlkModel/Sources/TlkIdentifiers.swift",
+        "return lhs.rawValue < rhs.rawValue",
+        ("return rhs.rawValue > lhs.rawValue", "return (lhs.rawValue < rhs.rawValue)", "return !(rhs.rawValue <= lhs.rawValue)"),
+    ),
+    "leaf": (
+        "submodules/TlkFiles/Sources/TlkTransferQueue.swift",
+        "return lhs.rawValue < rhs.rawValue",
+        ("return rhs.rawValue > lhs.rawValue", "return (lhs.rawValue < rhs.rawValue)", "return !(rhs.rawValue <= lhs.rawValue)"),
+    ),
+}
+
+# These arguments name Bazel-owned outputs or compiler inputs materialized by
+# Citrus from module edges. All other compiler flags come from the action.
+OUTPUT_ARGUMENTS = {
+    "-emit-module-path", "-emit-module-doc-path", "-emit-module-source-info-path",
+    "-emit-objc-header-path", "-output-file-map", "-serialize-diagnostics-path",
+    "-emit-dependencies-path", "-index-store-path", "-index-unit-output-path",
+    "-o", "-module-name", "-I", "-module-cache-path",
+}
+OUTPUT_FLAGS = {
+    "-emit-module", "-emit-object", "-emit-objc-header", "-emit-dependencies",
+    "-emit-module-source-info", "-serialize-diagnostics", "-c",
+}
+BAZEL_FLAGS = [
+    "-c", "dbg", "--ios_multi_cpus=sim_arm64", "--apple_platform_type=ios",
+    "--cpu=ios_sim_arm64", "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
+    "--features=-swift.enable_vfsoverlays",
+    "--features=-swift.use_global_module_cache",
+    "--noremote_accept_cached", "--noremote_upload_local_results", "--remote_cache=",
+]
+
+
+def run(command, *, capture=False, log=None):
+    if log is not None:
+        with log.open("wb") as stream:
+            start = time.monotonic()
+            result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT)
+            elapsed = time.monotonic() - start
+        if result.returncode:
+            raise RuntimeError(f"{command[0]} exited {result.returncode}; see {log}")
+        return elapsed
+    return subprocess.check_output(command, text=True) if capture else subprocess.run(command, check=True)
+
+
+def compiler_flags(action, sources, sdk, developer_dir):
+    params = {record["execPath"]: record["arguments"] for record in action.get("paramFiles", [])}
+    argv = []
+    for arg in action["arguments"]:
+        if arg.startswith("@"):
+            argv.extend(params[arg[1:]])
+        else:
+            argv.append(arg)
+    # The executable prefix is swift_worker [xcrun] swiftc. The first flag
+    # starts the compiler's own arguments.
+    flags = iter(argv[next(index for index, value in enumerate(argv) if value.startswith("-")):])
+    result = []
+    ordered_sources = []
+    for flag in flags:
+        if flag in OUTPUT_ARGUMENTS:
+            value = next(flags)
+            if flag == "-I" and not value.startswith("bazel-out/"):
+                raise ValueError(f"unmodeled include path: {value}")
+        elif flag in sources:
+            ordered_sources.append(flag)
+        elif flag in OUTPUT_FLAGS or flag.startswith("-Xwrapped-swift="):
+            continue
+        else:
+            flag = flag.replace("__BAZEL_XCODE_SDKROOT__", sdk).replace(
+                "__BAZEL_XCODE_DEVELOPER_DIR__", developer_dir
+            )
+            if "bazel-out/" in flag or "external/" in flag or flag.startswith("@"):
+                raise ValueError(f"unmodeled compiler input: {flag}")
+            result.append(flag)
+    if "-sdk" not in result or "-target" not in result:
+        raise ValueError("the SwiftCompile action did not declare -sdk and -target")
+    triple = result[result.index("-target") + 1]
+    if not triple.startswith("arm64-apple-ios") or not triple.endswith("-simulator"):
+        raise ValueError(f"expected arm64 iOS simulator, got {triple}")
+    if len(ordered_sources) != len(sources) or set(ordered_sources) != set(sources):
+        raise ValueError("the SwiftCompile arguments differ from the declared Swift sources")
+    return result, ordered_sources
+
+
+def export_graph(aquery, developer_dir):
+    sdk = run(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"], capture=True).strip()
+    xcode = run(["/usr/bin/xcodebuild", "-version"], capture=True)
+    sdk_build = run(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-build-version"], capture=True).strip()
+    compiler = Path(developer_dir) / "Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    targets = {record["id"]: record["label"] for record in aquery["targets"]}
+    fragments = {record["id"]: record for record in aquery["pathFragments"]}
+
+    def path(fragment_id):
+        entry = fragments[fragment_id]
+        if "parentId" not in entry:
+            return Path(entry["label"])
+        return path(entry["parentId"]) / entry["label"]
+
+    artifacts = {record["id"]: path(record["pathFragmentId"]) for record in aquery["artifacts"]}
+    sets = {record["id"]: record for record in aquery["depSetOfFiles"]}
+
+    def inputs(ids):
+        result = set()
+        visited = set()
+        pending = list(ids)
+        while pending:
+            set_id = pending.pop()
+            if set_id in visited:
+                continue
+            visited.add(set_id)
+            entry = sets[set_id]
+            result.update(artifacts[item] for item in entry.get("directArtifactIds", []))
+            pending.extend(entry.get("transitiveDepSetIds", []))
+        return result
+
+    modules = []
+    seen = set()
+    for action in aquery["actions"]:
+        label = targets[action["targetId"]]
+        if label not in MODULES or label in seen:
+            raise ValueError(f"unexpected compile graph: {label}")
+        seen.add(label)
+        name, deps = MODULES[label]
+        declared = inputs(action["inputDepSetIds"])
+        package = Path(label.split(":")[0].removeprefix("//"))
+        sources = sorted(str(item) for item in declared if item.suffix == ".swift" and item.is_relative_to(package))
+        if not sources or any(not Path(source).is_file() for source in sources):
+            raise ValueError(f"{label} lacks its checked-in Swift sources")
+        imports = {item.stem for item in declared if item.suffix == ".swiftmodule"}
+        expected = {MODULES[dependency][0] for dependency in deps}
+        if imports != expected:
+            raise ValueError(f"{label}: expected Swift imports {expected}, found {imports}")
+        flags, sources = compiler_flags(action, sources, sdk, developer_dir)
+        modules.append({"name": name, "label": label, "srcs": sources, "deps": deps, "flags": flags})
+    if seen != set(MODULES):
+        raise ValueError(f"incomplete compile graph: {seen}")
+    return {
+        "toolchain": {"swiftc": [str(compiler)], "identity": f"{xcode.strip()}\niOS SDK {sdk_build}"},
+        "modules": modules,
+    }
+
+
+def read_citrus_report(log):
+    # The CLI writes per-step progress to stderr and its final JSON to stdout.
+    text = log.read_text()
+    return json.loads(text[text.index("{"):])["swift"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--citrus", type=Path, required=True, help="binary with the bounded Swift cache")
+    parser.add_argument("--output", type=Path, required=True, help="new directory for private logs and the report")
+    args = parser.parse_args()
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        parser.error("this experiment runs on an isolated GitHub-hosted machine")
+    if run(["git", "status", "--porcelain", "--untracked-files=no"], capture=True).strip():
+        parser.error("tracked worktree must be clean")
+    version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
+    bazel = Path(f"build-input/bazel-{version}-darwin-arm64").resolve(strict=True)
+    developer_dir = os.environ.get("DEVELOPER_DIR") or run(["/usr/bin/xcode-select", "-p"], capture=True).strip()
+    os.environ["DEVELOPER_DIR"] = developer_dir
+    output = args.output.resolve()
+    output.mkdir(mode=0o700)
+    citrus = args.citrus.resolve(strict=True)
+    def interrupt(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupt)
+    with tempfile.TemporaryDirectory(prefix="swift-pilot-", dir=output) as temp:
+        scratch = Path(temp)
+        startup = [str(bazel), f"--output_base={scratch / 'bazel'}"]
+        try:
+            aquery = run(
+                startup + ["aquery", f"mnemonic(SwiftCompile,deps({FILES}))", *BAZEL_FLAGS,
+                           "--output=jsonproto", "--include_param_files"], capture=True
+            )
+            graph = export_graph(json.loads(aquery), developer_dir)
+            graph_path = scratch / "graph.json"
+            graph_path.write_text(json.dumps(graph, indent=2))
+            commands = {
+                "bazel": startup + ["build", FILES, *BAZEL_FLAGS],
+                "citrus": ["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--json", "swift", "build", str(graph_path), FILES,
+                           "--out", str(scratch / "out"), "--cache", str(scratch / "cache")],
+            }
+            for name, command in commands.items():
+                run(command, log=output / f"prime-{name}.log")
+                run(command, log=output / f"warm-{name}.log")
+
+            measurements = {}
+            for name, (source, old, changes) in SCENARIOS.items():
+                path = Path(source)
+                original = path.read_text()
+                if original.count(old) != 1:
+                    raise ValueError(f"benchmark edit no longer matches exactly once in {source}")
+                samples = []
+                for index, replacement in enumerate(changes):
+                    order = list(commands) if (index + (name == "leaf")) % 2 == 0 else list(reversed(commands))
+                    try:
+                        path.write_text(original.replace(old, replacement))
+                        row = {"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                        for builder in order:
+                            row[builder] = run(commands[builder], log=output / f"{name}-{index}-{builder}.log")
+                        swift = read_citrus_report(output / f"{name}-{index}-citrus.log")
+                        if swift.get("cache_bytes") is None:
+                            raise ValueError("use a Citrus build with the bounded Swift cache")
+                        row["citrus_hits"] = swift["hits"]
+                        row["citrus_built"] = swift["built"]
+                        row["citrus_hit_steps"] = sorted(
+                            f"{step['module']}/{step['step']}" for step in swift["steps"] if step["outcome"] == "hit"
+                        )
+                        samples.append(row)
+                    finally:
+                        path.write_text(original)
+                    for builder in order:
+                        run(commands[builder], log=output / f"reset-{name}-{index}-{builder}.log")
+                measurements[name] = samples
+            baseline = statistics.median(row["bazel"] for rows in measurements.values() for row in rows)
+            pilot = statistics.median(row["citrus"] for rows in measurements.values() for row in rows)
+            model_path = Path(SCENARIOS["body"][0])
+            model_source = model_path.read_text()
+            try:
+                model_path.write_text(model_source + "\npublic func citrusPilotInterfaceProbe() -> Int { 1 }\n")
+                for name, command in commands.items():
+                    run(command, log=output / f"interface-{name}.log")
+                interface_edit = read_citrus_report(output / "interface-citrus.log")
+            finally:
+                model_path.write_text(model_source)
+
+            report = {
+                "commit": run(["git", "rev-parse", "HEAD"], capture=True).strip(),
+                "toolchain": graph["toolchain"]["identity"],
+                "citrus": run(["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--version"], capture=True).strip(),
+                "bazel_flags": BAZEL_FLAGS,
+                "scenarios_seconds": measurements, "bazel_median_s": baseline, "citrus_median_s": pilot,
+                "improvement": (baseline - pilot) / baseline, "meets_20_percent": pilot <= baseline * 0.8,
+                "body_edit_reuses_dependent": all(
+                    {"TlkFiles/module", "TlkFiles/objects"}.issubset(sample["citrus_hit_steps"])
+                    for sample in measurements["body"]
+                ),
+                "interface_edit_rebuilds_both": interface_edit["built"] == 4,
+                "disk_kib": {
+                    name: int(run(["du", "-sk", str(scratch / name)], capture=True).split()[0])
+                    for name in ("bazel", "out", "cache")
+                },
+            }
+            text = json.dumps(report, indent=2)
+            (output / "report.json").write_text(text + "\n")
+            print(text, flush=True)
+        finally:
+            subprocess.run(startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
+
+
+if __name__ == "__main__":
+    main()
