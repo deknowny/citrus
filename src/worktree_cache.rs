@@ -63,7 +63,9 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
                 field(repo.common.as_os_str().as_encoded_bytes());
             }
         }
-        Kind::Cargo | Kind::Next => field(repo.common.as_os_str().as_encoded_bytes()),
+        Kind::Cargo | Kind::Next | Kind::IosArtifacts => {
+            field(repo.common.as_os_str().as_encoded_bytes())
+        }
     }
     // Cargo and Next embed absolute source paths and maintain mutable build
     // state. Bazel's disk cache and pnpm's store already address blobs by content.
@@ -86,6 +88,7 @@ const KINDS: &[(&str, u64)] = &[
     ("bazel", 10),
     ("docker", 12),
     ("ios", 16),
+    ("ios_artifacts", 6),
     ("other", 12),
 ];
 
@@ -460,6 +463,7 @@ pub(crate) fn with_data<T>(
             Kind::Cargo => "cargo",
             Kind::Bazel => "bazel",
             Kind::Next => "next",
+            Kind::IosArtifacts => "ios_artifacts",
         },
     )?;
     let used = File::create(path.join(".used"))?;
