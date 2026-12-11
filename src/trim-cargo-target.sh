@@ -25,7 +25,7 @@ trim_oldest() {
     kind=$1
     while [ "$used" -gt "$limit" ]; do
         oldest=
-        for profile in ./* ./[^.]*/[^.]*; do
+        for profile in ./* ./*/*; do
             parent=${profile%/*}
             [ ! -L "$parent" ] && ! is_profile "$parent" && is_profile "$profile" || continue
             candidate=$profile
