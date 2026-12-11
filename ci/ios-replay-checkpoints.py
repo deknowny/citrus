@@ -49,7 +49,9 @@ def main():
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
     bazel = Path(f"build-input/bazel-{version}-darwin-arm64").resolve(strict=True)
     binary = args.citrus.resolve(strict=True)
-    if inputs["target"] != "//Telegram:Telegram" or "--//Telegram:disableProvisioningProfiles" not in inputs["options"]:
+    cpus = [option for option in inputs["options"] if option.startswith("--ios_multi_cpus=")]
+    if (inputs["target"] != "//Telegram:Telegram" or cpus != ["--ios_multi_cpus=sim_arm64"]
+            or "--//Telegram:disableProvisioningProfiles" not in inputs["options"]):
         raise ValueError("the phase comparison requires the captured unsigned simulator configuration")
     bazel_output = args.bazel_output_base.resolve() if args.bazel_output_base else output / "bazel"
     startup = [str(bazel), f"--output_base={bazel_output}"]
