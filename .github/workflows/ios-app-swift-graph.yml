@@ -67,6 +67,7 @@ jobs:
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
       - name: Build the reference app and compare Citrus checkpoints
+        id: checkpoints
         working-directory: snapshot
         run: |
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py --capture "$RUNNER_TEMP/app-graph" \
@@ -74,14 +75,22 @@ jobs:
             --output "$RUNNER_TEMP/checkpoints" \
             --phase resources --phase link --phase bundles --phase ipa
       - name: Compare the staged Swift and simulator app chain
+        if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
         working-directory: snapshot
         run: |
+          if [[ ! -s "$RUNNER_TEMP/checkpoints/report.json" ]]; then exit 0; fi
+          find "$RUNNER_TEMP/checkpoints" -mindepth 1 -maxdepth 1 -type d -name 'stage-*' -exec rm -rf {} +
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
             --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --output "$RUNNER_TEMP/phased" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel"
       - name: Compare one combined Citrus graph and its simulator IPA
+        if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
         working-directory: snapshot
         run: |
+          if [[ ! -s "$RUNNER_TEMP/checkpoints/report.json" ]]; then exit 0; fi
+          if [[ -d "$RUNNER_TEMP/phased" ]]; then
+            find "$RUNNER_TEMP/phased" -mindepth 1 -maxdepth 1 -type d -name 'stage-*' -exec rm -rf {} +
+          fi
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
             --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --output "$RUNNER_TEMP/combined" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel" --combined

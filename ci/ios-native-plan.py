@@ -6,6 +6,7 @@ import hashlib
 import json
 import plistlib
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -154,11 +155,11 @@ def written_content(action, outputs, filelists):
 
 def written_file(action, outputs, reference, filelists):
     content = written_content(action, outputs, filelists)
-    executable = outputs[0] not in filelists and bool((reference / outputs[0]).stat().st_mode & 0o111)
+    executable = bool((reference / outputs[0]).stat().st_mode & 0o111)
     return {"content": content, "executable": executable}
 
 
-def link_input(relative, reference, stage, replacements):
+def stage_input(relative, reference, stage, replacements, materialize=False):
     source = reference / relative
     for parent in (relative, *relative.parents):
         if parent in replacements:
@@ -177,7 +178,10 @@ def link_input(relative, reference, stage, replacements):
         if parent.is_symlink():
             raise ValueError(f"cannot add {relative} under an existing input symlink")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.symlink_to(source)
+    if materialize and source.is_file():
+        shutil.copy2(source, destination)
+    else:
+        destination.symlink_to(source)
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
                app_target=None):
@@ -194,10 +198,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     ).strip()
     actions = []
     inputs_to_stage = set()
+    catalog_files = set()
     filelists = linker_filelists(graph, selected)
     for index in selected:
         action = graph.actions[index]
         inputs = set(graph.inputs(action))
+        if action["mnemonic"] == "AssetCatalogCompile":
+            # actool's Icon Composer reader requires regular files inside
+            # .icon packages. Use the same layout for asset catalogs.
+            catalog_files.update(path for path in inputs if any(
+                parent.suffix in {".icon", ".xcassets"} for parent in path.parents
+            ))
         outputs = sorted(map(str, graph.outputs(action)))
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
@@ -226,7 +237,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
 
     stage.mkdir(mode=0o700)
     for artifact in sorted(inputs_to_stage, key=lambda path: (len(path.parts), path)):
-        link_input(artifact, reference, stage, replacements or {})
+        stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
         env=tools_env,
@@ -317,6 +328,22 @@ def artifact_contents(path):
     return {"execute_bits": executable, "sha256": digest(path)}
 
 
+def binary_difference(source, built):
+    position = 0
+    with source.open("rb") as reference, built.open("rb") as candidate:
+        while True:
+            old, new = reference.read(64 * 1024), candidate.read(64 * 1024)
+            if old != new:
+                position += next((index for index, (a, b) in enumerate(zip(old, new)) if a != b),
+                                 min(len(old), len(new)))
+                break
+            if not old:
+                return None
+            position += len(old)
+    return {"first_different_byte": position, "reference_size": source.stat().st_size,
+            "citrus_size": built.stat().st_size}
+
+
 def compare(plan, reference, stage):
     checks = {}
     for action in plan["actions"]:
@@ -344,6 +371,8 @@ def compare(plan, reference, stage):
                     )
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
+            if result.get("payload_equal") is False and (source.suffix == ".a" or source.name.endswith("_bin")):
+                result["binary_difference"] = binary_difference(source, built)
             checks[name] = result
     return checks
 
