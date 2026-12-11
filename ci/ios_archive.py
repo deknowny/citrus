@@ -1,8 +1,9 @@
 """Compare Apple static archives without unreferenced ranlib alignment bytes."""
 
-import hashlib
 import os
 import struct
+
+from ios_macho import digest_without_ranges, swift_module_hash
 
 
 def index_padding(stream):
@@ -40,17 +41,44 @@ def index_padding(stream):
     return start + end, string_size - end
 
 
+def swift_member_hashes(stream):
+    stream.seek(0)
+    if stream.read(8) != b"!<arch>\n":
+        return []
+    end = os.fstat(stream.fileno()).st_size
+    cursor = 8
+    fingerprints = []
+    while cursor < end:
+        stream.seek(cursor)
+        header = stream.read(60)
+        if not header.endswith(b"`\n"):
+            return []
+        name, size = header[:16].strip(), int(header[48:58])
+        start = stream.tell()
+        if size < 0 or start + size > end:
+            return []
+        cursor = start + size + size % 2
+        if name.startswith(b"#1/"):
+            name_size = int(name[3:])
+            if not 0 < name_size <= min(size, 4096):
+                return []
+            name = stream.read(name_size).rstrip(b"\0")
+            start += name_size
+            size -= name_size
+        if name.endswith(b".swift.o"):
+            fingerprint = swift_module_hash(stream, start, size)
+            if fingerprint:
+                fingerprints.append(fingerprint)
+    return fingerprints if cursor == end else []
+
+
 def archive_digest(path):
     with path.open("rb") as stream:
         try:
             padding = index_padding(stream)
+            fingerprints = swift_member_hashes(stream)
         except (ValueError, struct.error):
-            padding = None
-        stream.seek(0)
-        if padding is None:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
-        start, size = padding
-        digest = hashlib.sha256(stream.read(start))
-        digest.update(b"\0" * size)
-        stream.seek(size, os.SEEK_CUR)
-        return hashlib.file_digest(stream, lambda: digest).hexdigest()
+            padding, fingerprints = None, []
+        if padding:
+            fingerprints.append(padding)
+        return digest_without_ranges(stream, fingerprints)

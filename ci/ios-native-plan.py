@@ -8,6 +8,7 @@ import plistlib
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import zipfile
@@ -15,6 +16,7 @@ import zipfile
 from bazel_action_graph import ActionGraph
 from ios_archive import archive_digest
 from ios_catalog import catalog_digest
+from ios_macho import object_digest
 
 
 PHASES = {
@@ -232,8 +234,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             execute_bits = {}
             for name in outputs:
                 original = reference / name
-                if original.is_file() and not original.is_symlink():
-                    execute_bits[name] = stat.S_IMODE(original.stat().st_mode) & 0o111
+                files = original.rglob("*") if original.is_dir() and not original.is_symlink() else (original,)
+                for path in files:
+                    if path.is_file() and not path.is_symlink():
+                        execute_bits[str(path.relative_to(reference))] = stat.S_IMODE(path.stat().st_mode) & 0o111
             record.update(argv=argv, env=env, execute_bits=execute_bits)
         inputs_to_stage.update(path for path in inputs
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
@@ -302,6 +306,8 @@ def verify_pcm_consumers(plan, reference, stage):
 def digest(path):
     if path.suffix == ".a":
         return archive_digest(path)
+    if path.suffix == ".o":
+        return object_digest(path)
     if path.suffix == ".car":
         return catalog_digest(path)
     if path.suffix == ".plist":
@@ -342,6 +348,25 @@ def artifact_contents(path):
     return {"execute_bits": executable, "sha256": digest(path)}
 
 
+def load_command_at(path, offset):
+    with path.open("rb") as stream:
+        header = stream.read(32)
+        if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":
+            return None
+        count, length = struct.unpack_from("<II", header, 16)
+        if not 32 <= offset < 32 + length:
+            return None
+        for _ in range(count):
+            start = stream.tell()
+            command, size = struct.unpack("<II", stream.read(8))
+            if size < 8 or start + size > 32 + length:
+                return None
+            if start <= offset < start + size:
+                return {"command": hex(command), "offset_in_command": offset - start}
+            stream.seek(start + size)
+    return None
+
+
 def binary_difference(source, built):
     position = 0
     with source.open("rb") as reference, built.open("rb") as candidate:
@@ -355,7 +380,8 @@ def binary_difference(source, built):
                 return None
             position += len(old)
     return {"first_different_byte": position, "reference_size": source.stat().st_size,
-            "citrus_size": built.stat().st_size}
+            "citrus_size": built.stat().st_size, "reference_load_command": load_command_at(source, position),
+            "citrus_load_command": load_command_at(built, position)}
 
 
 def compare(plan, reference, stage):
