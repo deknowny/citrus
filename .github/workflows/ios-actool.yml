@@ -1,7 +1,7 @@
-name: Telenok Icon Composer staging
+name: Telenok Interface Builder replay comparison
 on:
   push:
-    branches: [codex-ios-actool-hosted]
+    branches: [codex-ios-ibtool-hosted]
 permissions:
   contents: read
 jobs:
@@ -33,18 +33,14 @@ jobs:
           ref: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
           path: snapshot
           persist-credentials: false
-      - name: Compare original, linked and materialized Icon Composer inputs
+      - name: Compare original, linked and copied StartBoard inputs
         run: |
-          candidate/target/release/citrus lane run heavy --priority agent-check -- python3 ci/ios-actool.py \
-            "$GITHUB_WORKSPACE/snapshot" "$RUNNER_TEMP/icon-evidence"
+          candidate/target/release/citrus lane run heavy --priority agent-check -- bash ci/ios-ibtool.sh \
+            "$GITHUB_WORKSPACE/snapshot/Telegram/Telegram-iOS/Base.lproj/StartBoard.xib" "$RUNNER_TEMP/nib-evidence"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-icon-evidence
-          path: |
-            ${{ runner.temp }}/icon-evidence/report.json
-            ${{ runner.temp }}/icon-evidence/*.log
-            ${{ runner.temp }}/icon-evidence/*-catalog.json
-            ${{ runner.temp }}/icon-evidence/*-output/Assets.car
+          name: ios-nib-evidence
+          path: ${{ runner.temp }}/nib-evidence
           if-no-files-found: warn
           retention-days: 7
