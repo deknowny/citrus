@@ -670,22 +670,33 @@ fn argv(command: &[String]) -> Vec<String> {
 
 /// Sample only for the first eligible waiter. Missing metrics keep the gate closed.
 fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
-    let Ok(cpus) = std::thread::available_parallelism() else {
-        return Some("CPU count unavailable");
-    };
-    let cpus = cpus.get();
-    if !crate::pool::load_average().is_some_and(|load| load <= cpus.saturating_sub(2).max(1) as f64)
-    {
-        return Some("CPU headroom (needs two idle cores on the Mac)");
+    let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
+        && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
+    // A GitHub-hosted VM serves one job and has no co-located release queue.
+    // Keep the lane and its lock and let the job use the VM's CPU and RAM.
+    if !github_hosted {
+        let Ok(cpus) = std::thread::available_parallelism() else {
+            return Some("CPU count unavailable");
+        };
+        if !crate::pool::load_average()
+            .is_some_and(|load| load <= cpus.get().saturating_sub(2).max(1) as f64)
+        {
+            return Some("CPU headroom (needs two idle cores on the Mac)");
+        }
+        if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
+            return Some("RAM headroom (needs 3 GiB available)");
+        }
     }
-    if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
-        return Some("RAM headroom (needs 3 GiB available)");
-    }
+    let disk_gib = if github_hosted { 8 } else { 28 };
     if [cwd, home().as_path()]
         .into_iter()
-        .any(|path| !crate::disk::free_bytes(path).is_some_and(|free| free >= (28_u64 << 30)))
+        .any(|path| !crate::disk::free_bytes(path).is_some_and(|free| free >= (disk_gib << 30)))
     {
-        return Some("disk headroom (needs 28 GiB free on the worktree and home volumes)");
+        return Some(if github_hosted {
+            "disk headroom (needs 8 GiB free on the GitHub-hosted runner)"
+        } else {
+            "disk headroom (needs 28 GiB free on the worktree and home volumes)"
+        });
     }
     None
 }
