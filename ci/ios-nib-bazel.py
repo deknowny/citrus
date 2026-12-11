@@ -3,7 +3,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import statistics
 import subprocess
 import sys
@@ -16,23 +15,28 @@ def main(snapshot, citrus, output):
     output.mkdir()
     workspace = output / "workspace"
     workspace.mkdir()
-    shutil.copyfile(snapshot / "Telegram/Telegram-iOS/Base.lproj/StartBoard.xib", workspace / "StartBoard.xib")
+    with (output / "ibtool.log").open("wb") as log:
+        subprocess.run([
+            "/usr/bin/xcrun", "--sdk", "iphonesimulator", "ibtool", "--compile", workspace / "StartBoard.nib",
+            "--minimum-deployment-target", "15.0", "--target-device", "iphone", "--target-device", "ipad",
+            "--module", "Telegram", snapshot / "Telegram/Telegram-iOS/Base.lproj/StartBoard.xib",
+        ], check=True, stdout=log, stderr=subprocess.STDOUT)
     (workspace / "MODULE.bazel").write_text('module(name = "nib_probe")\n')
-    (workspace / "BUILD").write_text('load(":nib.bzl", "compile_nib")\ncompile_nib(name = "nib", src = "StartBoard.xib")\n')
+    (workspace / "BUILD").write_text('load(":nib.bzl", "stage_nib")\nstage_nib(name = "nib", src = "StartBoard.nib")\n')
     (workspace / "nib.bzl").write_text('''
-def _compile_nib(ctx):
+def _stage_nib(ctx):
     out = ctx.actions.declare_directory("StartBoard")
     ctx.actions.run_shell(
-        mnemonic = "XibCompile",
+        mnemonic = "Genrule",
         inputs = [ctx.file.src],
         outputs = [out],
         arguments = [ctx.file.src.path, out.path],
         env = {"APPLE_SDK_PLATFORM": "iPhoneSimulator", "DEVELOPER_DIR": ctx.attr.developer_dir},
-        command = 'mkdir -p "$2" && /usr/bin/xcrun --sdk iphonesimulator ibtool --compile "$PWD/$2/StartBoard.nib" --minimum-deployment-target 15.0 --target-device iphone --target-device ipad --module Telegram "$PWD/$1" >&2',
+        command = 'mkdir -p "$2" && /bin/cp "$1" "$2/StartBoard.nib"',
     )
     return [DefaultInfo(files = depset([out]))]
 
-compile_nib = rule(implementation = _compile_nib, attrs = {
+stage_nib = rule(implementation = _stage_nib, attrs = {
     "src": attr.label(allow_single_file = True),
     "developer_dir": attr.string(default = "%s"),
 })
