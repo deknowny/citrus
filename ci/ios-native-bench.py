@@ -43,8 +43,14 @@ def main():
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
     binary = Path(f"build-input/bazel-{version}-darwin-arm64").resolve(strict=True)
     startup = [str(binary), f"--output_base={output / 'bazel'}"]
+    captured = json.loads(args.capture.read_text())["options"]
+    swift_copt = "--@build_bazel_rules_swift//swift:copt="
+    # The hermetic PCM provider invokes the driver directly. Keep each copt
+    # value the same while removing Make.py's literal response-file quotes.
     flags = [
-        *json.loads(args.capture.read_text())["options"],
+        *(swift_copt + arg.removeprefix(swift_copt)[1:-1]
+          if arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
+          for arg in captured),
         "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
         "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
         f"--ios_minimum_os={args.ios_minimum_os}", "--jobs=2", "--disk_cache=", "--remote_cache=",
