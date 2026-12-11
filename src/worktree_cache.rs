@@ -174,6 +174,13 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
                 }
                 _ => bail!("{} already exists with a different target", link.display()),
             }
+            // Turbopack evaluates PostCSS from generated chunks under distDir.
+            // Node's ancestor lookup then starts outside the checkout.
+            let mut modules = vec![cwd.join("node_modules")];
+            if let Some(existing) = std::env::var_os("NODE_PATH") {
+                modules.extend(std::env::split_paths(&existing));
+            }
+            command.env("NODE_PATH", std::env::join_paths(modules)?);
             command.env("NEXT_DIST_DIR", relative);
         }
     }
