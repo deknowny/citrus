@@ -33,10 +33,11 @@ def main():
     parser.add_argument("--capture", required=True, type=Path)
     parser.add_argument("--citrus", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--bazel-output-base", type=Path, help="reuse a reference build from a previous run")
     parser.add_argument("--phase", action="append", choices=native_plan.PHASES)
     args = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        parser.error("run on an isolated GitHub-hosted machine")
+    if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
+        parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     inputs = json.loads((args.capture / "capture.json").read_text())
@@ -46,14 +47,15 @@ def main():
     binary = args.citrus.resolve(strict=True)
     if inputs["target"] != "//Telegram:Telegram" or "--//Telegram:disableProvisioningProfiles" not in inputs["options"]:
         raise ValueError("the phase comparison requires the captured unsigned simulator configuration")
-    startup = [str(bazel), f"--output_base={output / 'bazel'}"]
+    bazel_output = args.bazel_output_base.resolve() if args.bazel_output_base else output / "bazel"
+    startup = [str(bazel), f"--output_base={bazel_output}"]
     flags = [*inputs["options"], "--jobs=2", "--local_resources=memory=4096", "--remote_cache=", "--disk_cache="]
     baseline = [*startup, "build", inputs["target"], *flags]
     developer = os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
         ["/usr/bin/xcode-select", "-p"], text=True
     ).strip()
     phases = args.phase or list(native_plan.PHASES)
-    results, replacements = {}, {}
+    results, replacements, candidates = {}, {}, []
     try:
         initial = timed(baseline, output / "prime-bazel.log")
         reference = Path(subprocess.check_output([*startup, "info", "execution_root"], text=True).strip())
@@ -63,14 +65,18 @@ def main():
             result = {}
             results[phase] = result
             try:
+                if not native_plan.action_slice(graph, set(), [phase], app_target=inputs["target"]):
+                    result["skipped"] = "no actions in the simulator IPA dependency graph"
+                    continue
                 plan = native_plan.stage_plan(
-                    graph, reference, stage, set(), Path(developer), [phase], replacements
+                    graph, reference, stage, set(), Path(developer), [phase], replacements,
+                    app_target=inputs["target"],
                 )
                 plan_path = output / f"plan-{phase}.json"
                 plan_path.write_text(json.dumps(plan, indent=2) + "\n")
                 candidate = [
                     "/usr/bin/env", "CITRUS_NO_PIN=1", str(binary), "--json", "ios", "compile",
-                    str(plan_path), "--root", str(stage), "--cache", str(output / "cache"), "--jobs", "2",
+                    str(plan_path), "--root", str(stage), "--jobs", "2",
                 ]
                 prime = timed(candidate, output / f"prime-{phase}.log")
                 measurements = {"bazel_app": [], "citrus_phase": []}
@@ -87,17 +93,39 @@ def main():
                     actions=len(plan["actions"]), first_citrus_s=prime, outputs=len(comparisons),
                     matched=len(exact), warm=measurements,
                     median={name: statistics.median(values) for name, values in measurements.items()},
+                    citrus_cache_bytes=json.loads((output / f"{phase}-citrus_phase-2.log").read_text())["ios"]["cache_bytes"],
                 )
+                candidates.append((phase, candidate))
                 # Only equal outputs may feed the next action group.
                 replacements.update((Path(name), stage / name) for name in exact)
             except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
                 result["error"] = str(error)
-            print(f"{phase} {json.dumps(result)}", flush=True)
-            (output / "report.json").write_text(json.dumps({
-                "bazel_app_prime_s": initial, "configuration": inputs, "phases": results,
-            }, indent=2) + "\n")
-        if any("error" in step or step["matched"] != step["outputs"] for step in results.values()):
+            finally:
+                print(f"{phase} {json.dumps(result)}", flush=True)
+                (output / "report.json").write_text(json.dumps({
+                    "bazel_app_prime_s": initial, "configuration": inputs, "phases": results,
+                }, indent=2) + "\n")
+        if any("error" in step or step.get("matched") != step.get("outputs") for step in results.values()):
             raise SystemExit("phase parity is incomplete; see report.json")
+        if phases == list(native_plan.PHASES):
+            total = {"bazel_app": [], "citrus_checkpoints": []}
+            for index in range(3):
+                order = [("bazel_app", [("app", baseline)]), ("citrus_checkpoints", candidates)]
+                if index % 2:
+                    order.reverse()
+                for name, commands in order:
+                    start = time.monotonic()
+                    for phase, command in commands:
+                        timed(command, output / f"paired-{name}-{phase}-{index}.log")
+                    total[name].append(time.monotonic() - start)
+            report_path = output / "report.json"
+            report = json.loads(report_path.read_text())
+            report["paired_warm_no_change"] = {
+                "seconds": total,
+                "median": {name: statistics.median(samples) for name, samples in total.items()},
+                "remaining_inputs": "Bazel-generated bootstrap artifacts in the configured execroot",
+            }
+            report_path.write_text(json.dumps(report, indent=2) + "\n")
     finally:
         subprocess.run([*startup, "shutdown"], stdout=subprocess.DEVNULL, check=False)
 

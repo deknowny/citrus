@@ -6,6 +6,7 @@ import hashlib
 import json
 import plistlib
 from pathlib import Path
+import stat
 import subprocess
 import zipfile
 
@@ -13,30 +14,62 @@ from bazel_action_graph import ActionGraph
 
 
 PHASES = {
-    "clang": {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"},
     "swift": {"SwiftCompile", "SwiftCompileModuleInterface"},
+    "clang": {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"},
     "resources": {"AssetCatalogCompile", "MetalCompile", "MetallibCompile", "XibCompile", "CopyPng",
-                  "CompileInfoPlist", "CompileRootInfoPlist", "IntentGenerate"},
+                  "CompileInfoPlist", "CompileRootInfoPlist", "IntentGenerate", "Genrule",
+                  "ProcessEntitlementsFiles", "ProcessSimulatorEntitlementsFile", "ProcessDEREntitlements"},
     "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip"},
-    "bundles": {"BundleApp", "SwiftStdlibCopy"},
-    "ipa": {"ProcessAndSign"},
+    "bundles": {"BundleApp", "ProcessAndSign"},
+    "ipa": {"BundleApp", "ProcessAndSign", "SwiftStdlibCopy"},
 }
 GENERATORS = {"FileWrite", "TemplateExpand"}
 
 
 def simulator_action(graph, action):
-    environment = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
+    environment = action_environment(action)
     if environment.get("APPLE_SDK_PLATFORM") == "iPhoneSimulator":
         return True
     return any(len(path.parts) > 1 and path.parts[0] == "bazel-out" and path.parts[1].startswith("ios_sim_arm64")
                for path in graph.outputs(action))
 
 
-def action_slice(graph, labels, phases):
-    mnemonics = set().union(*(PHASES[phase] for phase in phases))
-    eligible = {
+def action_environment(action):
+    return {entry["key"]: entry.get("value", "") for entry in action.get("environmentVariables", [])}
+
+
+def app_dependency_actions(graph, target):
+    final = [
         index for index, action in enumerate(graph.actions)
-        if action["mnemonic"] in mnemonics and simulator_action(graph, action)
+        if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
+        and any(path.suffix == ".ipa" for path in graph.outputs(action))
+        and simulator_action(graph, action)
+    ]
+    if len(final) != 1:
+        raise ValueError(f"expected a single simulator IPA action for {target}, found {len(final)}")
+    seen = set()
+    while final:
+        index = final.pop()
+        if index in seen:
+            continue
+        seen.add(index)
+        final.extend(producer for artifact in graph.input_ids(graph.actions[index])
+                     for producer in graph.producers.get(artifact, ()))
+    return seen
+
+
+def action_slice(graph, labels, phases, app_target=None):
+    available = app_dependency_actions(graph, app_target) if app_target else range(len(graph.actions))
+    main = app_target or "//Telegram:Telegram"
+    eligible = {
+        index for index in available
+        if simulator_action(graph, graph.actions[index])
+        and any(
+            graph.actions[index]["mnemonic"] in PHASES[phase]
+            and (phase != "bundles" or graph.label(graph.actions[index]) != main)
+            and (phase != "ipa" or graph.label(graph.actions[index]) == main)
+            for phase in phases
+        )
     }
     selected = {
         index for index in eligible
@@ -96,8 +129,9 @@ def link_input(relative, reference, stage, replacements):
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.symlink_to(source)
 
-def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None):
-    selected = action_slice(graph, labels, phases)
+def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
+               app_target=None):
+    selected = action_slice(graph, labels, phases, app_target)
     if not selected:
         raise ValueError("the configured simulator graph contains no selected actions")
     staged_outputs = {
@@ -123,10 +157,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             if not program.is_absolute():
                 inputs.add(program)
                 argv[0] = str(stage / program)
-            env = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
+            env = action_environment(action)
             env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             record.update(argv=argv, env=env)
-        inputs_to_stage.update(inputs - staged_outputs)
+        inputs_to_stage.update(path for path in inputs
+                               if not any(parent in staged_outputs for parent in (path, *path.parents)))
         record["inputs"] = sorted(map(str, inputs))
         actions.append(record)
 
@@ -147,9 +182,12 @@ def object_symbols(path):
     return sorted(line for line in output.splitlines() if line and not line.endswith(":"))
 
 
-def pcm_info(path):
+def pcm_info(path, root, action):
+    argv = action["argv"]
     output = subprocess.check_output(
-        ["/usr/bin/xcrun", "clang", "-module-file-info", str(path)], text=True,
+        ["/usr/bin/xcrun", "swift-frontend", "-dump-pcm", str(path.relative_to(root)), "-o", "-",
+         "-target", argv[argv.index("-target") + 1], "-sdk", action["env"]["SDKROOT"]],
+        cwd=root, env={**action["env"], "PATH": "/usr/bin:/bin"}, text=True,
     )
     lines = [line.strip() for line in output.splitlines()]
     names = [line for line in lines if line.startswith("Module name:")]
@@ -170,22 +208,26 @@ def digest(path):
 def artifact_contents(path):
     if path.is_symlink():
         return {"link": str(path.readlink())}
+    executable = stat.S_IMODE(path.stat().st_mode) & 0o111
     if path.is_dir():
         return {
-            str(child.relative_to(path)): {"directory": True} if child.is_dir() and not child.is_symlink() else artifact_contents(child)
-            for child in sorted(path.rglob("*"))
+            "children": {child.name: artifact_contents(child) for child in sorted(path.iterdir())},
         }
     if path.suffix in (".zip", ".ipa"):
         with zipfile.ZipFile(path) as archive:
-            return {
-                "entries": {
-                    item.filename: (
-                        item.external_attr >> 16, hashlib.file_digest(archive.open(item), "sha256").hexdigest()
+            entries = {}
+            for entry in archive.infolist():
+                if entry.filename in entries:
+                    raise ValueError(f"{path.name}: duplicate archive entry {entry.filename}")
+                with archive.open(entry) as stream:
+                    entries[entry.filename] = (
+                        entry.external_attr >> 16, hashlib.file_digest(stream, "sha256").hexdigest()
                     )
-                    for item in archive.infolist()
-                }
+            return {
+                "execute_bits": executable,
+                "entries": entries,
             }
-    return {"sha256": digest(path)}
+    return {"execute_bits": executable, "sha256": digest(path)}
 
 
 def compare(plan, reference, stage):
@@ -197,9 +239,11 @@ def compare(plan, reference, stage):
                 raise ValueError(f"missing compiler output {name}")
             result = {"artifact_equal": artifact_contents(source) == artifact_contents(built)}
             if source.suffix == ".o":
-                result["defined_symbols_equal"] = object_symbols(source) == object_symbols(built)
+                result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
-                result["module_names_equal"] = pcm_info(source) == pcm_info(built)
+                result["module_names_equal"] = result["artifact_equal"] or (
+                    pcm_info(source, reference, action) == pcm_info(built, stage, action)
+                )
             checks[name] = result
     return checks
 
@@ -211,6 +255,7 @@ def main():
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--phase", action="append", choices=PHASES, help="configured action group (default: clang)")
+    parser.add_argument("--app-target", help="limit the configured graph to inputs of this simulator IPA")
     parser.add_argument("--label", action="append", default=[], help="select one or more configured action labels")
     parser.add_argument("--compare", action="store_true", help="compare the already built stage")
     args = parser.parse_args()
@@ -222,7 +267,10 @@ def main():
     else:
         developer_dir = Path(subprocess.check_output(["/usr/bin/xcode-select", "-p"], text=True).strip())
         graph = ActionGraph(json.loads(args.aquery.read_text()))
-        plan = stage_plan(graph, reference, stage, set(args.label), developer_dir, args.phase or ("clang",))
+        plan = stage_plan(
+            graph, reference, stage, set(args.label), developer_dir, args.phase or ("clang",),
+            app_target=args.app_target,
+        )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
 
