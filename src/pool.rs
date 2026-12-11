@@ -1025,6 +1025,8 @@ pub struct AgentOptions {
     pub target_util: Option<f64>,
     /// The most disk the Cargo target directories of the slots may use together (GiB, default 200).
     pub cache_gib: Option<u64>,
+    pub cargo_target_gib: u64,
+    pub cargo_target_min_free_gib: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1109,6 +1111,8 @@ struct Machine {
     docker: bool,
     native: bool,
     cache: PathBuf,
+    cargo_target_gib: u64,
+    cargo_target_min_free_gib: u64,
     /// SQL `like` patterns of checks this agent never takes.
     decline: Vec<String>,
 }
@@ -1240,6 +1244,8 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
         docker: platform.is_some(),
         native: options.native,
         cache: cache_root(),
+        cargo_target_gib: options.cargo_target_gib,
+        cargo_target_min_free_gib: options.cargo_target_min_free_gib,
         decline: options.decline.clone(),
     };
     std::fs::create_dir_all(&machine.cache)?;
@@ -2763,6 +2769,43 @@ fn slot_targets(image: &str) -> Vec<String> {
     names
 }
 
+/// Run after the executor and its test stacks have stopped, under the same
+/// slot lock. The helper uses only the target volume and the existing image.
+fn trim_target_volume(slot: &crate::slots::Slot, image: &str, volume: &str, limit_gib: u64) {
+    // Even if the Docker client lost its connection, its container may still
+    // be alive. Do not mount a volume another container still references.
+    if !volume
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        || !crate::slots::volume_unused(volume)
+    {
+        return;
+    }
+    let mut command = Command::new("docker");
+    command
+        .args(["run", "--rm", "--network", "none", "--user", "0:0"])
+        .args(["--entrypoint", "/bin/sh", "--workdir", "/target", "--mount"])
+        .arg(format!(
+            "type=volume,source={volume},target=/target,volume-nocopy"
+        ))
+        .args([image, "-c", include_str!("trim-cargo-target.sh"), "citrus"])
+        .arg(limit_gib.saturating_mul(1 << 20).to_string())
+        .stdin(Stdio::null());
+    inherit_fd(&mut command, slot.lock_fd());
+    match command.output() {
+        Ok(output) if output.status.success() => {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                eprintln!("citrus agent: {volume}: {line}");
+            }
+        }
+        Ok(output) => eprintln!(
+            "citrus agent: trim {volume}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => eprintln!("citrus agent: trim {volume}: {error}"),
+    }
+}
+
 fn execute(
     client: &mut Client,
     machine: &Machine,
@@ -2889,6 +2932,8 @@ fn execute(
     let desktop = in_container && std::env::consts::OS != "linux";
     let tree_volume = desktop.then(|| format!("{name}-tree"));
     let mut command;
+    let mut target_volumes = Vec::new();
+    let mut target_image = None;
     let mut envfile: Option<EnvFile> = None;
     if in_container {
         emit(
@@ -2954,16 +2999,18 @@ fn execute(
         // Cargo's target directories belong to the slot: what Cargo built in
         // this tree's path is only ever used in this tree's path.
         for name in slot_targets(&image) {
-            let source = if std::env::consts::OS == "linux" {
+            let source = if !desktop {
                 let dir = slot.cache(&name);
                 std::fs::create_dir_all(&dir)?;
                 dir.to_string_lossy().into_owned()
             } else {
-                format!(
+                let volume = format!(
                     "citrus-slot-{}-{}-{name}",
                     short_hash(&run.repo),
                     slot.index
-                )
+                );
+                target_volumes.push(volume.clone());
+                volume
             };
             command
                 .arg("-v")
@@ -3004,6 +3051,9 @@ fn execute(
             "-e",
             "GIT_CONFIG_VALUE_0=*",
         ]);
+        if desktop {
+            target_image = Some(image.clone());
+        }
         command.arg(image).args(with_prepare(
             &run.prepare,
             "/usr/local/bin/citrus-pool",
@@ -3280,6 +3330,11 @@ fn execute(
             .stderr(Stdio::null())
             .status();
     }
+    if let Some(image) = target_image {
+        for volume in target_volumes {
+            trim_target_volume(&slot, &image, &volume, machine.cargo_target_gib);
+        }
+    }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
         return Err(Stopped.into());
@@ -3494,6 +3549,13 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
         "delete from citrus.runs where closed < now() - interval '7 days'",
         &[],
     )?;
+    if machine.docker && cfg!(target_os = "macos") {
+        crate::slots::evict_volume_under_pressure(
+            &machine.cache.join("slots"),
+            &home(),
+            machine.cargo_target_min_free_gib.saturating_mul(1 << 30),
+        );
+    }
     // Slots nobody used for two weeks go with their build directories.
     if let Ok(repos) = std::fs::read_dir(machine.cache.join("slots")) {
         for repo in repos.flatten() {

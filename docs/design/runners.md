@@ -127,6 +127,19 @@ incremental data; above the total, the least recently used slots' build director
 are emptied; Docker's build cache is kept to 30 GB and images unused for three days
 are dropped. Only caches: a check that needs one rebuilds it.
 
+Docker Desktop's per-slot Cargo volumes have a separate post-run budget,
+`--cargo-target-gib` (12 GiB per volume by default). Over budget, the agent drops
+incremental caches first, then whole Cargo profiles in order of last use
+(the latest access or write to a file in the profile). Cargo rebuilds evicted
+profiles on demand. This is measured in allocated blocks, and files outside
+Cargo profiles are left alone.
+
+On macOS, if the filesystem containing the agent user's home directory has less
+than `--cargo-target-min-free-gib` free (32 GiB by default, 0 to disable), each
+minute the agent tries to remove one Cargo target volume from an idle slot,
+oldest slot first. The slot stays locked during either operation. Docker Desktop
+may take time to reclaim those blocks on the host.
+
 ### Sharing a machine with production
 
 On Linux an agent adapts by itself (`--fixed` turns it off). Every two seconds
