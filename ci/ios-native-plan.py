@@ -218,13 +218,16 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             target, = inputs
             record["link"] = str(target)
         else:
-            argv = graph.argv(action)
+            argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
             program = Path(argv[0])
             if not program.is_absolute():
                 inputs.add(program)
                 argv[0] = str(stage / program)
             env = action_environment(action)
-            env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
+            if env.get("APPLE_SDK_PLATFORM"):
+                # Bazel's Apple wrapper resolves these for Apple tool
+                # actions. Generic Genrules configure their own SDK.
+                env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             execute_bits = {}
             for name in outputs:
                 original = reference / name

@@ -73,6 +73,13 @@ class ActionGraph:
             command.extend(params.get(arg[1:], [arg]) if arg.startswith("@") else [arg])
         return command
 
+    @staticmethod
+    def swift_argv(action):
+        # Bazel's Swift response-file parser removes the quotes retained in
+        # aquery's Make.py compiler options, such as "-j" and "2".
+        return [arg[1:-1] if arg.startswith('"') and arg.endswith('"') else arg
+                for arg in ActionGraph.argv(action)]
+
     def inventory(self):
         return {
             "actions": len(self.actions),

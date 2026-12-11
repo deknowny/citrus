@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare compile-only iOS simulator subgraphs with warm caches under mac-xcode.
+"""Compare compile-only iOS simulator subgraphs with warm caches under the heavy lane.
 
 Run in a dedicated clean worktree after setup-worktree. Run Make.py query once
 to prepare its build-input configuration repository and pinned Bazel binary.
@@ -79,7 +79,7 @@ def run(command, *, capture=False, log=None):
 
 def compiler_flags(action, sources, sdk, developer_dir):
     # rules_swift's worker unquotes strings from Make.py's copt values.
-    argv = [arg[1:-1] if arg.startswith('"') and arg.endswith('"') else arg for arg in ActionGraph.argv(action)]
+    argv = ActionGraph.swift_argv(action)
     # The executable prefix is swift_worker [xcrun] swiftc. The first flag
     # starts the compiler's own arguments.
     if "-const-gather-protocols-file" in argv:
@@ -178,10 +178,14 @@ def main():
     parser.add_argument("--diagnostics", action="store_true")
     parser.add_argument("--verify-artifacts", action="store_true", help="compare Swift module bytes and defined symbols")
     parser.add_argument("--bazel-local", action="store_true")
+    parser.add_argument("--global-bazel-only", action="store_true",
+                        help="compare incremental Citrus with the warm worker and shared Clang cache")
     parser.add_argument("--output", type=Path, required=True, help="new directory for private logs and the report")
     args = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        parser.error("run on an isolated GitHub-hosted machine")
+    if args.global_bazel_only and (not args.candidate or args.bazel_local):
+        parser.error("--global-bazel-only needs --candidate and cannot combine with --bazel-local")
+    if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
+        parser.error("run through citrus lane run heavy --priority agent-check")
     if run(["git", "status", "--porcelain", "--untracked-files=no"], capture=True).strip():
         parser.error("tracked worktree must be clean")
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
@@ -221,7 +225,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="swift-pilot-", dir=output) as temp:
         scratch = Path(temp)
         startup = [str(bazel), f"--output_base={scratch / 'bazel'}"]
-        global_startup = [str(bazel), f"--output_base={scratch / 'bazel-global'}"]
+        global_startup = (
+            startup if args.global_bazel_only else [str(bazel), f"--output_base={scratch / 'bazel-global'}"]
+        )
         local_startup = [str(bazel), f"--output_base={scratch / 'bazel-local'}"]
         try:
             aquery = run(
@@ -246,6 +252,8 @@ def main():
                 "citrus": ["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--json", "swift", "build", str(graph_path), *roots,
                            "--out", str(scratch / "out"), "--cache", str(scratch / "cache")],
             }
+            if args.global_bazel_only:
+                commands = {}
             if candidate:
                 commands["bazel-global"] = global_startup + [
                     "build", *bazel_targets, *(flag if flag != "--features=-swift.use_global_module_cache"
@@ -287,6 +295,10 @@ def main():
             if candidate and not any(name.startswith("batch-") for name in commands):
                 raise RuntimeError("no batch variant completed the priming build")
 
+            swift_builder = "citrus" if "citrus" in commands else next(
+                name for name in commands if name.startswith("batch-")
+            )
+            bazel_builder = "bazel-global" if args.global_bazel_only else "bazel"
             measurements = {}
             for name, (source, old, changes) in SCENARIOS.items():
                 path = Path(source)
@@ -318,7 +330,7 @@ def main():
                                     raise ValueError(f"{builder} did not compile the edit in a worker; see {log}")
                                 if "disk cache hit" in summary or "remote cache hit" in summary:
                                     raise ValueError(f"{builder} retrieved a cached action; see {log}")
-                        swift = read_citrus_report(output / f"{name}-{index}-citrus.log")
+                        swift = read_citrus_report(output / f"{name}-{index}-{swift_builder}.log")
                         if swift.get("cache_bytes") is None:
                             raise ValueError("use a Citrus build with the bounded Swift cache")
                         row["citrus_hits"] = swift["hits"]
@@ -336,8 +348,8 @@ def main():
                     for builder in order:
                         run(commands[builder], log=output / f"reset-{name}-{index}-{builder}.log")
                 measurements[name] = samples
-            baseline = statistics.median(row["bazel"] for rows in measurements.values() for row in rows)
-            pilot = statistics.median(row["citrus"] for rows in measurements.values() for row in rows)
+            baseline = statistics.median(row[bazel_builder] for rows in measurements.values() for row in rows)
+            pilot = statistics.median(row[swift_builder] for rows in measurements.values() for row in rows)
             model_path = Path(SCENARIOS["body"][0])
             model_source = model_path.read_text()
             artifact_checks = {}
@@ -345,7 +357,7 @@ def main():
                 model_path.write_text(model_source + "\npublic func citrusPilotInterfaceProbe() -> Int { 1 }\n")
                 for name, command in commands.items():
                     run(command, log=output / f"interface-{name}.log")
-                interface_edit = read_citrus_report(output / "interface-citrus.log")
+                interface_edit = read_citrus_report(output / f"interface-{swift_builder}.log")
                 if args.verify_artifacts:
                     reference = global_startup if candidate else startup
                     execroot = Path(run([*reference, "info", "execution_root"], capture=True).strip())
@@ -408,10 +420,13 @@ def main():
                 "scenarios_seconds": measurements, "bazel_median_s": baseline, "citrus_median_s": pilot,
                 "improvement": (baseline - pilot) / baseline, "meets_20_percent": pilot <= baseline * 0.8,
                 "body_edit_reuses_dependent": all(
-                    {"TlkFiles/module", "TlkFiles/objects"}.issubset(sample["citrus_hit_steps"])
+                    ({"TlkFiles/batch"} if args.global_bazel_only else {"TlkFiles/module", "TlkFiles/objects"})
+                    .issubset(sample["citrus_hit_steps"])
                     for sample in measurements["body"]
                 ),
-                "interface_edit_rebuilds_both": interface_edit["built"] == 4,
+                "interface_edit_rebuilds_both": {"TlkModel", "TlkFiles"}.issubset(
+                    step["module"] for step in interface_edit["steps"] if step["outcome"] == "built"
+                ),
                 "variants": variants,
                 "variant_failures": failures,
                 "artifact_checks": artifact_checks,
@@ -424,12 +439,13 @@ def main():
             }
             text = json.dumps(report, indent=2)
             (output / "report.json").write_text(text + "\n")
-            print(text, flush=True)
+            print(json.dumps({"variants": variants, "disk_kib": report["disk_kib"]}, indent=2), flush=True)
         finally:
             if candidate:
                 if args.bazel_local:
                     subprocess.run(local_startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
-                subprocess.run(global_startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
+                if global_startup != startup:
+                    subprocess.run(global_startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
             subprocess.run(startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
 
 
