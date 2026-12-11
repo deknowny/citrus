@@ -53,3 +53,25 @@ jobs:
           for f in "$RUNNER_TEMP"/swift-pilot/*.log; do
             if test -f "$f"; then tail -n 40 "$f"; fi
           done
+  pin-binary:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 2d8cccaa2bd8ebbcbe66f5699c90f279cc05ea4f
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --locked
+          target/debug/citrus --version
+          test "$(target/debug/citrus --version | sed -E 's/.*\(([^)]+)\).*/\1/')" = 2d8cccaa2bd8ebbcbe66f5699c90f279cc05ea4f
+          tar -czf "$RUNNER_TEMP/citrus-darwin-arm64.tgz" -C target/debug citrus
+      - uses: actions/upload-artifact@v7
+        with:
+          name: citrus-2d8ccca-darwin-arm64
+          path: ${{ runner.temp }}/citrus-darwin-arm64.tgz
+          if-no-files-found: error
+          retention-days: 7

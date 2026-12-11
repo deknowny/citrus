@@ -38,7 +38,7 @@ SCENARIOS = {
 OUTPUT_ARGUMENTS = {
     "-emit-module-path", "-emit-module-doc-path", "-emit-module-source-info-path",
     "-emit-objc-header-path", "-output-file-map", "-serialize-diagnostics-path",
-    "-emit-dependencies-path", "-index-store-path", "-index-unit-output-path",
+    "-emit-dependencies-path", "-index-store-path", "-index-unit-output-path", "-emit-const-values-path",
     "-o", "-module-name", "-I", "-module-cache-path",
 }
 OUTPUT_FLAGS = {
@@ -76,6 +76,11 @@ def compiler_flags(action, sources, sdk, developer_dir):
             argv.append(arg)
     # The executable prefix is swift_worker [xcrun] swiftc. The first flag
     # starts the compiler's own arguments.
+    if "-const-gather-protocols-file" in argv:
+        position = argv.index("-const-gather-protocols-file")
+        if argv[position - 1] != "-Xfrontend" or argv[position + 1] != "-Xfrontend":
+            raise ValueError("unexpected constant extraction arguments")
+        del argv[position - 1:position + 3]
     flags = iter(argv[next(index for index, value in enumerate(argv) if value.startswith("-")):])
     result = []
     ordered_sources = []
