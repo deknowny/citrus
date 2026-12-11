@@ -187,6 +187,7 @@ def read_citrus_report(log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--citrus", type=Path, required=True, help="binary with the bounded Swift cache")
+    parser.add_argument("--skip-module-bodies", action="store_true")
     parser.add_argument("--output", type=Path, required=True, help="new directory for private logs and the report")
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
@@ -214,6 +215,8 @@ def main():
             )
             (output / "aquery.json").write_text(aquery)
             graph = export_graph(json.loads(aquery), developer_dir)
+            if args.skip_module_bodies:
+                graph["toolchain"]["module_flags"] = ["-experimental-skip-non-inlinable-function-bodies"]
             graph_path = scratch / "graph.json"
             graph_path.write_text(json.dumps(graph, indent=2))
             commands = {
@@ -270,6 +273,7 @@ def main():
                 "toolchain": graph["toolchain"]["identity"],
                 "citrus": run(["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--version"], capture=True).strip(),
                 "bazel_flags": BAZEL_FLAGS,
+                "module_flags": graph["toolchain"].get("module_flags", []),
                 "scenarios_seconds": measurements, "bazel_median_s": baseline, "citrus_median_s": pilot,
                 "improvement": (baseline - pilot) / baseline, "meets_20_percent": pilot <= baseline * 0.8,
                 "body_edit_reuses_dependent": all(
