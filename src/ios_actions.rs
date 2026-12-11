@@ -119,7 +119,12 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
         ensure!(!action.outputs.is_empty(), "{}: no outputs", action.label);
         for (output, &bits) in &action.execute_bits {
             ensure!(
-                action.outputs.contains(output) && bits & !0o111 == 0,
+                relative(output)
+                    && action
+                        .outputs
+                        .iter()
+                        .any(|declared| output.starts_with(declared))
+                    && bits & !0o111 == 0,
                 "{}: invalid execute bits for {}",
                 action.label,
                 output.display()
@@ -561,7 +566,7 @@ impl Build<'_> {
                 }
             }
             for (relative, &bits) in &action.execute_bits {
-                set_execute_bits(&self.root.join(relative), bits)?;
+                set_execute_bits(&self.output_path(relative)?, bits)?;
             }
             let scratch = self.cache.scratch(&key)?;
             for (i, path) in outputs.iter().enumerate() {
@@ -789,7 +794,7 @@ mod tests {
                 {"label": "generate", "write": {"content": "#!/bin/sh\nmkdir tree\nprintf asset > tree/result\n",
                   "executable": true}, "inputs": [], "outputs": ["generate.sh"]},
                 {"label": "tool", "argv": [root.join("generate.sh")],
-                  "inputs": ["generate.sh"], "outputs": ["tree"]},
+                  "inputs": ["generate.sh"], "outputs": ["tree"], "execute_bits": {"tree/result": 73}},
                 {"label": "consume", "argv": ["/bin/cp", "tree/result", "copy"],
                   "inputs": ["tree/result"], "outputs": ["copy"], "execute_bits": {"copy": 73}},
             ],
@@ -801,6 +806,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let permissions = root.join("copy").metadata().unwrap().permissions();
         assert_eq!(permissions.mode() & 0o111, 0o111);
+        let packed = root.join("tree/result").metadata().unwrap().permissions();
+        assert_eq!(packed.mode() & 0o111, 0o111);
         assert_eq!(
             std::fs::read_to_string(root.join("tree/result")).unwrap(),
             "asset"
