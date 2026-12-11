@@ -4,10 +4,15 @@
 //! The first stage of a Citrus builder for an iOS app that Bazel builds today
 //! (the Telenok fork). It reads a module graph (JSON: modules, their sources,
 //! dependencies and flags; an exporter on the project's side writes it) and
-//! builds the closure of the requested modules in two steps per module:
+//! builds the closure of the requested modules. Split compilation uses two steps:
 //!
 //! - **module**: `swiftc -emit-module`, the `.swiftmodule` dependents import;
 //! - **objects**: `swiftc -c`, the object files the link needs.
+//!
+//! An opt-in incremental batch runs one driver invocation for both outputs.
+//! Its mutable workspace is scoped to the checkout and invalidated by changes
+//! to compiler options or imported interfaces. The immutable result still
+//! uses the exact source digests.
 //!
 //! A dependent's module step waits only for its dependencies' module steps,
 //! not for their objects, so the long chain of large modules is pipelined.
@@ -18,11 +23,12 @@
 //! above it. Results live in a content-addressed store (`--cache`, default
 //! `~/.cache/citrus/swift`) shared by every checkout of the machine and are
 //! copied into `--out` (APFS clones on macOS). The store retains up to 6 GB
-//! after a build, evicting least recently used steps. One build per store
+//! after a build, evicting least recently used entries, including driver
+//! workspaces and the optional shared SDK module cache. One build per store
 //! holds the lease through materialization and eviction; compiler jobs within
 //! that build still run in parallel. Worktree outputs are outside the budget.
 //!
-//! Not yet: incremental compilation inside a module, C/Objective-C modules,
+//! Not yet: C/Objective-C modules,
 //! resources, linking, bundling and signing, a shared remote store. The
 //! design and the stages to replacing Bazel are in the Telenok fork's
 //! documentation (garvis `docs/telenok/citrus-ios-builder.md`).
@@ -1078,14 +1084,18 @@ if '-emit-module' in a:
     iface = sorted(l for t in text.values() for l in t.splitlines() if l.startswith('public '))
     open(opt('-emit-module-path'), 'w').write('\n'.join(iface))
     step = 'module'
-else:
+if '-c' in a:
+    step = 'objects'
     if '-wmo' in a:
         open(opt('-o'), 'w').write('wmo')
     else:
         m = json.load(open(opt('-output-file-map')))
+        if '-incremental' in a:
+            record = m['']['swift-dependencies']
+            step = 'batch-warm' if os.path.isfile(record) else 'batch-cold'
+            open(record, 'w').close()
         for s in srcs:
             open(m[s]['object'], 'w').write(hashlib.sha256(text[s].encode()).hexdigest())
-    step = 'objects'
 log = opt('--fake-log')
 if log:
     open(log, 'a').write(opt('-module-name') + ' ' + step + '\n')
@@ -1196,6 +1206,54 @@ if log:
         store.clear_scratch().unwrap();
         assert!(!partial.exists());
         assert_eq!(store.prune(0).unwrap(), (0, 1));
+    }
+
+    #[test]
+    fn incremental_state_reuses_interfaces_and_checks_preserved_source_times() {
+        let fixture = Fixture::new();
+        let mut graph = fixture.graph(serde_json::json!([]));
+        graph.modules[0].incremental = true;
+        graph.modules[1].incremental = true;
+        graph.toolchain.share_module_cache = true;
+        let options = fixture.options("src", &["Mid"]);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(calls, ["Base batch-cold", "Mid batch-cold"]);
+        assert_eq!(fixture.build(&graph, &options).0.hits, 2);
+
+        let source = options.root.join("Base/a.swift");
+        let initial_mtime = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let interface = options.out.join("Base/module/Base.swiftmodule");
+        let interface_mtime = std::fs::metadata(&interface).unwrap().modified().unwrap();
+        let set_time = |time| {
+            File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+        };
+
+        fixture.write("src/Base/a.swift", "public func base() {}\nlet body = 2\n");
+        let edited_at = initial_mtime + std::time::Duration::from_secs(2);
+        set_time(edited_at);
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!((report.built, report.hits), (1, 1));
+        assert_eq!(calls, ["Base batch-warm"]);
+        assert_eq!(
+            std::fs::metadata(interface).unwrap().modified().unwrap(),
+            interface_mtime
+        );
+
+        fixture.write("src/Base/a.swift", "public func base() {}\nlet body = 3\n");
+        set_time(edited_at);
+        assert_eq!(fixture.build(&graph, &options).1, ["Base batch-cold"]);
+
+        fixture.write("src/Base/a.swift", "public func changed() {}\n");
+        set_time(edited_at + std::time::Duration::from_secs(2));
+        let (report, calls) = fixture.build(&graph, &options);
+        assert_eq!(report.error, None);
+        assert_eq!(calls, ["Base batch-warm", "Mid batch-cold"]);
     }
 
     #[test]
