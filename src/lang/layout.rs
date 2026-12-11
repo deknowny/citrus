@@ -1,9 +1,10 @@
-//! `citrus fmt`: the layout of a `.ci` file. Indentation follows the
+//! `citrus fmt`: the layout of a Hrust source file. Indentation follows the
 //! brackets (four spaces a level), lines lose trailing spaces, runs of blank
 //! lines become one and the file ends with one newline. Words, strings and
 //! comments stay as written, so formatting never changes what a file means.
 
 /// The formatted text of a `.ci` file.
+#[cfg(test)]
 pub fn format(text: &str) -> String {
     format_lines(text, |_, line, open_string| scan(line, open_string), &[])
 }
@@ -206,6 +207,7 @@ fn apply(levels: &mut Vec<usize>, scan: &Scan) {
 }
 
 /// Brackets of one line outside strings and comments.
+#[cfg(test)]
 fn scan(line: &str, in_string: bool) -> Scan {
     let mut scan = Scan {
         leading_closers: 0,

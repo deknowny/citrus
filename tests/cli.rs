@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod support;
+
 /// The citrus under test, without the environment of a Citrus that runs these
 /// tests: a pool agent sets CITRUS_PROTOCOL, CITRUS_BIN, CITRUS_AGENT_POOL…
 fn citrus_command() -> Command {
@@ -108,6 +110,25 @@ impl Project {
         project
     }
 
+    fn hrs(source: &str) -> Project {
+        let project = Project::new("");
+        fs::remove_file(project.root().join("citrus.ci")).unwrap();
+        project.write("citrus.hrs", source);
+        project.commit("Hrust configuration");
+        project
+    }
+
+    fn extend_hrs(&self, declarations: &str) {
+        let path = self.root().join("citrus.hrs");
+        let text = fs::read_to_string(&path).unwrap();
+        let end = text.rfind("    Ok(())").unwrap();
+        fs::write(
+            path,
+            format!("{}{declarations}{}", &text[..end], &text[end..]),
+        )
+        .unwrap();
+    }
+
     fn root(&self) -> &Path {
         self.dir.path()
     }
@@ -119,6 +140,9 @@ impl Project {
     }
 
     fn git(&self, args: &[&str]) {
+        if args.first() == Some(&"add") {
+            support::prepare_config(self.root());
+        }
         assert!(
             Command::new("git")
                 .args(args)
@@ -130,6 +154,9 @@ impl Project {
     }
 
     fn citrus(&self, args: &[&str]) -> Output {
+        if args.first() != Some(&"migrate") {
+            support::prepare_config(self.root());
+        }
         citrus_command()
             // The machine's pool (~/.config/citrus/pool) is not the tests'.
             .env("CITRUS_POOL", "")
@@ -1870,40 +1897,32 @@ fn overview_lists_commands_and_the_project_catalog() {
     assert_eq!(targets["targets"].as_array().unwrap().len(), 4);
 }
 
-const RELEASES: &str = r#"/// Production: one release at a time.
-environment prod;
-
-/// The test app.
-#[environment(prod)]
-#[version(initial = "1.0.0-app")]
-release app {
-    step build(r: Release) {
-        run!("sh -c 'echo built {r.version}'")?;
-    }
-
-    #[production]
-    #[recover(recover_app)]
-    step deploy(r: Release) {
-        run!("sh deploy.sh {r.version}")?;
-    }
-
-    #[production]
-    rollback(r: Release) {
-        run!("sh -c 'echo rolled back to {r.version} from {r.previous}'")?;
-    }
-}
-
-fn recover_app(r: Release) -> Result<()> {
-    run!("sh -c 'echo recovered {r.version}'")?;
+const RELEASES: &str = r#"
+fn main() -> Result<(), String> {
+    ci::project_string("main", "main")?;
+    ci::free_version("sh free.sh")?;
+    let ok = ci::check("ok")?;
+    ci::paths(ok, vec!["src/*.txt".to_string()])?;
+    ci::command(ok, "make ok")?;
+    let fail = ci::check("fail")?;
+    ci::paths(fail, vec!["other/*".to_string()])?;
+    ci::command(fail, "make fail")?;
+    ci::environment("prod", "null")?;
+    let release = ci::release("app", "prod", "The test app.", "proven")?;
+    ci::version(release, "1.0.0-app", vec![])?;
+    let build = ci::step(release, "build", false)?;
+    ci::step_command(build, "echo built {version}")?;
+    let deploy = ci::step(release, "deploy", true)?;
+    ci::step_command(deploy, "sh deploy.sh {version}")?;
+    ci::recover_command(deploy, "echo recovered {version}")?;
+    ci::rollback_production(release, true)?;
+    ci::rollback_command(release, "echo rolled back to {version} from {previous}")?;
     Ok(())
 }
-
 "#;
 
 fn release_project() -> Project {
-    let project = Project::new(&format!(
-        "#![main(\"main\")]\n#![free_version(cmd!(\"sh free.sh\"))]\n{RELEASES}"
-    ));
+    let project = Project::hrs(RELEASES);
     // The registry: 1.0.5-app is already published.
     project.write(
         "free.sh",
@@ -2218,10 +2237,13 @@ fn interrupted_release_keeps_the_environment_and_recovers() {
 
 #[test]
 fn integrate_runs_the_after_merge_hook() {
-    let config = r#"#![after_merge(cmd!("sh -c 'mkdir -p .scratch && echo $0 > .scratch/hook' {{before}}"))]
-
+    let config = r#"
+fn main() -> Result<(), String> {
+    ci::after_merge("sh -c 'mkdir -p .scratch && echo $0 > .scratch/hook' {{before}}")?;
+    Ok(())
+}
 "#;
-    let project = Project::new(config);
+    let project = Project::hrs(config);
     let origin = with_origin(&project);
     let before = String::from_utf8(
         Command::new("git")
@@ -2243,8 +2265,11 @@ fn integrate_runs_the_after_merge_hook() {
     );
 
     project.write(
-        "citrus.ci",
-        &format!("{BASE}\n#![after_merge(cmd!(\"false\"))]\n"),
+        "citrus.hrs",
+        r#"fn main() -> Result<(), String> {
+    ci::after_merge("false")?;
+    Ok(())
+}"#,
     );
     project.git(&[
         "-c",
@@ -3602,7 +3627,7 @@ fn an_image_that_cannot_be_pulled_fails_the_apply_with_the_environment_untouched
 #[test]
 fn a_prepull_command_must_name_the_image() {
     let project = prepull_project(r#"#[prepull(cmd!("./pull.sh"))]"#);
-    let (checked, code) = project.json(&["check"]);
+    let (checked, code) = project.json(&["migrate"]);
     assert_ne!(code, 0, "{checked}");
     assert!(checked.to_string().contains("{{image}}"), "{checked}");
 }
@@ -3611,13 +3636,9 @@ fn a_prepull_command_must_name_the_image() {
 fn a_worker_that_dies_without_a_result_does_not_hang_wait() {
     // The worker of this release has no unit to run and exits at once.
     let project = release_project();
-    let text = fs::read_to_string(project.root().join("citrus.ci")).unwrap();
     project.write(
-        "citrus.ci",
-        &text.replace(
-            "#[environment(prod)]",
-            "#[environment(prod)]\n#[checks(none)]",
-        ),
+        "citrus.hrs",
+        &RELEASES.replace(r#""The test app.", "proven""#, r#""The test app.", "none""#),
     );
     project.git(&[
         "-c",
@@ -3630,7 +3651,7 @@ fn a_worker_that_dies_without_a_result_does_not_hang_wait() {
     ]);
     let (started, _) = project.json(&["release", "start", "app", "--approve", "--detach"]);
     let id = started["release"]["id"].as_str().unwrap().to_owned();
-    fs::write(project.root().join("citrus.ci"), BASE).unwrap();
+    project.write("citrus.hrs", "fn main() {}");
     let begun = Instant::now();
     let (waited, _) = project.json(&["release", "wait", &id]);
     assert!(
@@ -3688,35 +3709,48 @@ fn ci_project(source: &str) -> Project {
     project
 }
 
-const CI: &str = r#"#![citrus(2)]
-#![main("main")]
-
-/// `src/{name}.txt` says ok.
-fn says_ok(name: str) -> Result<()> {
-    let text = std::fs::read("src/{name}.txt")?;
-    assert text.contains("ok"), "Error: src/{name}.txt is not ok";
-}
-
-#[paths("src/a.txt")]
-check check_a {
-    says_ok("a")?;
-}
-
-#[paths("src/b.txt")]
-check check_b {
-    says_ok("b")?;
-}
-
-/// Copy a file once it exists.
-task prepare {
-    std::wait::file("ready.txt", 5s)?;
-    std::fs::copy("ready.txt", "out/copied.txt")?;
+const BODY_FIXTURE: &str = r#"
+fn main() -> Result<(), String> {
+    ci::project_string("main", "main")?;
+    let a = ci::check("check-a")?;
+    ci::paths(a, vec!["src/a.txt".to_string()])?;
+    ci::body(a, "a.hrs", 5)?;
+    let b = ci::check("check-b")?;
+    ci::paths(b, vec!["src/b.txt".to_string()])?;
+    ci::body(b, "b.hrs", 5)?;
+    let prepare = ci::task("prepare")?;
+    ci::argv(prepare, "command", vec!["mkdir".to_string(), "-p".to_string(), "out".to_string()], vec![])?;
+    ci::argv(prepare, "command", vec!["cp".to_string(), "ready.txt".to_string(), "out/copied.txt".to_string()], vec![])?;
+    Ok(())
 }
 "#;
 
+fn body_project() -> Project {
+    let project = Project::hrs(BODY_FIXTURE);
+    for name in ["a", "b"] {
+        project.write(
+            &format!("{name}.hrs"),
+            &format!(
+                r#"
+fn main() -> Result<(), String> {{
+    let text = ci::read("src/{name}.txt")?;
+    if text.contains("ok") {{
+        Ok(())
+    }} else {{
+        Err("src/{name}.txt is not ok".to_string())
+    }}
+}}
+"#
+            ),
+        );
+    }
+    project.commit("Hrust bodies");
+    project
+}
+
 #[test]
-fn checks_declared_in_citrus_ci_run_their_steps_and_are_reused() {
-    let project = ci_project(CI);
+fn hrust_checks_run_their_steps_and_are_reused() {
+    let project = body_project();
     project.write("src/a.txt", "ok\n");
     project.write("src/b.txt", "bad\n");
     let (run, code) = project.json(&["run", "check-a", "check-b"]);
@@ -3733,9 +3767,10 @@ fn checks_declared_in_citrus_ci_run_their_steps_and_are_reused() {
     assert_eq!(target(&again, "check-a")["result"], "reused");
 
     // Changing what a check runs, here a function it calls, invalidates its earlier pass.
+    let body = fs::read_to_string(project.root().join("a.hrs")).unwrap();
     project.write(
-        "citrus.ci",
-        &CI.replace("text.contains(\"ok\")", "text.trim().contains(\"ok\")"),
+        "a.hrs",
+        &body.replace("text.contains", "text.trim().contains"),
     );
     let (changed, _) = project.json(&["run", "check-a"]);
     assert_eq!(target(&changed, "check-a")["result"], "passed", "{changed}");
@@ -3751,7 +3786,7 @@ fn a_shell_brace_in_a_string_explains_interpolation() {
     let project = ci_project(
         "#![citrus(2)]\n#[paths(\"src/**\")]\ncheck x {\n    run!(\"sh -c 'a || { b; }'\")?;\n}\n",
     );
-    let message = project.json(&["status"]).0["error"]
+    let message = project.json(&["migrate"]).0["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -3764,7 +3799,7 @@ fn shell_syntax_in_run_is_refused_where_it_is_written() {
     let project = ci_project(
         "#![citrus(2)]\n#[paths(\"src/**\")]\ncheck x {\n    run!(\"mkdir -p a && cp -R b c\")?;\n}\n",
     );
-    let message = project.json(&["status"]).0["error"]
+    let message = project.json(&["migrate"]).0["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -3785,8 +3820,8 @@ fn an_error_in_citrus_ci_points_at_the_line() {
     let project = ci_project(
         "#![citrus(2)]\n#[paths(\"src/**\")]\ncheck x {\n    run!(\"make x\")?;\n}\n#[pths(\"src/**\")]\ncheck y {\n    run!(\"make y\")?;\n}\n",
     );
-    let (error, code) = project.json(&["status"]);
-    assert_eq!(code, 2);
+    let (error, code) = project.json(&["migrate"]);
+    assert_ne!(code, 0);
     let message = error["error"].as_str().unwrap();
     assert!(
         message.contains("citrus.ci:6:1") && message.contains("did you mean `#[paths]`?"),
@@ -3796,7 +3831,7 @@ fn an_error_in_citrus_ci_points_at_the_line() {
 
 #[test]
 fn tasks_run_built_in_steps_without_a_shell() {
-    let project = ci_project(CI);
+    let project = body_project();
     project.write("ready.txt", "hello\n");
     let (done, code) = project.json(&["do", "prepare"]);
     assert_eq!(code, 0, "{done}");
@@ -3807,7 +3842,7 @@ fn tasks_run_built_in_steps_without_a_shell() {
     fs::remove_file(project.root().join("ready.txt")).unwrap();
     let (failed, code) = project.json(&["do", "prepare"]);
     assert_eq!(code, 1);
-    assert_eq!(failed["source"], "citrus.ci:20");
+    assert_eq!(failed["source"], "citrus.hrs:1");
     assert!(
         project.json(&["do", "prepar"]).0["error"]
             .as_str()
@@ -3818,7 +3853,7 @@ fn tasks_run_built_in_steps_without_a_shell() {
 
 #[test]
 fn doctor_flags_a_leftover_toml_configuration() {
-    let project = ci_project(CI);
+    let project = body_project();
 
     project.write("citrus.toml", "[run]\n");
     let (doctor, _) = project.json(&["doctor"]);
@@ -3833,28 +3868,18 @@ fn doctor_flags_a_leftover_toml_configuration() {
 
 #[test]
 fn an_edited_declaration_selects_its_check() {
-    let project = Project::new(
-        r#"#![main("main")]
-
-"#,
-    );
+    let source = r#"
+fn main() -> Result<(), String> {
+    ci::project_string("main", "main")?;
+    let fail = ci::check("fail")?;
+    ci::paths(fail, vec!["other/*".to_string()])?;
+    ci::command(fail, "make fail")?;
+    Ok(())
+}
+"#;
+    let project = Project::hrs(source);
     project.git(&["checkout", "-q", "-b", "feature"]);
-    let text = fs::read_to_string(project.root().join("citrus.ci")).unwrap();
-    project.write(
-        "citrus.ci",
-        &text.replace(
-            r#"check fail {
-    run!("make fail")?;
-}
-
-"#,
-            r#"check fail {
-    run!("make plain")?;
-}
-
-"#,
-        ),
-    );
+    project.write("citrus.hrs", &source.replace("make fail", "make plain"));
     project.commit("fail runs plain now");
     let (plan, _) = project.json(&["plan"]);
     assert_eq!(
@@ -3864,28 +3889,13 @@ fn an_edited_declaration_selects_its_check() {
     );
     assert_eq!(plan["plan"]["unmapped"], serde_json::json!([]), "{plan}");
 
-    // A change outside checks maps the file to the configuration, not to every check.
-    project.declare("#![command(\"misc\", \"make deploy\", \"ship it\")]\n");
-    project.commit("catalog");
-    project.write(
-        "citrus.ci",
-        &fs::read_to_string(project.root().join("citrus.ci"))
-            .unwrap()
-            .replace(
-                r#"check fail {
-    run!("make plain")?;
-}
-
+    // A guide change has no impact on the declared check.
+    project.extend_hrs(
+        r#"    ci::guide_command("misc", "make deploy", "ship it")?;
 "#,
-                r#"check fail {
-    run!("make fail")?;
-}
-
-"#,
-            ),
     );
-    project.commit("back");
-    let (plan, _) = project.json(&["plan"]);
+    project.commit("catalog");
+    let (plan, _) = project.json(&["plan", "--base", "HEAD~1"]);
     assert_eq!(plan["plan"]["targets"], serde_json::json!([]), "{plan}");
     assert_eq!(plan["plan"]["mapped"][0][1], "config", "{plan}");
 }
@@ -3923,14 +3933,16 @@ check e2e {
         e2e["declaration"]["run"],
         serde_json::json!([["run", "make", "plain"]])
     );
-    assert_eq!(checks["files"], serde_json::json!(["citrus.ci"]));
+    assert_eq!(checks["files"], serde_json::json!(["citrus.hrs"]));
     let (targets, _) = project.json(&["targets"]);
     assert!(
         targets["targets"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["source"] == "citrus.ci:27"),
+            .any(|row| row["source"]
+                .as_str()
+                .is_some_and(|source| source.starts_with("citrus.hrs:"))),
         "{targets}"
     );
 }
@@ -3973,19 +3985,29 @@ artifact api;
 
 #[test]
 fn release_steps_run_built_in_actions_with_a_version_given_by_hand() {
-    let project = Project::new(
-        r#"/// Where the site is published.
-environment web;
-
-#[environment(web)]
-#[checks(none)]
-release site {
-    step build(r: Release) {
-        std::fs::copy("src/a.txt", "out/{r.version}.txt")?;
-        std::docs::check_links("*.md")?;
-    }
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    ci::environment("web", "null")?;
+    let unit = ci::release("site", "web", "", "none")?;
+    let step = ci::step(unit, "build", false)?;
+    ci::step_command(step, "mkdir -p out")?;
+    ci::step_command(step, "cp src/a.txt out/{version}.txt")?;
+    ci::step_body(step, "verify-links.hrs", 5)?;
+    Ok(())
 }
-
+"#,
+    );
+    project.write(
+        "verify-links.hrs",
+        r#"
+fn main() -> Result<(), String> {
+    let text = ci::read("README.md")?;
+    if text.contains("src/missing.txt") {
+        ci::read("src/missing.txt")?;
+    }
+    Ok(())
+}
 "#,
     );
     project.write(".gitignore", ".scratch/\nout/\n");
@@ -4780,49 +4802,27 @@ check config {
 }
 
 #[test]
-fn a_citrus_directory_holds_one_file_per_product() {
-    let project = Project::new("");
-    fs::remove_file(project.root().join("citrus.ci")).unwrap();
-    project.write(
-        ".citrus/project.ci",
-        r#"#![citrus(2)]
-#![main("main")]
+fn only_hrust_can_be_loaded_as_project_configuration() {
+    let project = Project::hrs("fn main() {}");
+    project.write("citrus.ci", "#![citrus(2)]\n");
+    let (checked, code) = project.json(&["check"]);
+    assert_eq!(code, 0, "{checked}");
+    assert_eq!(checked["files"], serde_json::json!(["citrus.hrs"]));
 
-const SOURCES = ["src/*.txt"];
-
-"#,
-    );
-    project.write(
-        ".citrus/app.ci",
-        r#"#![citrus(2)]
-
-/// The app: its sources and tests.
-#[paths(SOURCES)]
-group app {
-    check unit {
-        run!("make ok")?;
-    }
-}
-
-"#,
-    );
-    project.commit("directory");
-    let (targets, code) = project.json(&["targets"]);
-    assert_eq!(code, 0, "{targets}");
-    let unit = &targets["targets"][0];
-    assert_eq!(unit["target"], "app.unit", "{targets}");
-    assert_eq!(unit["source"], ".citrus/app.ci:6", "{targets}");
-    project.write("src/a.txt", "changed\n");
-    assert_eq!(
-        project.json(&["plan"]).0["plan"]["targets"],
-        serde_json::json!(["app.unit"])
-    );
-
-    project.write("citrus.ci", BASE);
-    let error = project.json(&["status"]).0;
+    fs::remove_file(project.root().join("citrus.hrs")).unwrap();
+    let output = citrus_command()
+        .args(["check", "--json"])
+        .current_dir(project.root())
+        .output()
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{answer}");
     assert!(
-        error["error"].as_str().unwrap().contains("keep one"),
-        "{error}"
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("Run citrus migrate"),
+        "{answer}"
     );
 }
 
@@ -4851,7 +4851,7 @@ check logs {
 fn names_refer_to_declarations() {
     let error = |config: &str| {
         let project = Project::new(config);
-        project.json(&["status"]).0["error"]
+        project.json(&["migrate"]).0["error"]
             .as_str()
             .unwrap_or_default()
             .to_owned()
@@ -4927,28 +4927,26 @@ check e2e {
 
 #[test]
 fn a_check_that_replaces_parts_runs_instead_of_several() {
-    let project = Project::new(
-        r#"#![main("main")]
-
-#[paths("api/**")]
-group api {
-    #[paths("api/users/**")]
-    check users {
-        run!("make ok")?;
-    }
-
-    #[paths("api/orders/**")]
-    check orders {
-        run!("make ok")?;
-    }
-
-    /// Every API test at once: cheaper than several parts.
-    #[replaces(users, orders)]
-    check all {
-        run!("make ok")?;
-    }
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    ci::project_string("main", "main")?;
+    let api = ci::group("api")?;
+    ci::paths(api, vec!["api/**".to_string()])?;
+    let users = ci::check("users")?;
+    ci::in_group(users, api)?;
+    ci::paths(users, vec!["api/users/**".to_string()])?;
+    ci::command(users, "make ok")?;
+    let orders = ci::check("orders")?;
+    ci::in_group(orders, api)?;
+    ci::paths(orders, vec!["api/orders/**".to_string()])?;
+    ci::command(orders, "make ok")?;
+    let all = ci::check("all")?;
+    ci::in_group(all, api)?;
+    ci::replaces(all, vec!["users".to_string(), "orders".to_string()])?;
+    ci::command(all, "make ok")?;
+    Ok(())
 }
-
 "#,
     );
     let plan_for = |paths: &str| {
@@ -4965,29 +4963,23 @@ group api {
 
 #[test]
 fn a_service_starts_once_before_the_checks_that_need_it() {
-    let project = Project::new(
-        r#"/// A stand-in database: a file appears when it is up.
-service database {
-    start {
-        run!("sh -c 'echo started >> .scratch/db; touch .scratch/ready'")?;
-    }
-    ready {
-        std::wait::file(".scratch/ready", 5s)?;
-    }
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let database = ci::service("database")?;
+    ci::start(database, "sh -c 'echo started >> .scratch/db; touch .scratch/ready'")?;
+    ci::ready(database, "test -f .scratch/ready")?;
+    let group = ci::group("db")?;
+    ci::paths(group, vec!["db/**".to_string()])?;
+    ci::needs(group, database)?;
+    let first = ci::check("one")?;
+    ci::in_group(first, group)?;
+    ci::command(first, "make ok")?;
+    let second = ci::check("two")?;
+    ci::in_group(second, group)?;
+    ci::command(second, "make ok")?;
+    Ok(())
 }
-
-#[paths("db/**")]
-#[needs(database)]
-group db {
-    check one {
-        run!("make ok")?;
-    }
-
-    check two {
-        run!("make ok")?;
-    }
-}
-
 "#,
     );
     project.write(".scratch/.keep", "");
@@ -5222,7 +5214,7 @@ group platform {}
 
 "#,
     );
-    let error = unknown.json(&["status"]).0["error"]
+    let error = unknown.json(&["migrate"]).0["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -6133,13 +6125,13 @@ fn a_snapshot_without_git_runs_with_an_outside_repository() {
     let repository = tempfile::tempdir().unwrap();
     let root = snapshot.path();
     fs::write(
-        root.join("citrus.ci"),
-        r#"#![citrus(2)]
-
-/// The checks' programs see no Git checkout here.
-#[paths("src/**")]
-check nogit {
-    run!("sh -c 'if git rev-parse --git-dir >/dev/null 2>&1; then exit 1; fi; echo no-git-here'")?;
+        root.join("citrus.hrs"),
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("nogit")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "sh -c 'if git rev-parse --git-dir >/dev/null 2>&1; then exit 1; fi; echo no-git-here'")?;
+    Ok(())
 }
 "#,
     )
@@ -6285,20 +6277,27 @@ check env {
 /// `env("NAME=value")` selects by the plan's environment.
 #[test]
 fn env_conditions_follow_the_plan_environment() {
-    let project = Project::v2(
-        r#"#![citrus(2)]
-#[paths("src/**")]
-#[when(env("GATE=1"))]
-check gated {
-    run!("true")?;
+    let project = Project::hrs(
+        r##"
+fn main() -> Result<(), String> {
+    let check = ci::check("gated")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::when(check, r#"{"Env":"GATE=1"}"#)?;
+    ci::command(check, "true")?;
+    ci::plan_test("gated-by-env", "env-plan.hrs")?;
+    Ok(())
 }
-
-#[test]
-fn gated_by_env() -> Result<()> {
-    let plan = std::plan::change(["src/a.txt"]).env("GATE", "1").plan()?;
-    assert plan.selects("gated");
-    let plan = std::plan::of(["src/a.txt"])?;
-    assert !plan.selects("gated");
+"##,
+    );
+    project.write(
+        "env-plan.hrs",
+        r#"
+fn main() -> Result<(), String> {
+    let enabled = ci::plan_change(vec!["src/a.txt".to_string()], "", vec!["GATE=1".to_string()])?;
+    assert!(ci::selects(enabled, "gated")?);
+    let disabled = ci::plan_of(vec!["src/a.txt".to_string()])?;
+    assert!(!ci::selects(disabled, "gated")?);
+    Ok(())
 }
 "#,
     );
@@ -6650,14 +6649,10 @@ fn tracked_work_follows_its_queue_entry_to_the_release() {
 /// A fork whose tasks live on another repository's board (`#![work_board]`).
 fn fork_of(board_origin: &Path) -> Project {
     let fork = release_project();
-    let config = fs::read_to_string(fork.root().join("citrus.ci")).unwrap();
-    fork.write(
-        "citrus.ci",
-        &format!(
-            "{config}\n#![work_board(origin = \"{}\")]\n",
-            board_origin.display()
-        ),
-    );
+    fork.extend_hrs(&format!(
+        "    ci::work_board(\"origin\", {:?})?;\n",
+        board_origin.display().to_string()
+    ));
     fork.git(&["add", "-A"]);
     fork.git(&[
         "-c",
@@ -7132,8 +7127,10 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
 }
 
 #[test]
-fn hrust_make_example_has_the_same_plan_and_inputs() {
-    let project = Project::v2(include_str!("fixtures/hrust/make.ci"));
+fn hrust_make_example_plans_source_and_docs_changes() {
+    let project = Project::new("");
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
+    project.write("citrus.hrs", include_str!("../examples/make/citrus.hrs"));
     project.write("Makefile", include_str!("../examples/make/Makefile"));
     project.write("api/lib.rs", include_str!("../examples/make/api/lib.rs"));
     project.write(
@@ -7164,16 +7161,12 @@ fn hrust_make_example_has_the_same_plan_and_inputs() {
     assert_eq!(expected[0].0["targets"], serde_json::json!(["test-api"]));
     assert_eq!(expected[1].0["targets"], serde_json::json!(["lint-docs"]));
     assert_eq!(expected[3].0["targets"], serde_json::json!([]));
-    let expected_declarations = declarations();
-
-    // A sibling .hrs file is ignored while the .ci config exists.
-    project.write("citrus.hrs", "invalid hrust");
-    assert_eq!(declarations(), expected_declarations);
-    fs::remove_file(project.root().join("citrus.ci")).unwrap();
-    project.write("citrus.hrs", include_str!("../examples/make/citrus.hrs"));
-    project.commit("Switch to hrust");
-    assert_eq!(paths.map(plan_for), expected);
-    assert_eq!(declarations(), expected_declarations);
+    let names: Vec<_> = declarations()
+        .into_iter()
+        .map(|target| target["target"].clone())
+        .collect();
+    assert!(names.contains(&serde_json::json!("test-api")));
+    assert!(names.contains(&serde_json::json!("lint-docs")));
 
     // Comparing a config edit against HEAD must read the committed .hrs.
     project.write("paths.txt", "citrus.hrs\n");
@@ -7194,10 +7187,10 @@ fn hrust_make_example_has_the_same_plan_and_inputs() {
 }
 
 #[test]
-fn hrust_profiled_example_matches_the_ci_plan_and_service_lifecycle() {
-    let ci = include_str!("fixtures/hrust/profiled.ci");
+fn hrust_profiled_example_plans_profiles_and_runs_services() {
     let hrs = include_str!("../examples/profiled/citrus.hrs");
-    let project = Project::v2(ci);
+    let project = Project::new("");
+    fs::remove_file(project.root().join("citrus.ci")).unwrap();
     project.write("checks.sh", include_str!("../examples/profiled/checks.sh"));
     project.write(
         "settings.txt",
@@ -7294,12 +7287,6 @@ fn hrust_profiled_example_matches_the_ci_plan_and_service_lifecycle() {
     };
 
     let full_log = "started\nready\nchecked\nstopped\n";
-    run_service("1", 0, full_log);
-    fs::remove_file(project.root().join("citrus.ci")).unwrap();
-    project.commit("Switch profile example to hrust");
-    assert_eq!(parity(), expected);
-    assert_eq!(declarations(&[]), default_declarations);
-    assert_eq!(declarations(&with_service), service_declarations);
     run_service("1", 0, full_log);
     project.write("fail-integration", "");
     run_service("2", 1, full_log);

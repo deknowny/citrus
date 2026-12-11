@@ -142,12 +142,11 @@ pub fn suggest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<S
         .map(|(_, candidate)| candidate.to_owned())
 }
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(test)]
 use crate::model::Project;
 use ast::{ItemKind, Program};
-use interp::{Interp, Value};
 
 /// `#![citrus(2)]` is the first line that is not blank or a comment.
 pub fn is_v2(text: &str) -> bool {
@@ -253,6 +252,7 @@ pub fn parse(
 }
 
 /// The project model of a v2 configuration.
+#[cfg(test)]
 pub fn load(
     root: &Path,
     entry: &str,
@@ -265,142 +265,10 @@ pub fn load(
         .map_err(|error| sources.render(&error))
 }
 
-/// Run one body in the working tree at `root`: `check:name`, `task:name`,
-/// `step:release:step`, `rollback:release` or `fn:name`. Exit code 0 or 1;
-/// a failure is printed as `error: …` with its place.
-pub fn run_item(
-    root: &Path,
-    item: &str,
-    args: &[(String, String)],
-    env: &[(String, String)],
-) -> i32 {
-    let entry = if root.join("citrus.ci").exists() {
-        "citrus.ci"
-    } else {
-        ".citrus"
-    };
-    let (program, sources) = match parse(root, entry, None) {
-        Ok(parsed) => parsed,
-        Err((error, sources)) => {
-            eprint!("{}", sources.render(&error));
-            return 1;
-        }
-    };
-    let planner = crate::plan::planner(root);
-    let mut interp = Interp::new(&program, root);
-    interp.env = env.to_vec();
-    interp.planner = Some(&planner);
-    if let Err(failure) = interp.load_consts(&program) {
-        eprint!("{}", interp::render(&failure, &sources));
-        return 1;
-    }
-    let release = || {
-        let get = |key: &str| {
-            args.iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value.clone())
-                .unwrap_or_default()
-        };
-        let previous = get("previous");
-        Value::Struct(
-            "Release".into(),
-            std::rc::Rc::new(BTreeMap::from([
-                ("version".to_owned(), Value::Version(get("version").into())),
-                (
-                    "previous".to_owned(),
-                    if previous.is_empty() {
-                        Value::None
-                    } else {
-                        Value::Some(Box::new(Value::Version(previous.into())))
-                    },
-                ),
-                ("commit".to_owned(), Value::str(get("commit"))),
-                ("unit".to_owned(), Value::str(get("unit"))),
-            ])),
-        )
-    };
-    let (kind, name) = item.split_once(':').unwrap_or(("", item));
-    let outcome = match kind {
-        "fn" => match interp.call_fn(name, vec![release()], Span::default()) {
-            Ok(Value::Err(failure)) => Err((*failure).clone()),
-            Ok(_) => Ok(()),
-            Err(interp::Flow::Panic(failure)) => Err(failure),
-            Err(interp::Flow::Return(_)) => Ok(()),
-        },
-        _ => {
-            let found = find_body(&program, kind, name);
-            match found {
-                None => {
-                    eprintln!("error: no {kind} {name} in the configuration");
-                    return 1;
-                }
-                Some((body, param)) => {
-                    let bindings = param
-                        .map(|param| vec![(param, release())])
-                        .unwrap_or_default();
-                    interp.run_body(body, bindings)
-                }
-            }
-        }
-    };
-    match outcome {
-        Ok(()) => 0,
-        Err(failure) => {
-            eprint!("{}", interp::render(&failure, &sources));
-            1
-        }
-    }
-}
-
 /// One `#[test]` function's outcome: its name and the rendered failure.
 pub struct TestOutcome {
     pub name: String,
     pub failure: Option<String>,
-}
-
-/// Run the `#[test]` functions whose names contain `filter`.
-pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<TestOutcome>, String> {
-    if config_files(root).is_empty() && root.join(hrust_config::FILE).is_file() {
-        return hrust_config::run_tests(root, filter);
-    }
-    let entry = if root.join("citrus.ci").exists() {
-        "citrus.ci"
-    } else {
-        ".citrus"
-    };
-    let (program, sources) =
-        parse(root, entry, None).map_err(|(error, sources)| sources.render(&error))?;
-    let planner = crate::plan::planner(root);
-    let mut interp = Interp::new(&program, root);
-    interp.planner = Some(&planner);
-    interp
-        .load_consts(&program)
-        .map_err(|failure| interp::render(&failure, &sources))?;
-    let mut outcomes = Vec::new();
-    for item in &program.items {
-        if !matches!(item.kind, ItemKind::Fn(_))
-            || !item.attrs.iter().any(|attr| attr.name == "test")
-        {
-            continue;
-        }
-        if filter.is_some_and(|filter| {
-            !item.name.contains(filter) && !compile::dash(&item.name).contains(filter)
-        }) {
-            continue;
-        }
-        let failure = match interp.call_fn(&item.name, Vec::new(), item.span) {
-            Ok(Value::Err(failure)) | Err(interp::Flow::Return(Value::Err(failure))) => {
-                Some((*failure).clone())
-            }
-            Err(interp::Flow::Panic(failure)) => Some(failure),
-            _ => None,
-        };
-        outcomes.push(TestOutcome {
-            name: compile::dash(&item.name),
-            failure: failure.map(|failure| interp::render(&failure, &sources)),
-        });
-    }
-    Ok(outcomes)
 }
 
 pub(crate) fn find_body<'a>(

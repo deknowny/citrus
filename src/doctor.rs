@@ -68,7 +68,7 @@ pub fn diagnose(context: &mut Context) -> Vec<Finding> {
         note(
             "citrus.toml",
             "warn",
-            "Citrus no longer reads citrus.toml; describe the project in citrus.ci".into(),
+            "Citrus no longer reads citrus.toml; describe the project in citrus.hrs".into(),
         );
     }
     match context.repo.paths() {

@@ -1,9 +1,0 @@
-#![citrus(2)]
-
-fn text() -> str { "demo" }
-
-#[paths("src/**")]
-check demo {
-    let line = text();
-    run!("printf %s {line}")?;
-}

@@ -86,32 +86,26 @@ See [docs/manifest.md](docs/manifest.md) for the exact format.
 ```sh
 cargo install --git https://github.com/deknowny/citrus --locked   # or a release binary
 cd your-repo
-cat > citrus.ci <<'CI'
-#![citrus(2)]
-
-/// Unit tests: their inputs come from Cargo.
-check test {
-    run!("cargo test --locked")?;
+cat > citrus.hrs <<'HRS'
+fn main() -> Result<(), String> {
+    let tests = ci::check("test")?;
+    ci::command(tests, "cargo test --locked")?;
+    let database = ci::task("dev-db")?;
+    ci::command(database, "docker compose up -d db")?;
+    Ok(())
 }
-
-/// Start the database and wait for it.
-task dev_db {
-    run!("docker compose up -d db")?;
-    std::wait::tcp("localhost:5432", 60s)?;
-}
-CI
+HRS
 citrus check     # validates the configuration, points at the line if something is wrong
 citrus status
 citrus run
-citrus do dev_db
+citrus do dev-db
 ```
 
 Projects can declare checks, groups, tasks, services, and releases in
 [`citrus.hrs`](citrus.hrs), as Citrus itself does. Citrus recognizes Cargo, Make,
 and workspace commands and can infer their inputs. See
 [the configuration guide](docs/configuration.md) and [the examples](examples/).
-Existing projects can generate `citrus.hrs` alongside their current
-configuration with `citrus migrate`.
+Projects with a legacy `.ci` file can translate it with `citrus migrate`.
 
 ## Pinning Citrus in a repository
 

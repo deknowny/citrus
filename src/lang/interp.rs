@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 
 use super::ast::*;
-use crate::lang::{Sources, Span};
+use crate::lang::Span;
 use crate::model::{Step as WorkStep, Work};
 
 /// An error a body ends with: its message, where, and what it happened in.
@@ -235,24 +235,6 @@ impl<'a> Interp<'a> {
                 span: expr.span(),
                 context: Vec::new(),
             }),
-        }
-    }
-
-    /// Run a body that returns `Result<()>`: Ok, or the failure it ended with.
-    pub fn run_body(
-        &mut self,
-        body: &Block,
-        bindings: Vec<(String, Value)>,
-    ) -> Result<(), Failure> {
-        self.scopes = vec![bindings.into_iter().collect()];
-        let outcome = match self.block(body) {
-            Ok(value) => value,
-            Err(Flow::Return(value)) => value,
-            Err(Flow::Panic(failure)) => return Err(failure),
-        };
-        match outcome {
-            Value::Err(failure) => Err((*failure).clone()),
-            _ => Ok(()),
         }
     }
 
@@ -1228,16 +1210,4 @@ fn binary(op: &str, a: Value, b: Value, span: Span) -> Eval<Value> {
             ));
         }
     })
-}
-
-/// `error: message` with its place, then what it happened in.
-pub fn render(failure: &Failure, sources: &Sources) -> String {
-    let mut out = sources.render(&crate::lang::Error::at(
-        failure.span,
-        failure.message.clone(),
-    ));
-    for context in failure.context.iter().rev() {
-        out.push_str(&format!("  while: {context}\n"));
-    }
-    out
 }

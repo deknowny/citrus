@@ -1606,25 +1606,27 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             Ok(HostValue::Unit)
         },
     );
-    register(
-        engine,
-        registry,
-        "ci::covers",
-        &[Int, Strs],
-        Unit,
-        |r, args| {
-            let [HostValue::Int(handle), HostValue::Strs(names)] = args else {
-                unreachable!("host signature");
-            };
-            let span = Span::default();
-            let paths = names
-                .iter()
-                .map(|name| Expr::Path(name.split('.').map(str::to_owned).collect(), span))
-                .collect();
-            r.target(*handle)?.attrs.push(attribute("covers", paths));
-            Ok(HostValue::Unit)
-        },
-    );
+    for name in ["covers", "replaces"] {
+        register(
+            engine,
+            registry,
+            &format!("ci::{name}"),
+            &[Int, Strs],
+            Unit,
+            move |r, args| {
+                let [HostValue::Int(handle), HostValue::Strs(names)] = args else {
+                    unreachable!("host signature");
+                };
+                let span = Span::default();
+                let paths = names
+                    .iter()
+                    .map(|name| Expr::Path(name.split('.').map(str::to_owned).collect(), span))
+                    .collect();
+                r.target(*handle)?.attrs.push(attribute(name, paths));
+                Ok(HostValue::Unit)
+            },
+        );
+    }
     register(
         engine,
         registry,

@@ -26,6 +26,8 @@ fn citrus_command() -> Command {
 /// The tests share one database and its queue: one at a time.
 static POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+mod support;
+
 const CONFIG: &str = r#"#![citrus(2)]
 #![private("secret.txt")]
 #![prepare(cmd!("sh prep.sh"))]
@@ -59,6 +61,9 @@ check special {
 "#;
 
 fn git(dir: &Path, args: &[&str]) {
+    if args.first() == Some(&"add") {
+        support::prepare_config(dir);
+    }
     assert!(
         Command::new("git")
             .args(args)
