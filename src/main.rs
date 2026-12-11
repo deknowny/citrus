@@ -1672,6 +1672,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             prepare: true,
             ..
         } => {
+            if let Err(error) = batch::prepare_hint(&context, &environment) {
+                eprintln!("citrus: batch hint unavailable: {error:#}");
+            }
             let Some(prepared) = apply::prepare(&mut context, &environment, true)? else {
                 if json {
                     println!(

@@ -216,6 +216,32 @@ pub fn run_hint(
     Ok(())
 }
 
+pub fn prepare_hint(context: &Context, environment: &str) -> Result<()> {
+    if context.repo.branch() == "HEAD" {
+        return Ok(());
+    }
+    let scope = Scope::new(context)?;
+    let products = if scope.units.is_empty() {
+        scope.products(&[])
+    } else {
+        context
+            .project
+            .iter()
+            .flat_map(|project| &project.releases)
+            .filter(|(_, unit)| unit.environment == environment)
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    hint(&ready(
+        context,
+        &scope,
+        &context.repo.config.plan.base,
+        &products,
+        &context.worktree(),
+    )?);
+    Ok(())
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Singles {
     /// Queue arrivals by branch, retained for one hour.
