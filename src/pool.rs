@@ -2379,6 +2379,10 @@ pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
     if !mirror.join("HEAD").exists() {
         git_at(&mirror, &["init", "--bare", "-q"])?;
     }
+    if git_at(&mirror, &["remote", "get-url", "origin"]).is_err() {
+        let origin = repo.git(&["remote", "get-url", "origin"])?;
+        git_at(&mirror, &["config", "remote.origin.url", &origin])?;
+    }
     let head = repo.git(&["rev-parse", "HEAD"])?;
     let snapshot = repo.snapshot()?;
     let committed = repo.git(&["rev-parse", "HEAD^{tree}"])?;
@@ -2431,10 +2435,15 @@ pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
     let files = machine_files(&url);
     overlay(&files, &tree)?;
     exclude_overlaid(&files, &tree)?;
+    let own = slot.dir().join("own");
+    let guard = crate::slots::Guard::new(&tree, &head, Some(&own));
+    guard.record();
     let status = Command::new(program)
         .args(args)
         .current_dir(&tree)
         .env(crate::slots::ENV_TREE, &tree)
+        .env(crate::slots::ENV_COMMIT, &head)
+        .env(crate::slots::ENV_OWN, &own)
         .env("CITRUS_IOS_SOURCE", &repo.root)
         .status()?;
     Ok(status

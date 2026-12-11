@@ -327,23 +327,35 @@ pub fn status(json: bool) -> Result<i32> {
         }
     }
     let docker = docker_volumes();
-    let mut legacy_groups = std::collections::BTreeMap::new();
+    let mut legacy_groups: std::collections::BTreeMap<_, Vec<_>> =
+        std::collections::BTreeMap::new();
     for (name, bytes) in docker.iter().flatten() {
         let managed = managed_docker(name);
-        add("docker", *bytes, managed);
-        if let Some((repo, rest)) = name
-            .strip_prefix("citrus-slot-")
-            .and_then(|x| x.split_once('-'))
-            && let Some((_, target)) = rest.split_once('-')
-            && target.starts_with("cargo-target")
+        let legacy = name.strip_prefix("citrus-slot-").and_then(|value| {
+            let (repo, rest) = value.split_once('-')?;
+            let (_, target) = rest.split_once('-')?;
+            target.starts_with("cargo-target").then_some((repo, target))
+        });
+        if let Some(key) = legacy {
+            legacy_groups.entry(key).or_default().push(*bytes);
+        }
+        // Exclude databases, source volumes and application data.
+        if managed
+            || legacy.is_some()
+            || name.starts_with("citrus-cache-")
+            || matches!(name.as_str(), "citrus-cargo-registry" | "citrus-cargo-git")
         {
-            *legacy_groups.entry((repo, target)).or_insert(0usize) += 1;
+            add("docker", *bytes, managed);
         }
     }
     let duplicates = legacy_groups
         .values()
-        .map(|count| count.saturating_sub(1))
+        .map(|sizes| sizes.len().saturating_sub(1))
         .sum::<usize>();
+    let parallel_bytes = legacy_groups
+        .values()
+        .map(|sizes| sizes.iter().sum::<u64>() - sizes.iter().max().copied().unwrap_or_default())
+        .sum::<u64>();
     let total = stats
         .values()
         .map(|value| value["bytes"].as_u64().unwrap_or_default())
@@ -352,7 +364,8 @@ pub fn status(json: bool) -> Result<i32> {
         println!(
             "{}",
             serde_json::json!({"kinds": stats, "total_bytes": total,
-            "legacy_docker_parallel_copies": duplicates, "ios_output_bases": ios_bases,
+            "legacy_docker_parallel_copies": duplicates, "legacy_docker_parallel_bytes": parallel_bytes,
+                "ios_output_bases": ios_bases,
             "docker_available": docker.is_some()})
         );
     } else {
@@ -367,7 +380,9 @@ pub fn status(json: bool) -> Result<i32> {
         }
         println!("total: {total} bytes; iOS Bazel output bases: {ios_bases}");
         if docker.is_some() {
-            println!("legacy Docker parallel copies by repo/target: {duplicates}");
+            println!(
+                "legacy Docker parallel copies by repo/target: {duplicates}, {parallel_bytes} bytes in extra volumes"
+            );
         } else {
             println!("Docker volume usage unavailable");
         }
