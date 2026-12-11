@@ -1041,6 +1041,7 @@ check second { run!("sleep 3")?; }
             "2",
         ],
     )
+    .env("CITRUS_LANES_DIR", work.path().join("lanes"))
     .spawn()
     .unwrap();
     let outcome = std::panic::catch_unwind(|| {
