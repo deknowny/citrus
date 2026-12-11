@@ -1,7 +1,7 @@
-name: Telenok simulator static archive comparison
+name: Telenok repeat static archive checks
 on:
   push:
-    branches: [codex-ios-link-hosted]
+    branches: [codex-ios-link-mismatch-hosted]
 permissions:
   contents: read
 jobs:
@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: a1e76b7d728d3d03e0e5cbd4e677dd91d211800e
+          ref: 09c3f63f9314ab7913aee33e306dfba6710e1c8b
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -55,14 +55,16 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Compare archives of two Swift modules from the app
+      - name: Compare four app archives that differed in the full stage
         working-directory: snapshot
         run: |
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --phase link --only-targets \
-            --target='//submodules/TlkUtils:TlkUtils' \
-            --target='//submodules/TlkFiles:TlkFiles' \
+            --target='//submodules/SparseItemGrid:SparseItemGrid' \
+            --target='//submodules/ChatPresentationInterfaceState:ChatPresentationInterfaceState' \
+            --target='//submodules/TelegramUI/Components/QrStudioScreen:QrStudioScreen' \
+            --target='//submodules/TelegramUI/Components/Chat/ChatQrCodeScreen:ChatQrCodeScreen' \
             --ios-minimum-os 15.0 --output "$RUNNER_TEMP/archive"
       - uses: actions/upload-artifact@v7
         if: always()
@@ -72,5 +74,6 @@ jobs:
             ${{ runner.temp }}/app-graph
             ${{ runner.temp }}/archive/*.json
             ${{ runner.temp }}/archive/*.log
+            ${{ runner.temp }}/archive/differences/*.a
           if-no-files-found: warn
           retention-days: 7

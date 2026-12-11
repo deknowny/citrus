@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import statistics
 import subprocess
@@ -94,6 +95,13 @@ def main():
             for name, command in order:
                 warm[name].append(timed(command, output / f"warm-{name}-{index}.log"))
         artifacts = native_plan.compare(plan, reference, output / "stage")
+        for name, result in artifacts.items():
+            if name.endswith(".a") and not result["artifact_equal"]:
+                evidence = output / "differences"
+                evidence.mkdir(exist_ok=True)
+                basename = Path(name).name
+                shutil.copyfile(reference / name, evidence / f"bazel-{basename}")
+                shutil.copyfile(output / "stage" / name, evidence / f"citrus-{basename}")
         report = {
             "actions": len(plan["actions"]), "targets": args.target,
             "first_seconds": {"bazel": first_bazel, "citrus": first_citrus},
