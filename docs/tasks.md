@@ -146,3 +146,26 @@ reports; delivering the lines (a watcher every few minutes) is the project's.
 (`--approve`, `--unapprove`, `--priority`, `--kind`, `--estimate <percent>|auto`,
 `--pack <name>|any`) place a task in the queue `citrus budget` starts work from
 under usage limits ([budget.md](budget.md)). `works` shows them in brackets.
+
+## GitHub PR queue
+
+On the machine running the queue, authenticate `gh` with access to merge PRs
+and write commit statuses on the repository. From a clone whose `origin` is
+that GitHub repository, run:
+
+```sh
+citrus queue add --pr 123 --wait
+citrus queue
+```
+
+The queue takes an open, ready PR between branches of the same repository,
+and records its head and target branch. It checks one PR at a time against the
+target tip, then lands it with GitHub's merge-commit method. Queue and check
+statuses appear separately on the PR head. Use one queue host for the pilot.
+To retry a failed entry, run `citrus queue add --pr 123 --retry`.
+
+The GitHub merge API guards the head SHA. Citrus rechecks a moving base and
+compares the landed tree and first parent to what it tested. A base update
+that races the merge API can still land and is reported as requiring
+verification. Use GitHub branch rules when the repository plan supports them
+to require PRs and prevent other actors from bypassing the queue.
