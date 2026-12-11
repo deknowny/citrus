@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 59a80eb658fb3e47758e0348b4026df987f28175
+          ref: f87503c146e0118a1d7d7097c88d5c26e8b7c749
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -65,7 +65,6 @@ jobs:
           python3 ../ci/telenok-swift-pilot.py \
             --citrus "$RUNNER_TEMP/citrus" \
             --candidate "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
-            --diagnostics --bazel-local --variant implicit --variant merge \
             --output "$RUNNER_TEMP/swift-pilot"
       - name: Compiler diagnostics
         if: failure()

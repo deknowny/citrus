@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import statistics
@@ -56,7 +57,7 @@ BAZEL_FLAGS = [
     "--cpu=ios_sim_arm64", "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
     "--features=-swift.enable_vfsoverlays",
     "--features=-swift.use_global_module_cache",
-    "--noremote_accept_cached", "--noremote_upload_local_results", "--remote_cache=",
+    "--noremote_accept_cached", "--noremote_upload_local_results", "--remote_cache=", "--disk_cache=",
 ]
 
 
@@ -195,10 +196,9 @@ def main():
     parser.add_argument("--citrus", type=Path, required=True, help="binary with the bounded Swift cache")
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--expanded", action="store_true")
-    parser.add_argument("--variant", action="append", choices=("implicit", "explicit", "merge"))
+    parser.add_argument("--variant", action="append", choices=("default", "explicit"))
     parser.add_argument("--diagnostics", action="store_true")
     parser.add_argument("--bazel-local", action="store_true")
-    parser.add_argument("--skip-module-bodies", action="store_true")
     parser.add_argument("--output", type=Path, required=True, help="new directory for private logs and the report")
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
@@ -232,9 +232,7 @@ def main():
             )
             (output / "aquery.json").write_text(aquery)
             graph = export_graph(json.loads(aquery), developer_dir, modules)
-            if args.skip_module_bodies:
-                graph["toolchain"]["module_flags"] = ["-experimental-skip-non-inlinable-function-bodies"]
-            if args.diagnostics or os.environ.get("SWIFT_PILOT_PROFILE") == "1":
+            if args.diagnostics:
                 graph["toolchain"]["swiftc"] = [
                     sys.executable, str(Path(__file__).with_name("swift-profile.py").resolve()),
                     *graph["toolchain"]["swiftc"], str(output / "profile"),
@@ -256,9 +254,8 @@ def main():
                         *local_startup, *commands["bazel-global"][2:], "--strategy=SwiftCompile=local",
                     ]
                 for name, flags in {
-                    "batch-implicit": ["-no-explicit-module-build", "-driver-batch-count", "1"],
+                    "batch-default": ["-driver-batch-count", "1"],
                     "batch-explicit": ["-explicit-module-build", "-driver-batch-count", "1"],
-                    "batch-merge": ["-no-explicit-module-build", "-no-emit-module-separately", "-driver-batch-count", "1"],
                 }.items():
                     if args.variant and name.removeprefix("batch-") not in args.variant:
                         continue
@@ -274,21 +271,20 @@ def main():
                         str(configured_path), *roots, "--out", str(scratch / f"out-{name}"),
                         "--cache", str(scratch / f"cache-{name}"),
                     ]
+            failures = {}
             for name, command in commands.items():
                 try:
                     run(command, log=output / f"prime-{name}.log")
                     run(command, log=output / f"warm-{name}.log")
-                except RuntimeError:
+                    print(f"Primed {name}", flush=True)
+                except RuntimeError as error:
                     if not name.startswith("batch-"):
                         raise
-                    print(f"{name} could not prime; see the artifact", flush=True)
-            commands = {
-                name: command for name, command in commands.items()
-                if not name.startswith("batch-") or (
-                    (output / f"warm-{name}.log").exists()
-                    and read_citrus_report(output / f"warm-{name}.log")["failed"] == 0
-                )
-            }
+                    failures[name] = str(error)
+                    print(f"{name} could not prime; see the logs", flush=True)
+            commands = {name: command for name, command in commands.items() if name not in failures}
+            if candidate and not any(name.startswith("batch-") for name in commands):
+                raise RuntimeError("no batch variant completed the priming build")
 
             measurements = {}
             for name, (source, old, changes) in SCENARIOS.items():
@@ -311,7 +307,16 @@ def main():
                                     *command, f"--profile={output / f'{name}-{index}-{builder}.trace.gz'}",
                                     "--noslim_profile", "--experimental_collect_worker_data_in_profiler",
                                 ]
-                            row[builder] = run(command, log=output / f"{name}-{index}-{builder}.log")
+                            log = output / f"{name}-{index}-{builder}.log"
+                            row[builder] = run(command, log=log)
+                            if builder in ("bazel", "bazel-global"):
+                                summary = next(
+                                    (line for line in log.read_text().splitlines() if " processes:" in line), ""
+                                )
+                                if not re.search(r"\b[1-9]\d* worker\b", summary):
+                                    raise ValueError(f"{builder} did not compile the edit in a worker; see {log}")
+                                if "disk cache hit" in summary or "remote cache hit" in summary:
+                                    raise ValueError(f"{builder} retrieved a cached action; see {log}")
                         swift = read_citrus_report(output / f"{name}-{index}-citrus.log")
                         if swift.get("cache_bytes") is None:
                             raise ValueError("use a Citrus build with the bounded Swift cache")
@@ -325,6 +330,7 @@ def main():
                             for builder in order if builder.startswith("batch-")
                         }
                         samples.append(row)
+                        print(f"Completed {name} sample {index + 1}", flush=True)
                     finally:
                         path.write_text(original)
                     for builder in order:
@@ -342,6 +348,38 @@ def main():
             finally:
                 model_path.write_text(model_source)
 
+            variants = {
+                builder: {
+                    "median_s": statistics.median(row[builder] for rows in measurements.values() for row in rows),
+                    "body_median_s": statistics.median(row[builder] for row in measurements["body"]),
+                    "leaf_median_s": statistics.median(row[builder] for row in measurements["leaf"]),
+                }
+                for builder in commands
+            }
+            if candidate:
+                reference = min(baseline, variants["bazel-global"]["median_s"])
+                expected_hits = {f"{modules[root][0]}/batch" for root in roots}
+                for builder, variant in variants.items():
+                    if not builder.startswith("batch-"):
+                        continue
+                    variant["body_edit_reuses_dependents"] = all(
+                        expected_hits.issubset({
+                            f"{step['module']}/{step['step']}"
+                            for step in sample["batch_reports"][builder]["steps"]
+                            if step["outcome"] == "hit"
+                        })
+                        for sample in measurements["body"]
+                    )
+                    variant["interface_edit_rebuilds_graph"] = (
+                        read_citrus_report(output / f"interface-{builder}.log")["built"] == len(modules)
+                    )
+                    variant["improvement_vs_best_bazel"] = (reference - variant["median_s"]) / reference
+                    variant["meets_20_percent"] = (
+                        variant["improvement_vs_best_bazel"] >= 0.20
+                        and variant["body_edit_reuses_dependents"]
+                        and variant["interface_edit_rebuilds_graph"]
+                        and not args.diagnostics
+                    )
             report = {
                 "commit": run(["git", "rev-parse", "HEAD"], capture=True).strip(),
                 "toolchain": graph["toolchain"]["identity"],
@@ -349,7 +387,6 @@ def main():
                 "bazel_flags": BAZEL_FLAGS,
                 "roots": roots,
                 "diagnostic_instrumentation": args.diagnostics,
-                "module_flags": graph["toolchain"].get("module_flags", []),
                 "scenarios_seconds": measurements, "bazel_median_s": baseline, "citrus_median_s": pilot,
                 "improvement": (baseline - pilot) / baseline, "meets_20_percent": pilot <= baseline * 0.8,
                 "body_edit_reuses_dependent": all(
@@ -357,15 +394,8 @@ def main():
                     for sample in measurements["body"]
                 ),
                 "interface_edit_rebuilds_both": interface_edit["built"] == 4,
-                "variants": {
-                    builder: {
-                        "median_s": statistics.median(row[builder] for rows in measurements.values() for row in rows),
-                        "body_median_s": statistics.median(row[builder] for row in measurements["body"]),
-                        "leaf_median_s": statistics.median(row[builder] for row in measurements["leaf"]),
-                        "interface": read_citrus_report(output / f"interface-{builder}.log") if builder.startswith("batch-") else None,
-                    }
-                    for builder in commands
-                },
+                "variants": variants,
+                "variant_failures": failures,
                 "disk_kib": {
                     name: int(run(["du", "-sk", str(scratch / name)], capture=True).split()[0])
                     for name in ("bazel", "out", "cache", "bazel-global", "bazel-local",
