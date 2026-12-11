@@ -1304,7 +1304,8 @@ fn a_hung_check_tries_once_more_then_fails() {
     let project = project_with(
         work.path(),
         &format!(
-            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck stuck {{\n    run!(\"citrus lane run tl --label stuck -- sh -c 'echo $$ >> {tries}; if test -f {stuck}; then exec sleep 120; fi; sleep 2'\")?;\n}}\n",
+            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck stuck {{\n    run!(\"{citrus} lane run tl --label stuck -- sh -c 'echo $$ >> {tries}; if test -f {stuck}; then exec sleep 120; fi; sleep 2'\")?;\n}}\n",
+            citrus = env!("CARGO_BIN_EXE_citrus"),
             tries = tries.display(),
             stuck = stuck.display()
         ),

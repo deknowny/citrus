@@ -233,7 +233,7 @@ fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String
             Ok(HostValue::Unit)
         },
     );
-    for name in ["ci::paths", "ci::reads"] {
+    for name in ["ci::paths", "ci::reads", "ci::outputs"] {
         register(
             &mut engine,
             &registry,

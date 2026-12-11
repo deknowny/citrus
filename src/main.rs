@@ -79,7 +79,7 @@ struct Cli {
     /// Text output even when stdout is not a terminal.
     #[arg(long, global = true, conflicts_with = "json")]
     text: bool,
-    /// Plan checks of this profile (citrus.ci `project { profiles = [...] }`).
+    /// Plan checks using the named profile from citrus.hrs.
     #[arg(long, global = true)]
     profile: Option<String>,
     /// Without a command: what Citrus can do in this repository.
@@ -4499,7 +4499,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                 return Ok(0);
             }
             if rows.is_empty() {
-                println!("no release blocks in citrus.ci");
+                println!("no releases declared in citrus.hrs");
             }
             for (name, unit, last, holder) in rows {
                 let steps: Vec<String> = unit

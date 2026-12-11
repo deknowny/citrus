@@ -188,7 +188,7 @@ impl Generator<'_> {
         }
         for attr in &item.attrs {
             match attr.name.as_str() {
-                field @ ("paths" | "reads") => {
+                field @ ("paths" | "reads" | "outputs") => {
                     for (_, expr) in &attr.args {
                         self.path_expr(expr, field, handle, 0, false);
                     }
@@ -357,8 +357,8 @@ impl Generator<'_> {
                 self.attrs(
                     &item.attrs,
                     &[
-                        "paths", "reads", "cache", "needs", "profile", "env", "env_file", "when",
-                        "meta", "covers", "replaces",
+                        "paths", "reads", "outputs", "cache", "needs", "profile", "env",
+                        "env_file", "when", "meta", "covers", "replaces",
                     ],
                 );
                 if let Some(check) = self.project.checks.iter().find(|check| check.name == name) {
