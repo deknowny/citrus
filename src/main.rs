@@ -395,9 +395,15 @@ enum Command {
         /// Share of the machine the pool and everything else may use together
         #[arg(long, value_name = "FRACTION", default_value_t = 0.8)]
         target_util: f64,
-        /// Disk the slots' Cargo target directories may use together (GiB)
+        /// Disk the slots' host Cargo target directories may use together (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 200)]
         cache_gib: u64,
+        /// Post-run budget per Docker Desktop Cargo target volume (GiB)
+        #[arg(long, value_name = "GIB", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
+        cargo_target_gib: u64,
+        /// Host free space below which to evict idle Docker Desktop Cargo volumes (GiB, 0 disables)
+        #[arg(long, value_name = "GIB", default_value_t = 32)]
+        cargo_target_min_free_gib: u64,
         /// Write bandwidth the pool's checks may use on the cache disk (MiB/s);
         /// the agent halves it while the disk syncs slowly. 0 = no limit
         #[arg(long, value_name = "MIB", default_value_t = 200.0)]
@@ -1248,6 +1254,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             min_cpus,
             target_util,
             cache_gib,
+            cargo_target_gib,
+            cargo_target_min_free_gib,
             io_mib,
             decline,
         }) => {
@@ -1267,6 +1275,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 min_cpus: *min_cpus,
                 target_util: Some(*target_util),
                 cache_gib: Some(*cache_gib),
+                cargo_target_gib: *cargo_target_gib,
+                cargo_target_min_free_gib: *cargo_target_min_free_gib,
                 io_mib: Some(*io_mib),
                 decline: decline.clone(),
             });
