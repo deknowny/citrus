@@ -28,7 +28,7 @@ def _compile_nib(ctx):
         outputs = [out],
         arguments = [ctx.file.src.path, out.path],
         env = {"APPLE_SDK_PLATFORM": "iPhoneSimulator", "DEVELOPER_DIR": ctx.attr.developer_dir},
-        command = 'mkdir -p "$2" && /usr/bin/xcrun --sdk iphonesimulator ibtool --compile "$2/StartBoard.nib" --minimum-deployment-target 15.0 --target-device iphone --target-device ipad --module Telegram "$1"',
+        command = 'mkdir -p "$2" && /usr/bin/xcrun --sdk iphonesimulator ibtool --compile "$PWD/$2/StartBoard.nib" --minimum-deployment-target 15.0 --target-device iphone --target-device ipad --module Telegram "$PWD/$1" >&2',
     )
     return [DefaultInfo(files = depset([out]))]
 
