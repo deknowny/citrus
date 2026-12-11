@@ -306,7 +306,11 @@ impl Build<'_> {
     fn key(&self, action: &Action) -> Result<String> {
         let mut key = Sha256::new();
         field(&mut key, b"citrus/ios-action/1");
-        field(&mut key, self.root.as_os_str().as_encoded_bytes());
+        // Compiler and linker outputs can contain absolute execroot paths.
+        // The filesystem operations produce only bytes or relative links.
+        if !action.argv.is_empty() {
+            field(&mut key, self.root.as_os_str().as_encoded_bytes());
+        }
         field(&mut key, self.plan.toolchain.as_bytes());
         field(&mut key, &serde_json::to_vec(action)?);
         if let Some(program) = action.argv.first() {
@@ -601,6 +605,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(compile(&plan, root, &cache, 3).unwrap().built, 3);
+        let next_stage = root.join("next-stage");
+        std::fs::create_dir(&next_stage).unwrap();
+        std::fs::write(next_stage.join(".citrus-ios-stage"), "").unwrap();
+        let next = compile(&plan, &next_stage, &cache, 3).unwrap();
+        assert_eq!((next.built, next.reused), (1, 2));
         assert_eq!(compile(&plan, root, &cache, 3).unwrap().reused, 3);
         assert_eq!(
             std::fs::read_to_string(root.join("app")).unwrap(),
