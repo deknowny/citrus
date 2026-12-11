@@ -673,7 +673,7 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
     let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
         && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
     // A GitHub-hosted VM serves one job and has no co-located release queue.
-    // Keep the lane and its lock, but let the job use the VM's cores.
+    // Keep the lane and its lock and let the job use the VM's CPU and RAM.
     if !github_hosted {
         let Ok(cpus) = std::thread::available_parallelism() else {
             return Some("CPU count unavailable");
@@ -683,9 +683,9 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
         {
             return Some("CPU headroom (needs two idle cores on the Mac)");
         }
-    }
-    if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
-        return Some("RAM headroom (needs 3 GiB available)");
+        if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
+            return Some("RAM headroom (needs 3 GiB available)");
+        }
     }
     let disk_gib = if github_hosted { 8 } else { 28 };
     if [cwd, home().as_path()]
