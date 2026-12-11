@@ -229,3 +229,20 @@ light commands and commands already admitted by a lane directly to
 the underlying tool. Use the wrapper explicitly for custom runners
 and invocations by absolute path. `citrus lane outside --json` reports
 heavy processes found outside live leases for the local build watchdog.
+
+The agent shims also cover Swift compiler drivers, `xcrun` Swift and Xcode
+commands, and `rustup run … cargo` or `rustc`. Lookups such as
+`xcrun --find swiftc` still return the tool's actual path. Wrap scripts that
+execute absolute paths (for example `/usr/bin/swift` or a Cargo executable
+under `~/.rustup/toolchains`) in a lane or call the tool by name through
+PATH. The `details` array in `citrus lane outside --json` includes the
+working directory and its source PID. When the detected process exits during
+the scan, Citrus tries its surviving ancestors.
+
+Agent Bazel commands that can start a server, including `info` and `query`,
+enter a lane. The outside-process scan associates detached Bazel servers
+and their workers with the active client connected to that output base.
+The client must be in a Citrus lane or descend from the holder of the
+legacy iOS build lock. For an uncovered worker the report includes its
+Bazel workspace as well as its execroot cwd. Keep `startup --max_idle_secs` short in
+`~/.bazelrc`, or shut the server down once its build is complete.

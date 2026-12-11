@@ -232,7 +232,7 @@ pub fn policies() -> BTreeMap<String, Policy> {
                 known
                     .get("mac-xcode")
                     .and_then(|lane| lane.legacy_lock.clone())
-                    .or_else(|| Some("/tmp/telenok-xc-build.lock".into()))
+                    .or_else(|| Some(IOS_BUILD_LOCK.into()))
             } else {
                 None
             },
@@ -1453,11 +1453,110 @@ pub fn outside() -> Vec<(i64, String)> {
     found
 }
 
+const IOS_BUILD_LOCK: &str = "/tmp/telenok-xc-build.lock";
+
+fn bazel_client(tool: &str) -> bool {
+    matches!(tool, "bazel" | "bazelisk") || tool.starts_with("bazel-")
+}
+
+fn tool_name(command: &str) -> &str {
+    command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_ios_holders() -> Vec<i64> {
+    let Ok(file) = File::open(IOS_BUILD_LOCK) else {
+        return Vec::new();
+    };
+    // SAFETY: this only tries the existing lock, and the descriptor is closed
+    // immediately. A queue waiter holding the pool-turn lock is not enough.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+    drop(file);
+    if locked {
+        holders(IOS_BUILD_LOCK)
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn legacy_ios_holders() -> Vec<i64> {
+    Vec::new()
+}
+
+fn bazel_server_flag<'a>(command: &'a str, flag: &str) -> Option<&'a str> {
+    let (_, args) = command.split_once(flag)?;
+    args.split(" --").next()
+}
+
+/// Bazel records its local gRPC endpoint in this server's output base. Verify
+/// the PID too, since an old output base can retain files from a previous server.
+fn bazel_server_endpoint(pid: i64, command: &str) -> Option<String> {
+    let base = bazel_server_flag(command, " --output_base=")?;
+    let server = Path::new(base).join("server");
+    let recorded = std::fs::read_to_string(server.join("server.pid.txt")).ok()?;
+    if recorded.trim().parse::<i64>().ok()? != pid {
+        return None;
+    }
+    let endpoint = std::fs::read_to_string(server.join("command_port")).ok()?;
+    Some(endpoint.trim().to_owned())
+}
+
+fn bazel_connected_endpoints(lsof: &str) -> std::collections::BTreeSet<&str> {
+    lsof.lines()
+        .filter_map(|line| line.strip_prefix('n')?.split_once("->"))
+        .filter(|(local, remote)| {
+            let loopback = |endpoint: &str| {
+                endpoint.starts_with("[::1]:") || endpoint.starts_with("127.0.0.1:")
+            };
+            loopback(local) && loopback(remote)
+        })
+        .map(|(_, remote)| remote)
+        .collect()
+}
+
+fn bazel_client_connections(clients: &[i64]) -> String {
+    if clients.is_empty() {
+        return String::new();
+    }
+    let pids = clients
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    Command::new(if cfg!(target_os = "macos") {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    })
+    .args([
+        "-nP",
+        "-a",
+        "-p",
+        &pids,
+        "-iTCP",
+        "-sTCP:ESTABLISHED",
+        "-Fn",
+    ])
+    .stderr(Stdio::null())
+    .output()
+    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    .unwrap_or_default()
+}
+
 /// Process titles can become generic (Node) or survive their clients (Bazel).
 /// Require CPU activity for those rather than reporting an idle daemon.
 fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
     let mut args = command.split_whitespace();
     let tool = args.next()?.rsplit('/').next()?;
+    let mut flags = args.clone();
     let subcommand = args.find(|arg| !arg.starts_with(['-', '+'])).unwrap_or("");
     match tool {
         "node" | "next-server" if cpu >= 25.0 => Some("node"),
@@ -1481,10 +1580,32 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
             Some("cargo")
         }
         "rustc" if cpu >= 10.0 => Some("rustc"),
-        "swift" if matches!(subcommand, "build" | "test" | "run") => Some("swift"),
-        "swift-build" | "swift-test" | "swift-frontend" if cpu >= 10.0 => Some("swift"),
-        "bazel" | "bazelisk"
-            if matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0 =>
+        "swift"
+            if matches!(subcommand, "build" | "test" | "run")
+                || (subcommand.ends_with(".swift") && cpu >= 10.0) =>
+        {
+            Some("swift")
+        }
+        "swiftc" | "swift-build" | "swift-test" | "swift-run" | "swift-driver"
+        | "swift-frontend"
+            if !flags.any(|arg| {
+                matches!(
+                    arg,
+                    "--version"
+                        | "-version"
+                        | "--help"
+                        | "-help"
+                        | "-print-target-info"
+                        | "--print-target-info"
+                        | "--show-bin-path"
+                )
+            }) =>
+        {
+            Some("swift")
+        }
+        "xcodebuild" if !flags.any(|arg| LIGHT_XCODEBUILD.contains(&arg)) => Some("xcodebuild"),
+        name if bazel_client(name)
+            && (matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0) =>
         {
             Some("bazel")
         }
@@ -1493,7 +1614,60 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
     }
 }
 
-pub fn outside_heavy() -> Vec<(i64, &'static str)> {
+#[derive(Debug, serde::Serialize)]
+pub struct OutsideProcess {
+    pub pid: i64,
+    pub tool: &'static str,
+    pub cwd: Option<String>,
+    /// The PID that supplied the cwd, which can be a surviving ancestor.
+    pub cwd_pid: Option<i64>,
+    /// For a Bazel worker, the checkout behind the server's execroot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: i64) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo gets a buffer of the size and type required by the flavor.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: a full successful read initialized the complete structure.
+    let info = unsafe { info.assume_init() };
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as u8)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: i64) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cwd(_pid: i64) -> Option<PathBuf> {
+    None
+}
+
+pub fn outside_heavy() -> Vec<OutsideProcess> {
     use std::collections::BTreeSet;
     let Ok(output) = Command::new("/bin/ps")
         .args(["-A", "-o", "pid=,ppid=,pgid=,pcpu=,command="])
@@ -1502,7 +1676,8 @@ pub fn outside_heavy() -> Vec<(i64, &'static str)> {
     else {
         return Vec::new();
     };
-    let table: BTreeMap<i64, _> = String::from_utf8_lossy(&output.stdout)
+    let snapshot = String::from_utf8_lossy(&output.stdout);
+    let table: BTreeMap<i64, _> = snapshot
         .lines()
         .filter_map(|line| {
             // ps pads each numeric column. Parse it without splitting argv.
@@ -1516,7 +1691,7 @@ pub fn outside_heavy() -> Vec<(i64, &'static str)> {
             let parent = next()?.parse::<i64>().ok()?;
             let group = next()?.parse::<i64>().ok()?;
             let cpu = next()?.parse().ok()?;
-            Some((pid, (parent, group, heavy_process(rest, cpu))))
+            Some((pid, (parent, group, heavy_process(rest, cpu), rest)))
         })
         .collect();
     let here = host();
@@ -1532,20 +1707,75 @@ pub fn outside_heavy() -> Vec<(i64, &'static str)> {
         .map(|entry| entry.child)
         .filter(|pid| *pid > 1)
         .collect();
-    let mut found = Vec::new();
-    'process: for (&pid, &(_, _, tool)) in &table {
-        let Some(tool) = tool else { continue };
+    let ancestry = |pid| {
         let mut current = pid;
-        while let Some(&(parent, group, _)) = table.get(&current) {
-            if holders.contains(&current) || groups.contains(&group) {
-                continue 'process;
-            }
-            if parent <= 1 || parent == current {
+        let mut path = Vec::new();
+        while let Some(&(parent, _, _, _)) = table.get(&current) {
+            path.push(current);
+            if parent <= 1 || parent == current || path.len() == 64 {
                 break;
             }
             current = parent;
         }
-        found.push((pid, tool));
+        path
+    };
+    let in_lane = |path: &[i64]| {
+        path.iter()
+            .any(|pid| holders.contains(pid) || groups.contains(&table[pid].1))
+    };
+    let servers: Vec<_> = table
+        .iter()
+        .filter(|(_, (_, _, _, cmd))| tool_name(cmd).starts_with("bazel("))
+        .collect();
+    let mut covered_servers = BTreeSet::new();
+    if !servers.is_empty() {
+        let lock_holders = legacy_ios_holders();
+        let clients: Vec<_> = table
+            .iter()
+            .filter(|(_, (_, _, _, cmd))| bazel_client(tool_name(cmd)))
+            .filter(|(pid, _)| {
+                let path = ancestry(**pid);
+                in_lane(&path) || path.iter().any(|pid| lock_holders.contains(pid))
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        let sockets = bazel_client_connections(&clients);
+        let connected = bazel_connected_endpoints(&sockets);
+        for (&pid, (_, _, _, command)) in servers {
+            if bazel_server_endpoint(pid, command)
+                .is_some_and(|endpoint| connected.contains(endpoint.as_str()))
+            {
+                covered_servers.insert(pid);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for (&pid, &(_, _, tool, _)) in &table {
+        let Some(tool) = tool else { continue };
+        let ancestry = ancestry(pid);
+        if in_lane(&ancestry) || ancestry.iter().any(|pid| covered_servers.contains(pid)) {
+            continue;
+        }
+        let workspace = ancestry.iter().find_map(|pid| {
+            let command = table[pid].3;
+            tool_name(command)
+                .starts_with("bazel(")
+                .then(|| bazel_server_flag(command, " --workspace_directory="))
+                .flatten()
+                .map(str::to_owned)
+        });
+        let location = ancestry.into_iter().find_map(|candidate| {
+            process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
+        });
+        let (cwd, cwd_pid) = location.unzip();
+        found.push(OutsideProcess {
+            pid,
+            tool,
+            cwd,
+            cwd_pid,
+            workspace,
+        });
     }
     found
 }
@@ -1601,14 +1831,18 @@ pub fn install_agent_shims() -> Result<PathBuf> {
         "citrus",
         "cargo",
         "rustc",
+        "rustup",
         "pnpm",
         "npm",
         "npx",
         "node",
         "xcodebuild",
+        "xcrun",
         "bazel",
         "bazelisk",
         "swift",
+        "swiftc",
+        "swift-frontend",
         "docker",
         "playwright",
         "next",
@@ -1651,6 +1885,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
+        let root = tempfile::tempdir().unwrap();
+        let create_server = |base: &str, pid: i64, endpoint: &str| {
+            let directory = root.path().join(base);
+            let server = directory.join("server");
+            std::fs::create_dir_all(&server).unwrap();
+            std::fs::write(server.join("server.pid.txt"), pid.to_string()).unwrap();
+            std::fs::write(server.join("command_port"), endpoint).unwrap();
+            format!(
+                "bazel(ios) --output_base={} --workspace_directory=/repo",
+                directory.display()
+            )
+        };
+        let first = create_server("first base", 20, "[::1]:62593");
+        let second = create_server("second", 21, "127.0.0.1:62594");
+        let connected = bazel_connected_endpoints(
+            "p30\nf8\nn[::1]:62595->[::1]:62593\nn127.0.0.1:62597->192.0.2.1:62594\n",
+        );
+        assert!(connected.contains(bazel_server_endpoint(20, &first).unwrap().as_str()));
+        assert!(!connected.contains(bazel_server_endpoint(21, &second).unwrap().as_str()));
+        assert_eq!(bazel_server_endpoint(21, &first), None);
+        assert!(bazel_client("bazel-9.2.0-darwin-arm64"));
+        assert_eq!(
+            bazel_server_flag(&first, " --workspace_directory="),
+            Some("/repo")
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reads_cwd_of_a_live_process() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let process = process_cwd(i64::from(std::process::id())).unwrap();
+        assert_eq!(process.canonicalize().unwrap(), cwd);
+    }
+
+    #[test]
     fn identifies_heavy_workers_but_ignores_queries_and_idle_servers() {
         assert_eq!(
             heavy_process("/bin/cargo +stable test --quiet", 0.0),
@@ -1662,6 +1933,25 @@ mod tests {
             Some("node")
         );
         assert_eq!(heavy_process("node server.js", 0.1), None);
+        assert_eq!(
+            heavy_process(
+                "/toolchain/bin/swift-frontend -frontend -emit-module a.swift",
+                0.0
+            ),
+            Some("swift")
+        );
+        assert_eq!(
+            heavy_process("/toolchain/bin/swiftc -print-target-info", 50.0),
+            None
+        );
+        assert_eq!(
+            heavy_process("/usr/bin/xcodebuild -version -sdk", 0.0),
+            None
+        );
+        assert_eq!(
+            heavy_process("/toolchain/bin/cargo check", 0.0),
+            Some("cargo")
+        );
         assert_eq!(heavy_process("/usr/bin/swift build", 0.0), Some("swift"));
         assert_eq!(heavy_process("bazel(ios) --server", 1.0), None);
         assert_eq!(heavy_process("bazel(ios) --server", 95.0), Some("bazel"));
