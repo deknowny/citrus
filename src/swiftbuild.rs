@@ -246,12 +246,42 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// The compiler's identity: its `--version` plus the graph's `identity`.
-fn toolchain_identity(toolchain: &Toolchain) -> Result<String> {
+/// Cache the compiler probe for a pinned, directly invoked toolchain. A
+/// wrapper or a command from PATH still supplies its version on every run.
+fn toolchain_identity(toolchain: &Toolchain, store: Option<&Store>) -> Result<String> {
     let (program, args) = toolchain
         .swiftc
         .split_first()
         .ok_or_else(|| anyhow!("toolchain.swiftc is empty"))?;
+    let executable = Path::new(program);
+    let Some(store) = store
+        .filter(|_| executable.is_absolute() && args.is_empty() && !toolchain.identity.is_empty())
+    else {
+        return probe_toolchain(program, args, &toolchain.identity);
+    };
+    let executable = executable.canonicalize()?;
+    let metadata = executable.metadata()?;
+    let key = sha256_hex(&serde_json::to_vec(&(
+        "citrus/Swift-toolchain/1",
+        executable,
+        metadata.len(),
+        metadata.modified()?,
+        metadata.created().ok(),
+        &toolchain.identity,
+    ))?);
+    let path = store.entry(&key).join("version");
+    if let Ok(identity) = std::fs::read_to_string(path) {
+        store.touch(&key)?;
+        return Ok(identity);
+    }
+    let identity = probe_toolchain(program, args, &toolchain.identity)?;
+    let dir = store.scratch(&key)?;
+    std::fs::write(dir.join("version"), &identity)?;
+    store.commit(&key, &dir)?;
+    Ok(identity)
+}
+
+fn probe_toolchain(program: &str, args: &[String], identity: &str) -> Result<String> {
     let output = Command::new(program)
         .args(args)
         .arg("--version")
@@ -266,7 +296,7 @@ fn toolchain_identity(toolchain: &Toolchain) -> Result<String> {
     Ok(format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout).trim(),
-        toolchain.identity
+        identity
     ))
 }
 
@@ -879,9 +909,6 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
     // compiler gets them as `root/path`.
     let root = std::fs::canonicalize(&options.root)
         .with_context(|| format!("root {}", options.root.display()))?;
-    let toolchain_started = Instant::now();
-    let identity = toolchain_identity(&graph.toolchain)?;
-    let toolchain_seconds = toolchain_started.elapsed().as_secs_f64();
     std::fs::create_dir_all(&options.out)?;
     let store = Store {
         dir: std::path::absolute(&options.cache)?,
@@ -896,6 +923,9 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         store.clear_scratch()?;
         evicted = store.prune(CACHE_LIMIT_BYTES)?.1;
     }
+    let toolchain_started = Instant::now();
+    let identity = toolchain_identity(&graph.toolchain, (!options.dry_run).then_some(&store))?;
+    let toolchain_seconds = toolchain_started.elapsed().as_secs_f64();
     let out = std::fs::canonicalize(&options.out)?;
     let module_cache = if graph.toolchain.share_module_cache && !options.dry_run {
         let mut key = Sha256::new();
