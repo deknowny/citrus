@@ -22,6 +22,10 @@ import time
 MODEL = "//submodules/TlkModel:TlkModel"
 FILES = "//submodules/TlkFiles:TlkFiles"
 MODULES = {MODEL: ("TlkModel", []), FILES: ("TlkFiles", [MODEL])}
+EXTRA_MODULES = {
+    f"//submodules/{name}:{name}": (name, [MODEL])
+    for name in ("TlkFeedCore", "TlkProfile", "TlkStory")
+}
 SCENARIOS = {
     "body": (
         "submodules/TlkModel/Sources/TlkIdentifiers.swift",
@@ -122,7 +126,7 @@ def compiler_flags(action, sources, sdk, developer_dir):
     return result, ordered_sources
 
 
-def export_graph(aquery, developer_dir):
+def export_graph(aquery, developer_dir, modules_by_label):
     sdk = run(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"], capture=True).strip()
     xcode = run(["/usr/bin/xcodebuild", "-version"], capture=True)
     sdk_build = run(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-build-version"], capture=True).strip()
@@ -157,22 +161,22 @@ def export_graph(aquery, developer_dir):
     seen = set()
     for action in aquery["actions"]:
         label = targets[action["targetId"]]
-        if label not in MODULES or label in seen:
+        if label not in modules_by_label or label in seen:
             raise ValueError(f"unexpected compile graph: {label}")
         seen.add(label)
-        name, deps = MODULES[label]
+        name, deps = modules_by_label[label]
         declared = inputs(action["inputDepSetIds"])
         package = Path(label.split(":")[0].removeprefix("//"))
         sources = sorted(str(item) for item in declared if item.suffix == ".swift" and item.is_relative_to(package))
         if not sources or any(not Path(source).is_file() for source in sources):
             raise ValueError(f"{label} lacks its checked-in Swift sources")
         imports = {item.stem for item in declared if item.suffix == ".swiftmodule"}
-        expected = {MODULES[dependency][0] for dependency in deps}
+        expected = {modules_by_label[dependency][0] for dependency in deps}
         if imports != expected:
             raise ValueError(f"{label}: expected Swift imports {expected}, found {imports}")
         flags, sources = compiler_flags(action, sources, sdk, developer_dir)
         modules.append({"name": name, "label": label, "srcs": sources, "deps": deps, "flags": flags})
-    if seen != set(MODULES):
+    if seen != set(modules_by_label):
         raise ValueError(f"incomplete compile graph: {seen}")
     return {
         "toolchain": {"swiftc": [str(compiler)], "identity": f"{xcode.strip()}\niOS SDK {sdk_build}"},
@@ -190,6 +194,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--citrus", type=Path, required=True, help="binary with the bounded Swift cache")
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--expanded", action="store_true")
+    parser.add_argument("--variant", action="append", choices=("implicit", "explicit", "merge"))
+    parser.add_argument("--diagnostics", action="store_true")
+    parser.add_argument("--bazel-local", action="store_true")
     parser.add_argument("--skip-module-bodies", action="store_true")
     parser.add_argument("--output", type=Path, required=True, help="new directory for private logs and the report")
     args = parser.parse_args()
@@ -205,6 +213,9 @@ def main():
     output.mkdir(mode=0o700)
     citrus = args.citrus.resolve(strict=True)
     candidate = args.candidate.resolve(strict=True) if args.candidate else None
+    modules = MODULES | EXTRA_MODULES if args.expanded else MODULES
+    roots = [FILES, *(EXTRA_MODULES if args.expanded else [])]
+    expression = " union ".join(f"deps({root})" for root in roots)
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)
 
@@ -213,16 +224,17 @@ def main():
         scratch = Path(temp)
         startup = [str(bazel), f"--output_base={scratch / 'bazel'}"]
         global_startup = [str(bazel), f"--output_base={scratch / 'bazel-global'}"]
+        local_startup = [str(bazel), f"--output_base={scratch / 'bazel-local'}"]
         try:
             aquery = run(
-                startup + ["aquery", f"mnemonic(SwiftCompile,deps({FILES}))", *BAZEL_FLAGS,
+                startup + ["aquery", f"mnemonic(SwiftCompile,{expression})", *BAZEL_FLAGS,
                            "--output=jsonproto", "--include_param_files"], capture=True
             )
             (output / "aquery.json").write_text(aquery)
-            graph = export_graph(json.loads(aquery), developer_dir)
+            graph = export_graph(json.loads(aquery), developer_dir, modules)
             if args.skip_module_bodies:
                 graph["toolchain"]["module_flags"] = ["-experimental-skip-non-inlinable-function-bodies"]
-            if os.environ.get("SWIFT_PILOT_PROFILE") == "1":
+            if args.diagnostics or os.environ.get("SWIFT_PILOT_PROFILE") == "1":
                 graph["toolchain"]["swiftc"] = [
                     sys.executable, str(Path(__file__).with_name("swift-profile.py").resolve()),
                     *graph["toolchain"]["swiftc"], str(output / "profile"),
@@ -230,20 +242,26 @@ def main():
             graph_path = scratch / "graph.json"
             graph_path.write_text(json.dumps(graph, indent=2))
             commands = {
-                "bazel": startup + ["build", FILES, *BAZEL_FLAGS],
-                "citrus": ["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--json", "swift", "build", str(graph_path), FILES,
+                "bazel": startup + ["build", *roots, *BAZEL_FLAGS],
+                "citrus": ["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--json", "swift", "build", str(graph_path), *roots,
                            "--out", str(scratch / "out"), "--cache", str(scratch / "cache")],
             }
             if candidate:
                 commands["bazel-global"] = global_startup + [
-                    "build", FILES, *(flag if flag != "--features=-swift.use_global_module_cache"
+                    "build", *roots, *(flag if flag != "--features=-swift.use_global_module_cache"
                                       else "--features=swift.use_global_module_cache" for flag in BAZEL_FLAGS)
                 ]
+                if args.bazel_local:
+                    commands["bazel-local"] = [
+                        *local_startup, *commands["bazel-global"][2:], "--strategy=SwiftCompile=local",
+                    ]
                 for name, flags in {
                     "batch-implicit": ["-no-explicit-module-build", "-driver-batch-count", "1"],
                     "batch-explicit": ["-explicit-module-build", "-driver-batch-count", "1"],
                     "batch-merge": ["-no-explicit-module-build", "-no-emit-module-separately", "-driver-batch-count", "1"],
                 }.items():
+                    if args.variant and name.removeprefix("batch-") not in args.variant:
+                        continue
                     configured = copy.deepcopy(graph)
                     configured["toolchain"]["share_module_cache"] = True
                     configured["toolchain"]["flags"] = flags
@@ -253,7 +271,7 @@ def main():
                     configured_path.write_text(json.dumps(configured, indent=2))
                     commands[name] = [
                         "/usr/bin/env", "CITRUS_NO_PIN=1", str(candidate), "--json", "swift", "build",
-                        str(configured_path), FILES, "--out", str(scratch / f"out-{name}"),
+                        str(configured_path), *roots, "--out", str(scratch / f"out-{name}"),
                         "--cache", str(scratch / f"cache-{name}"),
                     ]
             for name, command in commands.items():
@@ -287,7 +305,13 @@ def main():
                         path.write_text(original.replace(old, replacement))
                         row = {"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                         for builder in order:
-                            row[builder] = run(commands[builder], log=output / f"{name}-{index}-{builder}.log")
+                            command = commands[builder]
+                            if args.diagnostics and builder.startswith("bazel"):
+                                command = [
+                                    *command, f"--profile={output / f'{name}-{index}-{builder}.trace.gz'}",
+                                    "--noslim_profile", "--experimental_collect_worker_data_in_profiler",
+                                ]
+                            row[builder] = run(command, log=output / f"{name}-{index}-{builder}.log")
                         swift = read_citrus_report(output / f"{name}-{index}-citrus.log")
                         if swift.get("cache_bytes") is None:
                             raise ValueError("use a Citrus build with the bounded Swift cache")
@@ -323,6 +347,8 @@ def main():
                 "toolchain": graph["toolchain"]["identity"],
                 "citrus": run(["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--version"], capture=True).strip(),
                 "bazel_flags": BAZEL_FLAGS,
+                "roots": roots,
+                "diagnostic_instrumentation": args.diagnostics,
                 "module_flags": graph["toolchain"].get("module_flags", []),
                 "scenarios_seconds": measurements, "bazel_median_s": baseline, "citrus_median_s": pilot,
                 "improvement": (baseline - pilot) / baseline, "meets_20_percent": pilot <= baseline * 0.8,
@@ -342,7 +368,7 @@ def main():
                 },
                 "disk_kib": {
                     name: int(run(["du", "-sk", str(scratch / name)], capture=True).split()[0])
-                    for name in ("bazel", "out", "cache", "bazel-global",
+                    for name in ("bazel", "out", "cache", "bazel-global", "bazel-local",
                                  *(f"{kind}-{builder}" for builder in commands if builder.startswith("batch-") for kind in ("out", "cache")))
                     if (scratch / name).is_dir()
                 },
@@ -352,6 +378,8 @@ def main():
             print(text, flush=True)
         finally:
             if candidate:
+                if args.bazel_local:
+                    subprocess.run(local_startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
                 subprocess.run(global_startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
             subprocess.run(startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
 
