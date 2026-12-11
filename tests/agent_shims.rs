@@ -73,6 +73,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("node", &["node_modules/next/dist/bin/next", "build"]),
         ("node", &["--run", "build"]),
         ("xcodebuild", &["-scheme", "Telenok", "test"]),
+        ("xcodebuild", &[]),
         (
             "bazel",
             &["--output_base=/tmp/test target", "build", "//app"],

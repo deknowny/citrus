@@ -46,7 +46,8 @@ fi
 
 needs_lane() {
     case "${1:-}" in
-        -V|--version|--help|-h|version|help|'') return 1 ;;
+        -V|--version|--help|-h|version|help) return 1 ;;
+        '') [ "$tool" = xcodebuild ]; return ;;
     esac
     case "$tool" in
         cargo)
