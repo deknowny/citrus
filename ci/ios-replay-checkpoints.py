@@ -60,6 +60,13 @@ def main():
     ).strip()
     phases = args.phase or ["resources", "swift", "clang", "link", "bundles", "ipa"]
     groups = [("app", list(native_plan.PHASES))] if args.combined else [(phase, [phase]) for phase in phases]
+    for _, group in groups:
+        selected = native_plan.action_slice(graph, set(), group, app_target=inputs["target"])
+        filelists = native_plan.linker_filelists(graph, selected)
+        for index in selected:
+            action = graph.actions[index]
+            if action["mnemonic"] in native_plan.GENERATORS:
+                native_plan.written_content(action, list(map(str, graph.outputs(action))), filelists)
     results, replacements, candidates = {}, {}, []
     try:
         initial = timed(baseline, output / "prime-bazel.log")
@@ -133,7 +140,7 @@ def main():
                 candidates.append((phase, candidate))
                 # Only equal outputs may feed the next action group.
                 replacements.update((Path(name), stage / name) for name in exact)
-            except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
+            except (KeyError, ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
                 result["error"] = str(error)
             finally:
                 print(f"{phase} {json.dumps(result)}", flush=True)

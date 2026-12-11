@@ -61,7 +61,13 @@ jobs:
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py --capture "$RUNNER_TEMP/app-graph" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --output "$RUNNER_TEMP/checkpoints" \
-            --phase resources --phase swift --phase clang --phase link --phase bundles --phase ipa
+            --phase resources --phase link --phase bundles --phase ipa
+      - name: Compare the staged Swift and simulator app chain
+        working-directory: snapshot
+        run: |
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
+            --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
+            --output "$RUNNER_TEMP/phased" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel"
       - name: Compare one combined Citrus graph and its simulator IPA
         working-directory: snapshot
         run: |
@@ -80,5 +86,8 @@ jobs:
             ${{ runner.temp }}/combined/report.json
             ${{ runner.temp }}/combined/parity-*.json
             ${{ runner.temp }}/combined/*.log
+            ${{ runner.temp }}/phased/report.json
+            ${{ runner.temp }}/phased/parity-*.json
+            ${{ runner.temp }}/phased/*.log
           if-no-files-found: warn
           retention-days: 7
