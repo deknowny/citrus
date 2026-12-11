@@ -22,16 +22,13 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     # Keep unsigned configuration generation for the public device preview.
-    # Bazel takes the last CPU flag. Neither mode executes the configured actions.
+    # Neither Make.py nor aquery executes any configured build action.
     xcode = ["--overrideXcodeVersion"] if args.override_xcode_version else []
     configuration = "release_sim_arm64" if args.device_preview else "debug_sim_arm64"
-    bazel_options = "--experimental_repository_cache_hardlinks --disk_cache= --remote_cache="
-    if args.device_preview:
-        bazel_options += " --ios_multi_cpus=arm64 --apple_generate_dsym --output_groups=+dsyms"
     with (output / "make.log").open("wb") as stream:
         subprocess.run(
             [sys.executable, "-u", "build-system/Make/Make.py", *xcode,
-             f"--bazelArguments={bazel_options}",
+             "--bazelArguments=--experimental_repository_cache_hardlinks --disk_cache= --remote_cache=",
              "build", "--unsignedSimulator", "--analyzeOnly",
              "--configurationPath", str(args.configuration.resolve(strict=True)),
              f"--configuration={configuration}", "--buildNumber=100000", "--target=//Telegram:Telegram"],
@@ -41,6 +38,11 @@ def main():
     invoked = shlex.split(lines[lines.index("TelegramBuild: running") + 1])
     index = invoked.index("build")
     options = [arg for arg in invoked[index + 1:] if arg not in ("--nobuild", "//Telegram:Telegram")]
+    if args.device_preview:
+        # Bazel concatenates repeated CPU flags. Replace the simulator CPU,
+        # otherwise rules_apple can still package the simulator slice.
+        options = [arg for arg in options if not arg.startswith("--ios_multi_cpus=")]
+        options += ["--ios_multi_cpus=arm64", "--apple_generate_dsym", "--output_groups=+dsyms"]
     command = [
         *invoked[:index], "aquery", "deps(//Telegram:Telegram)", *options,
         "--output=jsonproto", "--include_param_files", "--include_file_write_contents",

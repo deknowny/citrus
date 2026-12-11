@@ -45,9 +45,11 @@ jobs:
         working-directory: snapshot
         run: |
           # Analysis needs the source label but cannot execute a link or packaging action.
-          archive=third-party/mthell-engine/prebuilt/aarch64-apple-ios/libmthell_engine_ffi.a
-          mkdir -p "$(dirname "$archive")"
-          touch "$archive"
+          for target in aarch64-apple-ios-sim aarch64-apple-ios; do
+            archive="third-party/mthell-engine/prebuilt/$target/libmthell_engine_ffi.a"
+            mkdir -p "$(dirname "$archive")"
+            touch "$archive"
+          done
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
             --device-preview --configuration ../control/ci/configuration.json --output "$RUNNER_TEMP/device-graph"
           python3 ../ci/ios-device-preview.py "$RUNNER_TEMP/device-graph" | tee "$RUNNER_TEMP/device-graph/inventory.json"
