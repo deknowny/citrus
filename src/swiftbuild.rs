@@ -46,7 +46,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Bumped when the meaning of a key changes: old entries are never reused.
-const KEY_VERSION: &str = "citrus-swift/2";
+const SPLIT_KEY_VERSION: &str = "citrus-swift/1";
+const BATCH_KEY_VERSION: &str = "citrus-swift-batch/1";
 const CACHE_LIMIT_BYTES: u64 = 6_000_000_000;
 
 /// The module graph an exporter writes.
@@ -291,39 +292,44 @@ fn read_sources<'a>(root: &Path, module: &'a Module) -> Result<BTreeMap<&'a str,
         .with_context(|| format!("reading {} sources", module.name))
 }
 
-/// The batch workspace key excludes Swift source contents. The immutable
-/// result key adds them after the other inputs have been hashed.
+/// Hash the inputs that determine the driver workspace. Split compilation
+/// also hashes the source contents here, keeping the existing cache keys.
 fn inputs_digest(
     root: &Path,
     module: &Module,
     flags: &[String],
     sources: &BTreeMap<&str, SourceStamp>,
-    mut context: Sha256,
-) -> Result<(Sha256, Sha256)> {
-    field(&mut context, KEY_VERSION.as_bytes());
-    field(&mut context, module.name.as_bytes());
-    field(&mut context, if module.wmo { b"wmo" } else { b"files" });
+    step: Step,
+) -> Result<Sha256> {
+    let mut hasher = Sha256::new();
+    let version = if step == Step::Batch {
+        BATCH_KEY_VERSION
+    } else {
+        SPLIT_KEY_VERSION
+    };
+    field(&mut hasher, version.as_bytes());
+    field(&mut hasher, module.name.as_bytes());
+    field(&mut hasher, if module.wmo { b"wmo" } else { b"files" });
     for flag in flags.iter().chain(&module.flags) {
-        field(&mut context, flag.as_bytes());
+        field(&mut hasher, flag.as_bytes());
     }
-    field(&mut context, b"srcs");
+    field(&mut hasher, b"srcs");
     for src in &module.srcs {
-        field(&mut context, src.as_bytes());
+        field(&mut hasher, src.as_bytes());
+        if step == Step::Module {
+            field(&mut hasher, sources[src.as_str()].digest.as_bytes());
+        }
     }
-    field(&mut context, b"inputs");
+    field(&mut hasher, b"inputs");
     let mut inputs: Vec<_> = module.inputs.iter().collect();
     inputs.sort();
     for input in inputs {
         let bytes = std::fs::read(root.join(input))
             .with_context(|| format!("{}: reading {input}", module.name))?;
-        field(&mut context, input.as_bytes());
-        field(&mut context, sha256_hex(&bytes).as_bytes());
+        field(&mut hasher, input.as_bytes());
+        field(&mut hasher, sha256_hex(&bytes).as_bytes());
     }
-    let mut exact = context.clone();
-    for src in &module.srcs {
-        field(&mut exact, sources[src.as_str()].digest.as_bytes());
-    }
-    Ok((exact, context))
+    Ok(hasher)
 }
 
 /// The content-addressed store: `<cache>/v1/<key>/` holds a finished step's files.
@@ -611,10 +617,12 @@ impl Build<'_> {
             sha256_hex(format!("objects\n{}", keys[&i]).as_bytes())
         } else {
             let sources = read_sources(&self.root, module)?;
-            let mut context = Sha256::new();
+            let mut context = inputs_digest(&self.root, module, &toolchain.flags, &sources, step)?;
+            if toolchain.share_module_cache {
+                field(&mut context, b"shared-module-cache");
+            }
             field(&mut context, self.identity.as_bytes());
-            field(&mut context, step.name().as_bytes());
-            field(&mut context, &[u8::from(toolchain.share_module_cache)]);
+            field(&mut context, b"module-flags");
             for flag in &toolchain.module_flags {
                 field(&mut context, flag.as_bytes());
             }
@@ -629,8 +637,12 @@ impl Build<'_> {
                 field(&mut context, interface.as_bytes());
             }
             drop(interfaces);
-            let (exact, mut context) =
-                inputs_digest(&self.root, module, &toolchain.flags, &sources, context)?;
+            let mut exact = context.clone();
+            if step == Step::Batch {
+                for src in &module.srcs {
+                    field(&mut exact, sources[src.as_str()].digest.as_bytes());
+                }
+            }
             let key = hex::encode(exact.finalize());
             if step == Step::Batch {
                 field(&mut context, b"workspace");
