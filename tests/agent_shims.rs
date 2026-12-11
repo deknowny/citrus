@@ -17,7 +17,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
     fs::create_dir(&real).unwrap();
     executable(
         &dir.path().join("citrus"),
-        "#!/bin/sh\n[ \"$1 $2 $3 $CITRUS_NO_PIN\" = 'lane run heavy --label 1' ] || exit 98\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nprintf 'queued\\n'\nexec \"$@\"\n",
+        "#!/bin/sh\n[ \"$1 $2 $3 $4 $CITRUS_NO_PIN\" = 'lane run heavy --label 1' ] || exit 98\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nprintf 'queued\\n'\nexec \"$@\"\n",
     );
     for tool in [
         "cargo",
