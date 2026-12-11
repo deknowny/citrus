@@ -53,8 +53,16 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
     field(format!("{kind:?}").as_bytes());
     field(std::env::consts::OS.as_bytes());
     field(std::env::consts::ARCH.as_bytes());
-    if !matches!(kind, Kind::Pnpm) {
-        field(repo.common.as_os_str().as_encoded_bytes());
+    match kind {
+        Kind::Pnpm => {}
+        Kind::Bazel => {
+            if let Ok(origin) = repo.git(&["remote", "get-url", "origin"]) {
+                field(origin.as_bytes());
+            } else {
+                field(repo.common.as_os_str().as_encoded_bytes());
+            }
+        }
+        Kind::Cargo | Kind::Next => field(repo.common.as_os_str().as_encoded_bytes()),
     }
     // Cargo and Next embed absolute source paths and maintain mutable build
     // state. Bazel's disk cache and pnpm's store already address blobs by content.

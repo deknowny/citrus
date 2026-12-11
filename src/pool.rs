@@ -1465,6 +1465,11 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                 }
                 let freed = crate::hygiene::prune(&cache, limits);
                 crate::hygiene::docker();
+                if cfg!(target_os = "macos")
+                    && let Err(error) = crate::worktree_cache::gc(24, 35)
+                {
+                    eprintln!("citrus agent {name}: host cache maintenance: {error:#}");
+                }
                 if freed > (1 << 30) {
                     eprintln!("citrus agent {name}: caches trimmed by {} GiB", freed >> 30);
                 }
