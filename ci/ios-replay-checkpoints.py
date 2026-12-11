@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from bazel_action_graph import ActionGraph
+from ios_package_inventory import application, extensions
 
 
 spec = importlib.util.spec_from_file_location("native_plan", Path(__file__).with_name("ios-native-plan.py"))
@@ -65,7 +66,8 @@ def main():
             result = {}
             results[phase] = result
             try:
-                if not native_plan.action_slice(graph, set(), [phase], app_target=inputs["target"]):
+                selected = native_plan.action_slice(graph, set(), [phase], app_target=inputs["target"])
+                if not selected:
                     result["skipped"] = "no actions in the simulator IPA dependency graph"
                     continue
                 plan = native_plan.stage_plan(
@@ -87,6 +89,29 @@ def main():
                     for name, command in pairs:
                         measurements[name].append(timed(command, output / f"{phase}-{name}-{index}.log"))
                 comparisons = native_plan.compare(plan, reference, stage)
+                if phase == "bundles":
+                    result["extensions"] = {}
+                    for index in selected:
+                        action = graph.actions[index]
+                        if action["mnemonic"] != "ProcessAndSign" or graph.rule(action) != "ios_extension":
+                            continue
+                        archive, = graph.outputs(action)
+                        baseline_extensions = extensions(reference / archive)
+                        candidate_extensions = extensions(stage / archive)
+                        if len(baseline_extensions) != 1 or baseline_extensions != candidate_extensions:
+                            raise ValueError(f"{graph.label(action)}: extension inventory differs")
+                        result["extensions"][graph.label(action)] = candidate_extensions
+                if phase == "ipa":
+                    ipa, = [name for name in comparisons if name.endswith(".ipa")]
+                    baseline_app, candidate_app = application(reference / ipa), application(stage / ipa)
+                    if baseline_app != candidate_app:
+                        raise ValueError(f"{ipa}: application or embedded extension inventory differs")
+                    built_extensions = results.get("bundles", {}).get("extensions", {})
+                    embedded = {bundle["bundle_id"] for bundle in candidate_app["extensions"].values()}
+                    for owner, inventory in built_extensions.items():
+                        if not {bundle["bundle_id"] for bundle in inventory.values()} <= embedded:
+                            raise ValueError(f"{ipa}: missing extension from {owner}")
+                    result["ipa"] = candidate_app
                 exact = {name for name, match in comparisons.items() if match["artifact_equal"]}
                 (output / f"parity-{phase}.json").write_text(json.dumps(comparisons, indent=2) + "\n")
                 result.update(
