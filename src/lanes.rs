@@ -204,6 +204,7 @@ pub fn sync_policy(lanes: &[Policy]) {
     for lane in lanes {
         known.insert(lane.name.clone(), lane.clone());
     }
+    known.remove("heavy");
     let Ok(text) = serde_json::to_string_pretty(&known) else {
         return;
     };
@@ -218,10 +219,28 @@ pub fn sync_policy(lanes: &[Policy]) {
 }
 
 pub fn policies() -> BTreeMap<String, Policy> {
-    std::fs::read_to_string(root().join("policy.json"))
+    let mut known: BTreeMap<String, Policy> = std::fs::read_to_string(root().join("policy.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    known.insert(
+        "heavy".into(),
+        Policy {
+            name: "heavy".into(),
+            capacity: 1,
+            legacy_lock: if cfg!(target_os = "macos") {
+                known
+                    .get("mac-xcode")
+                    .and_then(|lane| lane.legacy_lock.clone())
+                    .or_else(|| Some(IOS_BUILD_LOCK.into()))
+            } else {
+                None
+            },
+            about: "Ad hoc builds, benchmarks and end-to-end tests with host headroom".into(),
+            ..Policy::default()
+        },
+    );
+    known
 }
 
 pub fn policy(lane: &str) -> Policy {
@@ -642,11 +661,33 @@ fn new_id() -> String {
 /// The command's argv: one argument with a space is a shell command line.
 fn argv(command: &[String]) -> Vec<String> {
     match command {
-        [line] if line.contains(char::is_whitespace) => {
+        [line] if line.contains(char::is_whitespace) && !Path::new(line).is_file() => {
             vec!["/bin/sh".into(), "-c".into(), line.clone()]
         }
         _ => command.to_vec(),
     }
+}
+
+/// Sample only for the first eligible waiter. Missing metrics keep the gate closed.
+fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
+    let Ok(cpus) = std::thread::available_parallelism() else {
+        return Some("CPU count unavailable");
+    };
+    let cpus = cpus.get();
+    if !crate::pool::load_average().is_some_and(|load| load <= cpus.saturating_sub(2).max(1) as f64)
+    {
+        return Some("CPU headroom (needs two idle cores on the Mac)");
+    }
+    if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
+        return Some("RAM headroom (needs 3 GiB available)");
+    }
+    if [cwd, home().as_path()]
+        .into_iter()
+        .any(|path| !crate::disk::free_bytes(path).is_some_and(|free| free >= (28_u64 << 30)))
+    {
+        return Some("disk headroom (needs 28 GiB free on the worktree and home volumes)");
+    }
+    None
 }
 
 /// Wait for the lane, run the command, return its exit code.
@@ -752,6 +793,8 @@ pub fn run(request: &Request) -> Result<i32> {
     };
     // Wait for the turn.
     let mut said = false;
+    let mut legacy: Option<File> = None;
+    let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
     let started = loop {
         if SIGNAL.load(Ordering::SeqCst) != 0 {
             leave("cancelled", None, None);
@@ -776,7 +819,26 @@ pub fn run(request: &Request) -> Result<i32> {
                 check: check.clone(),
             });
         }
-        let go = queue.may_start(&id, capacity);
+        let first = queue.may_start(&id, capacity);
+        let mut blocked = None;
+        if first && gate_heavy {
+            blocked = heavy_headroom(&here);
+            if blocked.is_none()
+                && let Some(path) = &policy.legacy_lock
+            {
+                let owner_waiting = entries("mac-xcode")?.iter().any(|entry| {
+                    entry.priority > request.priority
+                        && (entry.started.is_none() || entry.note.starts_with(LEGACY_WAIT))
+                });
+                if !owner_waiting {
+                    legacy = try_flock(path);
+                }
+                if legacy.is_none() {
+                    blocked = Some("iOS build lock or higher-priority iOS waiter");
+                }
+            }
+        }
+        let go = first && blocked.is_none();
         let at = now();
         let ahead: Vec<String> = queue
             .entries
@@ -802,6 +864,7 @@ pub fn run(request: &Request) -> Result<i32> {
             .collect();
         if let Some(entry) = queue.find(&id) {
             entry.beat = at;
+            entry.note = blocked.unwrap_or_default().into();
             if go {
                 entry.started = Some(at);
             }
@@ -813,19 +876,20 @@ pub fn run(request: &Request) -> Result<i32> {
         }
         if !said && !request.quiet {
             eprintln!(
-                "citrus lane {}: waiting ({} {}) behind {}",
+                "citrus lane {}: waiting ({} {}): {}",
                 request.lane,
                 priority_name(request.priority),
                 label,
-                ahead.join("; ")
+                blocked
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| ahead.join("; "))
             );
             said = true;
         }
         std::thread::sleep(POLL);
     };
     // Older scripts' lock: held beside the lane until they all use lanes.
-    let mut legacy: Option<File> = None;
-    if let Some(path) = &policy.legacy_lock {
+    if !gate_heavy && let Some(path) = &policy.legacy_lock {
         {
             let mut said = false;
             loop {
@@ -1389,6 +1453,333 @@ pub fn outside() -> Vec<(i64, String)> {
     found
 }
 
+const IOS_BUILD_LOCK: &str = "/tmp/telenok-xc-build.lock";
+
+fn bazel_client(tool: &str) -> bool {
+    matches!(tool, "bazel" | "bazelisk") || tool.starts_with("bazel-")
+}
+
+fn tool_name(command: &str) -> &str {
+    command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_ios_holders() -> Vec<i64> {
+    let Ok(file) = File::open(IOS_BUILD_LOCK) else {
+        return Vec::new();
+    };
+    // SAFETY: this only tries the existing lock, and the descriptor is closed
+    // immediately. A queue waiter holding the pool-turn lock is not enough.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+    drop(file);
+    if locked {
+        holders(IOS_BUILD_LOCK)
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn legacy_ios_holders() -> Vec<i64> {
+    Vec::new()
+}
+
+fn bazel_server_flag<'a>(command: &'a str, flag: &str) -> Option<&'a str> {
+    let (_, args) = command.split_once(flag)?;
+    args.split(" --").next()
+}
+
+/// Bazel records its local gRPC endpoint in this server's output base. Verify
+/// the PID too, since an old output base can retain files from a previous server.
+fn bazel_server_endpoint(pid: i64, command: &str) -> Option<String> {
+    let base = bazel_server_flag(command, " --output_base=")?;
+    let server = Path::new(base).join("server");
+    let recorded = std::fs::read_to_string(server.join("server.pid.txt")).ok()?;
+    if recorded.trim().parse::<i64>().ok()? != pid {
+        return None;
+    }
+    let endpoint = std::fs::read_to_string(server.join("command_port")).ok()?;
+    Some(endpoint.trim().to_owned())
+}
+
+fn bazel_connected_endpoints(lsof: &str) -> std::collections::BTreeSet<&str> {
+    lsof.lines()
+        .filter_map(|line| line.strip_prefix('n')?.split_once("->"))
+        .filter(|(local, remote)| {
+            let loopback = |endpoint: &str| {
+                endpoint.starts_with("[::1]:") || endpoint.starts_with("127.0.0.1:")
+            };
+            loopback(local) && loopback(remote)
+        })
+        .map(|(_, remote)| remote)
+        .collect()
+}
+
+fn bazel_client_connections(clients: &[i64]) -> String {
+    if clients.is_empty() {
+        return String::new();
+    }
+    let pids = clients
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    Command::new(if cfg!(target_os = "macos") {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    })
+    .args([
+        "-nP",
+        "-a",
+        "-p",
+        &pids,
+        "-iTCP",
+        "-sTCP:ESTABLISHED",
+        "-Fn",
+    ])
+    .stderr(Stdio::null())
+    .output()
+    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    .unwrap_or_default()
+}
+
+/// Process titles can become generic (Node) or survive their clients (Bazel).
+/// Require CPU activity for those rather than reporting an idle daemon.
+fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
+    let mut args = command.split_whitespace();
+    let tool = args.next()?.rsplit('/').next()?;
+    let mut flags = args.clone();
+    let subcommand = args.find(|arg| !arg.starts_with(['-', '+'])).unwrap_or("");
+    match tool {
+        "node" | "next-server" if cpu >= 25.0 => Some("node"),
+        "cargo" | "cargo-build" | "cargo-test" | "cargo-clippy"
+            if matches!(
+                subcommand,
+                "build"
+                    | "b"
+                    | "test"
+                    | "t"
+                    | "check"
+                    | "c"
+                    | "run"
+                    | "bench"
+                    | "clippy"
+                    | "rustc"
+                    | "doc"
+                    | "install"
+            ) || tool != "cargo" =>
+        {
+            Some("cargo")
+        }
+        "rustc" if cpu >= 10.0 => Some("rustc"),
+        "swift"
+            if matches!(subcommand, "build" | "test" | "run")
+                || (subcommand.ends_with(".swift") && cpu >= 10.0) =>
+        {
+            Some("swift")
+        }
+        "swiftc" | "swift-build" | "swift-test" | "swift-run" | "swift-driver"
+        | "swift-frontend"
+            if !flags.any(|arg| {
+                matches!(
+                    arg,
+                    "--version"
+                        | "-version"
+                        | "--help"
+                        | "-help"
+                        | "-print-target-info"
+                        | "--print-target-info"
+                        | "--show-bin-path"
+                )
+            }) =>
+        {
+            Some("swift")
+        }
+        "xcodebuild" if !flags.any(|arg| LIGHT_XCODEBUILD.contains(&arg)) => Some("xcodebuild"),
+        name if bazel_client(name)
+            && (matches!(subcommand, "build" | "test" | "run" | "coverage") || cpu >= 25.0) =>
+        {
+            Some("bazel")
+        }
+        name if name.starts_with("bazel(") && cpu >= 25.0 => Some("bazel"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct OutsideProcess {
+    pub pid: i64,
+    pub tool: &'static str,
+    pub cwd: Option<String>,
+    /// The PID that supplied the cwd, which can be a surviving ancestor.
+    pub cwd_pid: Option<i64>,
+    /// For a Bazel worker, the checkout behind the server's execroot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: i64) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo gets a buffer of the size and type required by the flavor.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: a full successful read initialized the complete structure.
+    let info = unsafe { info.assume_init() };
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as u8)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: i64) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cwd(_pid: i64) -> Option<PathBuf> {
+    None
+}
+
+pub fn outside_heavy() -> Vec<OutsideProcess> {
+    use std::collections::BTreeSet;
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,pcpu=,command="])
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return Vec::new();
+    };
+    let snapshot = String::from_utf8_lossy(&output.stdout);
+    let table: BTreeMap<i64, _> = snapshot
+        .lines()
+        .filter_map(|line| {
+            // ps pads each numeric column. Parse it without splitting argv.
+            let mut rest = line.trim_start();
+            let mut next = || {
+                let (word, tail) = rest.split_once(char::is_whitespace)?;
+                rest = tail.trim_start();
+                Some(word)
+            };
+            let pid = next()?.parse().ok()?;
+            let parent = next()?.parse::<i64>().ok()?;
+            let group = next()?.parse::<i64>().ok()?;
+            let cpu = next()?.parse().ok()?;
+            Some((pid, (parent, group, heavy_process(rest, cpu), rest)))
+        })
+        .collect();
+    let here = host();
+    let active: Vec<Entry> = lanes()
+        .iter()
+        .filter_map(|lane| entries(lane).ok())
+        .flatten()
+        .filter(|entry| entry.host == here && entry.started.is_some())
+        .collect();
+    let holders: BTreeSet<_> = active.iter().map(|entry| entry.pid).collect();
+    let groups: BTreeSet<_> = active
+        .iter()
+        .map(|entry| entry.child)
+        .filter(|pid| *pid > 1)
+        .collect();
+    let ancestry = |pid| {
+        let mut current = pid;
+        let mut path = Vec::new();
+        while let Some(&(parent, _, _, _)) = table.get(&current) {
+            path.push(current);
+            if parent <= 1 || parent == current || path.len() == 64 {
+                break;
+            }
+            current = parent;
+        }
+        path
+    };
+    let in_lane = |path: &[i64]| {
+        path.iter()
+            .any(|pid| holders.contains(pid) || groups.contains(&table[pid].1))
+    };
+    let servers: Vec<_> = table
+        .iter()
+        .filter(|(_, (_, _, _, cmd))| tool_name(cmd).starts_with("bazel("))
+        .collect();
+    let mut covered_servers = BTreeSet::new();
+    if !servers.is_empty() {
+        let lock_holders = legacy_ios_holders();
+        let clients: Vec<_> = table
+            .iter()
+            .filter(|(_, (_, _, _, cmd))| bazel_client(tool_name(cmd)))
+            .filter(|(pid, _)| {
+                let path = ancestry(**pid);
+                in_lane(&path) || path.iter().any(|pid| lock_holders.contains(pid))
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        let sockets = bazel_client_connections(&clients);
+        let connected = bazel_connected_endpoints(&sockets);
+        for (&pid, (_, _, _, command)) in servers {
+            if bazel_server_endpoint(pid, command)
+                .is_some_and(|endpoint| connected.contains(endpoint.as_str()))
+            {
+                covered_servers.insert(pid);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for (&pid, &(_, _, tool, _)) in &table {
+        let Some(tool) = tool else { continue };
+        let ancestry = ancestry(pid);
+        if in_lane(&ancestry) || ancestry.iter().any(|pid| covered_servers.contains(pid)) {
+            continue;
+        }
+        let workspace = ancestry.iter().find_map(|pid| {
+            let command = table[pid].3;
+            tool_name(command)
+                .starts_with("bazel(")
+                .then(|| bazel_server_flag(command, " --workspace_directory="))
+                .flatten()
+                .map(str::to_owned)
+        });
+        let location = ancestry.into_iter().find_map(|candidate| {
+            process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
+        });
+        let (cwd, cwd_pid) = location.unzip();
+        found.push(OutsideProcess {
+            pid,
+            tool,
+            cwd,
+            cwd_pid,
+            workspace,
+        });
+    }
+    found
+}
+
 // ---------------------------------------------------------------- install
 
 const SHIM_XCODEBUILD: &str = r#"#!/bin/sh
@@ -1419,8 +1810,7 @@ if [ "$1" = status ]; then shift; CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/
 CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run "$@"
 "#;
 
-/// Put this build where the shims call it and write the shims into `bin`.
-pub fn install(bin: &Path) -> Result<Vec<String>> {
+fn install_binary() -> Result<PathBuf> {
     let own = std::env::current_exe()?;
     let dir = home().join(".local/lib/citrus/lane");
     std::fs::create_dir_all(&dir)?;
@@ -1428,6 +1818,50 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
     let temporary = dir.join(format!("citrus.{}", std::process::id()));
     std::fs::copy(&own, &temporary)?;
     std::fs::rename(&temporary, &target)?;
+    Ok(target)
+}
+
+pub fn install_agent_shims() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let target = install_binary()?;
+    let dir = target.parent().expect("installed binary has a parent");
+    let bin = dir.join("agent-bin");
+    std::fs::create_dir_all(&bin)?;
+    for name in [
+        "citrus",
+        "cargo",
+        "rustc",
+        "rustup",
+        "pnpm",
+        "npm",
+        "npx",
+        "node",
+        "xcodebuild",
+        "xcrun",
+        "bazel",
+        "bazelisk",
+        "swift",
+        "swiftc",
+        "swift-frontend",
+        "docker",
+        "playwright",
+        "next",
+    ] {
+        let temporary = bin.join(format!(".{name}.{}", std::process::id()));
+        std::fs::write(&temporary, include_str!("../scripts/agent-shim.sh"))?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&temporary, bin.join(name))?;
+    }
+    let activation = dir.join("agent-path.zsh");
+    let temporary = activation.with_extension(format!("zsh.{}", std::process::id()));
+    std::fs::write(&temporary, include_str!("../scripts/agent-path.zsh"))?;
+    std::fs::rename(&temporary, &activation)?;
+    Ok(activation)
+}
+
+/// Put this build where the shims call it and write the shims into `bin`.
+pub fn install(bin: &Path) -> Result<Vec<String>> {
+    let target = install_binary()?;
     std::fs::create_dir_all(bin)?;
     let mut written = vec![target.to_string_lossy().into_owned()];
     for (name, text) in [
@@ -1449,6 +1883,79 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
+        let root = tempfile::tempdir().unwrap();
+        let create_server = |base: &str, pid: i64, endpoint: &str| {
+            let directory = root.path().join(base);
+            let server = directory.join("server");
+            std::fs::create_dir_all(&server).unwrap();
+            std::fs::write(server.join("server.pid.txt"), pid.to_string()).unwrap();
+            std::fs::write(server.join("command_port"), endpoint).unwrap();
+            format!(
+                "bazel(ios) --output_base={} --workspace_directory=/repo",
+                directory.display()
+            )
+        };
+        let first = create_server("first base", 20, "[::1]:62593");
+        let second = create_server("second", 21, "127.0.0.1:62594");
+        let connected = bazel_connected_endpoints(
+            "p30\nf8\nn[::1]:62595->[::1]:62593\nn127.0.0.1:62597->192.0.2.1:62594\n",
+        );
+        assert!(connected.contains(bazel_server_endpoint(20, &first).unwrap().as_str()));
+        assert!(!connected.contains(bazel_server_endpoint(21, &second).unwrap().as_str()));
+        assert_eq!(bazel_server_endpoint(21, &first), None);
+        assert!(bazel_client("bazel-9.2.0-darwin-arm64"));
+        assert_eq!(
+            bazel_server_flag(&first, " --workspace_directory="),
+            Some("/repo")
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reads_cwd_of_a_live_process() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let process = process_cwd(i64::from(std::process::id())).unwrap();
+        assert_eq!(process.canonicalize().unwrap(), cwd);
+    }
+
+    #[test]
+    fn identifies_heavy_workers_but_ignores_queries_and_idle_servers() {
+        assert_eq!(
+            heavy_process("/bin/cargo +stable test --quiet", 0.0),
+            Some("cargo")
+        );
+        assert_eq!(heavy_process("cargo metadata --no-deps", 50.0), None);
+        assert_eq!(
+            heavy_process("node node_modules/next/dist/bin/next build", 99.0),
+            Some("node")
+        );
+        assert_eq!(heavy_process("node server.js", 0.1), None);
+        assert_eq!(
+            heavy_process(
+                "/toolchain/bin/swift-frontend -frontend -emit-module a.swift",
+                0.0
+            ),
+            Some("swift")
+        );
+        assert_eq!(
+            heavy_process("/toolchain/bin/swiftc -print-target-info", 50.0),
+            None
+        );
+        assert_eq!(
+            heavy_process("/usr/bin/xcodebuild -version -sdk", 0.0),
+            None
+        );
+        assert_eq!(
+            heavy_process("/toolchain/bin/cargo check", 0.0),
+            Some("cargo")
+        );
+        assert_eq!(heavy_process("/usr/bin/swift build", 0.0), Some("swift"));
+        assert_eq!(heavy_process("bazel(ios) --server", 1.0), None);
+        assert_eq!(heavy_process("bazel(ios) --server", 95.0), Some("bazel"));
+    }
 
     /// Every test's lane files in one temporary directory, never the user's.
     fn isolate() -> &'static Path {
