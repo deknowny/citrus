@@ -2354,6 +2354,94 @@ fn checkout_tree(mirror: &Path, tree: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run an iOS command from a fixed native pool checkout on this Mac.
+pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    let (program, args) = argv.split_first().context("missing iOS build command")?;
+    let repo = crate::repo::Repo::discover()?;
+    if std::env::var_os(crate::slots::ENV_TREE).is_some_and(|tree| Path::new(&tree) == repo.root) {
+        let status = Command::new(program).args(args).status()?;
+        return Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+    }
+    let remote = std::env::var("CITRUS_POOL_REMOTE")
+        .ok()
+        .filter(|remote| !remote.is_empty())
+        .unwrap_or_else(|| "origin".into());
+    let url = repo.git(&["remote", "get-url", &remote])?;
+    let cache = cache_root();
+    let key = short_hash(&url);
+    let slot = crate::slots::claim(&cache.join("slots").join(&key), slots, "local-ios")?;
+    slot.name_holder("local-ios");
+    let mirror = cache.join("repos").join(format!("{key}.git"));
+    std::fs::create_dir_all(&mirror)?;
+    if !mirror.join("HEAD").exists() {
+        git_at(&mirror, &["init", "--bare", "-q"])?;
+    }
+    let head = repo.git(&["rev-parse", "HEAD"])?;
+    let snapshot = repo.snapshot()?;
+    let committed = repo.git(&["rev-parse", "HEAD^{tree}"])?;
+    let reference = format!("refs/citrus/local-slot/{}", crate::exec::unique());
+    let object = if snapshot == committed {
+        head.clone()
+    } else {
+        let output = crate::repo::git()
+            .current_dir(&repo.root)
+            .args([
+                "-c",
+                "user.name=Citrus",
+                "-c",
+                "user.email=citrus@invalid",
+                "commit-tree",
+                &snapshot,
+                "-p",
+                &head,
+                "-m",
+                "Local Citrus slot snapshot",
+            ])
+            .output()?;
+        if !output.status.success() {
+            bail!("cannot create the local slot snapshot");
+        }
+        String::from_utf8(output.stdout)?.trim().to_owned()
+    };
+    repo.git(&["update-ref", &reference, &object])?;
+    let source = repo.root.to_str().context("checkout path is not UTF-8")?;
+    let fetched = git_at(
+        &mirror,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            source,
+            &reference,
+        ],
+    );
+    let released = repo.git(&["update-ref", "-d", &reference, &object]);
+    fetched?;
+    released?;
+    let tree = slot.tree();
+    checkout_tree(&mirror, &tree, &head)?;
+    if snapshot != committed {
+        git_at(&tree, &["read-tree", "--reset", "-u", &snapshot])?;
+        git_at(&tree, &["reset", "--mixed", "--quiet", &head])?;
+    }
+    let files = machine_files(&url);
+    overlay(&files, &tree)?;
+    exclude_overlaid(&files, &tree)?;
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(&tree)
+        .env(crate::slots::ENV_TREE, &tree)
+        .env("CITRUS_IOS_SOURCE", &repo.root)
+        .status()?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
 /// Files this machine adds to every tree of a repository (`#![private]`
 /// paths such as local test credentials): `CITRUS_AGENT_FILES/<repo>/…`,
 /// by default `~/.config/citrus/files/<repo>/…`, where <repo> is the last
@@ -3072,6 +3160,66 @@ fn slot_targets(image: &str) -> Vec<String> {
     names
 }
 
+/// A Docker target store is shared by all Desktop slots with the same
+/// dependency graph and build image. Hold its lease through container cleanup.
+fn desktop_cargo_key(repo: &str, tree: &Path, image: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let lock = std::fs::read(tree.join("Cargo.lock")).ok()?;
+    Some(short_hash(&format!(
+        "{repo}\n{image}\n{}",
+        hex::encode(Sha256::digest(lock))
+    )))
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_target_key_follows_lockfile_and_toolchain_not_slot() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::fs::write(a.path().join("Cargo.lock"), "same").unwrap();
+    std::fs::write(b.path().join("Cargo.lock"), "same").unwrap();
+    let key = desktop_cargo_key("garvis", a.path(), "image:v1").unwrap();
+    assert_eq!(
+        desktop_cargo_key("garvis", b.path(), "image:v1").as_deref(),
+        Some(key.as_str())
+    );
+    assert_ne!(
+        desktop_cargo_key("garvis", b.path(), "image:v2").as_deref(),
+        Some(key.as_str())
+    );
+    std::fs::write(b.path().join("Cargo.lock"), "different").unwrap();
+    assert_ne!(
+        desktop_cargo_key("garvis", b.path(), "image:v1").as_deref(),
+        Some(key.as_str())
+    );
+}
+
+fn prepare_cargo_volume(image: &str, volume: &str, targets: &[String]) -> Result<()> {
+    let status = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--user",
+            "0:0",
+            "--entrypoint",
+            "mkdir",
+        ])
+        .arg("--mount")
+        .arg(format!(
+            "type=volume,source={volume},target=/target,volume-nocopy"
+        ))
+        .args([image, "-p", "--"])
+        .args(targets.iter().map(|name| format!("/target/{name}")))
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        bail!("cannot prepare Cargo volume {volume}");
+    }
+    Ok(())
+}
+
 /// Run after the executor and its test stacks have stopped, under the same
 /// slot lock. The helper uses only the target volume and the existing image.
 fn trim_target_volume(slot: &crate::slots::Slot, image: &str, volume: &str, limit_gib: u64) {
@@ -3130,7 +3278,11 @@ fn execute(
     // A tree of its own for the batch, at a path that stays the same between runs.
     let slot = crate::slots::claim(
         &machine.cache.join("slots").join(short_hash(&run.repo)),
-        machine.slots,
+        if cfg!(target_os = "macos") && run.image.is_none() {
+            machine.slots.min(2)
+        } else {
+            machine.slots
+        },
         &checks.join(","),
     )?;
     emit(
@@ -3237,6 +3389,7 @@ fn execute(
     let mut command;
     let mut target_volumes = Vec::new();
     let mut target_image = None;
+    let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
     if in_container {
         emit(
@@ -3246,6 +3399,24 @@ fn execute(
             &[format!("CITRUS_STAGE {} prepares the image", machine.name)],
         )?;
         let image = build_image(&tree, run.image.as_ref().context("image")?)?;
+        let cargo_key = desktop
+            .then(|| desktop_cargo_key(&run.repo, &tree, &image))
+            .flatten();
+        let target_names = slot_targets(&image);
+        let cargo_volume = if let Some(key) = cargo_key {
+            let volume = format!("citrus-cargo-{key}");
+            let lease = crate::worktree_cache::docker_lease(&volume, false)?;
+            if !crate::slots::volume_unused(&volume) {
+                bail!("Cargo volume {volume} is still mounted by an earlier batch");
+            }
+            prepare_cargo_volume(&image, &volume, &target_names)?;
+            lease.set_modified(std::time::SystemTime::now())?;
+            shared_cargo_lease = Some(lease);
+            target_volumes.push(volume.clone());
+            Some(volume)
+        } else {
+            None
+        };
         command = Command::new("docker");
         command.args([
             "run",
@@ -3273,8 +3444,18 @@ fn execute(
                 .arg(&image)
                 .arg("-c")
                 .arg(format!(
-                    "cp -a /citrus-source/. {}/",
-                    shell_quote(&tree.to_string_lossy())
+                    "cp -a /citrus-source/. {0}/{1}",
+                    shell_quote(&tree.to_string_lossy()),
+                    if cargo_volume.is_some() {
+                        // Cargo trusts source mtimes. A shared target must not
+                        // reuse local crate builds from another slot's tree.
+                        format!(
+                            " && find {} -type f -exec touch -m {{}} +",
+                            shell_quote(&tree.to_string_lossy())
+                        )
+                    } else {
+                        String::new()
+                    },
                 ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -3301,7 +3482,13 @@ fn execute(
         command.arg("-v").arg(format!("{cache}:/citrus-cache"));
         // Cargo's target directories belong to the slot: what Cargo built in
         // this tree's path is only ever used in this tree's path.
-        for name in slot_targets(&image) {
+        for name in target_names {
+            if let Some(volume) = &cargo_volume {
+                command.arg("--mount").arg(format!(
+                    "type=volume,source={volume},target=/citrus-cache/{name},volume-subpath={name},volume-nocopy"
+                ));
+                continue;
+            }
             let source = if !desktop {
                 let dir = slot.cache(&name);
                 std::fs::create_dir_all(&dir)?;
@@ -3415,6 +3602,10 @@ fn execute(
     // (sccache) would keep it, and the slot, forever.
     if in_container {
         inherit_fd(&mut wrapper, slot.lock_fd());
+        if let Some(lease) = &shared_cargo_lease {
+            use std::os::fd::AsRawFd;
+            inherit_fd(&mut wrapper, lease.as_raw_fd());
+        }
     }
     let mut executor = Executor {
         child: wrapper.spawn().context("start the executor")?,
@@ -3637,6 +3828,9 @@ fn execute(
         for volume in target_volumes {
             trim_target_volume(&slot, &image, &volume, machine.cargo_target_gib);
         }
+    }
+    if let Some(lease) = shared_cargo_lease {
+        let _ = lease.set_modified(std::time::SystemTime::now());
     }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;

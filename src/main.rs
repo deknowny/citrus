@@ -19,6 +19,7 @@ mod exec;
 mod governor;
 mod hygiene;
 mod integrate;
+mod ios_cache;
 mod lanes;
 mod lang;
 mod lock;
@@ -587,6 +588,15 @@ enum ReleaseAction {
 
 #[derive(Subcommand, Debug)]
 enum CacheAction {
+    /// Usage and repeated cache namespaces on the local machine.
+    Status,
+    /// Build in a bounded, reusable macOS pool checkout.
+    IosRun {
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slots: u8,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Set cache paths for the given tool and run a command.
     Run {
         #[arg(value_enum)]
@@ -605,6 +615,9 @@ enum CacheAction {
     Gc {
         #[arg(long, default_value_t = 12)]
         limit_gib: u64,
+        /// On macOS, archive and retire idle orphaned iOS output bases under this free-space floor.
+        #[arg(long, default_value_t = 0)]
+        min_free_gib: u64,
     },
 }
 
@@ -1409,7 +1422,12 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     limit_gib,
                     command,
                 } => worktree_cache::run(*kind, inputs, *limit_gib, command),
-                CacheAction::Gc { limit_gib } => worktree_cache::gc(*limit_gib),
+                CacheAction::Status => worktree_cache::status(json),
+                CacheAction::IosRun { slots, command } => pool::local_ios((*slots).into(), command),
+                CacheAction::Gc {
+                    limit_gib,
+                    min_free_gib,
+                } => worktree_cache::gc(*limit_gib, *min_free_gib),
                 CacheAction::Share { directory } => worktree_cache::share(directory),
             };
         }
