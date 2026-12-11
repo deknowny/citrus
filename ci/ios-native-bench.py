@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure warm Bazel and Citrus on configured simulator Clang actions."""
+"""Measure warm Bazel and Citrus on the same configured simulator targets."""
 
 import argparse
 import importlib.util
@@ -33,24 +33,20 @@ def main():
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--citrus", type=Path, required=True)
     parser.add_argument("--target", action="append", required=True, help="configured Bazel target to compile")
+    parser.add_argument("--phase", choices=native_plan.PHASES, default="clang")
+    parser.add_argument("--only-targets", action="store_true", help="replay actions owned by the given targets")
     parser.add_argument("--ios-minimum-os", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        parser.error("run on an isolated GitHub-hosted machine")
+    if "mac-xcode" not in os.environ.get("CITRUS_LANE", "").split(","):
+        parser.error("run through citrus lane run mac-xcode")
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
     binary = Path(f"build-input/bazel-{version}-darwin-arm64").resolve(strict=True)
     startup = [str(binary), f"--output_base={output / 'bazel'}"]
-    captured = json.loads(args.capture.read_text())["options"]
-    swift_copt = "--@build_bazel_rules_swift//swift:copt="
-    # The hermetic PCM provider invokes the driver directly. Keep each copt
-    # value the same while removing Make.py's literal response-file quotes.
     flags = [
-        *(swift_copt + arg.removeprefix(swift_copt)[1:-1]
-          if arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
-          for arg in captured),
+        *json.loads(args.capture.read_text())["options"],
         "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
         "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
         f"--ios_minimum_os={args.ios_minimum_os}", "--jobs=2", "--disk_cache=", "--remote_cache=",
@@ -67,16 +63,21 @@ def main():
     try:
         # Keep the Bazel output base and its worker state warm. The action
         # graph captures the same flags as the timed builds below.
-        query = f"mnemonic('(CppCompile|ObjcCompile|SwiftPrecompileCModule)',{' union '.join(f'deps({target})' for target in args.target)})"
+        mnemonics = set(native_plan.PHASES[args.phase])
+        if args.phase != "clang":
+            mnemonics.update(native_plan.GENERATORS)
+        query = f"mnemonic('({'|'.join(sorted(mnemonics))})',{' union '.join(f'deps({target})' for target in args.target)})"
         with (output / "aquery.json").open("wb") as stream, (output / "aquery.log").open("wb") as log:
             subprocess.run(
-                [*startup, "aquery", query, *flags, "--output=jsonproto", "--include_param_files"],
+                [*startup, "aquery", query, *flags, "--output=jsonproto", "--include_param_files",
+                 "--include_file_write_contents"],
                 stdout=stream, stderr=log, check=True,
             )
         first_bazel = timed(baseline, output / "prime-bazel.log")
         reference = Path(subprocess.check_output([*startup, "info", "execution_root"], text=True).strip())
         graph = ActionGraph(json.loads((output / "aquery.json").read_text()))
-        plan = native_plan.stage_plan(graph, reference, output / "stage", set(), Path(developer))
+        labels = set(args.target) if args.only_targets else set()
+        plan = native_plan.stage_plan(graph, reference, output / "stage", labels, Path(developer), [args.phase])
         (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
         first_citrus = timed(candidate, output / "prime-citrus.log")
         warm = {"bazel": [], "citrus": []}
@@ -96,7 +97,7 @@ def main():
         }
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps({key: value for key, value in report.items() if key != "artifacts"}, indent=2), flush=True)
-        if any(not entry.get("defined_symbols_equal", entry.get("module_names_equal", True))
+        if any(not entry.get("defined_symbols_equal", entry.get("module_names_equal", entry["artifact_equal"]))
                for entry in artifacts.values()):
             raise SystemExit("native artifacts differ; see report.json")
     finally:

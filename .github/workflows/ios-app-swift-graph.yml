@@ -1,7 +1,7 @@
-name: Telenok application Clang actions
+name: Telenok resource generator pilot
 on:
   push:
-    branches: [codex-ios-clang-actions-hosted]
+    branches: [codex-ios-resources-hosted]
 permissions:
   contents: read
 jobs:
@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: f6b41403cb03d751a2eb94ca9293b6ca126241e5
+          ref: 8fb79f220536ba453280002a368ac0223fabc279
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -25,7 +25,7 @@ jobs:
           workspaces: candidate
       - name: Build Citrus
         working-directory: candidate
-        run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked
+        run: cargo build --release --locked
       - uses: actions/checkout@v7
         with:
           repository: deknowny/telenok-ios
@@ -52,36 +52,23 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Compare the app's C++ allocator action
+      - name: Compare the app's version and localization generators
         working-directory: snapshot
         run: |
           python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
-            --citrus "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
-            --target='@@rules_rust+//ffi/cc/allocator_library:cc_allocator_library' \
-            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/native-cxx"
-      - name: Compare the CoreData Clang module from the app
-        if: always()
-        working-directory: snapshot
-        run: |
-          if ! test -f "$RUNNER_TEMP/app-graph/capture.json"; then exit 0; fi
-          target=$(python3 - "$RUNNER_TEMP/app-graph/aquery.json" <<'PY'
-          import json, sys
-          with open(sys.argv[1]) as stream:
-              labels = [r["label"] for r in json.load(stream)["targets"] if r["label"].endswith("//:iPhoneSimulator_CoreData_clang")]
-          print(*labels, sep="\n")
-          PY
-          )
-          test -n "$target"
-          python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
-            --citrus "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
-            --target="$target" --ios-minimum-os 27.0 --output "$RUNNER_TEMP/native-pcm"
+            --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
+            --phase resources --only-targets \
+            --target='//Telegram:VersionInfoPlist' \
+            --target='//Telegram:BundledEnglishStrings' \
+            --target='//Telegram:GeneratedPresentationStrings' \
+            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/resources"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-native-compile-evidence
+          name: ios-resource-generator-evidence
           path: |
             ${{ runner.temp }}/app-graph
-            ${{ runner.temp }}/native-*/*.json
-            ${{ runner.temp }}/native-*/*.log
+            ${{ runner.temp }}/resources/*.json
+            ${{ runner.temp }}/resources/*.log
           if-no-files-found: warn
           retention-days: 7

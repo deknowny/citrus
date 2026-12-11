@@ -1,31 +1,74 @@
 #!/usr/bin/env python3
-"""Stage configured Clang and Clang module jobs for Citrus."""
+"""Stage configured iOS action groups for Citrus."""
 
 import argparse
 import hashlib
 import json
+import plistlib
 from pathlib import Path
 import subprocess
+import zipfile
 
 from bazel_action_graph import ActionGraph
 
 
-COMPILE = {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"}
+PHASES = {
+    "clang": {"CppCompile", "ObjcCompile", "SwiftPrecompileCModule"},
+    "swift": {"SwiftCompile", "SwiftCompileModuleInterface"},
+    "resources": {"AssetCatalogCompile", "MetalCompile", "MetallibCompile", "XibCompile", "CopyPng",
+                  "CompileInfoPlist", "CompileRootInfoPlist", "IntentGenerate", "Genrule",
+                  "ProcessEntitlementsFiles", "ProcessSimulatorEntitlementsFile", "ProcessDEREntitlements"},
+    "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip"},
+    "bundles": {"BundleApp", "ProcessAndSign"},
+    "ipa": {"BundleApp", "ProcessAndSign", "SwiftStdlibCopy"},
+}
+GENERATORS = {"FileWrite", "TemplateExpand"}
 
 
-def simulator_compile(graph, action):
-    if action["mnemonic"] not in COMPILE:
-        return False
-    environment = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
+def simulator_action(graph, action):
+    environment = action_environment(action)
     if environment.get("APPLE_SDK_PLATFORM") == "iPhoneSimulator":
         return True
-    return any("-apple-ios" in arg and arg.endswith("-simulator") for arg in graph.argv(action))
+    return any(len(path.parts) > 1 and path.parts[0] == "bazel-out" and path.parts[1].startswith("ios_sim_arm64")
+               for path in graph.outputs(action))
 
 
-def compile_slice(graph, labels):
-    eligible = {
+def action_environment(action):
+    return {entry["key"]: entry.get("value", "") for entry in action.get("environmentVariables", [])}
+
+
+def app_dependency_actions(graph, target):
+    final = [
         index for index, action in enumerate(graph.actions)
-        if simulator_compile(graph, action)
+        if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
+        and any(path.suffix == ".ipa" for path in graph.outputs(action))
+        and simulator_action(graph, action)
+    ]
+    if len(final) != 1:
+        raise ValueError(f"expected a single simulator IPA action for {target}, found {len(final)}")
+    seen = set()
+    while final:
+        index = final.pop()
+        if index in seen:
+            continue
+        seen.add(index)
+        final.extend(producer for artifact in graph.input_ids(graph.actions[index])
+                     for producer in graph.producers.get(artifact, ()))
+    return seen
+
+
+def action_slice(graph, labels, phases, app_target=None):
+    available = app_dependency_actions(graph, app_target) if app_target else range(len(graph.actions))
+    main = app_target or "//Telegram:Telegram"
+    eligible = {
+        index for index in available
+        if simulator_action(graph, graph.actions[index])
+        and any(
+            graph.actions[index]["mnemonic"] in PHASES[phase]
+            and (phase != "bundles" or graph.label(graph.actions[index]) != main)
+            and (phase != "ipa" or graph.label(graph.actions[index]) == main)
+            for phase in phases
+        )
     }
     selected = {
         index for index in eligible
@@ -33,19 +76,43 @@ def compile_slice(graph, labels):
     }
     missing = labels - {graph.label(graph.actions[index]) for index in selected}
     if missing:
-        raise ValueError(f"no configured simulator compile actions for {sorted(missing)}")
+        raise ValueError(f"no configured simulator actions for {sorted(missing)}")
     pending = list(selected)
     while pending:
         for artifact in graph.input_ids(graph.actions[pending.pop()]):
             producers = graph.producers.get(artifact, [])
-            if len(producers) == 1 and producers[0] in eligible and producers[0] not in selected:
-                selected.add(producers[0])
-                pending.append(producers[0])
+            if len(producers) != 1 or producers[0] in selected:
+                continue
+            index = producers[0]
+            producer = graph.actions[index]
+            if index in eligible or (
+                producer["mnemonic"] in GENERATORS
+                and ("fileContents" in producer or "templateContent" in producer)
+            ):
+                selected.add(index)
+                pending.append(index)
     return sorted(selected)
 
 
-def link_input(relative, reference, stage):
+def written_file(action, outputs, reference):
+    if action["mnemonic"] == "FileWrite":
+        content = action["fileContents"]
+    else:
+        content = action["templateContent"]
+        for substitution in action.get("substitutions", []):
+            content = content.replace(substitution["key"], substitution["value"])
+    if len(outputs) != 1:
+        raise ValueError("the configured write must declare one output")
+    executable = bool((reference / outputs[0]).stat().st_mode & 0o111)
+    return {"content": content, "executable": executable}
+
+
+def link_input(relative, reference, stage, replacements):
     source = reference / relative
+    for parent in (relative, *relative.parents):
+        if parent in replacements:
+            source = replacements[parent] / relative.relative_to(parent)
+            break
     if not source.exists():
         raise ValueError(f"Bazel did not materialize {relative}")
     destination = stage / relative
@@ -61,11 +128,11 @@ def link_input(relative, reference, stage):
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.symlink_to(source)
 
-
-def stage_plan(graph, reference, stage, labels, developer_dir):
-    selected = compile_slice(graph, labels)
+def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
+               app_target=None):
+    selected = action_slice(graph, labels, phases, app_target)
     if not selected:
-        raise ValueError("the configured simulator graph contains no selected compile actions")
+        raise ValueError("the configured simulator graph contains no selected actions")
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
@@ -78,26 +145,28 @@ def stage_plan(graph, reference, stage, labels, developer_dir):
     inputs_to_stage = set()
     for index in selected:
         action = graph.actions[index]
-        argv = graph.argv(action)
-        program = Path(argv[0])
         inputs = set(graph.inputs(action))
-        if not program.is_absolute():
-            inputs.add(program)
-            argv[0] = str(stage / program)
-        env = {entry["key"]: entry["value"] for entry in action.get("environmentVariables", [])}
-        env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
-        inputs_to_stage.update(inputs - staged_outputs)
-        actions.append({
-            "label": graph.label(action),
-            "argv": argv,
-            "env": env,
-            "inputs": sorted(map(str, inputs)),
-            "outputs": sorted(map(str, graph.outputs(action))),
-        })
+        outputs = sorted(map(str, graph.outputs(action)))
+        record = {"label": graph.label(action), "outputs": outputs}
+        if action["mnemonic"] in GENERATORS:
+            record["write"] = written_file(action, outputs, reference)
+        else:
+            argv = graph.argv(action)
+            program = Path(argv[0])
+            if not program.is_absolute():
+                inputs.add(program)
+                argv[0] = str(stage / program)
+            env = action_environment(action)
+            env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
+            record.update(argv=argv, env=env)
+        inputs_to_stage.update(path for path in inputs
+                               if not any(parent in staged_outputs for parent in (path, *path.parents)))
+        record["inputs"] = sorted(map(str, inputs))
+        actions.append(record)
 
     stage.mkdir(mode=0o700)
     for artifact in sorted(inputs_to_stage, key=lambda path: (len(path.parts), path)):
-        link_input(artifact, reference, stage)
+        link_input(artifact, reference, stage, replacements or {})
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
         env=tools_env,
@@ -124,8 +193,33 @@ def pcm_info(path):
 
 
 def digest(path):
+    if path.suffix == ".plist":
+        with path.open("rb") as stream:
+            value = plistlib.load(stream)
+        return hashlib.sha256(plistlib.dumps(value, fmt=plistlib.FMT_BINARY)).hexdigest()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").digest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def artifact_contents(path):
+    if path.is_symlink():
+        return {"link": str(path.readlink())}
+    if path.is_dir():
+        return {
+            str(child.relative_to(path)): {"directory": True} if child.is_dir() and not child.is_symlink() else artifact_contents(child)
+            for child in sorted(path.rglob("*"))
+        }
+    if path.suffix in (".zip", ".ipa"):
+        with zipfile.ZipFile(path) as archive:
+            return {
+                "entries": {
+                    item.filename: (
+                        item.external_attr >> 16, hashlib.file_digest(archive.open(item), "sha256").hexdigest()
+                    )
+                    for item in archive.infolist()
+                }
+            }
+    return {"sha256": digest(path)}
 
 
 def compare(plan, reference, stage):
@@ -133,9 +227,9 @@ def compare(plan, reference, stage):
     for action in plan["actions"]:
         for name in action["outputs"]:
             source, built = reference / name, stage / name
-            if not source.is_file() or not built.is_file():
+            if not source.exists() or not built.exists():
                 raise ValueError(f"missing compiler output {name}")
-            result = {"sha256_equal": digest(source) == digest(built)}
+            result = {"artifact_equal": artifact_contents(source) == artifact_contents(built)}
             if source.suffix == ".o":
                 result["defined_symbols_equal"] = object_symbols(source) == object_symbols(built)
             elif source.suffix == ".pcm":
@@ -150,6 +244,8 @@ def main():
     parser.add_argument("--reference", type=Path, required=True, help="warm Bazel's execution_root")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--phase", action="append", choices=PHASES, help="configured action group (default: clang)")
+    parser.add_argument("--app-target", help="limit the configured graph to inputs of this simulator IPA")
     parser.add_argument("--label", action="append", default=[], help="select one or more configured action labels")
     parser.add_argument("--compare", action="store_true", help="compare the already built stage")
     args = parser.parse_args()
@@ -161,7 +257,10 @@ def main():
     else:
         developer_dir = Path(subprocess.check_output(["/usr/bin/xcode-select", "-p"], text=True).strip())
         graph = ActionGraph(json.loads(args.aquery.read_text()))
-        plan = stage_plan(graph, reference, stage, set(args.label), developer_dir)
+        plan = stage_plan(
+            graph, reference, stage, set(args.label), developer_dir, args.phase or ("clang",),
+            app_target=args.app_target,
+        )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
 
