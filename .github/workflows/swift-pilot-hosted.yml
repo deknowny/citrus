@@ -10,13 +10,23 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 30
     env:
-      SWIFT_PILOT_PROFILE: "1"
-      SWIFT_PROFILE_JOBS: "1"
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: baa7180
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate
+      - name: Build the candidate
+        working-directory: candidate
+        run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked
       - name: Fetch the built Citrus pin
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,6 +64,7 @@ jobs:
         run: |
           python3 ../ci/telenok-swift-pilot.py \
             --citrus "$RUNNER_TEMP/citrus" \
+            --candidate "$GITHUB_WORKSPACE/candidate/target/debug/citrus" \
             --output "$RUNNER_TEMP/swift-pilot"
       - name: Compiler diagnostics
         if: failure()

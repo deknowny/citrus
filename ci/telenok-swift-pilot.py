@@ -7,6 +7,7 @@ The worktree and scratch directory are private to the run.
 """
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -188,6 +189,7 @@ def read_citrus_report(log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--citrus", type=Path, required=True, help="binary with the bounded Swift cache")
+    parser.add_argument("--candidate", type=Path)
     parser.add_argument("--skip-module-bodies", action="store_true")
     parser.add_argument("--output", type=Path, required=True, help="new directory for private logs and the report")
     args = parser.parse_args()
@@ -202,6 +204,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     citrus = args.citrus.resolve(strict=True)
+    candidate = args.candidate.resolve(strict=True) if args.candidate else None
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)
 
@@ -209,6 +212,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="swift-pilot-", dir=output) as temp:
         scratch = Path(temp)
         startup = [str(bazel), f"--output_base={scratch / 'bazel'}"]
+        global_startup = [str(bazel), f"--output_base={scratch / 'bazel-global'}"]
         try:
             aquery = run(
                 startup + ["aquery", f"mnemonic(SwiftCompile,deps({FILES}))", *BAZEL_FLAGS,
@@ -230,9 +234,43 @@ def main():
                 "citrus": ["/usr/bin/env", "CITRUS_NO_PIN=1", str(citrus), "--json", "swift", "build", str(graph_path), FILES,
                            "--out", str(scratch / "out"), "--cache", str(scratch / "cache")],
             }
+            if candidate:
+                commands["bazel-global"] = global_startup + [
+                    "build", FILES, *(flag if flag != "--features=-swift.use_global_module_cache"
+                                      else "--features=swift.use_global_module_cache" for flag in BAZEL_FLAGS)
+                ]
+                for name, flags in {
+                    "batch-implicit": ["-no-explicit-module-build", "-driver-batch-count", "1"],
+                    "batch-explicit": ["-explicit-module-build", "-driver-batch-count", "1"],
+                    "batch-merge": ["-no-explicit-module-build", "-no-emit-module-separately", "-driver-batch-count", "1"],
+                }.items():
+                    configured = copy.deepcopy(graph)
+                    configured["toolchain"]["share_module_cache"] = True
+                    configured["toolchain"]["flags"] = flags
+                    for module in configured["modules"]:
+                        module["incremental"] = True
+                    configured_path = scratch / f"{name}.json"
+                    configured_path.write_text(json.dumps(configured, indent=2))
+                    commands[name] = [
+                        "/usr/bin/env", "CITRUS_NO_PIN=1", str(candidate), "--json", "swift", "build",
+                        str(configured_path), FILES, "--out", str(scratch / f"out-{name}"),
+                        "--cache", str(scratch / f"cache-{name}"),
+                    ]
             for name, command in commands.items():
-                run(command, log=output / f"prime-{name}.log")
-                run(command, log=output / f"warm-{name}.log")
+                try:
+                    run(command, log=output / f"prime-{name}.log")
+                    run(command, log=output / f"warm-{name}.log")
+                except RuntimeError:
+                    if not name.startswith("batch-"):
+                        raise
+                    print(f"{name} could not prime; see the artifact", flush=True)
+            commands = {
+                name: command for name, command in commands.items()
+                if not name.startswith("batch-") or (
+                    (output / f"warm-{name}.log").exists()
+                    and read_citrus_report(output / f"warm-{name}.log")["failed"] == 0
+                )
+            }
 
             measurements = {}
             for name, (source, old, changes) in SCENARIOS.items():
@@ -242,7 +280,9 @@ def main():
                     raise ValueError(f"benchmark edit no longer matches exactly once in {source}")
                 samples = []
                 for index, replacement in enumerate(changes):
-                    order = list(commands) if (index + (name == "leaf")) % 2 == 0 else list(reversed(commands))
+                    order = list(commands)
+                    shift = index + (len(order) // 2 if name == "leaf" else 0)
+                    order = order[shift % len(order):] + order[:shift % len(order)]
                     try:
                         path.write_text(original.replace(old, replacement))
                         row = {"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -256,6 +296,10 @@ def main():
                         row["citrus_hit_steps"] = sorted(
                             f"{step['module']}/{step['step']}" for step in swift["steps"] if step["outcome"] == "hit"
                         )
+                        row["batch_reports"] = {
+                            builder: read_citrus_report(output / f"{name}-{index}-{builder}.log")
+                            for builder in order if builder.startswith("batch-")
+                        }
                         samples.append(row)
                     finally:
                         path.write_text(original)
@@ -287,15 +331,28 @@ def main():
                     for sample in measurements["body"]
                 ),
                 "interface_edit_rebuilds_both": interface_edit["built"] == 4,
+                "variants": {
+                    builder: {
+                        "median_s": statistics.median(row[builder] for rows in measurements.values() for row in rows),
+                        "body_median_s": statistics.median(row[builder] for row in measurements["body"]),
+                        "leaf_median_s": statistics.median(row[builder] for row in measurements["leaf"]),
+                        "interface": read_citrus_report(output / f"interface-{builder}.log") if builder.startswith("batch-") else None,
+                    }
+                    for builder in commands
+                },
                 "disk_kib": {
                     name: int(run(["du", "-sk", str(scratch / name)], capture=True).split()[0])
-                    for name in ("bazel", "out", "cache")
+                    for name in ("bazel", "out", "cache", "bazel-global",
+                                 *(f"{kind}-{builder}" for builder in commands if builder.startswith("batch-") for kind in ("out", "cache")))
+                    if (scratch / name).is_dir()
                 },
             }
             text = json.dumps(report, indent=2)
             (output / "report.json").write_text(text + "\n")
             print(text, flush=True)
         finally:
+            if candidate:
+                subprocess.run(global_startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
             subprocess.run(startup + ["shutdown"], stdout=subprocess.DEVNULL, check=False)
 
 
