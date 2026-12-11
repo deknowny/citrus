@@ -1430,6 +1430,23 @@ fn a_stopped_agent_holds_no_slot() {
     drop(agent);
 }
 
+#[test]
+fn idle_work_waiting_for_the_owner_does_not_nag_the_lead() {
+    let project = Project::new("");
+    for (id, turn) in [("for-owner", "owner"), ("for-lead", "lead")] {
+        let (opened, code) = project.json(&["work", "new", id, "--id", id, "--turn", turn]);
+        assert_eq!(code, 0, "{opened}");
+    }
+    // The clock is stored to whole seconds and idle uses a strict threshold.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (result, code) = project.json(&["works", "--stuck", "--idle-after", "0"]);
+    assert_eq!(code, 0, "{result}");
+    let stuck = result["stuck"].as_array().unwrap();
+    assert_eq!(stuck.len(), 1, "{result}");
+    assert_eq!(stuck[0]["task"], "t-for-lead");
+    assert_eq!(stuck[0]["kind"], "idle");
+}
+
 /// Deferred and waiting work is out of the open work: not in `works`, the
 /// budget's candidates or `works --stuck`; `--deferred`, `--waiting` and
 /// `--all` show it. It comes back by `undefer`, `wait --clear`, its

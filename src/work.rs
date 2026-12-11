@@ -751,7 +751,7 @@ pub fn stuck(
         );
     }
     let idle = at - active;
-    if idle > limits.idle {
+    if idle > limits.idle && task.turn != "owner" {
         push(
             "idle",
             "lead".into(),

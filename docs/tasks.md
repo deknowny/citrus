@@ -133,7 +133,7 @@ a machine without it, only the releases the queue started count.
 | `release_failed` | a linked release ended without passing and none passed since | the turn's holder |
 | `unreleased` | merged more than `--unreleased-after` (15 m) ago, a unit not released, nothing releasing | the turn's holder |
 | `unverified` | released more than `--unverified-after` (2 h) ago: the unit has no verify or postcheck step | the turn's holder |
-| `idle` | no event, commit or run for `--idle-after` (24 h) | lead |
+| `idle` | no event, commit or run for `--idle-after` (24 h), and the turn is outside the owner | lead |
 
 Held work (deferred or waiting) is never stuck.
 
