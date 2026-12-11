@@ -649,17 +649,37 @@ pub fn run(
         .transpose()?;
     let profile = context.repo.config.plan.profile.clone().unwrap_or_default();
     let prepare = context.repo.config.run.prepare.clone();
+    let services: &[crate::model::Service] = context
+        .project
+        .as_ref()
+        .map_or(&[], |project| project.services.as_slice());
+    let needs_macos = checks.iter().any(|name| {
+        context.manifest.targets.get(name).is_some_and(|target| {
+            requirements(target, services)
+                .iter()
+                .any(|label| label == "macos")
+        })
+    });
     let build_locks = context
         .project
         .iter()
         .flat_map(|project| &project.lanes)
+        // A shared policy may advertise Xcode even for a run consisting only
+        // of Linux checks. Those checks can use a handoff without retaking it.
+        .filter(|lane| lane.name != "mac-xcode" || needs_macos)
         .filter_map(|lane| lane.legacy_lock.as_deref())
         .collect::<Vec<_>>();
     // CITRUS_RUN_PRIORITY: a release's gate (above 0) goes before other runs.
     let priority: i32 = std::env::var("CITRUS_RUN_PRIORITY")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            if std::env::var_os("CITRUS_RELEASE_ID").is_some() {
+                crate::lanes::RELEASE
+            } else {
+                0
+            }
+        });
     {
         let mut tx = client.transaction()?;
         tx.execute(
@@ -667,10 +687,6 @@ pub fn run(
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             &[&id, &repo, &commit, &refname, &VERSION, &profile, &image, &crate::exec::agent(), &prepare, &priority, &build_locks],
         )?;
-        let services: &[crate::model::Service] = context
-            .project
-            .as_ref()
-            .map_or(&[], |project| project.services.as_slice());
         for check in checks {
             let needs = context
                 .manifest
@@ -1551,7 +1567,7 @@ fn serve(
     let mut disk_waiting = false;
     // A check that uses a lane protected by one of these locks could wait
     // for the agent itself. Older requesters can be excluded by check name.
-    let handoff_filter = ClaimFilter {
+    let mut handoff_filter = ClaimFilter {
         min_age: options.lock_wait_seconds,
         build_locks: options
             .pause_while_locked
@@ -1564,8 +1580,9 @@ fn serve(
             .chain(&options.lock_handoff_decline)
             .cloned()
             .collect(),
+        defer_macos: false,
     };
-    let normal_filter = ClaimFilter {
+    let mut normal_filter = ClaimFilter {
         decline: machine.decline.clone(),
         ..ClaimFilter::default()
     };
@@ -1681,6 +1698,10 @@ fn serve(
         } else {
             None
         };
+        let delivery_backlog =
+            cfg!(target_os = "macos") && !matches!(crate::queue::priority_backlog(), Ok(None));
+        handoff_filter.defer_macos = delivery_backlog;
+        normal_filter.defer_macos = delivery_backlog;
         if let Some(path) = locked
             && handoff.pending.is_none()
             && workers.is_empty()
@@ -1734,14 +1755,14 @@ fn serve(
         if locked.is_some() {
             limit = limit.min(1);
         }
-        // The last free slot waits for a release's (or an owner build's) checks.
+        // Reserve the last slot for delivery, including queue runs submitted by older clients.
         let reserved = machine.slots > 1 && free_now == 1;
         let claimed = if limit > 0 {
             claim(
                 client,
                 machine,
                 limit,
-                if reserved { 20 } else { i32::MIN },
+                if reserved { 10 } else { i32::MIN },
                 locked.is_some(),
                 if lease.is_empty() {
                     &normal_filter
@@ -2104,6 +2125,7 @@ struct RunRow {
     profile: String,
     image: Option<crate::model::Image>,
     prepare: Vec<String>,
+    priority: i32,
     low_priority: bool,
 }
 
@@ -2116,6 +2138,7 @@ struct ClaimFilter {
     min_age: u32,
     build_locks: Vec<String>,
     decline: Vec<String>,
+    defer_macos: bool,
 }
 
 fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Result<bool> {
@@ -2123,8 +2146,9 @@ fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Re
         &format!("select exists (select 1 from citrus.jobs j join citrus.runs r on r.id = j.run
           where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
             and not (j.check_name like any($5::text[])) and r.created <= now() - make_interval(secs => $6)
-            and not (r.build_locks && $7::text[]))"),
-        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks],
+            and not (r.build_locks && $7::text[])
+            and (not $8 or r.priority >= 10 or not ('macos' = any(j.requires))))"),
+        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks, &filter.defer_macos],
     )?.get(0))
 }
 
@@ -2143,13 +2167,14 @@ fn claim(
              where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
-             order by (case when cardinality($10::text[]) = 0 then r.priority else 0 end) desc,
-                      r.created limit 1),
+               and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
+             order by r.priority desc, r.created limit 1),
          picked as (
              select j.run, j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
                and not (j.check_name like any($8::text[]))
+               and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
              order by coalesce(d.seconds, 90) desc, j.check_name limit $5 for update of j skip locked)
          update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
          from picked where j.run = picked.run and j.check_name = picked.check_name
@@ -2171,6 +2196,7 @@ fn claim(
                 &filter.decline,
                 &f64::from(filter.min_age),
                 &filter.build_locks,
+                &filter.defer_macos,
             ],
         )
     })?;
@@ -2181,7 +2207,7 @@ fn claim(
     let mut checks: Vec<String> = rows.iter().map(|row| row.get(1)).collect();
     checks.sort();
     let row = client.query_one(
-        "select id, repo, commit_sha, ref_name, version, profile, image, prepare from citrus.runs where id = $1",
+        "select id, repo, commit_sha, ref_name, version, profile, image, prepare, priority from citrus.runs where id = $1",
         &[&id],
     )?;
     let image: Option<serde_json::Value> = row.get(6);
@@ -2194,6 +2220,7 @@ fn claim(
         profile: row.get(5),
         image: image.map(serde_json::from_value).transpose()?,
         prepare: row.get(7),
+        priority: row.get(8),
         low_priority,
     };
     Ok(Some((run, checks)))
@@ -3370,6 +3397,7 @@ fn execute(
         ("CITRUS_POOL_SHARE".into(), machine.share.to_string()),
         // Names per-run resources (Compose projects, ports) on a shared machine.
         ("CITRUS_POOL_RUN".into(), batch.to_owned()),
+        ("CITRUS_RUN_PRIORITY".into(), run.priority.to_string()),
         // Containers a check starts (its test database, S3) go into the
         // agent's cgroup too: `cgroup_parent: ${CITRUS_CGROUP_PARENT:-}`.
         (
@@ -3583,6 +3611,10 @@ fn execute(
         if let Some(dir) = exe.parent() {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![dir.to_path_buf()];
+            let shims = home().join(".local/lib/citrus/lane/agent-bin");
+            if cfg!(target_os = "macos") && shims.join("citrus").is_file() {
+                paths.insert(0, shims);
+            }
             paths.extend(std::env::split_paths(&path));
             command.env("PATH", std::env::join_paths(paths)?);
         }

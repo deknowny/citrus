@@ -380,6 +380,21 @@ fn higher_version(running: Option<String>, passed: Option<String>) -> Option<Str
     }
 }
 
+/// A host may give release tools a private Docker CLI configuration.
+pub fn docker_config() -> Option<std::path::PathBuf> {
+    if let Some(path) =
+        std::env::var_os("CITRUS_RELEASE_DOCKER_CONFIG").filter(|path| !path.is_empty())
+    {
+        return Some(path.into());
+    }
+    if std::env::var_os("DOCKER_CONFIG").is_some() {
+        return None;
+    }
+    let path =
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config/citrus/release-docker");
+    path.join("config.json").is_file().then_some(path)
+}
+
 /// Validate the gates, reserve the version and start the release worker.
 pub fn start(context: &mut Context, request: &Start) -> Result<Release> {
     let releases = Releases::load(context)?;
@@ -729,7 +744,7 @@ fn start_profile_run(
     let output = run
         .args(["--detach", "--json", "--base", &gate.base, "--paths-file"])
         .arg(list)
-        .env("CITRUS_RUN_PRIORITY", "20")
+        .env("CITRUS_RUN_PRIORITY", crate::lanes::RELEASE.to_string())
         .env(GATE_ENVIRONMENT, environment)
         .stderr(std::process::Stdio::inherit())
         .output()?;
@@ -1022,12 +1037,24 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
                 }
             }
         } else {
-            for work in &works {
-                let step = crate::model::Step {
+            for work in works {
+                let mut step = crate::model::Step {
                     span: Default::default(),
                     label: work.label(),
-                    work: work.clone(),
+                    work,
                 };
+                // A release step resolves Citrus in the same build that
+                // loaded its environments, even if PATH has an older launcher.
+                if let crate::model::Work::Process { argv, .. } = &mut step.work
+                    && argv.first().is_some_and(|program| program == "citrus")
+                {
+                    argv[0] = std::env::current_exe()?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|path| {
+                            anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}")
+                        })?;
+                }
                 // A step may run `citrus apply`: it releases under this
                 // release's lock and records this version.
                 code = i64::from(crate::model::execute_env(

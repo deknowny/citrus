@@ -600,10 +600,8 @@ impl Context {
     }
 
     pub fn cancel(&self, run: &Run) -> Result<()> {
-        // Queued pool checks are dropped and agents stop the running ones.
-        if self.store.fact(&format!("pool:{}", run.id))?.is_some() {
-            let _ = crate::pool::cancel(&run.id);
-        }
+        // A concurrent waiter must see cancellation before the worker disappears.
+        self.store.finish(&run.id, "cancelled", None)?;
         if let Some(pid) = run.pid.filter(|pid| alive(*pid)) {
             // SAFETY: plain signal delivery to the worker's own process group.
             unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
@@ -618,7 +616,11 @@ impl Context {
                 unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
             }
         }
-        self.store.finish(&run.id, "cancelled", None)?;
+        // Stop the submitter before closing its pool run: it may have just
+        // committed the jobs and not yet recorded the pool fact locally.
+        if run.mode == "remote" && self.uses_pool() {
+            crate::pool::cancel(&run.id)?;
+        }
         for mut target in self.store.targets(&run.id)? {
             if matches!(target.result.as_str(), "pending" | "running" | "joined") {
                 target.result = "cancelled".into();

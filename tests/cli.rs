@@ -6448,6 +6448,99 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn the_queue_cancels_a_slow_combined_check_and_checks_both_halves() {
+    let project = Project::new(
+        r#"
+#[paths("src/*.txt")]
+#[cache(false)]
+check combined {
+    run!("sh -c 'if test -f src/first.txt && test -f src/second.txt && ! git cat-file -e origin/main:src/first.txt 2>/dev/null; then sleep 30; fi'")?;
+}
+"#,
+    );
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let first = branch_with(&project, "first", "src/first.txt", "first");
+    let second = branch_with(&project, "second", "src/second.txt", "second");
+    let settings = [("CITRUS_QUEUE_SPLIT_SECONDS", "1")];
+    let (a, code) = citrus_at_env(&first, queue_dir.path(), &["queue", "add"], &settings);
+    assert_eq!(code, 0, "{a}");
+    let (b, code) = citrus_at_env(&second, queue_dir.path(), &["queue", "add"], &settings);
+    assert_eq!(code, 0, "{b}");
+    let (settled, code) = citrus_at(&second, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{settled}");
+    let (settled, code) = citrus_at(&first, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{settled}");
+    let log = fs::read_to_string(queue_dir.path().join("queue.log")).unwrap();
+    let cancelled = log
+        .lines()
+        .find_map(|line| line.split_once("reached the batch check time limit; cancelling"))
+        .and_then(|(prefix, _)| prefix.split_whitespace().last())
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(log.contains("timed out; checking 1 and 1 apart"), "{log}");
+    let (run, _) = citrus_at(&first, queue_dir.path(), &["show", cancelled]);
+    assert_eq!(run["run"]["state"], "cancelled", "{run}");
+}
+
+#[test]
+fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let lanes = tempfile::tempdir().unwrap();
+    let branch = branch_with(&project, "lane-queued", "src/lane.txt", "queued");
+    fs::write(
+        lanes.path().join("priority-queues"),
+        project.dir.path().display().to_string(),
+    )
+    .unwrap();
+    let env = [("CITRUS_LANES_DIR", lanes.path().to_str().unwrap())];
+    let (queued, code) = citrus_at_env(&branch, queue_dir.path(), &["queue", "add"], &env);
+    assert_eq!(code, 0, "{queued}");
+    let id = queued["queue"]["id"].as_str().unwrap();
+    let (status, _) = citrus_at_env(&branch, queue_dir.path(), &["status"], &env);
+    assert_eq!(status["queue"]["oldest_entry_id"], id);
+    assert!(status["queue"]["oldest_wait_seconds"].is_i64());
+    let command = |dir: &Path| {
+        let mut command = citrus_command();
+        command
+            .current_dir(dir)
+            .envs(env)
+            .args(["--text", "lane", "run", "mac-xcode"]);
+        command
+    };
+    let duplicate = command(&branch).args(["--", "true"]).output().unwrap();
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains(&format!("citrus queue wait {id}"))
+    );
+
+    let marker = lanes.path().join("admitted");
+    let mut adhoc = command(project.dir.path())
+        .args(["--", "touch"])
+        .arg(&marker)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(adhoc.try_wait().unwrap().is_none());
+    assert!(!marker.exists());
+    let delivery = command(&branch)
+        .env("CITRUS_RUN_PRIORITY", "40")
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        delivery.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delivery.stderr)
+    );
+    let (settled, code) = citrus_at(&branch, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{settled}");
+    assert!(adhoc.wait().unwrap().success());
+    assert!(marker.exists());
+}
+
+#[test]
 fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
     let project = Project::new(
         r#"
@@ -6930,18 +7023,17 @@ fn a_queued_branch_marked_for_release_is_released_after_it_lands() {
 /// src/ takes a few seconds and fails on a file that says `broken`. Builds are logged in
 /// `kube/builds` as `<artifact> <key>`.
 fn queue_release_project(kube: &Path) -> Project {
-    let exe = env!("CARGO_BIN_EXE_citrus");
-    let project = Project::new(&format!(
+    let project = Project::new(
         r#"#![main("main")]
 #![free_version(cmd!("sh free.sh"))]
 
 #[paths("src/**")]
-check guard {{
+check guard {
     run!("sh guard.sh")?;
-}}
+}
 
 #[inputs("src/**")]
-#[build(provider = "command", run = cmd!("sh build.sh {{{{artifact}}}} {{{{key}}}}"))]
+#[build(provider = "command", run = cmd!("sh build.sh {{artifact}} {{key}}"))]
 artifact api;
 
 #[kubernetes(kubectl = "./kubectl.py", namespace = "shop")]
@@ -6951,18 +7043,18 @@ environment prod;
 
 #[environment(prod)]
 #[version(initial = "1.0.0")]
-release app {{
-    step login(r: Release) {{
+release app {
+    step login(r: Release) {
         run!("sh login.sh")?;
-    }}
+    }
 
     #[production]
-    step apply(r: Release) {{
-        run!("{exe} apply prod --approve")?;
-    }}
-}}
-"#
-    ));
+    step apply(r: Release) {
+        run!("citrus apply prod --approve")?;
+    }
+}
+"#,
+    );
     let kube = kube.display().to_string();
     project.write("free.sh", "echo RELEASE=$CITRUS_VERSION\n");
     project.write(
@@ -6973,7 +7065,10 @@ release app {{
         "build.sh",
         &format!("echo \"$1 $2\" >> {kube}/builds\necho IMAGE=registry.example/$1@sha256:$2\n"),
     );
-    project.write("login.sh", &format!("echo \"$PWD\" >> {kube}/logins\n"));
+    project.write(
+        "login.sh",
+        &format!("printf '%s\\t%s\\n' \"$DOCKER_CONFIG\" \"$PWD\" >> {kube}/logins\n"),
+    );
     project.write(
         "kubectl.py",
         &FAKE_KUBECTL.replace(".kube/", &format!("{kube}/")),
@@ -7018,6 +7113,27 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
     let project = queue_release_project(kube.path());
     with_origin(&project);
     let queue_dir = tempfile::tempdir().unwrap();
+    let docker_config = tempfile::tempdir().unwrap();
+    let docker_config = docker_config.path().to_str().unwrap();
+    let launcher = tempfile::tempdir().unwrap();
+    let stale = launcher.path().join("citrus");
+    fs::write(
+        &stale,
+        "#!/bin/sh\necho 'no environment prod' >&2\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stale, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(launcher.path().to_path_buf()).chain(std::env::split_paths(&current_path)),
+    )
+    .unwrap();
+    let release_env = [
+        PREBUILD_ON[0],
+        ("CITRUS_RELEASE_DOCKER_CONFIG", docker_config),
+        ("PATH", path.to_str().unwrap()),
+        ("CITRUS_NO_PIN", "1"),
+    ];
     let builds = || -> Vec<(String, String)> {
         fs::read_to_string(kube.path().join("builds"))
             .unwrap_or_default()
@@ -7044,7 +7160,7 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
         &broken,
         queue_dir.path(),
         &["queue", "add", "--release", "app", "--wait-release"],
-        PREBUILD_ON,
+        &release_env,
     );
     assert_eq!(code, 1, "{failed}");
     assert_eq!(failed["queue"]["state"], "failed", "{failed}");
@@ -7065,7 +7181,7 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
         &good,
         queue_dir.path(),
         &["queue", "add", "--release", "app", "--wait-release"],
-        PREBUILD_ON,
+        &release_env,
     );
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["queue"]["state"], "released", "{done}");
@@ -7098,10 +7214,16 @@ fn a_batch_builds_its_release_images_while_it_is_checked_and_the_release_reuses_
     );
     // The prebuild ran the unit's steps before production (its credentials) in its checkout.
     let logins = fs::read_to_string(kube.path().join("logins")).unwrap();
-    assert!(
-        logins.lines().any(|line| line.ends_with("/prebuild")),
-        "{logins}"
-    );
+    for checkout in ["/prebuild", "/release-app"] {
+        assert!(
+            logins.lines().any(|line| {
+                line.split_once('\t').is_some_and(|(config, worktree)| {
+                    config == docker_config && worktree.ends_with(checkout)
+                })
+            }),
+            "{logins}"
+        );
+    }
     let started = done["queue"]["started_releases"].as_str().unwrap();
     let id = started.strip_prefix("app=").unwrap();
     let (release, _) = project.json(&["release", "show", id]);

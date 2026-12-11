@@ -17,7 +17,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
     fs::create_dir(&real).unwrap();
     executable(
         &dir.path().join("citrus"),
-        "#!/bin/sh\nif [ \"$1 $2 $3 $CITRUS_NO_PIN\" = '--text lane status 1' ]; then printf 'installed lane\\n'; exit 0; fi\n[ \"$1 $2 $3 $4 $CITRUS_NO_PIN\" = 'lane run heavy --label 1' ] || exit 98\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nprintf 'queued\\n'\nexec \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1 $2 $3 $CITRUS_NO_PIN\" = '--text lane status 1' ]; then printf 'installed lane\\n'; exit 0; fi\n[ \"$1 $2 $4 $CITRUS_NO_PIN\" = 'lane run --label 1' ] || exit 98\nprintf '%s\\n' \"$3\"\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nexec \"$@\"\n",
     );
     for tool in [
         "citrus",
@@ -43,7 +43,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
             "#!/bin/sh\n[ -z \"$CITRUS_NO_PIN\" ] || exit 97\nprintf '%s\\n' \"$@\"\nexit 23\n",
         );
     }
-    let run = |tool: &str, args: &[&str], agent: Option<&str>, lane: Option<&str>, queued| {
+    let run = |tool: &str, args: &[&str], agent: Option<&str>, lane: Option<&str>, queued: &str| {
         let mut cmd = Command::new(shim.join(tool));
         cmd.env_clear()
             .env("HOME", dir.path())
@@ -61,7 +61,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
             Some(23),
             "{tool} {args:?}: {output:?}"
         );
-        let expected = if queued { "queued\n" } else { "" }.to_owned() + &args.join("\n") + "\n";
+        let expected = queued.to_owned() + &args.join("\n") + "\n";
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             expected,
@@ -76,8 +76,6 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("npx", &["playwright", "test"]),
         ("node", &["node_modules/next/dist/bin/next", "build"]),
         ("node", &["--run", "build"]),
-        ("xcodebuild", &["-scheme", "Telenok", "test"]),
-        ("xcodebuild", &[]),
         (
             "bazel",
             &["--output_base=/tmp/test target", "build", "//app"],
@@ -108,7 +106,6 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("xcrun", &["swift-build", "--package-path", "fixture"]),
         ("xcrun", &["swift-driver", "source.swift"]),
         ("rustup", &["run", "stable", "rustc", "source.rs"]),
-        ("xcrun", &["xcodebuild", "-scheme", "Telenok", "build"]),
         ("rustup", &["run", "stable", "cargo", "build"]),
         (
             "rustup",
@@ -117,10 +114,21 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("docker", &["buildx", "build", "."]),
         ("playwright", &["test"]),
     ] {
-        run(tool, args, Some("CODEX_THREAD_ID"), None, true);
-        run(tool, args, Some("CLAUDECODE"), None, true);
-        run(tool, args, Some("CODEX_THREAD_ID"), Some("heavy"), false);
-        run(tool, args, None, None, false);
+        run(tool, args, Some("CODEX_THREAD_ID"), None, "heavy\n");
+        run(tool, args, Some("CLAUDECODE"), None, "heavy\n");
+        run(tool, args, Some("CODEX_THREAD_ID"), Some("heavy"), "");
+        run(tool, args, None, None, "");
+    }
+    for (tool, args) in [
+        ("xcodebuild", &["-scheme", "Telenok", "test"][..]),
+        ("xcodebuild", &[]),
+        ("xcrun", &["xcodebuild", "-scheme", "Telenok", "build"]),
+        ("xcrun", &["--run", "simctl", "boot", "device"]),
+    ] {
+        run(tool, args, Some("CODEX_THREAD_ID"), None, "mac-xcode\n");
+        run(tool, args, Some("CLAUDECODE"), None, "mac-xcode\n");
+        run(tool, args, Some("CODEX_THREAD_ID"), Some("mac-xcode"), "");
+        run(tool, args, None, None, "");
     }
     for (tool, args) in [
         ("cargo", &["fmt", "--check"][..]),
@@ -151,7 +159,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("bazel", &["--version"]),
         ("bazel", &["--output_base=/tmp/example", "shutdown"]),
     ] {
-        run(tool, args, Some("CODEX_THREAD_ID"), None, false);
+        run(tool, args, Some("CODEX_THREAD_ID"), None, "");
     }
     let lanes = Command::new(shim.join("citrus"))
         .env_clear()
@@ -161,8 +169,8 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         .unwrap();
     assert!(lanes.status.success(), "{lanes:?}");
     assert_eq!(lanes.stdout, b"installed lane\n");
-    run("citrus", &["check"], Some("CODEX_THREAD_ID"), None, false);
-    run("citrus", &["lane", "status"], None, None, false);
+    run("citrus", &["check"], Some("CODEX_THREAD_ID"), None, "");
+    run("citrus", &["lane", "status"], None, None, "");
 }
 
 #[test]

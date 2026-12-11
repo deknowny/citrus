@@ -674,7 +674,7 @@ enum LaneAction {
     /// One argument with spaces is a shell command line.
     Run {
         lane: String,
-        /// owner-build, release, integrate or agent-check (the default).
+        /// release, merge-queue, owner-build, integrate or agent-check (the default).
         #[arg(long, default_value = "agent-check")]
         priority: String,
         /// What the queue shows for this command.
@@ -1371,6 +1371,14 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     }
     if let Some(Command::Ports { file, names, urls }) = &command {
         return ports::run(&ports::Request { file, names, urls });
+    }
+    if matches!(
+        command,
+        Some(Command::Release { .. } | Command::ReleaseWorker { .. })
+    ) && let Some(path) = release::docker_config()
+    {
+        // SAFETY: this is the CLI entry point, before any worker threads start.
+        unsafe { std::env::set_var("DOCKER_CONFIG", path) };
     }
     // The pool serves any repository: no configuration is read.
     match &command {
@@ -2171,6 +2179,7 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
             .store
             .queue_in(&["queued", "checking", "releasing"])?;
     let own_entry = context.store.queue_of(&context.worktree())?;
+    let oldest = queue::oldest(&queued, now() as i64);
     if queued.iter().any(|entry| entry.state != "merged") && !queue::processing(context) {
         // A processor that stopped is replaced by whoever looks.
         queue::ensure_processor(context)?;
@@ -2232,7 +2241,11 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
             "tasks": others,
             "lanes": lane_states,
             "pool_locks": pool_locks,
-            "queue": {"entries": queued, "mine": own_entry, "processing": queue::processing(context)},
+            "queue": {
+                "entries": queued, "mine": own_entry, "processing": queue::processing(context),
+                "oldest_wait_seconds": oldest.map(|(_, seconds)| seconds),
+                "oldest_entry_id": oldest.map(|(entry, _)| &entry.id),
+            },
             "warnings": warnings,
             "next": next,
         });
@@ -2331,6 +2344,14 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
                 "idle"
             }
         );
+        if let Some((entry, seconds)) = oldest {
+            println!(
+                "  oldest: {} · {} waiting ({})",
+                entry.branch,
+                report::age(seconds),
+                entry.id
+            );
+        }
         for entry in &queued {
             println!("  {}", queue::describe(entry));
         }
@@ -3242,13 +3263,16 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
         QueueAction::List { all } => {
             let since = now() as i64 - if all { 7 * 86400 } else { 86400 };
             let entries = context.store.queue_recent(since)?;
+            let oldest = queue::oldest(&entries, now() as i64);
             let processing = queue::processing(context);
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(
-                        &json!({"schema": SCHEMA, "processing": processing, "queue": entries})
-                    )?
+                    serde_json::to_string_pretty(&json!({
+                        "schema": SCHEMA, "processing": processing, "queue": entries,
+                        "oldest_wait_seconds": oldest.map(|(_, seconds)| seconds),
+                        "oldest_entry_id": oldest.map(|(entry, _)| &entry.id),
+                    }))?
                 );
                 return Ok(0);
             }

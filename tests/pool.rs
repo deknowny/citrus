@@ -1012,16 +1012,20 @@ fn aged_pool_work_takes_the_build_lock_for_one_batch() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("build.lock");
     let project = project_with(
         work.path(),
-        r#"#![citrus(2)]
+        &format!(
+            r#"#![citrus(2)]
+#![lane("mac-xcode", capacity = 1, legacy_lock = "{}")]
 #[paths("src/**")]
-check first { run!("sleep 3")?; }
+check first {{ run!("sleep 3")?; }}
 #[paths("src/**")]
-check second { run!("sleep 3")?; }
+check second {{ run!("sleep 3")?; }}
 "#,
+            path.display()
+        ),
     );
-    let path = work.path().join("build.lock");
     let build = fs::File::create(&path).unwrap();
     let try_build_lock = || {
         // SAFETY: the test owns this descriptor until the end of the test.
