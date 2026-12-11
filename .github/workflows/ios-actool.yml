@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: fa18e1e2823e30af38afb4ac2a875ccbeac301a5
+          ref: b5ce98b590cfd2a08fbca675d07f67bb910ca04a
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -33,14 +33,16 @@ jobs:
           ref: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
           path: snapshot
           persist-credentials: false
-      - name: Compare original, linked and copied StartBoard inputs
+      - name: Compare the real StartBoard nib tree with Bazel
         run: |
-          candidate/target/release/citrus lane run heavy --priority agent-check -- bash ci/ios-ibtool.sh \
-            "$GITHUB_WORKSPACE/snapshot/Telegram/Telegram-iOS/Base.lproj/StartBoard.xib" "$RUNNER_TEMP/nib-evidence"
+          candidate/target/release/citrus lane run heavy --priority agent-check -- python3 ci/ios-nib-bazel.py \
+            "$GITHUB_WORKSPACE/snapshot" "$GITHUB_WORKSPACE/candidate/target/release/citrus" "$RUNNER_TEMP/nib-evidence"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ios-nib-evidence
-          path: ${{ runner.temp }}/nib-evidence
+          path: |
+            ${{ runner.temp }}/nib-evidence/*.json
+            ${{ runner.temp }}/nib-evidence/*.log
           if-no-files-found: warn
           retention-days: 7

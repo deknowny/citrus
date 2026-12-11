@@ -13,6 +13,8 @@ import tempfile
 import zipfile
 
 from bazel_action_graph import ActionGraph
+from ios_archive import archive_digest
+from ios_catalog import catalog_digest
 
 
 PHASES = {
@@ -217,18 +219,23 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             target, = inputs
             record["link"] = str(target)
         else:
-            argv = graph.argv(action)
+            argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
             program = Path(argv[0])
             if not program.is_absolute():
                 inputs.add(program)
                 argv[0] = str(stage / program)
             env = action_environment(action)
-            env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
+            if env.get("APPLE_SDK_PLATFORM"):
+                # Bazel's Apple wrapper resolves these for Apple tool
+                # actions. Generic Genrules configure their own SDK.
+                env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             execute_bits = {}
             for name in outputs:
                 original = reference / name
-                if original.is_file() and not original.is_symlink():
-                    execute_bits[name] = stat.S_IMODE(original.stat().st_mode) & 0o111
+                files = original.rglob("*") if original.is_dir() and not original.is_symlink() else (original,)
+                for path in files:
+                    if path.is_file() and not path.is_symlink():
+                        execute_bits[str(path.relative_to(reference))] = stat.S_IMODE(path.stat().st_mode) & 0o111
             record.update(argv=argv, env=env, execute_bits=execute_bits)
         inputs_to_stage.update(path for path in inputs
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
@@ -295,6 +302,10 @@ def verify_pcm_consumers(plan, reference, stage):
 
 
 def digest(path):
+    if path.suffix == ".a":
+        return archive_digest(path)
+    if path.suffix == ".car":
+        return catalog_digest(path)
     if path.suffix == ".plist":
         with path.open("rb") as stream:
             value = plistlib.load(stream)
@@ -318,9 +329,14 @@ def artifact_contents(path):
                 if entry.filename in entries:
                     raise ValueError(f"{path.name}: duplicate archive entry {entry.filename}")
                 with archive.open(entry) as stream:
-                    entries[entry.filename] = (
-                        entry.external_attr >> 16, hashlib.file_digest(stream, "sha256").hexdigest()
-                    )
+                    if entry.filename.endswith(".car"):
+                        with tempfile.NamedTemporaryFile(suffix=".car") as catalog:
+                            shutil.copyfileobj(stream, catalog)
+                            catalog.flush()
+                            file_digest = catalog_digest(catalog.name)
+                    else:
+                        file_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    entries[entry.filename] = (entry.external_attr >> 16, file_digest)
             return {
                 "execute_bits": executable,
                 "entries": entries,
@@ -363,6 +379,13 @@ def compare(plan, reference, stage):
             else:
                 original, replayed = artifact_contents(source), artifact_contents(built)
                 result = {"artifact_equal": original == replayed}
+                if not result["artifact_equal"]:
+                    for kind in ("children", "entries"):
+                        if kind in original and kind in replayed:
+                            old, new = original[kind], replayed[kind]
+                            result["different_entries"] = sorted(
+                                name for name in old.keys() | new.keys() if old.get(name) != new.get(name)
+                            )[:20]
                 if not result["artifact_equal"] and "execute_bits" in original and "execute_bits" in replayed:
                     result.update(
                         reference_execute_bits=original.pop("execute_bits"),
