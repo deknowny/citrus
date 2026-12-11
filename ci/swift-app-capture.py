@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture the configured unsigned arm64 iOS simulator app actions."""
+"""Capture unsigned iOS app actions through Make.py's analysis-only mode."""
 
 import argparse
 import json
@@ -13,21 +13,28 @@ import sys
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configuration", required=True, type=Path, help="Make.py simulator configuration JSON")
+    parser.add_argument("--override-xcode-version", action="store_true", help="use the selected Xcode for both sides")
+    parser.add_argument("--device-preview", action="store_true", help="inspect release arm64 and dSYM actions, without signing")
     parser.add_argument("--output", required=True, type=Path, help="new directory for the raw action graph")
     args = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        parser.error("run on an isolated GitHub-hosted machine")
+    if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
+        parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
     output.mkdir(mode=0o700)
-    # Let Make.py prepare the unsigned configuration and resolve the exact
-    # flags of the app build. Analysis leaves every build action unexecuted.
+    # Keep unsigned configuration generation for the public device preview.
+    # Bazel takes the last CPU flag. Neither mode executes the configured actions.
+    xcode = ["--overrideXcodeVersion"] if args.override_xcode_version else []
+    configuration = "release_sim_arm64" if args.device_preview else "debug_sim_arm64"
+    bazel_options = "--experimental_repository_cache_hardlinks --disk_cache= --remote_cache="
+    if args.device_preview:
+        bazel_options += " --ios_multi_cpus=arm64 --apple_generate_dsym --output_groups=+dsyms"
     with (output / "make.log").open("wb") as stream:
         subprocess.run(
-            [sys.executable, "-u", "build-system/Make/Make.py",
-             "--bazelArguments=--experimental_repository_cache_hardlinks --disk_cache= --remote_cache=",
+            [sys.executable, "-u", "build-system/Make/Make.py", *xcode,
+             f"--bazelArguments={bazel_options}",
              "build", "--unsignedSimulator", "--analyzeOnly",
              "--configurationPath", str(args.configuration.resolve(strict=True)),
-             "--configuration=debug_sim_arm64", "--buildNumber=100000", "--target=//Telegram:Telegram"],
+             f"--configuration={configuration}", "--buildNumber=100000", "--target=//Telegram:Telegram"],
             stdout=stream, stderr=subprocess.STDOUT, check=True,
         )
     lines = (output / "make.log").read_text().splitlines()

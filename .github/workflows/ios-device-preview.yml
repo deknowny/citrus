@@ -1,0 +1,64 @@
+name: Telenok device action preview
+on:
+  push:
+    branches: [codex-ios-device-graph-hosted]
+permissions:
+  contents: read
+jobs:
+  device-graph:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      CITRUS_NO_PIN: '1'
+      CITRUS_IOS_CANDIDATE: 1a7a3204568fc087fc45b91a8a3306d133aba798
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CITRUS_IOS_CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: candidate
+      - name: Build Citrus
+        working-directory: candidate
+        run: cargo build --release --locked
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
+          path: snapshot
+          submodules: recursive
+          persist-credentials: false
+      - name: Analyze unsigned arm64 and dSYM recipes
+        working-directory: snapshot
+        run: |
+          # Analysis needs the source label but cannot execute a link or packaging action.
+          archive=third-party/mthell-engine/prebuilt/aarch64-apple-ios/libmthell_engine_ffi.a
+          mkdir -p "$(dirname "$archive")"
+          touch "$archive"
+          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
+            --device-preview --configuration ../control/ci/configuration.json --output "$RUNNER_TEMP/device-graph"
+          python3 ../ci/ios-device-preview.py "$RUNNER_TEMP/device-graph" | tee "$RUNNER_TEMP/device-graph/inventory.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-device-graph-preview
+          path: |
+            ${{ runner.temp }}/device-graph/inventory.json
+            ${{ runner.temp }}/device-graph/aquery.json
+            ${{ runner.temp }}/device-graph/aquery.log
+            ${{ runner.temp }}/device-graph/make.log
+          if-no-files-found: warn
+          retention-days: 7
