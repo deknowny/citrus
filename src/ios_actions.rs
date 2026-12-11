@@ -44,6 +44,8 @@ struct Action {
     #[serde(default)]
     write: Option<WrittenFile>,
     #[serde(default)]
+    link: Option<PathBuf>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     inputs: Vec<PathBuf>,
     outputs: Vec<PathBuf>,
@@ -82,12 +84,22 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
     );
     let mut producers = HashMap::new();
     for (index, action) in plan.actions.iter().enumerate() {
-        if action.write.is_some() {
+        if action.write.is_some() || action.link.is_some() {
             ensure!(
-                action.argv.is_empty() && action.env.is_empty() && action.outputs.len() == 1,
-                "{}: a write needs one output and no process invocation",
+                !(action.write.is_some() && action.link.is_some())
+                    && action.argv.is_empty()
+                    && action.env.is_empty()
+                    && action.outputs.len() == 1,
+                "{}: a filesystem action needs one operation, one output and no process invocation",
                 action.label
             );
+            if let Some(target) = &action.link {
+                ensure!(
+                    relative(target) && action.inputs.contains(target),
+                    "{}: a symlink target must be a declared, relative input",
+                    action.label
+                );
+            }
         } else {
             ensure!(
                 !action.argv.is_empty(),
@@ -184,6 +196,11 @@ fn hash_artifact(path: &Path, visiting: &mut HashSet<PathBuf>) -> Result<[u8; 32
         .with_context(|| format!("reading {}", path.display()))?;
     let metadata = path.metadata()?;
     let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        field(&mut hasher, &metadata.permissions().mode().to_le_bytes());
+    }
     if metadata.is_dir() {
         ensure!(
             visiting.insert(path.clone()),
@@ -256,6 +273,16 @@ fn write_artifact(output: &Path, file: &WrittenFile) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn link_artifact(output: &Path, relative_output: &Path, target: &Path) -> Result<()> {
+    let parent = relative_output
+        .parent()
+        .expect("relative root has a parent");
+    let relative_target: PathBuf = parent.components().map(|_| "..").collect();
+    std::os::unix::fs::symlink(relative_target.join(target), output)?;
+    Ok(())
+}
+
+#[cfg(unix)]
 fn set_execute_bits(path: &Path, bits: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let metadata = path.symlink_metadata()?;
@@ -267,6 +294,11 @@ fn set_execute_bits(path: &Path, bits: u32) -> Result<()> {
     let mode = (metadata.permissions().mode() & !0o111) | bits;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn link_artifact(_: &Path, _: &Path, _: &Path) -> Result<()> {
+    bail!("cannot materialize a symlink on this host");
 }
 
 #[cfg(not(unix))]
@@ -303,7 +335,11 @@ impl Build<'_> {
     fn key(&self, action: &Action) -> Result<String> {
         let mut key = Sha256::new();
         field(&mut key, b"citrus/ios-action/1");
-        field(&mut key, self.root.as_os_str().as_encoded_bytes());
+        // Compiler and linker outputs can contain absolute execroot paths.
+        // The filesystem operations produce only bytes or relative links.
+        if !action.argv.is_empty() {
+            field(&mut key, self.root.as_os_str().as_encoded_bytes());
+        }
         field(&mut key, self.plan.toolchain.as_bytes());
         field(&mut key, &serde_json::to_vec(action)?);
         if let Some(program) = action.argv.first() {
@@ -379,6 +415,8 @@ impl Build<'_> {
         } else {
             if let Some(file) = &action.write {
                 write_artifact(&outputs[0], file)?;
+            } else if let Some(target) = &action.link {
+                link_artifact(&outputs[0], &action.outputs[0], target)?;
             } else {
                 let output = Command::new(&action.argv[0])
                     .args(&action.argv[1..])
@@ -575,6 +613,47 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("tree/result")).unwrap(),
             "asset"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relinks_consumers_against_the_current_stage_instead_of_the_bazel_execroot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test linker",
+                "actions": [
+                    {"label": "consume", "argv": ["/bin/cp", "solib/lib.dylib", "app"],
+                     "inputs": ["solib/lib.dylib"], "outputs": ["app"]},
+                    {"label": "symlink", "link": "lib/framework.dylib",
+                     "inputs": ["lib/framework.dylib"], "outputs": ["solib/lib.dylib"]},
+                    {"label": "link", "write": {"content": "linked by Citrus"},
+                     "inputs": [], "outputs": ["lib/framework.dylib"]},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compile(&plan, root, &cache, 3).unwrap().built, 3);
+        let next_stage = root.join("next-stage");
+        std::fs::create_dir(&next_stage).unwrap();
+        std::fs::write(next_stage.join(".citrus-ios-stage"), "").unwrap();
+        let next = compile(&plan, &next_stage, &cache, 3).unwrap();
+        assert_eq!((next.built, next.reused), (1, 2));
+        assert_eq!(compile(&plan, root, &cache, 3).unwrap().reused, 3);
+        assert_eq!(
+            std::fs::read_to_string(root.join("app")).unwrap(),
+            "linked by Citrus"
+        );
+        assert_eq!(
+            root.join("solib/lib.dylib").canonicalize().unwrap(),
+            root.join("lib/framework.dylib").canonicalize().unwrap()
         );
     }
 
