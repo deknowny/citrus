@@ -9,6 +9,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 45
     env:
+      CITRUS_NO_PIN: '1'
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
@@ -16,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 574a44e827b444b9627f2ff7ad57b582cf6b6e97
+          ref: a17fbe2beb37ffd43fdc4f0f42a2b683942860b2
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -42,6 +43,7 @@ jobs:
       - name: Capture the unsigned simulator app graph
         working-directory: snapshot
         run: |
+          df -g .
           pinned="$GITHUB_WORKSPACE/control/ci/mthell.json"
           asset=$(jq -er .asset "$pinned")
           url=$(jq -er .url "$pinned")
