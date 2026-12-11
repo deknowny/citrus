@@ -1148,6 +1148,8 @@ check needs_build_lock {{ run!("true")?; }}
             "the build got a turn before the second check"
         );
         assert!(pool_status()["pool"]["queued"].as_i64().unwrap() >= 1);
+        // The second build is holding the lock, so the remaining aged check can queue again.
+        wait_until(&|| agent_status().contains("queued for flock"));
         // SAFETY: as above. Let the remaining check finish.
         assert_eq!(unsafe { libc::flock(build.as_raw_fd(), libc::LOCK_UN) }, 0);
         wait_until(&|| {

@@ -1610,6 +1610,8 @@ fn serve(
             );
             set_lock_status(client, machine, &mut lock_status, String::new())?;
         }
+        // Let the waiting lane take the lock before looking for the next turn.
+        // After this grace period we only queue again if a build holds the lock.
         if handoff.running
             || handoff
                 .released
@@ -1678,9 +1680,6 @@ fn serve(
             && handoff.pending.is_none()
             && workers.is_empty()
             && allowed.load(Ordering::SeqCst) > 0
-            && handoff.released.is_none_or(|at| {
-                at.elapsed() >= Duration::from_secs(u64::from(options.lock_wait_seconds.max(5)))
-            })
             && aged_work(client, machine, &handoff_filter)?
             && let Err(error) = handoff.enqueue(path)
         {
