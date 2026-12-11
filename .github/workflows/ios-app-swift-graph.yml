@@ -44,10 +44,13 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Restore managed simulator artifacts
-        uses: actions/cache@v5
+        id: ios-artifacts
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
           key: telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_CANDIDATE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-${{ hashFiles('ci/ios-*.py') }}
+          restore-keys: |
+            telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_CANDIDATE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-
       - name: Capture the unsigned simulator app graph
         timeout-minutes: 8
         working-directory: snapshot
@@ -99,3 +102,9 @@ jobs:
             ${{ runner.temp }}/phased/*.log
           if-no-files-found: warn
           retention-days: 7
+      - name: Save managed simulator artifacts
+        if: ${{ !cancelled() && steps.ios-artifacts.outputs.cache-primary-key != '' && steps.ios-artifacts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CITRUS_WORKTREE_CACHE }}
+          key: ${{ steps.ios-artifacts.outputs.cache-primary-key }}
