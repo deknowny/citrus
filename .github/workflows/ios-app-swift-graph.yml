@@ -1,7 +1,7 @@
-name: Telenok repeat static archive checks
+name: Telenok libvpx generator comparison
 on:
   push:
-    branches: [codex-ios-link-mismatch-hosted]
+    branches: [codex-ios-libvpx-hosted]
 permissions:
   contents: read
 jobs:
@@ -55,16 +55,13 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Compare four app archives that differed in the full stage
+      - name: Compare libvpx with the captured Genrule environment
         working-directory: snapshot
         run: |
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --phase link --only-targets \
-            --target='//submodules/SparseItemGrid:SparseItemGrid' \
-            --target='//submodules/ChatPresentationInterfaceState:ChatPresentationInterfaceState' \
-            --target='//submodules/TelegramUI/Components/QrStudioScreen:QrStudioScreen' \
-            --target='//submodules/TelegramUI/Components/Chat/ChatQrCodeScreen:ChatQrCodeScreen' \
+            --phase resources --only-targets \
+            --target='//third-party/libvpx:libvpx_build' \
             --ios-minimum-os 15.0 --output "$RUNNER_TEMP/archive"
       - uses: actions/upload-artifact@v7
         if: always()
