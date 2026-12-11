@@ -47,10 +47,10 @@ See the [Make example](../examples/make/citrus.hrs) for `run!` and the
 
 ## Values Citrus fills in
 
-`{{before}}` in `ci::after_merge` (the commit before a merge), and in
+`{before}` in `ci::after_merge` (the commit before a merge), and in
 artifacts and environments `{{release}}`, `{{artifact}}`, `{{key}}`,
 `{{tag}}`, `{{short}}`, `{{commit}}`: values Citrus knows only while running,
-written with double braces. Hrust release bodies read arguments such as
+substituted when Citrus runs the command. Hrust release bodies read arguments such as
 `ci::arg("version")`.
 
 The runner gets `CITRUS_CHECKS`, the path of a JSON file with the declared

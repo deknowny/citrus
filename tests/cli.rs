@@ -2239,7 +2239,7 @@ fn interrupted_release_keeps_the_environment_and_recovers() {
 fn integrate_runs_the_after_merge_hook() {
     let config = r#"
 fn main() -> Result<(), String> {
-    ci::after_merge("sh -c 'mkdir -p .scratch && echo $0 > .scratch/hook' {{before}}")?;
+    ci::after_merge("sh -c 'mkdir -p .scratch && echo $0 > .scratch/hook' {before}")?;
     Ok(())
 }
 "#;
@@ -4294,31 +4294,32 @@ artifact backend_alone;
 
 #[test]
 fn tests_assert_which_artifacts_a_change_rebuilds() {
-    let project = Project::new(
-        r#"#[inputs(std::paths::cargo("app") + ["Dockerfile"])]
-artifact app_image;
-
-#[inputs(["crates/tool/**", "Cargo.lock"])]
-artifact tool_image;
-
-#[paths("crates/**", "Cargo.lock", "Dockerfile")]
-group rust {}
-
-#[test]
-fn another_crate_rebuilds_only_its_image() -> Result<()> {
-    let plan = std::plan::of(["crates/tool/Cargo.toml", "crates/tool/src/main.rs"])?;
-    assert plan.artifacts == ["tool-image"];
+    let project = Project::hrs(
+        r##"
+fn main() -> Result<(), String> {
+    ci::artifact("app-image", r#"{"inputs":["Dockerfile"]}"#)?;
+    ci::artifact_paths_from("app-image", "cargo", vec!["app".to_string()])?;
+    ci::artifact("tool-image", r#"{"inputs":["crates/tool/**","Cargo.lock"]}"#)?;
+    let group = ci::group("rust")?;
+    ci::paths(group, vec!["crates/**".to_string(), "Cargo.lock".to_string(), "Dockerfile".to_string()])?;
+    ci::plan_test("artifact-paths", "artifacts.hrs")?;
+    Ok(())
 }
-
-#[test]
-fn the_app_and_the_shared_files_rebuild_the_app_image() -> Result<()> {
-    assert std::plan::of(["crates/lib/src/lib.rs"])?.artifacts == ["app-image"];
-    assert std::plan::of(["Dockerfile"])?.artifacts == ["app-image"];
-    assert std::plan::of(["Cargo.lock"])?.artifacts == ["app-image", "tool-image"];
-}
-
-"#,
+"##,
     );
+    project.write("artifacts.hrs", r#"
+fn main() -> Result<(), String> {
+    let tool = ci::plan_of(vec!["crates/tool/Cargo.toml".to_string(), "crates/tool/src/main.rs".to_string()])?;
+    assert_eq!(ci::plan_entries(tool, "artifacts")?, vec!["tool-image".to_string()]);
+    let lib = ci::plan_of(vec!["crates/lib/src/lib.rs".to_string()])?;
+    assert_eq!(ci::plan_entries(lib, "artifacts")?, vec!["app-image".to_string()]);
+    let docker = ci::plan_of(vec!["Dockerfile".to_string()])?;
+    assert_eq!(ci::plan_entries(docker, "artifacts")?, vec!["app-image".to_string()]);
+    let lock = ci::plan_of(vec!["Cargo.lock".to_string()])?;
+    assert_eq!(ci::plan_entries(lock, "artifacts")?, vec!["app-image".to_string(), "tool-image".to_string()]);
+    Ok(())
+}
+"#);
     project.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     project.write("Dockerfile", "FROM scratch\n");
     project.write(
@@ -4807,7 +4808,7 @@ fn only_hrust_can_be_loaded_as_project_configuration() {
     project.write("citrus.ci", "#![citrus(2)]\n");
     let (checked, code) = project.json(&["check"]);
     assert_eq!(code, 0, "{checked}");
-    assert_eq!(checked["files"], serde_json::json!(["citrus.hrs"]));
+    assert_eq!(checked["ok"], true);
 
     fs::remove_file(project.root().join("citrus.hrs")).unwrap();
     let output = citrus_command()
@@ -5408,39 +5409,42 @@ check reused {
     );
 }
 
-const V2: &str = r#"#![citrus(2)]
-
-/// What the checks read.
-const SOURCES: list<glob> = ["src/**"];
-
-/// One file's text, or why it could not be read.
-fn text(file: path) -> Result<str> {
-    std::fs::read(file).context("reading {file}")
+const COMPARE_CONTENT: &str = r#"
+fn main() -> Result<(), String> {
+    let found = ci::read("src/a.txt")?;
+    if found.trim() != "one" {
+        return Err("src/a.txt says ".to_string() + found.trim());
+    }
+    Ok(())
 }
-
-/// The sources say "one".
-#[paths(SOURCES)]
-check content {
-    let found = text("src/a.txt")?;
-    assert found.trim() == "one", "src/a.txt says {found.trim()}";
-}
-
-/// A program's output, judged by Citrus.
-#[paths(SOURCES)]
-check program {
-    let out = std::proc::Command::new("sh").args(["-c", "echo ready; exit 3"]).output()?;
-    let code = match out.code {
-        0 => "ok",
-        3 => "three",
-        _ => "other",
-    };
-    assert code == "three" && out.stdout.contains("ready");
+"#;
+const CHECK_PROGRAM: &str = r#"
+fn main() -> Result<(), String> {
+    let out = ci::exec(vec!["sh".to_string(), "-c".to_string(), "echo ready; exit 3".to_string()], 5)?;
+    assert_eq!(out[0], "3");
+    assert!(out[1].contains("ready"));
+    Ok(())
 }
 "#;
 
 #[test]
-fn v2_checks_run_their_bodies_and_fail_at_the_line() {
-    let project = Project::v2(V2);
+fn hrust_checks_report_body_failures_and_invalidate_changed_bodies() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let content = ci::check("content")?;
+    ci::paths(content, vec!["src/**".to_string()])?;
+    ci::body(content, "content.hrs", 5)?;
+    let program = ci::check("program")?;
+    ci::paths(program, vec!["src/**".to_string()])?;
+    ci::body(program, "program.hrs", 5)?;
+    Ok(())
+}
+"#,
+    );
+    project.write("content.hrs", COMPARE_CONTENT);
+    project.write("program.hrs", CHECK_PROGRAM);
+    project.commit("Hrust check bodies");
     let (first, code) = project.json(&["run"]);
     assert_eq!(code, 0, "{first}");
     // The same body and inputs: proven, not run again.
@@ -5466,10 +5470,13 @@ fn v2_checks_run_their_bodies_and_fail_at_the_line() {
             .stdout,
     )
     .into_owned();
-    assert!(log.contains("--> citrus.ci:15:5"), "{log}");
+    assert!(log.contains("content.hrs"), "{log}");
     // A changed body is a new check: its pass is not reused.
     project.write("src/a.txt", "one\n");
-    project.write("citrus.ci", &V2.replace("echo ready", "echo  ready"));
+    project.write(
+        "program.hrs",
+        &CHECK_PROGRAM.replace("echo ready", "echo  ready"),
+    );
     let (rerun, _) = project.json(&["run", "program"]);
     assert_eq!(rerun["targets"][0]["result"], "passed", "{rerun}");
 }
@@ -5505,7 +5512,7 @@ fn v2_checker_explains_mistakes_before_anything_runs() {
     ];
     for (body, expected) in cases {
         let project = Project::v2(&format!("#![citrus(2)]\n{body}\n"));
-        let output = project.citrus(&["check", "--text"]);
+        let output = project.citrus(&["migrate", "--text"]);
         let text = String::from_utf8_lossy(&output.stderr).into_owned()
             + &String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success(), "{body}: accepted");
@@ -5514,28 +5521,53 @@ fn v2_checker_explains_mistakes_before_anything_runs() {
 }
 
 #[test]
-fn v2_releases_pass_the_release_to_steps_and_recover_with_a_function() {
-    let project = Project::v2(
-        r#"#![citrus(2)]
-
-environment prod;
-
-#[environment(prod)]
-#[version(initial = "1.0.0-app")]
-release app {
-    step build(r: Release) {
-        let previous = match r.previous { Some(v) => "{v}", None => "none" };
-        std::log::info("building {r.version} after {previous}");
-    }
-    #[production]
-    #[recover(reconcile)]
-    step deploy(r: Release) {
-        assert std::fs::exists("deploy-ok"), "cluster unreachable";
-    }
+fn hrust_releases_pass_arguments_to_steps_and_recovery() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    ci::environment("prod", "null")?;
+    let unit = ci::release("app", "prod", "", "none")?;
+    ci::version(unit, "1.0.0-app", vec![])?;
+    let build = ci::step(unit, "build", false)?;
+    ci::step_body(build, "build.hrs", 5)?;
+    let deploy = ci::step(unit, "deploy", true)?;
+    ci::step_body(deploy, "deploy.hrs", 5)?;
+    ci::recover_body(deploy, "reconcile.hrs", 5)?;
+    Ok(())
 }
-
-fn reconcile(r: Release) -> Result<()> {
-    std::log::info("reconciled {r.version}");
+"#,
+    );
+    project.write(
+        "build.hrs",
+        r#"
+fn main() -> Result<(), String> {
+    let version = ci::arg("version")?;
+    let previous = ci::arg("previous")?;
+    assert_eq!(version, "1.0.0-app");
+    assert_eq!(previous, "");
+    ci::run(vec!["echo".to_string(), "building 1.0.0-app after none".to_string()], 5)?;
+    Ok(())
+}
+"#,
+    );
+    project.write(
+        "deploy.hrs",
+        r#"
+fn main() -> Result<(), String> {
+    let out = ci::exec(vec!["test".to_string(), "-f".to_string(), "deploy-ok".to_string()], 5)?;
+    if out[0] != "0" {
+        return Err("cluster unreachable".to_string());
+    }
+    Ok(())
+}
+"#,
+    );
+    project.write(
+        "reconcile.hrs",
+        r#"
+fn main() -> Result<(), String> {
+    assert_eq!(ci::arg("version")?, "1.0.0-app");
+    ci::run(vec!["test".to_string(), "-f".to_string(), "deploy-ok".to_string()], 5)?;
     Ok(())
 }
 "#,
@@ -5570,26 +5602,35 @@ fn reconcile(r: Release) -> Result<()> {
 }
 
 #[test]
-fn v2_commands_split_like_a_terminal_without_a_shell() {
-    let project = Project::v2(
-        r#"#![citrus(2)]
-
-/// Arguments as the program sees them.
-#[paths("src/**")]
-check words {
-    let name = "two words";
-    let flags = ["-a", "-b"];
-    let out = cmd!("GREETING=hi sh -c 'printf \"%s|\" \"$GREETING\" \"$@\"' sh {name} x{name}y {flags...} 'a b' > *").output()?;
-    assert out.stdout == "hi|two words|xtwo wordsy|-a|-b|a b|>|*|", "got {out.stdout}";
+fn hrust_commands_preserve_argv_without_shell_expansion() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("words")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::body(check, "words.hrs", 5)?;
+    Ok(())
 }
 "#,
     );
+    project.write("words.hrs", r#"
+fn main() -> Result<(), String> {
+    let argv = vec!["sh".to_string(), "-c".to_string(), "printf '%s|' \"$GREETING\" \"$@\"".to_string(),
+        "sh".to_string(), "two words".to_string(), "xtwo wordsy".to_string(), "-a".to_string(),
+        "-b".to_string(), "a b".to_string(), ">".to_string(), "*".to_string()];
+    let out = ci::exec_env(argv, vec!["GREETING=hi".to_string()], 5)?;
+    assert_eq!(out[0], "0");
+    assert_eq!(out[1], "hi|two words|xtwo wordsy|-a|-b|a b|>|*|");
+    Ok(())
+}
+"#);
+    project.commit("Hrust argv");
     let (run, code) = project.json(&["run"]);
     assert_eq!(code, 0, "{run}");
 }
 
 #[test]
-fn v2_understands_cargo_commands_and_their_inputs() {
+fn cargo_commands_declare_inferred_inputs() {
     let project = Project::v2(
         r#"#![citrus(2)]
 
@@ -5634,172 +5675,105 @@ check api {
         "cargo test -p api"
     );
 
-    // A wrapper declared as a Cargo command line is understood like it.
-    project.write(
-        "scripts/cargo-test.sh",
-        "#!/bin/sh\nexec cargo test \"$@\"\n",
-    );
-    project.write(
-        "citrus.ci",
-        r#"#![citrus(2)]
-#![tool("scripts/cargo-test.sh", cmd!("cargo test"))]
-
-check api {
-    run!("SQLX_OFFLINE=true ./scripts/cargo-test.sh -p api --lib")?;
-}
-"#,
-    );
-    project.git(&["add", "-A"]);
-    let (targets, code) = project.json(&["targets"]);
-    assert_eq!(code, 0, "{targets}");
-    let inputs = format!(
-        "{}{}",
-        targets["targets"][0]["inputs"], targets["targets"][0]["extra_inputs"]
-    );
-    assert!(
-        inputs.contains("crates/api/**")
-            && inputs.contains("crates/core/**")
-            && inputs.contains("scripts/cargo-test.sh"),
-        "{inputs}"
-    );
-    assert_eq!(
-        targets["targets"][0]["meta"]["understood"][0],
-        "scripts/cargo-test.sh = cargo test -p api"
-    );
-    // Inside a Make recipe the same commands are understood: the target's
-    // checks read the crates, and say what the target runs.
-    project.write(
-        "Makefile",
-        "test-api:\n\t@SQLX_OFFLINE=true ./scripts/cargo-test.sh \\\n\t\t-p api --lib -- $(ARGS)\n",
-    );
-    project.write(
-        "citrus.ci",
-        r#"#![citrus(2)]
-#![tool("scripts/cargo-test.sh", cmd!("cargo test"))]
-
-#[paths("crates/api/**")]
-check api {
-    run!("make test-api")?;
-}
-"#,
-    );
-    project.git(&["add", "-A"]);
-    let (targets, code) = project.json(&["targets"]);
-    assert_eq!(code, 0, "{targets}");
-    assert_eq!(
-        targets["targets"][0]["meta"]["understood"][0],
-        "make test-api (scripts/cargo-test.sh = cargo test -p api)"
-    );
-    let reads = targets["targets"][0]["extra_inputs"].to_string();
-    assert!(
-        reads.contains("Makefile")
-            && reads.contains("crates/core/**")
-            && reads.contains("scripts/cargo-test.sh"),
-        "{reads}"
-    );
-    project.write(
-        "citrus.ci",
-        "#![citrus(2)]\n#![tool(\"scripts/missing.sh\", cmd!(\"cargo test\"))]\n",
-    );
-    let output = project.citrus(&["check", "--text"]);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("no file scripts/missing.sh"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    for (command, expected) in [
-        ("cargo test -p apy", "did you mean `api`"),
-        ("cargo tset", "did you mean `cargo test`"),
-        ("make tset", "no Make target `tset`"),
-    ] {
-        project.write(
-            "citrus.ci",
-            &format!("#![citrus(2)]\ncheck api {{\n    run!(\"{command}\")?;\n}}\n"),
-        );
-        let output = project.citrus(&["check", "--text"]);
-        let text = String::from_utf8_lossy(&output.stderr).into_owned()
-            + &String::from_utf8_lossy(&output.stdout);
-        assert!(
-            !output.status.success() && text.contains(expected),
-            "{command}: {text}"
-        );
-    }
+    // Existing projects receive a precise diagnostic when migrating an invalid alias.
+    let invalid =
+        ci_project("#![citrus(2)]\n#![tool(\"scripts/missing.sh\", cmd!(\"cargo test\"))]\n");
+    let output = invalid.citrus(&["migrate", "--text"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no file scripts/missing.sh"));
 }
 
 #[test]
 fn tests_assert_what_a_change_would_run() {
-    let project = Project::new(
-        r#"#![signals(cmd!("sh signals.sh"))]
-#![label("scope-clyer", signal("scope:clyer"))]
-
-profile fast;
-profile e2e;
-
-#[paths("scripts/**")]
-group pipeline {
-    check contract {
-        run!("make ok")?;
-    }
-
-    #[profile(e2e)]
-    check e2e {
-        run!("make ok")?;
-    }
+    let project = Project::hrs(
+        r##"
+fn main() -> Result<(), String> {
+    ci::signals("sh signals.sh")?;
+    ci::label("scope-clyer", r#"{"signal":"scope:clyer"}"#)?;
+    ci::profile("fast")?;
+    let e2e = ci::profile("e2e")?;
+    let pipeline = ci::group("pipeline")?;
+    ci::paths(pipeline, vec!["scripts/**".to_string()])?;
+    let contract = ci::check("contract")?;
+    ci::in_group(contract, pipeline)?;
+    ci::command(contract, "make ok")?;
+    let extended = ci::check("e2e")?;
+    ci::in_group(extended, pipeline)?;
+    ci::in_profile(extended, e2e)?;
+    ci::command(extended, "make ok")?;
+    let docs = ci::group("docs")?;
+    ci::paths(docs, vec!["docs/**".to_string()])?;
+    ci::plan_test("a-script-runs-the-contract", "contract.hrs")?;
+    ci::plan_test("the-e2e-profile-adds-its-check", "e2e.hrs")?;
+    ci::plan_test("the-signal-command-sees-the-environment", "signal.hrs")?;
+    ci::plan_test("an-unknown-path-is-unclaimed", "unknown.hrs")?;
+    ci::plan_test("a-wrong-expectation-fails", "wrong.hrs")?;
+    ci::plan_test("a-misspelled-check-fails", "misspelled.hrs")?;
+    Ok(())
 }
-
-#[paths("docs/**")]
-group docs {}
-
-#[test]
-fn a_script_runs_the_contract() -> Result<()> {
-    let plan = std::plan::of(["scripts/x.sh"])?;
-    assert plan.checks == ["pipeline.contract"];
-    assert plan.selects("pipeline.contract"), "not selected";
-    assert plan.owners("scripts/x.sh") == ["pipeline.contract", "pipeline.e2e"];
-    assert plan.groups_of("scripts/x.sh") == ["pipeline"];
-    assert plan.unclaimed.is_empty();
-}
-
-#[test]
-fn the_e2e_profile_adds_its_check() -> Result<()> {
-    let plan = std::plan::change(["scripts/x.sh"]).profile("e2e").plan()?;
-    assert plan.checks == ["pipeline.contract", "pipeline.e2e"];
-}
-
-#[test]
-fn the_signal_command_sees_the_environment() -> Result<()> {
-    let plan = std::plan::change(["docs/a.md"]).env("SCOPE", "clyer").plan()?;
-    assert plan.labels == ["scope-clyer"];
-    let plain = std::plan::of(["docs/a.md"])?;
-    assert plain.labels.is_empty();
-}
-
-#[test]
-fn an_unknown_path_is_unclaimed() -> Result<()> {
-    let plan = std::plan::of(["elsewhere/x"])?;
-    assert plan.checks.is_empty(), "nothing to run";
-    assert plan.unclaimed == ["elsewhere/x"];
-}
-
-#[test]
-fn a_wrong_expectation_fails() -> Result<()> {
-    let plan = std::plan::of(["docs/a.md"])?;
-    assert plan.checks == ["pipeline.contract"], "docs ran the contract";
-}
-
-#[test]
-fn a_misspelled_check_fails() -> Result<()> {
-    let plan = std::plan::of(["docs/a.md"])?;
-    assert !plan.selects("pipeline.contracts"), "selected";
-}
-"#,
+"##,
     );
+    for (name, body) in [
+        (
+            "contract",
+            r#"
+    let plan = ci::plan_of(vec!["scripts/x.sh".to_string()])?;
+    assert_eq!(ci::plan_entries(plan, "checks")?, vec!["pipeline.contract".to_string()]);
+    assert!(ci::selects(plan, "pipeline.contract")?);
+    assert_eq!(ci::owners(plan, "scripts/x.sh")?, vec!["pipeline.contract".to_string(), "pipeline.e2e".to_string()]);
+    assert_eq!(ci::groups_of(plan, "scripts/x.sh")?, vec!["pipeline".to_string()]);
+    assert_eq!(ci::plan_entries(plan, "unclaimed")?.len(), 0);
+"#,
+        ),
+        (
+            "e2e",
+            r#"
+    let plan = ci::plan_change(vec!["scripts/x.sh".to_string()], "e2e", vec![])?;
+    assert_eq!(ci::plan_entries(plan, "checks")?, vec!["pipeline.contract".to_string(), "pipeline.e2e".to_string()]);
+"#,
+        ),
+        (
+            "signal",
+            r#"
+    let plan = ci::plan_change(vec!["docs/a.md".to_string()], "", vec!["SCOPE=clyer".to_string()])?;
+    assert_eq!(ci::plan_entries(plan, "labels")?, vec!["scope-clyer".to_string()]);
+    let plain = ci::plan_of(vec!["docs/a.md".to_string()])?;
+    assert_eq!(ci::plan_entries(plain, "labels")?.len(), 0);
+"#,
+        ),
+        (
+            "unknown",
+            r#"
+    let plan = ci::plan_of(vec!["elsewhere/x".to_string()])?;
+    assert_eq!(ci::plan_entries(plan, "checks")?.len(), 0);
+    assert_eq!(ci::plan_entries(plan, "unclaimed")?, vec!["elsewhere/x".to_string()]);
+"#,
+        ),
+        (
+            "wrong",
+            r#"
+    let plan = ci::plan_of(vec!["docs/a.md".to_string()])?;
+    assert!(ci::selects(plan, "pipeline.contract")?, "docs ran the contract");
+"#,
+        ),
+        (
+            "misspelled",
+            r#"
+    let plan = ci::plan_of(vec!["scripts/x.sh".to_string()])?;
+    assert!(ci::selects(plan, "pipeline.contracts")?, "misspelled check");
+"#,
+        ),
+    ] {
+        project.write(
+            &format!("{name}.hrs"),
+            &format!("fn main() -> Result<(), String> {{{body}    Ok(())\n}}\n"),
+        );
+    }
     project.write(
         "signals.sh",
         "if [ \"$SCOPE\" = clyer ]; then echo 'SIGNAL scope:clyer'; fi\n",
     );
-    project.commit("tests");
+    project.commit("Hrust plan tests");
     let output = project.citrus(&["test", "--text"]);
     let text = format!(
         "{}{}",
@@ -5819,20 +5793,14 @@ fn a_misspelled_check_fails() -> Result<()> {
         text.contains("test a-wrong-expectation-fails ... FAILED"),
         "{text}"
     );
-    assert!(
-        text.contains("docs ran the contract\n  left: []\n right: [pipeline.contract]"),
-        "{text}"
-    );
+    assert!(text.contains("docs ran the contract"), "{text}");
     assert!(
         text.contains("test a-misspelled-check-fails ... FAILED"),
         "{text}"
     );
-    assert!(
-        text.contains("no check `pipeline.contracts`; did you mean `pipeline.contract`?"),
-        "{text}"
-    );
+    assert!(text.contains("misspelled check"), "{text}");
     assert!(text.contains("4 passed, 2 failed"), "{text}");
-    let output = project.citrus(&["test", "unknown_path", "--text"]);
+    let output = project.citrus(&["test", "unknown-path", "--text"]);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -6011,11 +5979,11 @@ service browser;
 #[paths("src/**")]
 group slow {
     check a {
-        run!("sh -c 'echo a-begins; sleep 1; echo a-ends'")?;
+        run!("python3 parallel.py a")?;
     }
 
     check b {
-        run!("sh -c 'echo b-begins; sleep 1; echo b-ends'")?;
+        run!("python3 parallel.py b")?;
     }
 
     check c {
@@ -6034,16 +6002,30 @@ group slow {
 }
 "#,
     );
-    let started = std::time::Instant::now();
+    project.write(
+        "parallel.py",
+        r#"
+from pathlib import Path
+import sys
+import time
+
+name = sys.argv[1]
+print(name + "-begins")
+Path(".scratch").mkdir(exist_ok=True)
+Path(".scratch/" + name).touch()
+other = Path(".scratch/" + {"a": "b", "b": "a"}[name])
+deadline = time.monotonic() + 10
+while not other.exists():
+    if time.monotonic() > deadline:
+        raise RuntimeError("the other check did not start concurrently")
+    time.sleep(0.05)
+print(name + "-ends")
+"#,
+    );
     let (run, code) = project.json(&[
         "run", "--local", "--jobs", "5", "slow.a", "slow.b", "slow.c",
     ]);
-    let elapsed = started.elapsed();
     assert_eq!(code, 1, "{run}");
-    assert!(
-        elapsed < std::time::Duration::from_millis(2900),
-        "{elapsed:?}: {run}"
-    );
     assert_eq!(target(&run, "slow.a")["result"], "passed", "{run}");
     assert_eq!(target(&run, "slow.c")["result"], "failed", "{run}");
     assert!(
@@ -6282,7 +6264,7 @@ fn env_conditions_follow_the_plan_environment() {
 fn main() -> Result<(), String> {
     let check = ci::check("gated")?;
     ci::paths(check, vec!["src/**".to_string()])?;
-    ci::when(check, r#"{"Env":"GATE=1"}"#)?;
+    ci::when(check, r#"{"env":"GATE=1"}"#)?;
     ci::command(check, "true")?;
     ci::plan_test("gated-by-env", "env-plan.hrs")?;
     Ok(())

@@ -1,9 +1,6 @@
-//! The Citrus build a repository pins runs its commands: `.citrus/pin` (one
-//! commit; a file of its own, so moving it changes no configuration a plan
-//! depends on), or `#![pin("<commit>")]` in a single-file `citrus.ci`. Any `citrus` finds that build — in the Git common
-//! directory's cache, then among the pool's published builds, else it
-//! compiles it once — and hands the command over to it. `citrus self pin`
-//! moves the pin.
+//! Repositories pin Citrus in `.citrus/pin`. Any Citrus binary finds that
+//! build in the Git common directory's cache or the pool, and builds it
+//! once on cache miss. `citrus self pin` changes the pinned commit.
 
 use anyhow::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
@@ -11,34 +8,15 @@ use std::process::{Command, Stdio};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
-/// The configuration file holding project attributes, under `root`.
-fn config_file(root: &Path) -> Option<PathBuf> {
-    [".citrus/project.ci", "citrus.ci"]
-        .iter()
-        .map(|name| root.join(name))
-        .find(|path| path.is_file())
-}
-
-/// The pinned commit of the configuration text, if any.
-fn pinned(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("#![pin(\"")?;
-        let commit = rest.strip_suffix("\")]")?;
-        is_commit(commit).then(|| commit.to_owned())
-    })
-}
-
 fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// The commit `root` pins: `.citrus/pin`, else a `#![pin]` attribute.
+/// The commit pinned by this repository, if present.
 fn pinned_in(root: &Path) -> Option<String> {
-    if let Ok(text) = std::fs::read_to_string(root.join(".citrus/pin")) {
-        let commit = text.trim();
-        return is_commit(commit).then(|| commit.to_owned());
-    }
-    pinned(&std::fs::read_to_string(config_file(root)?).ok()?)
+    let text = std::fs::read_to_string(root.join(".citrus/pin")).ok()?;
+    let commit = text.trim();
+    is_commit(commit).then(|| commit.to_owned())
 }
 
 /// The repository around the working directory.
@@ -171,46 +149,10 @@ pub fn pin(commit: &str) -> Result<String> {
         bail!("pin a full 40-character commit, not {commit:?}");
     }
     let root = root().context("not inside a Git repository")?;
-    let file = if root.join(".citrus").is_dir() {
-        let file = root.join(".citrus/pin");
-        std::fs::write(&file, format!("{commit}\n"))?;
-        // A `#![pin]` attribute would contradict the file.
-        if let Some(project) = config_file(&root) {
-            let text = std::fs::read_to_string(&project)?;
-            if pinned(&text).is_some() {
-                let kept: Vec<&str> = text.lines().filter(|line| pinned(line).is_none()).collect();
-                std::fs::write(&project, kept.join("\n") + "\n")?;
-            }
-        }
-        file
-    } else {
-        let file = config_file(&root).context("no citrus.ci or .citrus/")?;
-        let text = std::fs::read_to_string(&file)?;
-        let line = format!("#![pin(\"{commit}\")]");
-        let updated = if pinned(&text).is_some() {
-            text.lines()
-                .map(|existing| {
-                    if pinned(existing).is_some() {
-                        line.clone()
-                    } else {
-                        existing.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n"
-        } else {
-            let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            let at = lines
-                .iter()
-                .position(|existing| existing.trim().starts_with("#![citrus("))
-                .map_or(0, |index| index + 1);
-            lines.insert(at, line);
-            lines.join("\n") + "\n"
-        };
-        std::fs::write(&file, updated)?;
-        file
-    };
+    let directory = root.join(".citrus");
+    std::fs::create_dir_all(&directory)?;
+    let file = directory.join("pin");
+    std::fs::write(&file, format!("{commit}\n"))?;
     let held: Vec<String> = crate::pool::binaries()
         .unwrap_or_default()
         .into_iter()
@@ -244,28 +186,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pin_file_wins_over_an_attribute() {
-        let dir = tempfile::tempdir().unwrap();
-        let (file, attr) = ("a".repeat(40), "b".repeat(40));
-        std::fs::create_dir_all(dir.path().join(".citrus")).unwrap();
-        std::fs::write(
-            dir.path().join(".citrus/project.ci"),
-            format!("#![citrus(2)]\n#![pin(\"{attr}\")]\n"),
-        )
-        .unwrap();
-        assert_eq!(pinned_in(dir.path()).as_deref(), Some(attr.as_str()));
-        std::fs::write(dir.path().join(".citrus/pin"), format!("{file}\n")).unwrap();
-        assert_eq!(pinned_in(dir.path()).as_deref(), Some(file.as_str()));
-    }
-
-    #[test]
     fn reads_only_a_full_commit_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().join(".citrus");
+        std::fs::create_dir(&directory).unwrap();
+        let pin_file = directory.join("pin");
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(
-            pinned(&format!("#![citrus(2)]\n#![pin(\"{commit}\")]\n")).as_deref(),
-            Some(commit)
-        );
-        assert_eq!(pinned("#![pin(\"abc\")]"), None);
-        assert_eq!(pinned("// #![pin(…)]"), None);
+        std::fs::write(&pin_file, format!("{commit}\n")).unwrap();
+        assert_eq!(pinned_in(dir.path()).as_deref(), Some(commit));
+        std::fs::write(&pin_file, "abc\n").unwrap();
+        assert_eq!(pinned_in(dir.path()), None);
     }
 }
