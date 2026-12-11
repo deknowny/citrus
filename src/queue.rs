@@ -522,6 +522,9 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
             )?;
             store.queue_set(&entry.id, "batch", &batch)?;
         }
+        if let Err(error) = crate::batch::observe(context, base, &merged) {
+            log(&format!("batch alert: {error:#}"));
+        }
         // The release units the batch asks for: their images build while it is checked.
         let mut units: Vec<String> = Vec::new();
         for (unit, _) in merged.iter().flat_map(QueueEntry::release_units) {

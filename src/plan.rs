@@ -76,7 +76,7 @@ fn fork_point(repo: &Repo, base: &str) -> String {
 }
 
 /// Paths changed since `fork`, including untracked files.
-fn changed_paths(repo: &Repo, fork: &str) -> Result<Vec<String>> {
+pub(crate) fn changed_paths(repo: &Repo, fork: &str) -> Result<Vec<String>> {
     let mut paths: Vec<String> = Vec::new();
     if !fork.is_empty() {
         paths.extend(

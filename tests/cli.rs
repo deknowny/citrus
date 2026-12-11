@@ -6384,6 +6384,38 @@ fn citrus_at_env(
 }
 
 #[test]
+fn batch_advice_names_ready_branches_for_a_full_run_and_queue_add() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let a = branch_with(&project, "batch-a", "src/batch-a.txt", "a\n");
+    let b = branch_with(&project, "batch-b", "src/batch-b.txt", "b\n");
+    let dirty = branch_with(&project, "batch-dirty", "src/dirty.txt", "c\n");
+    fs::write(dirty.join("src/dirty.txt"), "dirty\n").unwrap();
+    let command = |args: &[&str]| {
+        let output = citrus_command()
+            .args(args)
+            .arg("--json")
+            .current_dir(&a)
+            .env("CITRUS_QUEUE_DIR", queue_dir.path())
+            .env("CITRUS_QUEUE_GATHER_SECONDS", "3")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        stderr.into_owned()
+    };
+    for args in [vec!["run", "--local"], vec!["queue", "add", "--wait"]] {
+        let stderr = command(&args);
+        assert!(stderr.contains("same product: batch-b"), "{stderr}");
+        assert!(!stderr.contains("batch-dirty"), "{stderr}");
+    }
+    fs::remove_dir_all(a).unwrap();
+    fs::remove_dir_all(b).unwrap();
+    fs::remove_dir_all(dirty).unwrap();
+}
+
+#[test]
 fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
     let project = Project::new("");
     let origin = with_origin(&project);
