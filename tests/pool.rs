@@ -1074,13 +1074,13 @@ check second { run!("sleep 3")?; }
                 .unwrap()
                 .to_owned()
         };
-        assert!(agent_status().contains("paused while"));
+        wait_until(&|| agent_status().contains("paused while"));
         let lane_work = tempfile::tempdir().unwrap();
         let lane_project = project_with(
             lane_work.path(),
             &format!(
                 r#"#![citrus(2)]
-#![lane(name = "handoff-test", capacity = 1, legacy_lock = "{}")]
+#![lane("handoff-test", capacity = 1, legacy_lock = "{}")]
 #[paths("src/**")]
 check needs_build_lock {{ run!("true")?; }}
 "#,
@@ -1100,10 +1100,11 @@ check needs_build_lock {{ run!("true")?; }}
                 "--json",
             ],
         )
-        .env("CITRUS_LANES", lane_work.path().join("lanes"))
+        .env("CITRUS_LANES_DIR", lane_work.path().join("lanes"))
         .output()
         .unwrap();
         let lane_run = json(&lane_status);
+        assert!(lane_status.status.success(), "{lane_run}");
         let lane_id = lane_run["run"]["id"].as_str().unwrap();
         wait_until(&|| pool_status()["pool"]["queued"].as_i64().unwrap() >= 1);
         let waiter_log = work.path().join("waiter.log");
