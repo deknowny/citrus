@@ -1339,6 +1339,14 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     if let Some(Command::Ports { file, names, urls }) = &command {
         return ports::run(&ports::Request { file, names, urls });
     }
+    if matches!(
+        command,
+        Some(Command::Release { .. } | Command::ReleaseWorker { .. })
+    ) && let Some(path) = release::docker_config()
+    {
+        // SAFETY: this is the CLI entry point, before any worker threads start.
+        unsafe { std::env::set_var("DOCKER_CONFIG", path) };
+    }
     // The pool serves any repository: no configuration is read.
     match &command {
         Some(Command::Agent {

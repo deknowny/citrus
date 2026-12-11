@@ -380,6 +380,21 @@ fn higher_version(running: Option<String>, passed: Option<String>) -> Option<Str
     }
 }
 
+/// A host may give release tools a private Docker CLI configuration.
+pub fn docker_config() -> Option<std::path::PathBuf> {
+    if let Some(path) =
+        std::env::var_os("CITRUS_RELEASE_DOCKER_CONFIG").filter(|path| !path.is_empty())
+    {
+        return Some(path.into());
+    }
+    if std::env::var_os("DOCKER_CONFIG").is_some() {
+        return None;
+    }
+    let path =
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config/citrus/release-docker");
+    path.join("config.json").is_file().then_some(path)
+}
+
 /// Validate the gates, reserve the version and start the release worker.
 pub fn start(context: &mut Context, request: &Start) -> Result<Release> {
     let releases = Releases::load(context)?;

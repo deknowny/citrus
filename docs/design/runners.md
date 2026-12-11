@@ -241,6 +241,14 @@ submission of the oldest queued, checking, or releasing entry.
 the queue is clear. `citrus queue list --json` exposes the same fields at
 the top level for monitors.
 
+On a headless Mac, releases and their prebuilds can use a separate Docker
+CLI directory via `CITRUS_RELEASE_DOCKER_CONFIG`. Citrus also recognizes
+`~/.config/citrus/release-docker/config.json` when `DOCKER_CONFIG` is unset.
+Keep the directory private (0700) and its config file at 0600. A file-backed
+setup has no `credsStore` or `credHelpers` and starts with an `auths` entry for
+the registry. Docker login and all subsequent release steps share the
+directory. Docker Desktop context and Buildx files can be shared separately.
+
 ### One-off agent commands on the Mac
 
 Run ad hoc builds, benchmarks and end-to-end tests with

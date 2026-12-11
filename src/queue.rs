@@ -1005,7 +1005,11 @@ fn advance_releases(context: &Context) -> Result<bool> {
 /// queue at `commit`, prepared as any new checkout of the project.
 fn start_release(context: &Context, unit: &str, commit: &str, bump: &str) -> Result<String> {
     let tree = prepared_tree(context, &format!("release-{unit}"), commit)?;
-    let output = citrus_in(&tree)?
+    let mut command = citrus_in(&tree)?;
+    if let Some(path) = crate::release::docker_config() {
+        command.env("DOCKER_CONFIG", path);
+    }
+    let output = command
         .args([
             "release",
             "start",
@@ -1133,6 +1137,9 @@ fn prebuild_poll(
     }
     let tree = prepared_tree(context, "prebuild", head)?;
     let mut command = citrus_in(&tree)?;
+    if let Some(path) = crate::release::docker_config() {
+        command.env("DOCKER_CONFIG", path);
+    }
     command
         .args(["release", "prebuild"])
         .args(units)
