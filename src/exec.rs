@@ -338,6 +338,14 @@ impl Context {
     }
 
     pub fn start(&mut self, request: &Request) -> Result<Run> {
+        self.start_run(request, false)
+    }
+
+    pub fn start_with_batch_hint(&mut self, request: &Request) -> Result<Run> {
+        self.start_run(request, true)
+    }
+
+    fn start_run(&mut self, request: &Request, batch_hint: bool) -> Result<Run> {
         if let Some(key) = &request.key
             && let Some(existing) = self.store.run_by_key(key)?
         {
@@ -409,6 +417,9 @@ impl Context {
             .iter()
             .filter(|decision| decision.result == "pending")
             .collect();
+        if batch_hint && let Err(error) = crate::batch::run_hint(self, request, &pending) {
+            eprintln!("citrus: batch hint unavailable: {error:#}");
+        }
         let mut mode = match request.mode {
             Mode::Local => "local",
             Mode::Remote => "remote",

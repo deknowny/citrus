@@ -7,6 +7,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // A CLI: stdout is the interface.
 
 mod apply;
+mod batch;
 mod budget;
 mod config;
 mod depinfo;
@@ -1410,7 +1411,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             } else {
                 Mode::Auto
             };
-            let run = context.start(&Request {
+            let run = context.start_with_batch_hint(&Request {
                 targets,
                 base,
                 mode,
@@ -1671,6 +1672,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             prepare: true,
             ..
         } => {
+            if let Err(error) = batch::prepare_hint(&context, &environment) {
+                eprintln!("citrus: batch hint unavailable: {error:#}");
+            }
             let Some(prepared) = apply::prepare(&mut context, &environment, true)? else {
                 if json {
                     println!(
@@ -3061,6 +3065,11 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             }
             if !inserted && !json {
                 println!("already queued (the same commit):");
+            }
+            if !entry.settled()
+                && let Err(error) = batch::queue_hint(context, &entry)
+            {
+                eprintln!("citrus: batch hint unavailable: {error:#}");
             }
             if wait || wait_release {
                 let kind = if wait_release {
