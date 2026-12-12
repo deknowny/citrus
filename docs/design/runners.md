@@ -129,7 +129,9 @@ older requesters or commands that take locks outside a declared lane.
 Set `--lock-wait-seconds SECONDS` to change the queue age threshold. After
 handing the lock back, the agent can queue again once a build holds it. The agent log,
 `citrus pool` and `citrus status` show when the agent is paused, has joined the
-lock queue, or holds the lock for a batch.
+lock queue, or holds the lock for a batch. Draining lets the current batch
+finish and discards any pending handoff. A sleeping flock waiter releases
+the file as soon as the kernel grants it.
 
 ### Keeping the disk small
 
@@ -230,7 +232,11 @@ checks the branch in its merged context.
 
 The processor checks up to three branches at a time
 (`CITRUS_QUEUE_BATCH_SIZE`). If a combined check exceeds 30 minutes it cancels
-that run and checks both halves in order. Set `CITRUS_QUEUE_SPLIT_SECONDS` on
+that run and checks both halves in order. The processor samples the run
+every two seconds and pauses this budget while the run reports `waiting`.
+The pool reports waiting again between assignments if queued checks remain
+and no worker has a claim. A claimed check still consumes time during setup
+and any internal lock waits. Set `CITRUS_QUEUE_SPLIT_SECONDS` on
 the processor to use a different limit. A value of zero disables splitting
 on time. Projects with checks requiring `macos` default to zero because cold
 Xcode builds can exceed the limit. Single-branch checks keep their own timeouts.
@@ -253,7 +259,10 @@ directory. Docker Desktop context and Buildx files can be shared separately.
 
 Run ad hoc builds, benchmarks and end-to-end tests with
 `citrus lane run heavy -- <command> [args...]`. It works outside a Citrus
-project and shares one priority queue across worktrees. On macOS it holds the
+project and shares one priority queue across worktrees. After 30 minutes,
+agent checks and integrations join owner builds in arrival order within
+`heavy`. Releases and merge batches stay ahead. The original priority still
+applies across lanes when acquiring the iOS lock. On macOS it holds the
 iOS build lock and starts with at least two idle CPUs by one-minute load,
 3 GiB of available RAM, and 28 GiB free on the working and home volumes.
 `citrus lane status` shows the reason for a wait.

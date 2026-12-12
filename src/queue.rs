@@ -31,6 +31,47 @@ const BATCH: usize = 3;
 const SPLIT_SECONDS: u64 = 30 * 60;
 pub const READY_STATES: &[&str] = &["queued", "checking", "releasing"];
 
+/// Sample the worker's resource state on the existing wait loop. A wait
+/// pauses the budget instead of resetting it on each new pool assignment.
+#[derive(Default)]
+struct BatchClock {
+    active: Duration,
+    waiting: bool,
+}
+
+impl BatchClock {
+    fn expired(&mut self, elapsed: Duration, state: &str, limit: Duration) -> bool {
+        let waiting = state == "waiting";
+        // At a transition the exact acquisition time is unknown. Give that
+        // poll interval to the waiter, including a long sleep of the host.
+        if !self.waiting && !waiting {
+            self.active += elapsed;
+        }
+        self.waiting = waiting;
+        !waiting && self.active >= limit
+    }
+}
+
+#[test]
+fn harness_batch_budget_survives_resource_waits() {
+    let mut clock = BatchClock::default();
+    let mut expired = |seconds, state| {
+        clock.expired(
+            Duration::from_secs(seconds),
+            state,
+            Duration::from_secs(1800),
+        )
+    };
+    assert!(!expired(3600, "waiting"));
+    assert!(!expired(2, "running"));
+    assert!(!expired(1200, "running"));
+    assert!(!expired(2, "waiting"));
+    assert!(!expired(3600, "waiting"));
+    assert!(!expired(2, "running"));
+    assert!(!expired(599, "running"));
+    assert!(expired(1, "running"));
+}
+
 /// The end-to-end age of the oldest entry still awaiting a merge or release.
 pub fn oldest(entries: &[QueueEntry], at: i64) -> Option<(&QueueEntry, i64)> {
     entries
@@ -767,7 +808,8 @@ fn check(
         let mut text = String::new();
         stdout.read_to_string(&mut text).map(|_| text)
     });
-    let started = Instant::now();
+    let mut sampled = Instant::now();
+    let mut clock = BatchClock::default();
     let mut prebuild_started = units.is_empty() || !prebuild_enabled();
     let checking_since = now() as i64;
     let mut timed_out = false;
@@ -775,9 +817,12 @@ fn check(
         if child.try_wait()?.is_some() {
             break;
         }
-        if !timed_out && deadline.is_some_and(|limit| started.elapsed() >= limit) {
+        if !timed_out && let Some(limit) = deadline {
             let current = context.store.run(&run)?.context("batch run disappeared")?;
-            if !current.finished() {
+            let at = Instant::now();
+            let elapsed = at.duration_since(sampled);
+            sampled = at;
+            if !current.finished() && clock.expired(elapsed, &current.state, limit) {
                 log(&format!(
                     "run {run} reached the batch check time limit; cancelling"
                 ));
