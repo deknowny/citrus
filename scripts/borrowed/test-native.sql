@@ -80,17 +80,22 @@ rollback;
 
 begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version,priority) values
- ('prefer','test','abc','test','pin',0);
+ ('prefer','test','abc','test','pin',40),
+ ('prefer-release','test','abc','test','pin',50),
+ ('prefer-legacy-release','test','abc','test','pin',20);
 insert into citrus.jobs(run,check_name,resource_class) values
- ('prefer','docs.links','heavy'),('prefer','misc.clippy','cargo'),('prefer','userbot.clippy','cargo');
+ ('prefer','docs.links','heavy'),('prefer','misc.clippy','cargo'),('prefer','userbot.clippy','cargo'),
+ ('prefer-release','rust.check','cargo'),('prefer-legacy-release','rust.check','cargo');
 insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable');
 do $$
 declare j jsonb;
 begin
     perform borrowed.take_slot(8,2,0,false,'v');
-    insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run='prefer';
+    insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run like 'prefer%';
     perform borrowed.prefer_native();
     assert (select count(*) from citrus.jobs where run='prefer' and 'borrowed'=any(requires))=2;
+    assert not exists(select from citrus.jobs where run like 'prefer-%' and 'borrowed'=any(requires));
+    delete from borrowed.offers where run like 'prefer-%';
     j:=borrowed.take_slot(8,2,0,false,'v');
     assert j->>'target'='misc.clippy';
     assert borrowed.report_slot(j->>'ticket','return',1);
