@@ -223,8 +223,12 @@ struct Receipts {
 }
 
 impl Receipts {
-    fn hash_file(&self, path: PathBuf, mut hasher: Sha256) -> Result<ArtifactDigest> {
-        let stamp = FileStamp::read(&path, false)?;
+    fn hash_file(
+        &self,
+        path: PathBuf,
+        stamp: FileStamp,
+        mut hasher: Sha256,
+    ) -> Result<ArtifactDigest> {
         if let Some(current) = self
             .current
             .lock()
@@ -281,11 +285,10 @@ fn hash_artifact(
     receipts: &Receipts,
 ) -> Result<ArtifactDigest> {
     let mut hasher = Sha256::new();
-    if path
+    let metadata = path
         .symlink_metadata()
-        .with_context(|| format!("reading {}", path.display()))?
-        .is_symlink()
-    {
+        .with_context(|| format!("reading {}", path.display()))?;
+    if metadata.is_symlink() {
         // A bundler can preserve a link, so its target spelling is an input
         // in addition to the file or directory the link resolves to.
         let parent = path
@@ -311,7 +314,6 @@ fn hash_artifact(
     let path = path
         .canonicalize()
         .with_context(|| format!("reading {}", path.display()))?;
-    let metadata = path.metadata()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -341,7 +343,7 @@ fn hash_artifact(
             path.display()
         );
         field(&mut hasher, b"file");
-        return receipts.hash_file(path, hasher);
+        return receipts.hash_file(path, FileStamp::from_metadata(&metadata)?, hasher);
     }
     Ok(hasher.finalize().into())
 }
@@ -425,6 +427,15 @@ struct Build<'a> {
 }
 
 impl Build<'_> {
+    fn remember_outputs(&self, key: String, paths: &[PathBuf], digests: Vec<ArtifactDigest>) {
+        // A consumer can use the digest its producer already verified.
+        self.hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(paths.iter().cloned().zip(digests.iter().copied()));
+        self.receipts.remember_outputs(key, digests);
+    }
+
     fn hash_input(&self, path: &Path) -> Result<[u8; 32]> {
         let previous = self
             .hashes
@@ -525,7 +536,7 @@ impl Build<'_> {
             if cached {
                 self.cache.touch(&key)?;
             }
-            self.receipts.remember_outputs(key, current);
+            self.remember_outputs(key, &outputs, current);
             return Ok(ActionReport {
                 label: action.label.clone(),
                 hit: true,
@@ -583,7 +594,7 @@ impl Build<'_> {
             self.cache.commit(&key, &scratch)?;
         }
         if let Ok(digests) = self.receipts.output_digests(&outputs) {
-            self.receipts.remember_outputs(key, digests);
+            self.remember_outputs(key, &outputs, digests);
         }
         Ok(ActionReport {
             label: action.label.clone(),
