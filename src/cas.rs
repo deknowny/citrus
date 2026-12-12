@@ -1,7 +1,7 @@
 //! A result maps input identity to a tree. File identity depends only on bytes.
 //! Hold a shared lease during I/O so host GC can evict an idle store safely.
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -49,21 +49,8 @@ pub(crate) fn trim(dir: &Path, excess: u64) -> Result<u64> {
     Ok(freed)
 }
 
-fn hash_reader(mut reader: impl Read) -> Result<String> {
-    let mut digest = Sha256::new();
-    let mut buf = [0; 65536];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buf[..n]);
-    }
-    Ok(hex::encode(digest.finalize()))
-}
-
 fn hash(path: &Path) -> Result<String> {
-    hash_reader(File::open(path).with_context(|| format!("hash {}", path.display()))?)
+    Ok(hex::encode(crate::manifest::content_digest(path)?))
 }
 
 fn clone_file(from: &Path, to: &Path) -> Result<()> {

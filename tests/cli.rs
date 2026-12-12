@@ -7498,7 +7498,12 @@ fn large_hrust_project_stays_under_200_mb_peak_rss() {
     }
     source.push_str("Ok(())\n}\n");
     let project = Project::hrs(&source);
-    project.git(&["remote", "add", "origin", "unused"]);
+    project.git(&[
+        "remote",
+        "add",
+        "origin",
+        project.root().join("unused.git").to_str().unwrap(),
+    ]);
     project.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     project.git(&["switch", "-qc", "queue-fixture"]);
     project.write("src/1", "one");

@@ -501,6 +501,24 @@ pub fn artifact_key(inputs: &str) -> String {
     )
 }
 
+/// Keep one buffer even for large tracked assets. Fingerprints use the raw
+/// digest, while the CAS and the file list use its hexadecimal encoding.
+pub fn content_digest(path: &Path) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+    Ok(digest.finalize().into())
+}
+
 /// `toolchain` lists files every receipt depends on in addition to declared inputs.
 pub fn fingerprint(
     root: &Path,
@@ -525,7 +543,7 @@ pub fn fingerprint(
         }
         let executable = if is_executable(&file) { "x" } else { "-" };
         digest.update(format!("{path}\0{executable}\0").as_bytes());
-        let content = Sha256::digest(fs::read(&file).with_context(|| format!("read {path}"))?);
+        let content = content_digest(&file)?;
         digest.update(content);
         covered.push((
             path.to_owned(),
@@ -657,6 +675,17 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_digest_preserves_fingerprint_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for len in [0, 65536, 131073] {
+            let bytes = vec![37u8; len];
+            fs::write(file.path(), &bytes).unwrap();
+            let expected: [u8; 32] = Sha256::digest(&bytes).into();
+            assert_eq!(content_digest(file.path()).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn result_cache_key_changes_with_inputs_and_compatible_environment() {
