@@ -182,6 +182,8 @@ def swift_tl_actions(checkout, stage, outputs, tools_env):
                           if path.is_file())
     if SWIFT_TL_SOURCE / "main.swift" not in source_files:
         raise ValueError(f"missing SwiftTL sources in {checkout}")
+    if not (checkout / SWIFT_TL_SCHEMA).is_file():
+        raise ValueError(f"missing {SWIFT_TL_SCHEMA} in {checkout}")
     generated = next((Path(name).parent for name in outputs if Path(name).name == "Api0.swift"), None)
     if generated is None:
         raise ValueError(f"{SWIFT_TL_TARGET}: missing configured Api0.swift output")
@@ -210,6 +212,8 @@ def swift_tl_actions(checkout, stage, outputs, tools_env):
                  f"--fixtures-output={fixtures}"],
         "inputs": [SWIFT_TL_BINARY, str(SWIFT_TL_SCHEMA)],
         "outputs": outputs,
+        # Match the configured Genrule's output modes without reading Bazel's execroot.
+        "execute_bits": dict.fromkeys(outputs, 0o111),
     }
     return (compiler, generator), {*source_files, SWIFT_TL_SCHEMA}
 
@@ -268,8 +272,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             ))
         outputs = sorted(map(str, graph.outputs(action)))
         if swift_tl_generator(graph, action):
-            records, native_sources = swift_tl_actions(checkout, stage, outputs, tools_env)
-            actions.extend(records)
+            (compiler, generator), sources = swift_tl_actions(checkout, stage, outputs, tools_env)
+            if not native_sources:
+                actions.append(compiler)
+                native_sources = sources
+            actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
