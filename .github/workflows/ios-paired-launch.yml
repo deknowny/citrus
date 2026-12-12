@@ -39,7 +39,7 @@ jobs:
         run: |
           set -o pipefail
           failures=0
-          for builder in bazel citrus; do
+          for builder in citrus bazel; do
             output="$RUNNER_TEMP/launch-$builder"
             if "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" "${device:-}" | tee "$output/smoke.log"; then
               echo "$builder passed"
@@ -47,7 +47,7 @@ jobs:
               echo "$builder failed"
               failures=$((failures + 1))
             fi
-            if [[ "$builder" == bazel ]]; then
+            if [[ "$builder" == citrus ]]; then
               device=''
               if [[ -s "$output/booted-device.txt" ]]; then
                 device=$(cat "$output/booted-device.txt")
