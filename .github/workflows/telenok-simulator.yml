@@ -23,7 +23,7 @@ env:
   CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
   TELENOK_CONTROL: cddfc670c6115d71ae0dd91901b29f205b19724c
-  TELENOK_RECIPES: 44ff02c8e7dcf7a5196160f0bc0bf2e80f232819
+  TELENOK_RECIPES: 217e850a4c4327079fbf80c644307ef44ddfc8de
   TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha }}
 
 jobs:
@@ -71,7 +71,7 @@ jobs:
           ref: ${{ env.TELENOK_SNAPSHOT }}
           path: recipes/snapshot
           persist-credentials: false
-      - name: Check earlier simulator graphs or capture a new one
+      - name: Validate the cached or pinned simulator graph
         if: steps.graph.outputs.cache-hit != 'true'
         working-directory: control
         run: |
@@ -82,16 +82,29 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
           graph="$RUNNER_TEMP/telenok-graph"
           configuration="$GITHUB_WORKSPACE/control/ci/configuration.json"
+          reuse_graph() {
+            local captured
+            captured=$(jq -er .commit "$graph/capture.json") || return 1
+            [[ "$captured" =~ ^[0-9a-f]{40}$ ]] &&
+              { git cat-file -e "$captured^{commit}" ||
+                  git fetch --no-tags --no-recurse-submodules --depth 1 origin "$captured"; } &&
+              PYTHONPATH=../ci python3 "$GITHUB_WORKSPACE/ci/telenok/check-capture.py" "$graph" "$configuration"
+          }
           if [[ -d "$graph" ]]; then
-            captured=$(jq -er .commit "$graph/capture.json" || true)
-            if [[ "$captured" =~ ^[0-9a-f]{40}$ ]] &&
-                git fetch --no-tags --no-recurse-submodules --depth 1 origin "$captured" &&
-                PYTHONPATH=../ci python3 "$GITHUB_WORKSPACE/ci/telenok/check-capture.py" "$graph" "$configuration"; then
+            if reuse_graph; then
               echo 'Reused the verified graph from a previously published snapshot'
               exit 0
             fi
             mv "$graph" "$RUNNER_TEMP/telenok-previous-graph"
           fi
+          seed="$GITHUB_WORKSPACE/recipes/ci/telenok-graph"
+          mkdir "$graph"
+          cp "$seed/capture.json" "$graph/capture.json"
+          if gzip -dc "$seed/aquery.json.gz" > "$graph/aquery.json" && reuse_graph; then
+            echo 'Reused the pinned simulator graph without Bazel'
+            exit 0
+          fi
+          mv "$graph" "$RUNNER_TEMP/telenok-rejected-seed"
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
             --configuration "$configuration" --reusable --output "$graph"
           rm "$graph/"*.log
