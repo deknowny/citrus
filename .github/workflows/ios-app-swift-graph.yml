@@ -1,4 +1,4 @@
-name: Telenok reuse a configured graph across a Swift source commit
+name: Telenok link changed Swift code using a saved graph
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -67,7 +67,7 @@ jobs:
           citrus="$graph/citrus-candidate"
           mkdir "$output"
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py --capture "$graph" --configuration ../control/ci/configuration.json --stage "$output/stage" --plan "$output/plan.json"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-body-replay.py "$citrus" "$output" "$graph" ../control/ci/configuration.json
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-body-replay.py "$citrus" "$output" "$graph" ../control/ci/configuration.json --relink
           test ! -e bazel-out
           test ! -d build-input
       - uses: actions/upload-artifact@v7
