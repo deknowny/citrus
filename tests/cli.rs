@@ -7514,9 +7514,15 @@ fn large_hrust_project_stays_under_200_mb_peak_rss() {
     let processor = fs::File::create(state.join("queue.lock")).unwrap();
     processor.lock().unwrap();
 
-    for args in [&["status"][..], &["works"], &["queue", "add"]] {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(
+        project.root().as_os_str().as_encoded_bytes(),
+    ));
+    let schema = format!("citrus_rss_{}", &hash[..16]);
+    for args in [&["works"][..], &["status"], &["queue", "add"]] {
         let mut output = tempfile::tempfile().unwrap();
         let child = citrus_command()
+            .env("CITRUS_STATE_SCHEMA", &schema)
             .args(args)
             .arg("--json")
             .current_dir(project.root())
@@ -7544,6 +7550,19 @@ fn large_hrust_project_stays_under_200_mb_peak_rss() {
             std::process::ExitStatus::from_raw(status).success(),
             "{args:?}: {result}"
         );
+        if args == ["works"] {
+            // The first command created a private schema. Seed 256 MiB of
+            // compressible historical detail on the server, including proofs
+            // for the selected target. Neither CLI should fetch the file lists.
+            postgres::Client::connect(&test_state(), postgres::NoTls)
+                .unwrap()
+                .batch_execute(&format!(
+                    "INSERT INTO {schema}.evidence (target, kind, key, result, run, created, detail)
+                     SELECT 'demo1', 'inputs', i::text, 'passed', 'old', i, repeat('x', 524288)
+                     FROM generate_series(1,512) AS i"
+                ))
+                .unwrap();
+        }
         eprintln!("{args:?} peak RSS {rss} bytes");
         assert!(
             rss > 0 && rss < 200_000_000,
