@@ -1,0 +1,209 @@
+name: Telenok Citrus simulator
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot_sha:
+        description: Commit SHA from the public Telenok iOS snapshot
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: telenok-citrus-simulator
+  cancel-in-progress: false
+
+env:
+  CITRUS_NO_PIN: '1'
+  CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+  TELENOK_CONTROL: cddfc670c6115d71ae0dd91901b29f205b19724c
+  TELENOK_RECIPES: 78f78f05a5c1e4009e3039bdddf8e535ed894df0
+  TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha }}
+
+jobs:
+  capture:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Identify the Xcode toolchain
+        id: xcode
+        run: |
+          [[ "$TELENOK_SNAPSHOT" =~ ^[0-9a-f]{40}$ ]]
+          git ls-remote --heads https://github.com/deknowny/telenok-ios.git 'refs/heads/snapshots/*' |
+            awk -v sha="$TELENOK_SNAPSHOT" '$1 == sha { found = 1 } END { exit !found }'
+          xcodebuild -version | shasum -a 256 | awk '{print "build=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v5
+        id: graph
+        with:
+          path: ${{ runner.temp }}/telenok-graph
+          key: telenok-graph-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_CONTROL }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
+          restore-keys: telenok-graph-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_CONTROL }}-${{ env.TELENOK_RECIPES }}-
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Citrus
+        run: cargo build --release --locked
+      - uses: actions/checkout@v7
+        if: steps.graph.outputs.cache-hit != 'true'
+        with:
+          repository: deknowny/telenok-ios
+          ref: ${{ env.TELENOK_CONTROL }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: steps.graph.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ env.TELENOK_RECIPES }}
+          path: recipes
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: steps.graph.outputs.cache-hit != 'true'
+        with:
+          repository: deknowny/telenok-ios
+          ref: ${{ env.TELENOK_SNAPSHOT }}
+          path: recipes/snapshot
+          persist-credentials: false
+      - name: Check earlier simulator graphs or capture a new one
+        if: steps.graph.outputs.cache-hit != 'true'
+        working-directory: control
+        run: |
+          bash ci/check-snapshot.sh ../recipes/snapshot "$TELENOK_SNAPSHOT"
+          cd ../recipes/snapshot
+          git submodule update --init --recursive --depth 1
+          citrus="$GITHUB_WORKSPACE/target/release/citrus"
+          "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
+          graph="$RUNNER_TEMP/telenok-graph"
+          configuration="$GITHUB_WORKSPACE/control/ci/configuration.json"
+          if [[ -d "$graph" ]]; then
+            captured=$(jq -er .commit "$graph/capture.json" || true)
+            if [[ "$captured" =~ ^[0-9a-f]{40}$ ]] &&
+                git fetch --no-tags --no-recurse-submodules --depth 1 origin "$captured" &&
+                PYTHONPATH=../ci python3 "$GITHUB_WORKSPACE/ci/telenok/check-capture.py" "$graph" "$configuration"; then
+              echo 'Reused the verified graph from a previously published snapshot'
+              exit 0
+            fi
+            mv "$graph" "$RUNNER_TEMP/telenok-previous-graph"
+          fi
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
+            --configuration "$configuration" --reusable --output "$graph"
+          rm "$graph/"*.log
+      - uses: actions/cache/save@v5
+        if: steps.graph.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/telenok-graph
+          key: ${{ steps.graph.outputs.cache-primary-key }}
+      - name: Add the Citrus binary to this run's build inputs
+        run: cp target/release/citrus "$RUNNER_TEMP/telenok-graph/citrus"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: telenok-build-inputs
+          path: ${{ runner.temp }}/telenok-graph/
+          if-no-files-found: error
+          retention-days: 7
+
+  simulator:
+    needs: capture
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: ${{ env.TELENOK_CONTROL }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TELENOK_RECIPES }}
+          path: recipes
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: ${{ env.TELENOK_SNAPSHOT }}
+          path: recipes/snapshot
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: telenok-build-inputs
+          path: ${{ runner.temp }}/telenok-build-inputs
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the public snapshot and prepare its dependencies
+        id: xcode
+        working-directory: control
+        run: |
+          xcodebuild -version | shasum -a 256 | awk '{print "build=" $1}' >> "$GITHUB_OUTPUT"
+          bash ci/check-snapshot.sh ../recipes/snapshot "$TELENOK_SNAPSHOT"
+          cd ../recipes/snapshot
+          git submodule update --init --recursive --depth 1
+          citrus="$RUNNER_TEMP/telenok-build-inputs/citrus"
+          chmod +x "$citrus"
+          "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
+          version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
+          test -n "$version"
+          "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
+      - uses: actions/cache/restore@v5
+        id: artifacts
+        with:
+          path: ${{ env.CITRUS_WORKTREE_CACHE }}
+          key: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-${{ hashFiles('src/ios_actions.rs', 'src/swiftbuild.rs') }}
+          restore-keys: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
+      - name: Compile and package with Citrus
+        id: build
+        working-directory: recipes/snapshot
+        run: |
+          graph="$RUNNER_TEMP/telenok-build-inputs"
+          citrus="$graph/citrus"
+          output="$RUNNER_TEMP/telenok-simulator"
+          mkdir "$output"
+          captured=$(jq -er .commit "$graph/capture.json")
+          [[ "$captured" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$captured" != "$TELENOK_SNAPSHOT" ]]; then
+            git fetch --no-tags --no-recurse-submodules --depth 1 origin "$captured"
+          fi
+          test ! -e bazel-out
+          test ! -e build-input
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py \
+            --capture "$graph" --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
+            --stage "$output/stage" --plan "$output/plan.json"
+          "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
+            --root "$output/stage" --jobs 2 > "$output/build.json"
+          jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
+          ipa=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
+          shasum -a 256 "$ipa" | tee "$output/ipa-sha256.txt"
+          du -sk "$output/stage" "$CITRUS_WORKTREE_CACHE" | tee "$output/disk.log"
+          test ! -e bazel-out
+          test ! -e build-input
+      - name: Verify the simulator signature, install and launch
+        timeout-minutes: 12
+        working-directory: recipes/snapshot
+        run: |
+          citrus="$RUNNER_TEMP/telenok-build-inputs/citrus"
+          output="$RUNNER_TEMP/telenok-simulator"
+          "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: telenok-simulator-report
+          path: |
+            ${{ runner.temp }}/telenok-simulator/*.log
+            ${{ runner.temp }}/telenok-simulator/build.json
+            ${{ runner.temp }}/telenok-simulator/ipa-sha256.txt
+            ${{ runner.temp }}/telenok-simulator/crashes/*.ips
+          retention-days: 7
+      - uses: actions/cache/save@v5
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.artifacts.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ env.CITRUS_WORKTREE_CACHE }}
+          key: ${{ steps.artifacts.outputs.cache-primary-key }}
