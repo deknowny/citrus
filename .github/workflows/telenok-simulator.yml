@@ -1,4 +1,4 @@
-name: Telenok Citrus optimized simulator
+name: Compare embedded simulator packaging
 on:
   push:
     branches: [codex-ios-release-sim-hosted]
@@ -110,7 +110,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TELENOK_RECIPES }}
+          ref: db5deb351363e92ef1263703059ec5ea29fa321f
           path: recipes
           persist-credentials: false
       - uses: actions/checkout@v7
@@ -142,30 +142,16 @@ jobs:
         id: artifacts
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-bundle-modes
+          key: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-embedded-bundles
           restore-keys: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
-      - name: Compile, package and launch with Citrus
+      - name: Compare packaging of the same optimized simulator inputs
         working-directory: recipes/snapshot
         run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE/recipes/ci"
           graph="$RUNNER_TEMP/telenok-build-inputs"
-          citrus="$graph/citrus"
-          output="$RUNNER_TEMP/telenok-optimized-simulator"
-          mkdir "$output"
-          test ! -e bazel-out
-          test ! -e build-input
-          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/optimized-plan.py" \
-            --capture "$graph" --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
-            --stage "$output/stage" --plan "$output/plan.json"
-          jq -e 'any(.actions[]; .label == "//submodules/TlkModel:TlkModel" and
-            ((.argv // []) | index("-Osize") != null and index("-whole-module-optimization") != null))' "$output/plan.json"
-          "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
-            --root "$output/stage" --jobs 2 > "$output/build.json"
-          jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
-          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/optimized-warm.py" "$citrus" "$output"
-          test ! -e bazel-out
-          test ! -e build-input
-          "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
+          "$graph/citrus" lane run heavy --priority agent-check -- python3 \
+            "$GITHUB_WORKSPACE/ci/telenok/embedded-bundles-proof.py" "$graph" \
+            "$GITHUB_WORKSPACE/control/ci/configuration.json" "$RUNNER_TEMP/telenok-optimized-simulator" \
+            "$GITHUB_WORKSPACE/recipes/ci"
       - uses: actions/cache/save@v5
         if: steps.artifacts.outputs.cache-hit != 'true'
         with:
@@ -174,16 +160,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: telenok-optimized-simulator-report
-          path: |
-            ${{ runner.temp }}/telenok-optimized-simulator/*.log
-            ${{ runner.temp }}/telenok-optimized-simulator/build.json
-            ${{ runner.temp }}/telenok-optimized-simulator/warm.json
+          name: telenok-embedded-bundles-proof
+          path: ${{ runner.temp }}/telenok-optimized-simulator/*.json
           retention-days: 7
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: telenok-optimized-simulator-ipa
-          path: ${{ runner.temp }}/telenok-optimized-simulator/stage/bazel-out/**/Telegram.ipa
-          if-no-files-found: error
-          retention-days: 3
