@@ -838,6 +838,133 @@ fn a_check_no_agent_fits_runs_here() {
     assert!(agent.wait().unwrap().success());
 }
 
+#[test]
+fn delivery_checks_only_fall_back_for_agents_that_cannot_accept_work() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let peer = if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let configuration = format!(
+        r#"#![citrus(2)]
+
+#[paths("src/**")]
+check lint {{
+    run!("citrus lane run admission-test -- true")?;
+}}
+
+#[paths("peer/**")]
+#[meta(requires = ["{peer}"])]
+check peer {{
+    run!("true")?;
+}}
+"#,
+    );
+    let project = project_with(work.path(), &configuration);
+    let cache = work.path().join("agents");
+    let lanes = work.path().join("lanes");
+    let command = |args: &[&str]| {
+        let mut command = citrus(&project, &pool, &cache, args);
+        command
+            .env("CITRUS_STATE", &pool)
+            .env("CITRUS_LANES_DIR", &lanes);
+        command
+    };
+    assert!(
+        command(&["pool", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "insert into citrus.agents (name, state, labels)
+             values ('admission-fixture', 'draining', array[$1::text])
+             on conflict (name) do update set
+                 state = 'draining', labels = excluded.labels, running = 0, seen = now()",
+            &[&peer],
+        )
+        .unwrap();
+    let delivery = |args: &[&str]| {
+        command(args)
+            .env("CITRUS_PREFER_POOL", "1")
+            .output()
+            .unwrap()
+    };
+    let local = delivery(&["run", "--force", "--json"]);
+    let run = json(&local);
+    assert!(local.status.success(), "{run}");
+    assert_eq!(run["run"]["mode"], "local", "{run}");
+    assert_eq!(result(&run, "lint")["result"], "passed", "{run}");
+    assert!(
+        String::from_utf8_lossy(&local.stderr).contains("are draining: running here"),
+        "{local:?}"
+    );
+    assert!(
+        fs::read_to_string(lanes.join("history.jsonl"))
+            .unwrap()
+            .contains("admission-test")
+    );
+
+    let explicit = delivery(&["run", "--remote", "--detach", "--force", "--json"]);
+    let run = json(&explicit);
+    assert_eq!(run["run"]["mode"], "remote", "{run}");
+    assert!(
+        String::from_utf8_lossy(&explicit.stderr)
+            .contains("are draining: waiting for the explicitly requested remote run"),
+        "{explicit:?}"
+    );
+    let explicit_id = run["run"]["id"].as_str().unwrap();
+
+    let unavailable = delivery(&["run", "peer", "--detach", "--force", "--json"]);
+    let run = json(&unavailable);
+    assert_eq!(run["run"]["mode"], "remote", "{run}");
+    assert!(
+        String::from_utf8_lossy(&unavailable.stderr).contains(&format!(
+            "are draining: waiting for the pool because peer needs {peer}"
+        )),
+        "{unavailable:?}"
+    );
+    let unavailable_id = run["run"]["id"].as_str().unwrap();
+
+    client
+        .execute(
+            "update citrus.agents set state = 'ready', running = slots, seen = now()
+             where name = 'admission-fixture'",
+            &[],
+        )
+        .unwrap();
+    let busy = delivery(&["run", "--detach", "--force", "--json"]);
+    let run = json(&busy);
+    assert_eq!(run["run"]["mode"], "remote", "{run}");
+    assert!(!String::from_utf8_lossy(&busy.stderr).contains("running here"));
+    let busy_id = run["run"]["id"].as_str().unwrap();
+
+    for id in [explicit_id, unavailable_id, busy_id] {
+        let cancelled = command(&["cancel", id, "--json"]).output().unwrap();
+        assert!(
+            matches!(cancelled.status.code(), Some(0 | 3)),
+            "{cancelled:?}"
+        );
+    }
+    client
+        .execute(
+            "update citrus.agents set state = 'gone', running = 0 where name = 'admission-fixture'",
+            &[],
+        )
+        .unwrap();
+}
+
 /// A published build is listed under the commit it reports; publishing it
 /// again keeps the first one.
 #[test]

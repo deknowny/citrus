@@ -1655,6 +1655,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 Mode::Local
             } else if remote {
                 Mode::Remote
+            } else if std::env::var("CITRUS_PREFER_POOL").as_deref() == Ok("1") {
+                Mode::PreferPool
             } else {
                 Mode::Auto
             };
