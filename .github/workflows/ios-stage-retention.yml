@@ -1,0 +1,17 @@
+name: Citrus iOS cache retention
+on:
+  push:
+    branches: [codex-ios-stage-retention-ci]
+permissions:
+  contents: read
+jobs:
+  retention:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked ios_actions::tests
