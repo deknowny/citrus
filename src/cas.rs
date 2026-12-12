@@ -14,6 +14,41 @@ use tempfile::{NamedTempFile, tempdir_in};
 
 use crate::worktree_cache;
 
+fn touch(path: &Path) {
+    if let Ok(file) = File::open(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+// GC holds the exclusive store lease. Evict cold individual objects instead of
+// losing the entire store at its high-water mark. Missing blobs are cache misses.
+pub(crate) fn trim(dir: &Path, excess: u64) -> Result<u64> {
+    let mut files = vec![];
+    for name in ["blobs", "results"] {
+        let path = dir.join(name);
+        if !path.is_dir() {
+            continue;
+        }
+        for item in fs::read_dir(path)? {
+            let item = item?;
+            if item.file_type()?.is_file() {
+                files.push((item.metadata()?.modified()?, item.path()));
+            }
+        }
+    }
+    files.sort_unstable();
+    let mut freed = 0;
+    for (_, path) in files {
+        if freed >= excess {
+            break;
+        }
+        let size = crate::hygiene::size(&path);
+        fs::remove_file(path)?;
+        freed += size;
+    }
+    Ok(freed)
+}
+
 fn hash_reader(mut reader: impl Read) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buf = [0; 65536];
@@ -68,6 +103,7 @@ impl Cas {
     fn store(&self, source: &Path, digest: &str) -> Result<bool> {
         let dest = self.dir.join("blobs").join(digest);
         if dest.is_file() && hash(&dest)? == digest {
+            touch(&dest);
             return Ok(false);
         }
         let parent = dest.parent().unwrap();
@@ -84,18 +120,34 @@ impl Cas {
     /// The caller holds the build tool's exclusive lease. Preserve the timestamp
     /// used by incremental compilers, and never follow a link out of the tree.
     #[cfg(target_os = "macos")]
-    pub(crate) fn intern(&self, path: &Path) -> Result<()> {
+    fn intern(&self, path: &Path, known: Option<&str>) -> Result<()> {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() {
             return Ok(());
         }
-        let digest = hash(path)?;
+        let digest = match known {
+            Some(id) => id.to_owned(),
+            None => hash(path)?,
+        };
         if !self.store(path, &digest)? {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Ok(());
+            }
+            if known.is_some() && hash(path)? != digest {
+                anyhow::bail!("output changed while caching");
+            }
             let tmp = tempdir_in(path.parent().unwrap())?;
             let copy = tmp.path().join("clone");
             clone_file(&self.dir.join("blobs").join(digest), &copy)?;
             fs::set_permissions(&copy, meta.permissions())?;
             File::open(&copy)?.set_modified(meta.modified()?)?;
+            let current = path.symlink_metadata()?;
+            ensure!(
+                (current.ino(), current.ctime(), current.ctime_nsec())
+                    == (meta.ino(), meta.ctime(), meta.ctime_nsec()),
+                "concurrent output change"
+            );
             fs::rename(copy, path)?;
         }
         Ok(())
@@ -108,7 +160,7 @@ impl Cas {
             if entry.file_type()?.is_dir() {
                 self.intern_tree(&entry.path())?;
             } else if entry.file_type()?.is_file() {
-                self.intern(&entry.path())?;
+                self.intern(&entry.path(), None)?;
             }
         }
         Ok(())
@@ -272,6 +324,9 @@ impl ResultTree {
     fn save(&self, dir: &Path, source: Option<&Path>, cas: &Cas) -> Result<()> {
         if let Some(output) = source {
             for (relative, id) in self.files() {
+                #[cfg(target_os = "macos")]
+                cas.intern(&output.join(relative), Some(id))?;
+                #[cfg(not(target_os = "macos"))]
                 cas.store(&output.join(relative), id)?;
             }
         }
@@ -382,6 +437,12 @@ impl Step {
         let tree: ResultTree = serde_json::from_slice(&bytes)?;
         ensure!(tree.key == key, "wrong action key");
         tree.restore(dir, self.output.as_deref())?;
+        if pin.is_none() {
+            touch(&dir.join("results").join(key));
+            for (_, id) in tree.files() {
+                touch(&dir.join("blobs").join(id));
+            }
+        }
         Ok(tree)
     }
 
@@ -392,6 +453,17 @@ impl Step {
         }
         let key = self.key()?;
         let cas = Cas::open();
+        // Avoid racing cold producers of the same step in different copies.
+        let _producer = cas.as_ref().ok().and_then(|store| {
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(store.dir.join(format!(".{key}.lock")))
+                .ok()?;
+            lock.lock().ok()?;
+            Some(lock)
+        });
         let fresh = self
             .output
             .as_ref()
@@ -447,6 +519,7 @@ impl Step {
             if let Some(export) = &self.export {
                 tree.save(export, None, &cas)?;
             }
+            drop(_producer);
             drop(cas);
             if let Ok(root) = worktree_cache::root() {
                 let _ = worktree_cache::periodic_gc(&root, 24 << 30);
@@ -492,7 +565,7 @@ pub(crate) fn intern_build(dir: &Path) -> Result<()> {
             {
                 let meta = entry.metadata()?;
                 if (meta.ctime(), meta.ctime_nsec()) > since {
-                    cas.intern(&path)?;
+                    cas.intern(&path, None)?;
                 }
             }
         }

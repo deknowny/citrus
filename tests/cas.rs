@@ -132,3 +132,82 @@ fn failure_and_mid_run_changes_do_not_publish() {
         assert!(!String::from_utf8_lossy(&cmd.output().unwrap().stderr).contains("CAS local"));
     }
 }
+
+#[test]
+fn shared_cargo_lease_and_content_store_span_separate_clones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache");
+    let mut targets = vec![];
+    for name in ["a", "b"] {
+        let cwd = root.join(name);
+        fs::create_dir(&cwd).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/team/app",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&cwd)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let output=Command::new(env!("CARGO_BIN_EXE_citrus")).env("CITRUS_NO_PIN","1")
+            .env("CITRUS_WORKTREE_CACHE",&cache).current_dir(&cwd)
+            .args(["cache","run","cargo","--","sh","-ec",
+            r#"cd "$CARGO_TARGET_DIR"; pwd; mkdir -p debug/deps; echo shared >debug/deps/lib.rlib"#])
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        targets.push(output.stdout);
+    }
+    assert_eq!(targets[0], targets[1]);
+    #[cfg(target_os = "macos")]
+    assert!(fs::read_dir(cache).unwrap().flatten().any(|e| {
+        e.path()
+            .join("blobs")
+            .join(hex::encode(Sha256::digest(b"shared\n")))
+            .is_file()
+    }));
+}
+
+#[test]
+fn a_pure_check_reuses_only_success_and_flags_are_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("src"), "sample").unwrap();
+    for flag in ["one", "one", "two"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_citrus"))
+            .current_dir(dir)
+            .env("CITRUS_NO_PIN", "1")
+            .env("CITRUS_WORKTREE_CACHE", dir.join("cas"))
+            .args([
+                "cache",
+                "step",
+                "--input",
+                "src",
+                "--toolchain",
+                "test",
+                "--",
+                "sh",
+                "-c",
+                "echo $0 >>log",
+                flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "one\ntwo\n");
+}

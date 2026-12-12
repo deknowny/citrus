@@ -245,6 +245,15 @@ fn evict(root: &Path, limit: u64, include_docker: bool) -> Result<()> {
         if last_used(&path) != used {
             continue;
         }
+        if category == "cas" && limit > 0 && category_limit(category) > 0 {
+            let excess = total
+                .saturating_sub(limit)
+                .max(used_by_kind.saturating_sub(category_limit(category)));
+            let freed = crate::cas::trim(&path, excess)?;
+            total = total.saturating_sub(freed);
+            *used_by_kind = used_by_kind.saturating_sub(freed);
+            continue;
+        }
         match fs::remove_dir_all(&path) {
             Ok(()) => {
                 total = total.saturating_sub(bytes);
