@@ -83,6 +83,12 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-swift-glob-replay.py "$graph" ../control/ci/configuration.json "$output"
           test ! -e bazel-out
           test ! -d build-input
+      - name: Compare identical HexColor edits with warm Bazel workers
+        working-directory: snapshot
+        run: |
+          graph="$RUNNER_TEMP/app-graph"
+          "$graph/citrus-candidate" lane run heavy --priority agent-check -- python3 ../ci/telenok-swift-glob-paired.py \
+            "$graph" ../control/ci/configuration.json "$RUNNER_TEMP/native-app"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -91,5 +97,8 @@ jobs:
             ${{ runner.temp }}/app-graph/capture.json
             ${{ runner.temp }}/native-app/glob-proof.json
             ${{ runner.temp }}/native-app/build-*.json
+            ${{ runner.temp }}/native-app/paired-swift-glob-report.json
+            ${{ runner.temp }}/native-app/bazel-*.log
+            ${{ runner.temp }}/native-app/citrus-*.log
           if-no-files-found: warn
           retention-days: 7
