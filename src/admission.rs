@@ -151,7 +151,7 @@ pub fn sample() -> Option<Memory> {
         return None;
     }
     let at = crate::lanes::now();
-    let path = dir.join("memory.sample");
+    let path = dir.join("paging.sample");
     let previous: Option<Memory> = std::fs::read(&path)
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok());
