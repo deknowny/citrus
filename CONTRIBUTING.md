@@ -11,7 +11,7 @@ cargo build
 ./target/debug/citrus log last   # first error if something failed
 ```
 
-The checks are declared in [`citrus.ci`](citrus.ci); `./target/debug/citrus do fmt`
+The checks are declared in [`citrus.hrs`](citrus.hrs); `./target/debug/citrus do fmt`
 formats the code. CI runs the same cargo commands on Linux and macOS.
 
 ## Trying a change in a real repository
@@ -35,7 +35,7 @@ green `main` commit and build it with
 1. Update `version` in `Cargo.toml` and add a `## X.Y.Z` entry to `CHANGELOG.md`.
 2. Push to `main` and let CI pass.
 3. `citrus run`, then `citrus release start github --version X.Y.Z --approve`
-   (the `release "github"` block in `citrus.ci`): checks the commit is on
+   (the `github` release in `citrus.hrs`): checks the commit is on
    `origin/main` with that version and notes, tags it and waits for the
    binaries and `SHA256SUMS`.
 
