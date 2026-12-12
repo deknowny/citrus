@@ -126,6 +126,10 @@ closures. For plan tests, register `ci::plan_test(name, path)` and use
 For long-running programs use `ci::run_logged(argv, seconds)` to stream both
 output streams to the check log. `ci::run_priority()` returns the priority Citrus
 gave the run, or `"0"` when it is unset.
+A body can opt into native hrust subprocesses with a leading
+`// citrus-allow-run: program,other-program` declaration. These subprocesses
+start in the checkout with the check's environment and PATH. The declaration
+applies to the body and its modules, and does not apply to the project plan.
 Use `ci::env_file(handle, path)` to load a checkout-relative environment file,
 `ci::meta(handle, json)` for metadata, and `ci::covers(handle, names)` for checks
 covered by this check. Use `ci::work_board("origin", origin)` to share a work
