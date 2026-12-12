@@ -1,0 +1,32 @@
+name: Locate differences in the paired simulator binaries
+on:
+  push:
+    branches: [codex-ios-paired-binary-diagnosis]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Compare Mach-O load commands and section payloads
+        run: |
+          set -o pipefail
+          gh run download 48939067521 --repo "$GITHUB_REPOSITORY" --name ios-debug-bazel-reference-ipa --dir "$RUNNER_TEMP/bazel"
+          gh run download 48939067521 --repo "$GITHUB_REPOSITORY" --name ios-debug-citrus-candidate-ipa --dir "$RUNNER_TEMP/citrus"
+          reference=$(find "$RUNNER_TEMP/bazel" -type f -name '*.ipa')
+          candidate=$(find "$RUNNER_TEMP/citrus" -type f -name '*.ipa')
+          python3 ci/telenok/compare-macho-sections.py "$reference" "$candidate" | tee "$RUNNER_TEMP/macho-comparison.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: simulator-macho-comparison
+          path: ${{ runner.temp }}/macho-comparison.json
+          retention-days: 7
