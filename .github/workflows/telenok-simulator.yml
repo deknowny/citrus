@@ -6,8 +6,6 @@ on:
         description: Commit SHA from the public Telenok iOS snapshot
         required: true
         type: string
-  push:
-    branches: [codex-telenok-public-simulator-workflow]
 
 permissions:
   contents: read
@@ -26,7 +24,7 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
   TELENOK_CONTROL: cddfc670c6115d71ae0dd91901b29f205b19724c
   TELENOK_RECIPES: 78f78f05a5c1e4009e3039bdddf8e535ed894df0
-  TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha || 'fcd877f5f88609c67a2275461f4fc808e71c2993' }}
+  TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha }}
 
 jobs:
   capture:
