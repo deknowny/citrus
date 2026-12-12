@@ -251,11 +251,7 @@ pub fn parse_releases(context: &mut Context, items: &[String]) -> Result<String>
 }
 
 fn run_priority() -> i32 {
-    std::env::var("CITRUS_RUN_PRIORITY")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or_default()
-        .max(crate::lanes::MERGE_QUEUE)
+    crate::lanes::inherited_priority().max(crate::lanes::MERGE_QUEUE)
 }
 
 /// The quick checks this commit needs and has not proven, run here before it

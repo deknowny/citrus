@@ -79,6 +79,17 @@ pub fn priority_name(value: i32) -> &'static str {
         .map_or("agent-check", |(name, _)| name)
 }
 
+pub fn inherited_priority() -> i32 {
+    match std::env::var("CITRUS_RUN_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or_default()
+    {
+        20 => RELEASE, // release gates from older requesters
+        value => value,
+    }
+}
+
 /// A lane as the project declares it: `#![lane("mac-xcode", capacity = 1)]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Policy {
@@ -789,13 +800,8 @@ pub fn run(request: &Request) -> Result<i32> {
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
-    let inherited = std::env::var("CITRUS_RUN_PRIORITY")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or_default();
-    let priority = match inherited {
+    let priority = match inherited_priority() {
         _ if std::env::var_os("CITRUS_RELEASE_ID").is_some() => request.priority.max(RELEASE),
-        20 => request.priority.max(RELEASE), // release gates from older requesters
         value if value >= MERGE_QUEUE => request.priority.max(value),
         _ => request.priority,
     };
