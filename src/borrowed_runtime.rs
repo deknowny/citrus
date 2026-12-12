@@ -151,23 +151,6 @@ pub(super) fn fetch(
     Ok(Some((generation, dir)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn manifest_excludes_arbitrary_paths_and_oversized_files() {
-        let mut listing = "CITRUS_RUNTIME_V1 1\n".to_owned();
-        for (name, _, _, _) in FILES {
-            listing += &format!("{name} 42 {}\n", "a".repeat(64));
-        }
-        assert_eq!(manifest(listing.as_bytes(), 1).unwrap().len(), FILES.len());
-        assert!(manifest(listing.as_bytes(), 2).is_err());
-        assert!(manifest(listing.replace("limactl", "../limactl").as_bytes(), 1).is_err());
-        assert!(manifest(listing.replace(" 42 ", " 2147483648 ").as_bytes(), 1).is_err());
-        assert!(manifest(format!("{listing}extra\n").as_bytes(), 1).is_err());
-    }
-}
-
 fn staged(dir: &Path, key: &Path, generation: i64) -> Result<Vec<File>> {
     signature(dir, key)?;
     let listing = fs::read(dir.join("manifest"))?;
@@ -418,4 +401,21 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
         "runtime generation={generation} passed sandboxed Lima/Docker readiness"
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_excludes_arbitrary_paths_and_oversized_files() {
+        let mut listing = "CITRUS_RUNTIME_V1 1\n".to_owned();
+        for (name, _, _, _) in FILES {
+            listing += &format!("{name} 42 {}\n", "a".repeat(64));
+        }
+        assert_eq!(manifest(listing.as_bytes(), 1).unwrap().len(), FILES.len());
+        assert!(manifest(listing.as_bytes(), 2).is_err());
+        assert!(manifest(listing.replace("limactl", "../limactl").as_bytes(), 1).is_err());
+        assert!(manifest(listing.replace(" 42 ", " 2147483648 ").as_bytes(), 1).is_err());
+        assert!(manifest(format!("{listing}extra\n").as_bytes(), 1).is_err());
+    }
 }
