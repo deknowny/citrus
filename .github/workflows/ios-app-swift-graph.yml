@@ -1,4 +1,4 @@
-name: Telenok warm simulator cache scan profile
+name: Telenok simulator asset edit from a saved graph
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -9,8 +9,6 @@ env:
   CITRUS_NO_PIN: '1'
   TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-  CITRUS_WARM_CANDIDATE: 1f6adf82a65c44f4ebb5915c7aa037f046a015c1
-  CITRUS_WARM_REFERENCE: 81de4c5ef3
 jobs:
   replay:
     runs-on: xcode-27
@@ -53,24 +51,6 @@ jobs:
           test ! -e bazel-out
           test ! -d build-input
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.CITRUS_WARM_CANDIDATE }}
-          fetch-depth: 2
-          path: core
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: core
-      - name: Build both reference and candidate Citrus binaries
-        working-directory: core
-        run: |
-          graph="$RUNNER_TEMP/app-graph"
-          "$graph/citrus-candidate" lane run heavy --priority agent-check -- cargo build --locked --release
-          cp target/release/citrus "$graph/citrus-trim-candidate"
-          git checkout --detach "$CITRUS_WARM_REFERENCE"
-          "$graph/citrus-candidate" lane run heavy --priority agent-check -- cargo build --locked --release
-          cp target/release/citrus "$graph/citrus-trim-reference"
       - name: Prepare simulator toolchains and sources
         working-directory: snapshot
         run: |
@@ -79,26 +59,22 @@ jobs:
           version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
           test -n "$version"
           "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Profile both versions on the same materialized simulator stage
+      - name: Repackage the simulator after a committed asset edit
         working-directory: snapshot
         run: |
           output="$RUNNER_TEMP/native-app"
           graph="$RUNNER_TEMP/app-graph"
           citrus="$graph/citrus-candidate"
-          mkdir "$output"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py --capture "$graph" --configuration ../control/ci/configuration.json --stage "$output/stage" --plan "$output/plan.json"
-          "$citrus" lane run heavy --priority agent-check -- "$graph/citrus-trim-reference" --json ios compile "$output/plan.json" --root "$output/stage" --jobs 2 > "$output/build-prime.json"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-warm-ios.py "$output/plan.json" "$output/stage" "$graph/citrus-trim-reference" "$graph/citrus-trim-candidate" > "$output/warm-profile.json"
-          jq '.medians' "$output/warm-profile.json"
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-asset-replay.py "$graph" ../control/ci/configuration.json "$output"
           test ! -e bazel-out
           test ! -d build-input
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-simulator-warm-cache-profile
+          name: ios-simulator-asset-edit-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/native-app/warm-profile.json
+            ${{ runner.temp }}/native-app/proof.json
             ${{ runner.temp }}/native-app/build-*.json
           if-no-files-found: warn
           retention-days: 7

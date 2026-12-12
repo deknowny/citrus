@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -13,7 +14,7 @@ planner = Path(__file__).with_name('ios-native-plan.py')
 
 
 def build(name):
-    stage = output / name
+    stage = output / 'stage'
     plan = output / f'plan-{name}.json'
     subprocess.run([sys.executable, planner, '--capture', capture, '--configuration', config,
                     '--stage', stage, '--plan', plan], check=True)
@@ -32,6 +33,7 @@ def packaged_image(ipa):
 output.mkdir()
 before_ipa, before = build('before')
 original = packaged_image(before_ipa)
+shutil.rmtree(output / 'stage')
 edited = output / asset.name
 subprocess.run(['/usr/bin/sips', '--flip', 'horizontal', asset, '--out', edited], check=True)
 asset.write_bytes(edited.read_bytes())
