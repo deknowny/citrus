@@ -57,6 +57,7 @@ assert len(trials['application']['actions']) - len(trials['embedded']['actions']
 unsigned = {row['outputs'][0] for row in common['actions'] if row['outputs'][0].endswith('/unprocessed_archive.zip')}
 signed = {row['outputs'][0] for row in common['actions'] if set(row['inputs']) & unsigned}
 assert len(unsigned) == len(signed) == 4
+scripts = {str(Path(row['argv'][0]).relative_to(stage)) for row in common['actions'] if row['outputs'][0] in signed}
 print('Populate the common stage', flush=True)
 build('prime', trials['application'])
 
@@ -67,11 +68,14 @@ for index in range(3):
         order.reverse()
     for name in order:
         recipes = trials[name]
+        packaging = set()
         for row in recipes['actions']:
             if row['outputs'][0] in unsigned | signed:
+                packaging.add(row['outputs'][0])
                 row['env']['CITRUS_PACKAGING_PROOF'] = f'{name}-{index}'
         measured = build(f'{name}-{index}', recipes)
-        assert measured['built'] == (7 if name == 'application' else 4), measured['built']
+        rebuilt = {row['primary_output'] for row in measured['actions'] if not row['hit']}
+        assert packaging <= rebuilt <= packaging | scripts, (packaging - rebuilt, rebuilt - packaging - scripts)
         samples[name].append(measured['seconds'])
         if index == 0:
             entries = packaged_entries(stage, signed)
