@@ -348,40 +348,105 @@ def artifact_contents(path):
     return {"execute_bits": executable, "sha256": digest(path)}
 
 
-def load_command_at(path, offset):
+def image_commands(path):
     with path.open("rb") as stream:
         header = stream.read(32)
         if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":
-            return None
+            return []
         count, length = struct.unpack_from("<II", header, 16)
-        if not 32 <= offset < 32 + length:
-            return None
+        if length > path.stat().st_size - 32 or count > length // 8:
+            return []
+        commands = []
         for _ in range(count):
             start = stream.tell()
-            command, size = struct.unpack("<II", stream.read(8))
+            raw = stream.read(8)
+            if len(raw) != 8:
+                return []
+            command, size = struct.unpack("<II", raw)
             if size < 8 or start + size > 32 + length:
-                return None
-            if start <= offset < start + size:
-                return {"command": hex(command), "offset_in_command": offset - start}
+                return []
+            commands.append((command, start, size, stream.read(8) if command == 0x1d and size == 16 else None))
             stream.seek(start + size)
-    return None
+        return commands
 
 
-def binary_difference(source, built):
-    position = 0
+def load_command_at(commands, offset):
+    return next((
+        {"command": hex(command), "offset_in_command": offset - start}
+        for command, start, size, _ in commands if start <= offset < start + size
+    ), None)
+
+
+def different_byte(source, built, position=0, end=None):
     with source.open("rb") as reference, built.open("rb") as candidate:
-        while True:
-            old, new = reference.read(64 * 1024), candidate.read(64 * 1024)
+        reference.seek(position)
+        candidate.seek(position)
+        while end is None or position < end:
+            length = min(1024 * 1024, end - position) if end is not None else 1024 * 1024
+            old, new = reference.read(length), candidate.read(length)
             if old != new:
-                position += next((index for index, (a, b) in enumerate(zip(old, new)) if a != b),
-                                 min(len(old), len(new)))
-                break
+                return position + next((index for index, (a, b) in enumerate(zip(old, new)) if a != b),
+                                       min(len(old), len(new)))
             if not old:
                 return None
             position += len(old)
-    return {"first_different_byte": position, "reference_size": source.stat().st_size,
-            "citrus_size": built.stat().st_size, "reference_load_command": load_command_at(source, position),
-            "citrus_load_command": load_command_at(built, position)}
+    return None
+
+
+def code_signature(commands):
+    fields = [payload for _, _, _, payload in commands if payload is not None]
+    return struct.unpack("<II", fields[0]) if len(fields) == 1 and len(fields[0]) == 8 else None
+
+
+def binary_difference(source, built):
+    position = different_byte(source, built)
+    if position is None:
+        return None
+    before, after = image_commands(source), image_commands(built)
+    result = {"first_different_byte": position, "reference_size": source.stat().st_size,
+              "citrus_size": built.stat().st_size, "reference_load_command": load_command_at(before, position),
+              "citrus_load_command": load_command_at(after, position)}
+    for command, offset, length, _ in before:
+        if command == 0x1b and length == 24 and offset + 8 <= position < offset + length:
+            if (command, offset, length, None) in after:
+                result["first_difference_after_uuid"] = different_byte(source, built, offset + length)
+            break
+    reference_signature, citrus_signature = code_signature(before), code_signature(after)
+    if reference_signature and citrus_signature:
+        result.update(
+            reference_code_signature=reference_signature,
+            citrus_code_signature=citrus_signature,
+            first_difference_before_code_signature=different_byte(
+                source, built, end=min(reference_signature[0], citrus_signature[0]),
+            ),
+        )
+    return result
+
+
+def package_differences(source, built, entries):
+    result = {}
+    with zipfile.ZipFile(source) as reference, zipfile.ZipFile(built) as candidate:
+        shared = set(reference.namelist()) & set(candidate.namelist())
+        for entry in entries:
+            if entry not in shared:
+                continue
+            path = Path(entry)
+            if path.parent.name == "_CodeSignature" and path.name == "CodeResources":
+                before, after = (plistlib.loads(archive.read(entry)) for archive in (reference, candidate))
+                changed = {}
+                for table in ("files", "files2"):
+                    old, new = before.get(table, {}), after.get(table, {})
+                    changed[table] = sorted(name for name in old.keys() | new.keys()
+                                            if old.get(name) != new.get(name))[:20]
+                result[entry] = changed
+            elif path.parent.suffix == ".app" and path.name == path.parent.stem:
+                with tempfile.TemporaryDirectory(prefix="citrus-ipa-image-") as directory:
+                    old, new = Path(directory) / "reference", Path(directory) / "candidate"
+                    for archive, destination in ((reference, old), (candidate, new)):
+                        with archive.open(entry) as stream, destination.open("wb") as file:
+                            shutil.copyfileobj(stream, file)
+                    result[entry] = binary_difference(old, new)
+    return result
 
 
 def compare(plan, reference, stage):
@@ -420,6 +485,8 @@ def compare(plan, reference, stage):
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             if result.get("payload_equal") is False and (source.suffix == ".a" or source.name.endswith("_bin")):
                 result["binary_difference"] = binary_difference(source, built)
+            if source.suffix == ".ipa" and result.get("different_entries"):
+                result["package_differences"] = package_differences(source, built, result["different_entries"])
             checks[name] = result
     return checks
 
