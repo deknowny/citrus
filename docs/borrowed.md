@@ -32,7 +32,10 @@ clean v12 test database without active agents.
 Run `citrus pool borrowed --share 13 --slots 1` under a separate non-admin account
 with launchd ProcessType Standard, Nice 20 and LowPriorityIO. Install probe.m as a compiled sibling named probe, a Rust toolchain
 in sdk, a locked vendor tree in vendor, and mount a bounded APFS cache at
-$HOME/cache. The owner app refreshes the Wi-Fi flag only on the approved LAN.
+$HOME/cache. A separate service registers with Home over TLS every 15 seconds.
+Only an authenticated response refreshes the registration timestamp. A failed
+request clears it. The probe rejects timestamps older than 25 seconds or
+from before the last wake. The menu controls pause independently.
 Missing or stale signals, battery, a closed lid, a pause file or serious thermal
 pressure stop work. Cargo gets eight jobs and a 14 GiB RSS budget during use,
 thirteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.

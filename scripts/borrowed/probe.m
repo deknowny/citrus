@@ -37,16 +37,22 @@ static bool withinMemory(int group, unsigned long long bytes) {
     return true;
 }
 
-static int ready(int group) {
+static bool registered(void) {
     struct stat flag;
     if (lstat(CONTROL "paused", &flag) == 0 || errno != ENOENT) return 0;
-    if (lstat(CONTROL "ask4", &flag) || !S_ISREG(flag.st_mode)) return 0;
+    if (lstat("/Library/CitrusBorrowed/session/registered", &flag) || !S_ISREG(flag.st_mode)) return 0;
     time_t now = time(NULL);
-    if (now < flag.st_mtime || now - flag.st_mtime > 5) return 0;
+    if (now < flag.st_mtime || now - flag.st_mtime > 25) return 0;
     struct timeval wake = {0};
     size_t size = sizeof(wake);
     if (sysctlbyname("kern.waketime", &wake, &size, NULL, 0) ||
         flag.st_mtime <= wake.tv_sec) return 0;
+    return true;
+}
+
+static int ready(int group) {
+    if (!registered()) return 0;
+    time_t now = time(NULL);
     NSProcessInfo *info = NSProcessInfo.processInfo;
     if (info.thermalState >= NSProcessInfoThermalStateSerious ||
         info.activeProcessorCount < 14) return 0;
@@ -73,6 +79,7 @@ static int ready(int group) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "registered")) return registered() ? 0 : 1;
         return argc == 2 && ready(atoi(argv[1])) ? 0 : 1;
     }
 }
