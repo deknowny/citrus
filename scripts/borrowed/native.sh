@@ -104,7 +104,7 @@ case "$target" in
         chmod 500 "$work/bin/pnpm"
         export PATH="$work/bin:$PATH" PNPM_BINARY="$work/bin/pnpm"
         export pnpm_config_store_dir="$work/store" pnpm_config_offline=true pnpm_config_pm_on_fail=ignore
-        export npm_config_store_dir="$pnpm_config_store_dir" npm_config_offline=true
+        export pnpm_config_cache_dir="$work/pnpm-cache"
         (cd "$work"; test "$(pnpm --version)" = 12.8.1)
         node - "$PNPM_BINARY" <<'JS'
 const { spawnSync } = require("node:child_process");
@@ -118,8 +118,11 @@ JS
             cd web
             shasum -a 256 -c "$tools/web.sha256"
             test "$(node -p "require('./package.json').packageManager")" = pnpm@12.8.1
+            # A node_modules archive alone does not satisfy a frozen offline
+            # install. Surface that failure before reporting a test verdict.
             tar -xf "$tools/web.tar.gz"
             sed -i '' "s|^[[:space:]]*\"storeDir\":.*|  \"storeDir\": \"$work/store/v11\",|" node_modules/.modules.yaml
+            pnpm install --frozen-lockfile --offline
         )
         ;;
 esac
