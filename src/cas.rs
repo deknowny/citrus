@@ -361,6 +361,12 @@ pub struct Step {
     /// Fresh output directory. Omit for a pure check.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Allow a read from Home after a local miss (pinned pool CA required).
+    #[arg(long, conflicts_with = "publish_pool")]
+    from_pool: bool,
+    /// Publish this one safe result to the borrowed pool using Home credentials.
+    #[arg(long)]
+    publish_pool: bool,
     /// Export just this result and reachable blobs.
     #[arg(long)]
     export: Option<PathBuf>,
@@ -445,6 +451,60 @@ impl Step {
         Ok(tree)
     }
 
+    fn pool_result(&self, key: &str) -> Result<ResultTree> {
+        let mut c = crate::pool::borrowed_connection(&crate::pool::url().context("missing pool")?)?;
+        let bytes: Vec<u8> = c
+            .query_one(
+                "select manifest from borrowed.results where key=$1",
+                &[&key],
+            )?
+            .get(0);
+        let tree: ResultTree = serde_json::from_slice(&bytes)?;
+        ensure!(tree.key == key, "wrong pool manifest");
+        let dir = tempdir_in(worktree_cache::root()?)?;
+        fs::create_dir(dir.path().join("blobs"))?;
+        for (_, id) in tree.files() {
+            ensure!(
+                id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid pool digest"
+            );
+            let path = dir.path().join("blobs").join(id);
+            if !path.exists() {
+                let data: Vec<u8> = c
+                    .query_one("select data from borrowed.blobs where digest=$1", &[&id])?
+                    .get(0);
+                fs::write(path, data)?;
+            }
+        }
+        // The TLS-authenticated Home role owns manifests. Restore checks every blob.
+        tree.restore(dir.path(), self.output.as_deref())?;
+        Ok(tree)
+    }
+
+    fn publish(tree: &ResultTree, cas: &Cas) -> Result<()> {
+        let mut c = crate::pool::connect(&crate::pool::url().context("missing pool")?)?;
+        let mut tx = c.transaction()?;
+        let mut bytes = 0;
+        for (_, id) in tree.files() {
+            let path = cas.dir.join("blobs").join(id);
+            bytes += path.metadata()?.len();
+            ensure!(
+                bytes <= 32 << 20 && hash(&path)? == id,
+                "oversized or invalid pool export"
+            );
+            tx.execute(
+                "insert into borrowed.blobs values ($1,$2) on conflict do nothing",
+                &[&id, &fs::read(path)?],
+            )?;
+        }
+        tx.execute(
+            "insert into borrowed.results values ($1,$2) on conflict do nothing",
+            &[&tree.key, &serde_json::to_vec(tree)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn run(&self) -> Result<i32> {
         let start = Instant::now();
         if let Some(path) = &self.output {
@@ -484,10 +544,18 @@ impl Step {
             && let Ok(tree) = self.lookup(dir, &key, Some(pin))
         {
             ("remote", tree)
+        } else if self.from_pool
+            && let Ok(tree) = self.pool_result(&key)
+        {
+            ("pool", tree)
         } else {
-            let status = Command::new(&self.command[0])
-                .args(&self.command[1..])
-                .status()?;
+            let status = if std::env::var_os("CITRUS_BORROWED_WORKER").is_some() {
+                crate::borrowed::sandbox(&self.command)?.status()?
+            } else {
+                Command::new(&self.command[0])
+                    .args(&self.command[1..])
+                    .status()?
+            };
             if !status.success() {
                 return Ok(status.code().unwrap_or(1));
             }
@@ -521,6 +589,9 @@ impl Step {
             {
                 eprintln!("Citrus CAS write skipped: {e:#}");
                 return Ok(0);
+            }
+            if self.publish_pool {
+                Self::publish(&tree, &cas)?;
             }
             if let Some(export) = &self.export {
                 tree.save(export, None, &cas)?;

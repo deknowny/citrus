@@ -9,6 +9,7 @@
 mod admission;
 mod apply;
 mod batch;
+mod borrowed;
 mod budget;
 mod cas;
 mod config;
@@ -974,6 +975,23 @@ enum SelfAction {
 
 #[derive(Subcommand, Debug)]
 enum PoolAction {
+    #[command(hide = true)]
+    BorrowedTask {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Offer preemptible, restricted macOS slots.
+    Borrowed {
+        /// Maximum Cargo jobs. The active-user limit is always at most eight.
+        #[arg(long, default_value_t = 13, value_parser = clap::value_parser!(i32).range(8..=13))]
+        share: i32,
+        /// Maximum native leases sharing the CPU and RSS budgets.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=3))]
+        slots: i32,
+        /// Verify the restricted pool connection without claiming a job.
+        #[arg(long)]
+        check: bool,
+    },
     /// Agent resources and queue waits (same as citrus pool).
     Status,
     /// Prometheus textfile format for node_exporter.
@@ -994,6 +1012,9 @@ enum PoolAction {
     Binaries,
     /// Write the pool's build of a commit to a file (installers).
     Fetch {
+        /// Download only the signed MacBook channel into a private staging directory.
+        #[arg(long)]
+        borrowed: bool,
         commit: String,
         to: std::path::PathBuf,
         /// `linux-x86_64`, `macos-aarch64`…; default: this machine's.
@@ -1237,6 +1258,12 @@ fn metrics(pool: &pool::Overview) {
 
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
+        Some(PoolAction::BorrowedTask { args }) => return borrowed::release::task(args),
+        Some(PoolAction::Borrowed {
+            check,
+            share,
+            slots,
+        }) => return borrowed::serve(*check, *share, *slots),
         Some(PoolAction::Drain { name }) => {
             pool::set_agent_state(name, "draining")?;
             println!("agent {name} drains: it finishes its checks and takes no more");
@@ -1257,6 +1284,17 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             return Ok(0);
         }
         Some(PoolAction::Fetch {
+            borrowed: true,
+            commit,
+            to,
+            ..
+        }) => {
+            anyhow::ensure!(commit == "latest", "expected latest");
+            borrowed::release::fetch(to)?;
+            return Ok(0);
+        }
+        Some(PoolAction::Fetch {
+            borrowed: false,
             commit,
             to,
             platform,
@@ -1324,13 +1362,18 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             agent.state.clone()
         };
         println!(
-            "  {:<20} {:<12} {:>2}/{:<2} CPUs · {} at once · load {:.1}{} · {}",
+            "  {:<20} {:<12} {:>2}/{:<2} CPUs · {} at once · {}{} · {}",
             agent.name,
             state,
             agent.share,
             agent.cpus,
             agent.slots,
-            agent.load,
+            match agent.load {
+                Some(n) if agent.labels.iter().any(|label| label == "borrowed") =>
+                    format!("CPU {:.1}%", 100.0 * n / agent.cpus.max(1) as f32),
+                Some(n) => format!("load {n:.1}"),
+                None => "CPU n/a".to_string(),
+            },
             if agent.budget > 0.0 && agent.budget + 0.05 < agent.share as f32 {
                 format!(
                     " · limited to {:.1} CPUs{}",

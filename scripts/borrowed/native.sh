@@ -1,0 +1,167 @@
+#!/bin/bash
+# Called with an empty environment under native.sb. No pool URL, overlays or SSH.
+set -euo pipefail
+umask 077
+tools=$1 input=$2 work=$3 head=$4 pin=$5 target=$6 profile=$7
+export PATH="$input:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export HOME="$work" TMPDIR="$work/tmp" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
+export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CARGO_NET_OFFLINE=true CI=true
+export XCRUN_NOCACHE=1
+export CITRUS_BIN="$input/citrus" CITRUS_NO_PIN=1 CITRUS_AGENT=pool:macbook CITRUS_PROTOCOL=1 CITRUS_POOL=
+export CITRUS_POOL_CACHE="$work/shared" CITRUS_POOL_RUN="borrow-$$" RAYON_NUM_THREADS="$CARGO_BUILD_JOBS"
+export CITRUS_POOL_SHARE="$CARGO_BUILD_JOBS" RUST_TEST_THREADS="$CARGO_BUILD_JOBS"
+export GOMAXPROCS="$CARGO_BUILD_JOBS" UV_THREADPOOL_SIZE="$CARGO_BUILD_JOBS"
+echo "stage workspace for $target" >&2
+mkdir -p "$TMPDIR" "$CITRUS_POOL_CACHE" "$work/tree"
+case "$target" in
+    docs.*|ci.*|citrus.plan-tests|game.godot-headless) ;;
+    *) echo "stage offline Rust dependencies" >&2; tar -xf "$tools/cargo.tar" -C "$work" ;;
+esac
+mkdir -p "$HOME/.cache/garvis"
+cp -R "$tools/hrust" "$HOME/.cache/garvis/"
+cd "$work/tree"
+echo "stage source checkout" >&2
+git init -q
+git index-pack --stdin < "$input/tree.pack" >/dev/null
+echo "$head" >.git/shallow
+git update-ref --no-deref HEAD "$head"
+git read-tree -mu HEAD
+test "$(git rev-parse HEAD)" = "$head"
+# Exact, read-only host-tool probes. No build flags, credentials, signing
+# or device access are inherited from the project or the invoking account.
+if [[ "$target" == docs.macbook-xcode-* ]]; then
+    echo "stage Xcode probe $target" >&2
+    case "$target" in
+      docs.macbook-xcode-select) /usr/bin/xcode-select -p ;;
+      docs.macbook-xcode-version)
+        xcode_version=$(/usr/bin/xcodebuild -version) || exit 78
+        printf '%s\n' "$xcode_version"
+        grep -Fxq 'Xcode 26.3' <<< "$xcode_version"
+        ;;
+      docs.macbook-xcode-first-launch) /usr/bin/xcodebuild -checkFirstLaunchStatus ;;
+      docs.macbook-xcode-iphoneos)
+        sdk=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path) || exit 78
+        /usr/bin/xcrun --sdk iphoneos --show-sdk-version || exit 78
+        printf 'int citrus_unsigned(void) { return 0; }\n' >"$work/probe.c"
+        /usr/bin/xcrun --sdk iphoneos clang -arch arm64 -isysroot "$sdk" -c \
+            "$work/probe.c" -o "$work/probe.o" && test -s "$work/probe.o" || exit 78
+        ;;
+      *) exit 1 ;;
+    esac || exit 78
+    exit 0
+fi
+# The fixed broker already transports verified Git objects. Keep the Godot
+# executable outside the project's committed tree and pin it in this signed
+# recipe. The native sandbox supplies the only writable directories.
+if [[ "$target" == docs.macbook-godot-version || "$target" == docs.macbook-godot-metal || "$target" == game.godot-headless ]]; then
+    godot="$work/godot"
+    git cat-file blob f78df2c17aa1451d148a60294c45ca888c0fe059 >"$godot"
+    (cd "$work"; echo '407664a71b949402b52e5220a9e02c2e9f150ac7e4f2265d260f0c3cbf2483d2  godot' | shasum -a 256 -c -)
+    chmod 500 "$godot"
+    test "$("$godot" --headless --version)" = 4.7.2.stable.official.ed1daf0bf || exit 78
+    case "$target" in
+        game.godot-headless)
+            "$godot" --headless --path "$PWD" --import || exit 78
+            "$godot" --headless --path "$PWD" --script res://tools/test_bout.gd || exit 78
+            ;;
+        docs.macbook-godot-metal)
+            /usr/bin/perl -e 'alarm 45; exec @ARGV or exit 1' "$godot" \
+                --display-driver macos --rendering-method mobile --rendering-driver metal \
+                --audio-driver Dummy --position -2000,-2000 --resolution 64x64 \
+                --path "$PWD" --script res://probe.gd || exit 78
+            test -s "$TMPDIR/metal.png" || exit 78
+            ;;
+    esac
+    exit 0
+fi
+# Connlab has an independent lockfile. Home includes the eleven missing
+# checksum-verified crates as an unreferenced blob, outside the source tree.
+if [ "$target" = telenok.connlab-unit ]; then
+    git cat-file blob ec28c0def36a8c54d0fd3a5fbe4147f3b6a97371 >"$work/connlab.tar"
+    (cd "$work"; echo '1bfdc7f67db265280110d0e575e09fd65ca40f5a38ec1832004286ec9a2f7e60  connlab.tar' | shasum -a 256 -c -)
+    tar -xf "$work/connlab.tar" -C "$CARGO_HOME"
+fi
+# Home supplies the standalone macOS arm64 protoc 36.2 outside the tree.
+# Bind its bytes to this signed release before letting build scripts use it.
+if git cat-file -e 27f049397c135880626b339dfa715d172388b4f2 2>/dev/null; then
+    export PROTOC="$work/protoc"
+    git cat-file blob 27f049397c135880626b339dfa715d172388b4f2 >"$PROTOC"
+    (cd "$work"; echo '765ccb18be73e565bfc3e2ad94e85039ca28f928b3e62b487e51b7b8fdf1dcfb  protoc' | shasum -a 256 -c -)
+    chmod 500 "$PROTOC"
+fi
+"$CITRUS_BIN" --version | grep -F "$pin" >/dev/null
+if [ -f vendor/teloxide-core.patch ] && [ -d "$CARGO_HOME" ]; then
+    tar -xzf "$tools/vendor.gz"
+fi
+case "$target" in
+    webapp.unit|webapp.types|clyer.webapp-build|kycok.webapp-build)
+        # The 12.8.1 build uses TMPDIR for its lock files. Its store and
+        # cache live only in this workspace, with no install network access.
+        echo "stage offline pnpm dependencies" >&2
+        mkdir -p "$work/bin"
+        git cat-file blob c35ba30d346b7b8d6873372ef666defbc0ec721e >"$work/bin/pnpm"
+        (cd "$work/bin"; echo 'a1867c69e8781e849a28708805db0d5e06c22513a71c94f2e8842e6962519afc  pnpm' | shasum -a 256 -c -)
+        chmod 500 "$work/bin/pnpm"
+        export PATH="$work/bin:$PATH" PNPM_BINARY="$work/bin/pnpm"
+        export pnpm_config_store_dir="$work/store" pnpm_config_offline=true pnpm_config_pm_on_fail=ignore
+        export pnpm_config_cache_dir="$work/pnpm-cache"
+        (cd "$work"; test "$(pnpm --version)" = 12.8.1)
+        node - "$PNPM_BINARY" <<'JS'
+const { spawnSync } = require("node:child_process");
+const result = spawnSync(process.argv[2], ["--version"], { encoding: "utf8" });
+if (result.status !== 0 || result.stdout.trim() !== "12.8.1") {
+    console.error("The pinned pnpm executable failed the Node spawn check");
+    process.exit(1);
+}
+JS
+        (
+            cd web
+            shasum -a 256 -c "$tools/web.sha256"
+            test "$(node -p "require('./package.json').packageManager")" = pnpm@12.8.1
+            # A node_modules archive alone does not satisfy a frozen offline
+            # install. Surface that failure before reporting a test verdict.
+            tar -xf "$tools/web.tar.gz"
+            sed -i '' "s|^[[:space:]]*\"storeDir\":.*|  \"storeDir\": \"$work/store/v11\",|" node_modules/.modules.yaml
+            pnpm install --frozen-lockfile --offline
+        )
+        ;;
+esac
+export PGHOST="$work/db" PGUSER=postgres PGDATABASE=postgres LC_ALL=C
+echo "stage native PostgreSQL" >&2
+mkdir "$PGHOST"
+initdb -D "$work/pg" -A trust --no-sync --no-locale -E UTF8 -U postgres >"$work/init.log"
+postgres -D "$work/pg" -h '' -k "$PGHOST" -F >"$work/pg.log" 2>&1 &
+pg=$!
+trap 'kill -INT "$pg" 2>/dev/null || true; wait "$pg" || true' EXIT
+for i in {1..100}; do
+    [ ! -S "$PGHOST/.s.PGSQL.5432" ] || break
+    kill -0 "$pg" || { tail "$work/pg.log" >&2; exit 1; }
+    sleep .1
+done
+export CITRUS_STATE="host=$PGHOST user=postgres dbname=postgres sslmode=disable"
+export CITRUS_TEST_STATE="$CITRUS_STATE" GARVIS_TEST_DATABASE_URL="postgresql://postgres@localhost/postgres?host=$PGHOST"
+args=(run --local --force --text --jobs 1)
+[ -z "$profile" ] || args+=(--profile "$profile")
+
+# Exit 78 is reserved for a completed failed target. The trusted broker
+# handles a signal, missing tool or incomplete run as an interrupted lease.
+echo "stage run $target" >&2
+status=0
+"$CITRUS_BIN" "${args[@]}" "$target" 2>&1 |
+    tee "$work/protocol" |
+    awk '/^CITRUS_(BEGIN|STAGE|TARGET)( |$)/ { print; fflush() }' >&2 || status=${PIPESTATUS[0]}
+result=$(awk -v target="$target" '
+    $1=="CITRUS_TARGET" && $2=="target=" target {
+        if ($3=="status=PASS" || $3=="status=FAIL") result=$3
+    }
+    END { print result }
+' "$work/protocol")
+if [ "$status" = 0 ] && [ "$result" = status=PASS ]; then exit 0; fi
+if [ "$status" -gt 0 ] && [ "$status" -lt 126 ] && [ "$result" = status=FAIL ] &&
+   grep -Fxq "CITRUS_BEGIN target=$target" "$work/protocol"; then
+    tail -40 "$work/protocol" >&2
+    exit 78
+fi
+echo "Citrus returned $status without a completed verdict for $target" >&2
+tail -40 "$work/protocol" >&2
+exit 1

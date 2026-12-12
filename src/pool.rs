@@ -84,7 +84,7 @@ pub fn has_live_agent() -> bool {
     client
         .query_one(
             "select count(*) from citrus.agents
-             where state <> 'gone' and seen > now() - make_interval(secs => 90)",
+             where state <> 'gone' and not ('borrowed'=any(labels)) and seen > now() - make_interval(secs => 90)",
             &[],
         )
         .map(|row| row.get::<_, i64>(0) > 0)
@@ -104,7 +104,7 @@ pub fn live_agents() -> Vec<(Vec<String>, Vec<String>)> {
     client
         .query(
             "select labels, container from citrus.agents
-             where state <> 'gone' and seen > now() - make_interval(secs => 90)",
+             where state <> 'gone' and not ('borrowed'=any(labels)) and seen > now() - make_interval(secs => 90)",
             &[],
         )
         .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
@@ -176,8 +176,20 @@ pub fn redact(url: &str) -> String {
 }
 
 pub fn connect(url: &str) -> Result<Client> {
+    let mut client = open(url, false)?;
+    migrate(&mut client)?;
+    Ok(client)
+}
+
+pub(crate) fn borrowed_connection(url: &str) -> Result<Client> {
+    open(url, true)
+}
+
+fn open(url: &str, borrowed: bool) -> Result<Client> {
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !borrowed {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     // A pool behind its own certificate authority.
     if let Some(ca) = std::env::var_os("CITRUS_POOL_CA").filter(|value| !value.is_empty()) {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -194,10 +206,16 @@ pub fn connect(url: &str) -> Result<Client> {
     .with_root_certificates(roots)
     .with_no_client_auth();
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(config);
-    let mut client = Client::connect(url, tls)
-        .with_context(|| format!("connect to the pool {}", redact(url)))?;
-    migrate(&mut client)?;
-    Ok(client)
+    if borrowed {
+        let mut config = url
+            .parse::<postgres::Config>()
+            .context("invalid borrowed configuration")?;
+        config
+            .ssl_mode(postgres::config::SslMode::Require)
+            .connect_timeout(Duration::from_secs(3));
+        return config.connect(tls).context("connect to borrowed pool");
+    }
+    Client::connect(url, tls).with_context(|| format!("connect to the pool {}", redact(url)))
 }
 
 /// The pool's tables; any client creates them on first use.
@@ -715,6 +733,18 @@ pub fn run(
                 "insert into citrus.jobs (run, check_name, requires, outputs,resource_class) values ($1, $2, $3, $4,$5)",
                 &[&id, check, &needs, &outputs,&class],
             )?;
+            if context
+                .manifest
+                .targets
+                .get(check)
+                .is_some_and(|t| t.extensions.contains_key("borrowed"))
+            {
+                // A missing file or old extension must not break normal agents.
+                let mut offer = tx.transaction()?;
+                if crate::borrowed::offer(&mut offer, context, &repo, &commit, id, check).is_ok() {
+                    offer.commit()?;
+                }
+            }
         }
         tx.execute("select pg_notify('citrus_jobs', $1)", &[&id])?;
         tx.commit()?;
@@ -965,7 +995,7 @@ pub struct AgentRow {
     pub slots: i32,
     pub state: String,
     pub running: i32,
-    pub load: f32,
+    pub load: Option<f32>,
     pub budget: f32,
     pub throttle: String,
     pub lock_status: String,
@@ -988,7 +1018,10 @@ pub fn overview() -> Result<Overview> {
     let mut client = connect(&url)?;
     let agents = client
         .query(
-            "select name, labels, container, cpus, share, slots, state, running, load, version,
+            "select name, labels, container, cpus, share, slots, state, running,
+                    case when not ('borrowed'=any(labels)) or
+                       (resources->>'cpu_sample_at')::timestamptz > now()-interval '40 seconds'
+                       then load end, version,
                     extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
              from citrus.agents order by name",
             &[],

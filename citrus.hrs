@@ -3,6 +3,7 @@ fn rust_inputs() -> Vec<String> {
         "src/**".to_string(),
         "tests/**".to_string(),
         "scripts/agent-*".to_string(),
+        "scripts/borrowed/**".to_string(),
         "Cargo.toml".to_string(),
         "Cargo.lock".to_string(),
         "build.rs".to_string(),
@@ -37,6 +38,12 @@ fn main() -> Result<(), String> {
     ci::command(lint, "cargo fmt --all --check")?;
     ci::command(lint, "cargo clippy --locked --all-targets -- -D warnings")?;
     ci::command(lint, "cargo run --quiet --locked -- fmt --check")?;
+
+    let rust_check = ci::check("rust-check")?;
+    ci::describe(rust_check, "Check the locked Rust binary without linking or publishing.")?;
+    ci::paths(rust_check, rust_inputs())?;
+    ci::meta(rust_check, r#"{"borrowed":true}"#)?;
+    ci::command(rust_check, "cargo check --locked --bins")?;
 
     let docs = ci::check("docs")?;
     ci::describe(docs, "Relative links in Markdown point at existing files.")?;

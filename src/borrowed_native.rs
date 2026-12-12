@@ -1,0 +1,449 @@
+//! Native pool jobs. The trusted parent owns TLS and input validation.
+//! Only the sandbox sees the pinned executor and an ephemeral local database.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, Write};
+use std::os::unix::fs::PermissionsExt;
+
+#[derive(serde::Deserialize)]
+struct Native {
+    ticket: String,
+    pack: String,
+    exe: String,
+    head: String,
+    pin: String,
+    target: String,
+    profile: String,
+}
+
+// Keep the first two lanes at four jobs during a 13 -> 8 transition.
+// Only the last lane receives the remainder. No running task can gain threads.
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub(super) index: i32,
+    pub(super) limit: i32,
+    pub(super) share: i32,
+}
+
+impl Slot {
+    pub(super) fn capacity(self, raw: i32) -> (i32, i32) {
+        let total = if raw > self.share { 8 } else { raw };
+        let slots = match total {
+            0 => 0,
+            1..=6 => 1,
+            8 => 2,
+            _ => 3,
+        };
+        let configured = match total {
+            13 => setting("CITRUS_IDLE_SLOTS", 3),
+            8 => setting("CITRUS_ACTIVE_SLOTS", 2),
+            _ => slots,
+        };
+        (total, slots.min(self.limit).min(configured))
+    }
+    fn budget(self, raw: i32) -> i32 {
+        let (total, slots) = self.capacity(raw);
+        if self.index >= slots {
+            return 0;
+        }
+        let total = match total {
+            13 => setting("CITRUS_IDLE_JOBS", 13),
+            8 => setting("CITRUS_ACTIVE_JOBS", 8),
+            _ => total,
+        };
+        // Distribute the remainder starting with the last slot.
+        total / slots + i32::from(self.index >= slots - total % slots)
+    }
+    pub(super) fn sample(self, group: u32) -> Option<i32> {
+        probe(group).map(|p| self.budget(p))
+    }
+}
+
+fn setting(name: &str, maximum: i32) -> i32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&n| n > 0 && n <= maximum)
+        .unwrap_or(maximum)
+}
+
+static DRAIN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn draining() -> bool {
+    DRAIN.load(Ordering::SeqCst)
+}
+
+pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
+    let runtime_enabled = root()?.join("runtime-enabled").is_file();
+    // A VM has the parent's full admission budget and is never run with a
+    // native check. The guard extends through claiming and returning a lease.
+    let admission = std::sync::RwLock::new(());
+    std::thread::scope(|scope| {
+        if runtime_enabled {
+            scope.spawn(|| {
+                let mut next_stage = Instant::now();
+                let mut next_job = Instant::now();
+                while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
+                    if let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
+                        && let Ok(_exclusive) = admission.try_write()
+                    {
+                        if Instant::now() >= next_stage {
+                            if let Err(error) =
+                                runtime::stage_and_test(url, raw, || runtime::runtime_eligible(raw))
+                            {
+                                log(&format!("runtime staging aborted: {error:#}"));
+                            }
+                            next_stage = Instant::now() + Duration::from_secs(120);
+                        }
+                        if Instant::now() >= next_job {
+                            if let Err(error) = runtime::run_job(url, raw, share, limit) {
+                                log(&format!("runtime job aborted: {error:#}"));
+                            }
+                            next_job = Instant::now() + Duration::from_secs(20);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+        }
+        let admission = &admission;
+        for index in 0..limit {
+            scope.spawn(move || {
+                let slot = Slot {
+                    index,
+                    limit,
+                    share,
+                };
+                while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
+                    if let Ok(_shared) = admission.try_read()
+                        && let Some(raw) = probe(0)
+                        && (index == 0 || slot.budget(raw) > 0)
+                        && poll(url, raw, tools, slot).is_err()
+                    {
+                        log(&format!(
+                            "slot {index}: pool connection, poll or report failed; retrying"
+                        ));
+                    }
+                    for _ in 0..5 {
+                        if STOP.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            });
+        }
+    });
+    log("stop requested");
+    Ok(0)
+}
+
+pub(super) fn blob(
+    c: &mut Client,
+    job: &Job,
+    digest: &str,
+    dest: &Path,
+    cpus: i32,
+    start: Instant,
+    lane: Slot,
+) -> Result<()> {
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|x| x.is_ascii_hexdigit()),
+        "bad digest"
+    );
+    // Keep only the last snapshot and executor. The sandbox cannot change
+    // either. Verify each reuse before linking it into the new ticket.
+    let slot = dest.parent().and_then(Path::parent).context("cache")?.join(
+        match dest.file_name().and_then(std::ffi::OsStr::to_str) {
+            Some("citrus") => "last-pin",
+            Some("tree.pack") => "last-pack",
+            Some("assets.tar") => "last-assets",
+            _ => anyhow::bail!("unexpected borrowed input"),
+        },
+    );
+    // A different slot can be downloading another commit. Keep its verified
+    // inode separate from ours until all hard links in that workspace are gone.
+    let slot = slot.with_extension(lane.index.to_string());
+    if let Ok(mut old) = fs::File::open(&slot) {
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = std::io::Read::read(&mut old, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        if hex::encode(hash.finalize()) == digest {
+            fs::hard_link(&slot, dest)?;
+            return Ok(());
+        }
+        fs::remove_file(&slot)?;
+    }
+    let mut sha = Sha256::new();
+    let mut f = fs::File::create_new(dest)?;
+    let mut beat = Instant::now();
+    for n in 0..1024i32 {
+        if beat.elapsed().as_millis() > 750 {
+            ensure!(
+                lane.sample(0).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
+                "lease lost"
+            );
+            beat = Instant::now();
+        }
+        let row = c.query_one(
+            "select borrowed.part($1,$2,$3)",
+            &[&job.ticket, &digest, &n],
+        )?;
+        let Some(bytes) = row.get::<_, Option<Vec<u8>>>(0) else {
+            break;
+        };
+        sha.update(&bytes);
+        f.write_all(&bytes)?;
+    }
+    ensure!(hex::encode(sha.finalize()) == digest, "partial pool input");
+    fs::hard_link(dest, slot)?;
+    Ok(())
+}
+
+fn execute_native(
+    c: &mut Client,
+    job: &Job,
+    n: &Native,
+    cpus: i32,
+    start: Instant,
+    lane: Slot,
+    tools: &Path,
+) -> Result<&'static str> {
+    for id in [&n.head, &n.pin] {
+        ensure!(
+            id.len() == 40 && id.bytes().all(|x| x.is_ascii_hexdigit()),
+            "bad git id"
+        );
+    }
+    ensure!(
+        !n.target.is_empty()
+            && [&n.target, &n.profile].iter().all(|s| !s.starts_with('-')
+                && s.bytes()
+                    .all(|x| x.is_ascii_alphanumeric() || b"._-".contains(&x))),
+        "bad target"
+    );
+    let home = std::path::PathBuf::from(std::env::var("HOME")?);
+    let cache = home.join("cache");
+    ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
+    let input = tempfile::tempdir_in(&cache)?;
+    let work = tempfile::tempdir_in(&cache)?;
+    let exe = input.path().join("citrus");
+    blob(c, job, &n.exe, &exe, cpus, start, lane)?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o500))?;
+    blob(
+        c,
+        job,
+        &n.pack,
+        &input.path().join("tree.pack"),
+        cpus,
+        start,
+        lane,
+    )?;
+    let root = root()?;
+    // The sandbox only writes its own transcript. Bound what we copy to
+    // the local rotated agent log. Never send it over the pool connection.
+    // Hold the original descriptor. The task can rename files in its
+    // workspace but cannot make the broker follow a link out of it.
+    let mut output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(work.path().join("executor.log"))?;
+    let render_files = (n.target == render::TARGET)
+        .then(|| render::create(work.path()))
+        .transpose()?;
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("CARGO_BUILD_JOBS", cpus.to_string())
+        .current_dir(work.path())
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .process_group(0);
+    for (name, path) in [
+        ("ROOT", root.as_path()),
+        ("DATA", home.as_path()),
+        ("TOOLS", tools),
+        ("WORK", work.path()),
+        ("INPUT", input.path()),
+    ] {
+        cmd.arg("-D").arg(format!("{name}={}", path.display()));
+    }
+    let worker = release::path();
+    cmd.arg("-D").arg(format!(
+        "WORKER={}",
+        worker.as_deref().unwrap_or(tools).display()
+    ));
+    cmd.args(["-p", include_str!("../scripts/borrowed/native.sb")]);
+    if let Some(dir) = worker {
+        cmd.env("CITRUS_NO_PIN", "1")
+            .arg(dir.join("citrus"))
+            .args(["pool", "borrowed-task"]);
+    } else {
+        cmd.args([
+            "/bin/bash",
+            "-c",
+            include_str!("../scripts/borrowed/native.sh"),
+            "citrus-native",
+        ]);
+    }
+    cmd.arg(tools)
+        .arg(input.path())
+        .arg(work.path())
+        .args([&n.head, &n.pin, &n.target, &n.profile]);
+    let status = guarded(c, job, cpus, start, cmd, |group| lane.sample(group))?;
+    let action = match status.and_then(|status| status.code()) {
+        Some(0) if render_files.is_some() => {
+            render::finish(
+                c,
+                job,
+                start,
+                render_files.context("missing render outputs")?,
+            )?;
+            return Ok("uploaded");
+        }
+        Some(0) => "pass",
+        Some(78) => "fail",
+        _ => "return",
+    };
+    if action != "pass" {
+        log(&format!("slot {} {}: {action}", lane.index, n.target));
+        if let Err(error) = log_tail(&mut output) {
+            log(&format!(
+                "executor transcript unavailable: {}",
+                error.kind()
+            ));
+        }
+    }
+    Ok(action)
+}
+
+pub(super) fn log_tail(output: &mut fs::File) -> std::io::Result<()> {
+    const LIMIT: u64 = 8192;
+    let size = output.metadata()?.len();
+    output.seek(std::io::SeekFrom::Start(size.saturating_sub(LIMIT)))?;
+    let mut tail = Vec::new();
+    output.take(LIMIT).read_to_end(&mut tail)?;
+    for line in String::from_utf8_lossy(&tail).lines() {
+        let printable: String = line.chars().filter(|c| !c.is_control()).collect();
+        log(&format!("executor: {printable}"));
+    }
+    Ok(())
+}
+
+fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
+    let c = &mut pool::borrowed_connection(url)?;
+    if probe(0) != Some(raw) {
+        return Ok(());
+    }
+    if lane.index == 0
+        && let Ok(current) = std::env::var("CITRUS_CHANNEL_GENERATION")
+    {
+        let head: i64 = c.query_one("select borrowed.generation()", &[])?.get(0);
+        if head > current.parse::<i64>()? {
+            log("signed channel changed; draining before update");
+            DRAIN.store(true, Ordering::SeqCst);
+        }
+    }
+    if DRAIN.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (total, slots) = lane.capacity(raw);
+    let cpus = lane.budget(raw);
+    let web = tools.join("bin/node").is_file()
+        && tools.join("pnpm/pnpm").is_file()
+        && tools.join("web.tar.gz").is_file();
+    let version =
+        std::env::var("CITRUS_WORKER_VERSION").unwrap_or_else(|_| pool::VERSION.to_owned());
+    let row = if c.query_one(
+        "select to_regprocedure('borrowed.finish_render(text,real,bytea,bytea,bytea)') is not null",
+        &[],
+    )?.get::<_, bool>(0) {
+        c.query_one(
+            "select borrowed.take_slot($1,$2,$3,$4,$5,true)",
+            &[&total, &slots, &lane.index, &web, &version],
+        )?
+    } else {
+        c.query_one(
+            "select borrowed.take_slot($1,$2,$3,$4,$5)",
+            &[&total, &slots, &lane.index, &web, &version],
+        )?
+    };
+    if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
+        let n: Native = serde_json::from_value(value)?;
+        ensure!(cpus > 0, "ticket without budget");
+        let job = Job {
+            native: Some(lane),
+            ticket: n.ticket.clone(),
+            files: BTreeMap::new(),
+            argv: Vec::new(),
+        };
+        let start = Instant::now();
+        log(&format!(
+            "slot {}: native lease received jobs={cpus}",
+            lane.index
+        ));
+        let action = execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
+            let category = if e.is::<postgres::Error>() {
+                "database-error"
+            } else if e.is::<std::io::Error>() {
+                "local-io"
+            } else {
+                "input-error"
+            };
+            log(&format!("native execution failed: {category}"));
+            diagnostics::job(c, &job, "prepare", category);
+            "return"
+        });
+        log(&format!("{}: {action}", n.target));
+        if action != "uploaded" {
+            diagnostics::job(c, &job, "executor", action);
+            report(c, &job, action, start)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shares_fit_and_extra_slots_stop_on_a_drop() {
+        let shares = |raw| {
+            [0, 1, 2].map(|index| {
+                Slot {
+                    index,
+                    limit: 3,
+                    share: 13,
+                }
+                .budget(raw)
+            })
+        };
+        assert_eq!(shares(13), [4, 4, 5]);
+        assert_eq!(shares(8), [4, 4, 0]);
+        assert_eq!(shares(4), [4, 0, 0]);
+        assert_eq!(shares(0), [0, 0, 0]);
+        for limit in 1..=3 {
+            for raw in [0, 2, 4, 6, 8, 13] {
+                let sum: i32 = (0..limit)
+                    .map(|index| {
+                        Slot {
+                            index,
+                            limit,
+                            share: 13,
+                        }
+                        .budget(raw)
+                    })
+                    .sum();
+                assert_eq!(sum, raw);
+            }
+        }
+    }
+}
