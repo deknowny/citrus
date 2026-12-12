@@ -464,6 +464,43 @@ pub struct Fingerprint {
     pub files: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CacheEnvironment<'a> {
+    os: &'a str,
+    arch: &'a str,
+    citrus_commit: &'a str,
+    rustc: &'a str,
+}
+
+fn result_cache_key(inputs: &str, environment: CacheEnvironment<'_>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"citrus-check-result/1\0");
+    for field in [
+        inputs,
+        environment.os,
+        environment.arch,
+        environment.citrus_commit,
+        environment.rustc,
+    ] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+/// Artifact keys are host-specific. Keep portable pool receipts unchanged.
+pub fn artifact_key(inputs: &str) -> String {
+    result_cache_key(
+        inputs,
+        CacheEnvironment {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            citrus_commit: env!("CITRUS_COMMIT"),
+            rustc: env!("CITRUS_BUILD_RUSTC"),
+        },
+    )
+}
+
 /// `toolchain` lists files every receipt depends on in addition to declared inputs.
 pub fn fingerprint(
     root: &Path,
@@ -504,8 +541,9 @@ pub fn fingerprint(
         digest.update(format!("Cargo.lock#reach\0{slice}\0").as_bytes());
         covered.push(("Cargo.lock#reach".to_owned(), slice));
     }
+    let value = hex::encode(digest.finalize());
     Ok(Fingerprint {
-        value: hex::encode(digest.finalize()),
+        value,
         files: covered,
     })
 }
@@ -619,6 +657,43 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_cache_key_changes_with_inputs_and_compatible_environment() {
+        let mac = CacheEnvironment {
+            os: "macos",
+            arch: "aarch64",
+            citrus_commit: "commit-a",
+            rustc: "rustc 1.89.0|host: aarch64-apple-darwin",
+        };
+        let base = result_cache_key("input-a", mac);
+
+        assert_ne!(base, result_cache_key("input-b", mac));
+        assert_ne!(
+            base,
+            result_cache_key("input-a", CacheEnvironment { os: "linux", ..mac })
+        );
+        assert_ne!(
+            base,
+            result_cache_key(
+                "input-a",
+                CacheEnvironment {
+                    citrus_commit: "commit-b",
+                    ..mac
+                }
+            )
+        );
+        assert_ne!(
+            base,
+            result_cache_key(
+                "input-a",
+                CacheEnvironment {
+                    rustc: "rustc 1.90.0|host: aarch64-apple-darwin",
+                    ..mac
+                }
+            )
+        );
+    }
 
     fn glob(pattern: &str, path: &str) -> bool {
         Glob::new(pattern).unwrap().matches(path)

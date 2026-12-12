@@ -543,6 +543,12 @@ impl Store {
     /// Moves a finished scratch directory into the store. Another process
     /// that stored the same key first wins; both results are the same step.
     pub(crate) fn commit(&self, key: &str, scratch: &Path) -> Result<()> {
+        // Both Swift and the iOS graph publish through this point. Only touch
+        // private scratch, never the mutable incremental workspace.
+        #[cfg(target_os = "macos")]
+        if let Ok(cas) = crate::cas::Cas::open() {
+            let _ = cas.intern_tree(scratch);
+        }
         let bytes = tree_bytes(scratch)?;
         std::fs::write(scratch.join(".done"), format!("{key}\n{bytes}"))?;
         let entry = self.entry(key);

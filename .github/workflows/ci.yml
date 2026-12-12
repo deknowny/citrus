@@ -4,6 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      mac_blob:
+        description: Public Mac CAS export (Git blob)
+        type: string
+        required: true
+      mac_digest:
+        description: SHA-256 of the Mac export approved by the dispatcher
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -61,6 +71,34 @@ jobs:
           git config --global init.defaultBranch main
           cargo test --locked
       - run: CITRUS_STATE="$CITRUS_TEST_STATE" target/debug/citrus test
+      - name: Verify the CAS transport policy
+        run: python3 scripts/test-cas-actions.py
+      - uses: actions/setup-python@v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.14'
+      - name: Measure CAS across independent output directories
+        if: runner.os == 'macOS'
+        env:
+          MAC_BLOB: ${{ inputs.mac_blob }}
+          MAC_DIGEST: ${{ inputs.mac_digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          extra=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
+            pin=$(python3 scripts/cas-actions.py receive "$MAC_BLOB" "$MAC_DIGEST" "$RUNNER_TEMP/from-mac")
+            extra=(--remote "$RUNNER_TEMP/from-mac" --pin "$pin")
+          fi
+          unset GH_TOKEN
+          python3 scripts/bench-cas.py target/debug/citrus --export "$RUNNER_TEMP/cas-export" "${extra[@]}"
+      - name: Publish the public fixture from main
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: citrus-cas-macos
+          path: ${{ runner.temp }}/cas-export
+          retention-days: 7
+          if-no-files-found: error
       - name: Upload checked Mac binary
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7

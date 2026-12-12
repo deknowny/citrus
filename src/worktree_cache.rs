@@ -13,12 +13,13 @@ use sha2::{Digest, Sha256};
 pub enum Kind {
     Pnpm,
     Cargo,
+    Xcode,
     Bazel,
     Next,
     IosArtifacts,
 }
 
-fn root() -> Result<PathBuf> {
+pub(super) fn root() -> Result<PathBuf> {
     let path = if let Some(value) = std::env::var_os("CITRUS_WORKTREE_CACHE") {
         PathBuf::from(value)
     } else {
@@ -56,21 +57,32 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
     field(std::env::consts::ARCH.as_bytes());
     match kind {
         Kind::Pnpm => {}
-        Kind::Bazel => {
+        Kind::Bazel | Kind::Cargo | Kind::Xcode | Kind::IosArtifacts => {
             if let Ok(origin) = repo.git(&["remote", "get-url", "origin"]) {
                 field(origin.as_bytes());
             } else {
                 field(repo.common.as_os_str().as_encoded_bytes());
             }
         }
-        Kind::Cargo | Kind::Next | Kind::IosArtifacts => {
-            field(repo.common.as_os_str().as_encoded_bytes())
-        }
+        Kind::Next => field(repo.common.as_os_str().as_encoded_bytes()),
     }
-    // Cargo and Next embed absolute source paths and maintain mutable build
-    // state. Bazel's disk cache and pnpm's store already address blobs by content.
-    if matches!(kind, Kind::Cargo | Kind::Next) {
+    // A single lease guards each mutable target. Next embeds checkout paths.
+    if matches!(kind, Kind::Next) {
         field(repo.root.as_os_str().as_encoded_bytes());
+    }
+    if matches!(kind, Kind::Xcode) {
+        let version = Command::new("xcodebuild").arg("-version").output()?;
+        anyhow::ensure!(version.status.success(), "xcodebuild -version failed");
+        field(&version.stdout);
+        for var in [
+            "DEVELOPER_DIR",
+            "SDKROOT",
+            "TOOLCHAINS",
+            "OTHER_SWIFT_FLAGS",
+            "OTHER_CFLAGS",
+        ] {
+            field(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
+        }
     }
     for input in inputs {
         field(input.as_os_str().as_encoded_bytes());
@@ -82,6 +94,7 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
 const GIB: u64 = 1 << 30;
 
 const KINDS: &[(&str, u64)] = &[
+    ("cas", 16),
     ("deps", 10),
     ("cargo", 12),
     ("next", 6),
@@ -230,6 +243,15 @@ fn evict(root: &Path, limit: u64, include_docker: bool) -> Result<()> {
             continue;
         }
         if last_used(&path) != used {
+            continue;
+        }
+        if category == "cas" && limit > 0 && category_limit(category) > 0 {
+            let excess = total
+                .saturating_sub(limit)
+                .max(used_by_kind.saturating_sub(category_limit(category)));
+            let freed = crate::cas::trim(&path, excess)?;
+            total = total.saturating_sub(freed);
+            *used_by_kind = used_by_kind.saturating_sub(freed);
             continue;
         }
         match fs::remove_dir_all(&path) {
@@ -415,7 +437,7 @@ fn docker_used(path: &Path) -> Option<std::time::SystemTime> {
 
 /// A large dependency store can contain hundreds of thousands of files.
 /// Bound the cost of measuring it across concurrent worktrees.
-fn periodic_gc(root: &Path, limit: u64) -> Result<()> {
+pub(super) fn periodic_gc(root: &Path, limit: u64) -> Result<()> {
     let _guard = match lock(&root.join(".gc.lock"), true) {
         Ok(guard) => guard,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -461,6 +483,7 @@ pub(crate) fn with_data<T>(
         match kind {
             Kind::Pnpm => "deps",
             Kind::Cargo => "cargo",
+            Kind::Xcode => "ios",
             Kind::Bazel => "bazel",
             Kind::Next => "next",
             Kind::IosArtifacts => "ios_artifacts",
@@ -477,7 +500,25 @@ pub(crate) fn with_data<T>(
 pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) -> Result<i32> {
     let (program, args) = argv.split_first().context("missing build command")?;
     with_data(kind, inputs, limit_gib, |data| {
-        run_cached(kind, data, program, args)
+        let data = if matches!(kind, Kind::Xcode) {
+            let mut flags = Sha256::new();
+            for arg in args {
+                flags.update(arg.as_encoded_bytes());
+                flags.update([0]);
+            }
+            data.join(hex::encode(flags.finalize()))
+        } else {
+            data.to_owned()
+        };
+        let result = run_cached(kind, &data, program, args)?;
+        #[cfg(target_os = "macos")]
+        if result == 0
+            && matches!(kind, Kind::Cargo | Kind::Xcode)
+            && let Err(error) = crate::cas::intern_build(&data)
+        {
+            eprintln!("Citrus: artifact sharing skipped: {error:#}");
+        }
+        Ok(result)
     })
 }
 
@@ -499,6 +540,26 @@ fn run_cached(kind: Kind, data: &Path, program: &OsString, args: &[OsString]) ->
         }
         Kind::Cargo => {
             command.env("CARGO_TARGET_DIR", data);
+        }
+        Kind::Xcode => {
+            anyhow::ensure!(
+                Path::new(program)
+                    .file_name()
+                    .is_some_and(|p| p == "xcodebuild")
+                    && !args.iter().any(|arg| arg == "-derivedDataPath"),
+                "expected xcodebuild without -derivedDataPath"
+            );
+            command
+                .arg("-derivedDataPath")
+                .arg(data)
+                .arg(format!(
+                    "CLANG_MODULE_CACHE_PATH={}/ModuleCache.noindex",
+                    data.display()
+                ))
+                .arg(format!(
+                    "SWIFT_MODULE_CACHE_PATH={}/ModuleCache.noindex",
+                    data.display()
+                ));
         }
         Kind::Bazel => {
             command.env("CITRUS_BAZEL_DISK_CACHE", data);
@@ -556,24 +617,26 @@ fn run_cached(kind: Kind, data: &Path, program: &OsString, args: &[OsString]) ->
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn clone(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let dest = CString::new(dest.as_os_str().as_bytes())?;
+    // SAFETY: both C strings are NUL-terminated and live throughout the call.
+    if unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Dedupe committed regular files without sharing writable inodes with other worktrees.
 #[cfg(target_os = "macos")]
 pub fn share(directory: &Path) -> Result<i32> {
-    use std::ffi::CString;
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-
-    fn clone(source: &Path, dest: &Path) -> io::Result<()> {
-        let source = CString::new(source.as_os_str().as_bytes())?;
-        let dest = CString::new(dest.as_os_str().as_bytes())?;
-        // SAFETY: both C strings are NUL-terminated and live throughout the call.
-        if unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
 
     let repo = crate::repo::Repo::discover()?;
     if directory.as_os_str().is_empty()
