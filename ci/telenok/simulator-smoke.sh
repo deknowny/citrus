@@ -87,6 +87,10 @@ if ! kill -0 "$pid"; then
     done
     xcrun simctl spawn "$device" log show --last 1m --style compact \
         --predicate "eventMessage CONTAINS[c] '$bundle' OR process == 'ReportCrash'" > "$output/launch-services.log" 2>&1 || true
+    app_data=$(xcrun simctl get_app_container "$device" "$bundle" data || true)
+    codesign -d --entitlements "$output/effective.plist" --xml "$app" 2>/dev/null || true
+    python3 ci/telenok/simulator-database-diagnostics.py "$device" "$bundle" "$app_data" "$output/effective.plist" \
+        > "$output/database-diagnostics.log" 2>&1 || true
     echo "The application exited during the launch check" >&2
     exit 1
 fi

@@ -1,7 +1,7 @@
-name: Compare the optimized Bazel and Citrus simulator launches
+name: Inspect the database startup failure on both public debug IPAs
 on:
   push:
-    branches: [codex-ios-paired-simulator-launch]
+    branches: [codex-ios-debug-database-diagnostics]
 
 permissions:
   actions: read
@@ -24,8 +24,8 @@ jobs:
           persist-credentials: false
       - name: Fetch and identify the public simulator IPAs
         run: |
-          gh run download 48938848710 --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-bazel-reference --dir "$RUNNER_TEMP/launch-bazel/stage/bazel-out"
-          gh run download 48946385895 --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-ipa --dir "$RUNNER_TEMP/launch-citrus/stage/bazel-out"
+          gh run download 48944486985 --repo "$GITHUB_REPOSITORY" --name ios-debug-bazel-reference-ipa --dir "$RUNNER_TEMP/launch-bazel/stage/bazel-out"
+          gh run download 48944486985 --repo "$GITHUB_REPOSITORY" --name ios-debug-citrus-candidate-ipa --dir "$RUNNER_TEMP/launch-citrus/stage/bazel-out"
           gh run download "$CI_GRAPH_RUN" --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$RUNNER_TEMP/graph"
           chmod +x "$RUNNER_TEMP/graph/citrus-candidate"
           for builder in bazel citrus; do
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: optimized-paired-launch
+          name: debug-database-paired-launch
           path: |
             ${{ runner.temp }}/launch-*/*.log
             ${{ runner.temp }}/launch-*/ipa-sha256.txt
