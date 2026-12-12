@@ -41,49 +41,61 @@ static bool withinMemory(int group, unsigned long long bytes) {
     return true;
 }
 
+static const char *reason = "unknown";
+static int blocked(const char *why) { reason = why; return 0; }
+
 static bool registered(void) {
     struct stat flag;
-    if (lstat(CONTROL "paused", &flag) == 0 || errno != ENOENT) return 0;
-    if (lstat("/Library/CitrusBorrowed/session/registered", &flag) || !S_ISREG(flag.st_mode)) return 0;
+    if (lstat(CONTROL "paused", &flag) == 0) return blocked("paused");
+    if (errno != ENOENT) return blocked("control-unreadable");
+    if (lstat("/Library/CitrusBorrowed/session/registered", &flag) || !S_ISREG(flag.st_mode))
+        return blocked("registration-missing");
     time_t now = time(NULL);
-    if (now < flag.st_mtime || now - flag.st_mtime > 25) return 0;
+    if (now < flag.st_mtime || now - flag.st_mtime > 25) return blocked("registration-expired");
     struct timeval wake = {0};
     size_t size = sizeof(wake);
     if (sysctlbyname("kern.waketime", &wake, &size, NULL, 0) ||
-        flag.st_mtime <= wake.tv_sec) return 0;
+        flag.st_mtime <= wake.tv_sec) return blocked("awaiting-post-wake-registration");
     return true;
 }
 
 static int ready(int group) {
-    if (!registered()) return 0;
     time_t now = time(NULL);
     NSProcessInfo *info = NSProcessInfo.processInfo;
-    if (info.thermalState >= NSProcessInfoThermalStateSerious ||
-        info.activeProcessorCount < 14) return 0;
+    if (info.thermalState >= NSProcessInfoThermalStateSerious) return blocked("thermal");
+    if (info.activeProcessorCount < 14) return blocked("active-cpus-below-14");
     CFTypeRef ps = IOPSCopyPowerSourcesInfo();
-    if (!ps) return 0;
+    if (!ps) return blocked("power-unavailable");
     CFStringRef power = IOPSGetProvidingPowerSourceType(ps);
     bool ac = power && CFEqual(power, CFSTR(kIOPSACPowerValue));
     CFRelease(ps);
-    if (!ac) return 0;
+    if (!ac) return blocked("battery");
     NSNumber *closed = property("IOPMrootDomain", CFSTR("AppleClamshellState"));
-    if (![closed isKindOfClass:NSNumber.class] || closed.boolValue) return 0;
+    if (![closed isKindOfClass:NSNumber.class]) return blocked("lid-unavailable");
+    if (closed.boolValue) return blocked("lid-closed");
     NSNumber *idle = property("IOHIDSystem", CFSTR("HIDIdleTime"));
-    if (![idle isKindOfClass:NSNumber.class]) return 0;
+    if (![idle isKindOfClass:NSNumber.class]) return blocked("hid-unavailable");
     struct tm local;
-    if (!localtime_r(&now, &local)) return 0;
+    if (!localtime_r(&now, &local)) return blocked("time-unavailable");
     bool full = idle.longLongValue > 600000000000LL || local.tm_hour < 7;
     int cores = full ? 13 : 8;
     double load = 0;
-    if (getloadavg(&load, 1) != 1 || load > 12 + (group ? cores : 0)) return 0;
-    if (!withinMemory(group, (full ? 18ULL : 14ULL) << 30)) return 0;
+    if (getloadavg(&load, 1) != 1) return blocked("load-unavailable");
+    if (load > 12 + (group ? cores : 0)) return blocked("high-load");
+    if (!withinMemory(group, (full ? 18ULL : 14ULL) << 30)) return blocked("memory-limit-or-unreadable");
     printf("%d\n", cores);
     return 1;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc == 2 && !strcmp(argv[1], "registered")) return registered() ? 0 : 1;
-        return argc == 2 && ready(atoi(argv[1])) ? 0 : 1;
+        if (argc != 2) return 1;
+        if (!registered()) {
+            fprintf(stderr, "%s\n", reason);
+            return 1;
+        }
+        if (!strcmp(argv[1], "registered") || ready(atoi(argv[1]))) return 0;
+        fprintf(stderr, "%s\n", reason);
+        return 2; // Fresh LAN registration. Heartbeat only, no work.
     }
 }

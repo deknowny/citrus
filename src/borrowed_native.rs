@@ -168,7 +168,23 @@ pub(super) fn poll(c: &mut Client, cpus: i32, tools: &Path) -> Result<()> {
             argv: Vec::new(),
         };
         let start = Instant::now();
-        let ok = execute_native(c, &job, &n, cpus, start, tools).unwrap_or(false);
+        log("native lease received");
+        let ok = execute_native(c, &job, &n, cpus, start, tools).unwrap_or_else(|e| {
+            let category = if e.is::<postgres::Error>() {
+                "database"
+            } else if e.is::<std::io::Error>() {
+                "local I/O"
+            } else {
+                "input or lease"
+            };
+            log(&format!("native execution failed: {category}"));
+            false
+        });
+        log(if ok {
+            "native check passed"
+        } else {
+            "returning lease"
+        });
         report(c, &job, if ok { "pass" } else { "return" }, start)?;
     }
     Ok(())

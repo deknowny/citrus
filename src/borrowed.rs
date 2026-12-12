@@ -148,20 +148,61 @@ fn root() -> Result<std::path::PathBuf> {
 
 // A fresh TLS registration is required. The probe additionally
 // checks AC, lid, thermal state, the LAN route and aggregate process-group RSS.
+fn log(message: &str) {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    eprintln!("{} borrowed: {message}", now.as_secs());
+}
+
+fn admission(code: Option<i32>, stdout: &[u8], group: u32) -> Option<i32> {
+    match code {
+        Some(0) => std::str::from_utf8(stdout)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| matches!(n, 8 | 13)),
+        Some(2) if group == 0 => Some(0),
+        _ => None,
+    }
+}
+
 fn probe(group: u32) -> Option<i32> {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     if STOP.load(Ordering::SeqCst) {
         return None;
     }
     let output = Command::new(root().ok()?.join("probe"))
         .arg(group.to_string())
-        .output()
-        .ok()?;
-    let cpus = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (output.status.success() && matches!(cpus, 8 | 13)).then_some(cpus)
+        .output();
+    let (result, state) = match output {
+        Ok(out) => {
+            let result = admission(out.status.code(), &out.stdout, group);
+            let reason = std::str::from_utf8(&out.stderr).unwrap_or("").trim();
+            let state = if let Some(n @ (8 | 13)) = result {
+                format!("eligible cpus={n}")
+            } else if !reason.is_empty()
+                && reason.len() <= 48
+                && reason
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            {
+                format!("hold {reason}")
+            } else {
+                format!("probe failed status={}", out.status)
+            };
+            (result, state)
+        }
+        Err(e) => (None, format!("probe unavailable: {}", e.kind())),
+    };
+    if let Ok(mut last) = LAST.lock()
+        && state != *last
+    {
+        log(&state);
+        *last = state;
+    }
+    result
 }
 
 // Native local workers detach their session. Stop the tree before
@@ -200,7 +241,10 @@ fn watch(
     loop {
         match beats.try_recv() {
             Ok(()) => live = Instant::now(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log("lease heartbeat disconnected");
+                break;
+            }
             Err(_) => {}
         }
         if !last.elapsed().is_ok_and(|d| d <= Duration::from_secs(8))
@@ -212,10 +256,14 @@ fn watch(
         }
         last = SystemTime::now();
         if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                log(&format!("executor exited {status}"));
+            }
             return Ok(status.success());
         }
         std::thread::sleep(Duration::from_millis(750));
     }
+    log("stopping executor: lost eligibility, lease or time limit");
     #[cfg(target_os = "macos")]
     {
         let mut pids = Vec::new();
@@ -314,13 +362,21 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
     }
+    log(&format!(
+        "start version={} pid={}",
+        pool::VERSION,
+        std::process::id()
+    ));
     while !STOP.load(Ordering::SeqCst) {
         if let Some(cpus) = probe(0).map(|n| n.min(share)) {
-            let mut c = pool::borrowed_connection(&url)?;
+            let mut c = pool::borrowed_connection(&url)
+                .inspect_err(|_| log("pool connection failed; exiting for launchd restart"))?;
             if probe(0).map(|n| n.min(share)) == Some(cpus) {
                 let tools = root()?.join("native");
                 if tools.is_dir() {
-                    native::poll(&mut c, cpus, &tools)?;
+                    native::poll(&mut c, cpus, &tools).inspect_err(|_| {
+                        log("native poll or report failed; exiting for launchd restart")
+                    })?;
                 } else {
                     let row = c.query_one(
                         "select borrowed.take_job($1,$2,$3)",
@@ -343,6 +399,7 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    log("stop requested");
     Ok(0)
 }
 
@@ -384,6 +441,15 @@ pub fn sandbox(argv: &[String]) -> Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eligibility_failure_never_grants_cpu() {
+        assert_eq!(admission(Some(2), b"13", 0), Some(0));
+        assert_eq!(admission(Some(2), b"13", 42), None);
+        assert_eq!(admission(Some(1), b"8", 0), None);
+        assert_eq!(admission(Some(0), b"9", 0), None);
+        assert_eq!(admission(Some(0), b"8\n", 0), Some(8));
+    }
+
     #[test]
     fn only_a_locked_rust_check() {
         for file in ["Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs"] {

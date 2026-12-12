@@ -11,6 +11,7 @@ set local role citrus_borrowed;
 do $$
 declare j jsonb; t text;
 begin
+    assert borrowed.take_native(0,true,'standby') is null;
     assert borrowed.take_native(9,true,'v') is null;
     j:=borrowed.take_native(8,false,'v');
     assert j->>'target'='docs.links';
@@ -18,6 +19,7 @@ begin
     assert borrowed.part(t,'tree',0)='pack'::bytea;
     assert borrowed.part(t,'foreign',0) is null;
     assert borrowed.take_native(8,true,'v') is null;
+    assert borrowed.take_native(0,true,'standby') is null;
     assert borrowed.report(t,'return',1);
     assert borrowed.part(t,'tree',0) is null;
     assert borrowed.take_native(8,false,'v') is null;

@@ -16,14 +16,16 @@ declare
     job record;
     lease uuid := gen_random_uuid();
 begin
-    if cpus_in is null or cpus_in not in (8,13) then return null; end if;
+    if cpus_in is null or cpus_in not in (0,8,13) then return null; end if;
     if web then tags:=array_append(tags,'web'); end if;
     perform pg_advisory_xact_lock(74658);
     if exists(select from citrus.jobs where agent='macbook' and state='claimed') then return null; end if;
     insert into citrus.agents(name,labels,cpus,share,budget,slots,version)
-        values('macbook',tags,cpus_in,cpus_in,cpus_in,1,ver)
-        on conflict(name) do update set labels=excluded.labels,cpus=cpus_in,share=cpus_in,
-        budget=cpus_in,slots=1,seen=now(),running=0,version=ver;
+        values('macbook',tags,14,cpus_in,cpus_in,(cpus_in>0)::int,ver)
+        on conflict(name) do update set labels=excluded.labels,cpus=excluded.cpus,share=cpus_in,
+        budget=cpus_in,slots=excluded.slots,seen=now(),running=0,version=ver;
+    -- A registered agent may be ineligible for work. Never issue it a lease.
+    if cpus_in=0 then return null; end if;
     if not exists(select from citrus.agents where name='macbook' and state='ready') then return null; end if;
     select o.*,r.commit_sha,r.version,r.profile into job
       from borrowed.offers o join citrus.jobs j using(run,check_name)
