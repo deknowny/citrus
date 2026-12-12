@@ -47,14 +47,35 @@ def macho(reader, path):
 
 
 def binary_report(ref, result):
-    first, first_sections, first_commands, _, first_sig = ref
-    second, second_sections, second_commands, _, second_sig = result
+    first, first_sections, first_commands, first_regions, first_sig = ref
+    second, second_sections, second_commands, second_regions, second_sig = result
     common = min(len(first), len(second))
     first_difference = (None if first == second else
                         next((i for i in range(common) if first[i] != second[i]), common))
     command_differences = compare(first_commands, second_commands)
     section_differences = compare(first_sections, second_sections)
+    differing_words = {}
+    for section in section_differences:
+        if first_regions.get(section) != second_regions.get(section):
+            continue
+        start, end = first_regions[section]
+        words = [(offset - start, bytes(first[offset:offset+4]).hex(), bytes(second[offset:offset+4]).hex())
+                 for offset in range(start, end, 4) if first[offset:offset+4] != second[offset:offset+4]]
+        differing_words[section] = {"count": len(words), "first": words[:48]}
+    excluded = {first_sig, *(first_regions[section] for section in differing_words)}
+    for key in command_differences:
+        if ":0x0000001b:" in key:
+            offset = int(key.rsplit(":", 1)[-1])
+            excluded.add((offset + 8, offset + 24))
+    equal_after_exclusions = len(first) == len(second)
+    cursor = 0
+    for start, end in sorted(excluded):
+        equal_after_exclusions &= first[cursor:start] == second[cursor:start]
+        cursor = end
+    equal_after_exclusions &= first[cursor:] == second[cursor:]
     return {
+        "differing_words": differing_words,
+        "remaining_bytes_equal": equal_after_exclusions,
         "sizes": {"bazel": len(first), "citrus": len(second)},
         "first_difference": first_difference,
         "changed_load_commands": command_differences,
