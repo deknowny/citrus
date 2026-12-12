@@ -792,12 +792,10 @@ fn check(
     deadline: Option<Duration>,
 ) -> Result<Outcome> {
     let mut command = citrus_in(tree)?;
-    command.args(["run", "--base", tip, "--detach", "--json"]);
-    command.env("CITRUS_RUN_PRIORITY", run_priority().to_string());
-    // The queue's checkout has no dependencies installed: checks go to the pool.
-    if crate::pool::has_live_agent() {
-        command.arg("--remote");
-    }
+    command
+        .args(["run", "--base", tip, "--detach", "--json"])
+        .env("CITRUS_PREFER_POOL", "1")
+        .env("CITRUS_RUN_PRIORITY", run_priority().to_string());
     let started = command.stderr(Stdio::inherit()).output()?;
     let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);
     let run = value["run"]["id"]

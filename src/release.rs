@@ -730,14 +730,7 @@ fn start_profile_run(
     // In the pool when it can take the work: its caches are warm. A pool that is unreachable
     // or has no agent would only fail the gate, so the checks then run on this machine.
     let mut run = std::process::Command::new(std::env::current_exe()?);
-    run.arg("run");
-    if crate::pool::has_live_agent() {
-        run.arg("--remote");
-    } else if crate::pool::url().is_some() {
-        eprintln!(
-            "{environment}: the pool is unreachable or has no agent; running the checks here"
-        );
-    }
+    run.arg("run").env("CITRUS_PREFER_POOL", "1");
     if !profile.is_empty() {
         run.args(["--profile", profile]);
     }
