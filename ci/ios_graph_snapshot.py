@@ -14,16 +14,23 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def compiled_swift_sources(graph):
+EDITABLE_INPUT_TYPES = {
+    "SwiftCompile": {".swift"},
+    "AssetCatalogCompile": {".png", ".jpg", ".jpeg"},
+    "CopyPng": {".png"},
+}
+
+
+def editable_inputs(graph):
     return {
-        str(path) for action in graph.actions if action["mnemonic"] == "SwiftCompile"
+        str(path) for action in graph.actions if (types := EDITABLE_INPUT_TYPES.get(action["mnemonic"]))
         for path in graph.inputs(action)
-        if path.suffix == ".swift" and path.parts[0] in {"Telegram", "submodules"}
+        if path.suffix in types and path.parts[0] in {"Telegram", "submodules"}
     }
 
 
 def checkout_changes(graph):
-    swift_sources = compiled_swift_sources(graph)
+    editable = editable_inputs(graph)
     status = subprocess.check_output(
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"],
     )
@@ -39,8 +46,8 @@ def checkout_changes(graph):
         if stat.S_ISLNK(mode):
             payload = os.readlink(path)
         elif stat.S_ISREG(mode):
-            if str(path) in swift_sources and set(entry[:2].strip()) == {ord("M")}:
-                # The captured compile action reads this existing source. Its
+            if str(path) in editable and set(entry[:2].strip()) == {ord("M")} and same_tracked_mode(path, mode):
+                # The captured action reads this existing regular file. Its
                 # contents belong to the action key, not the configured graph.
                 continue
             payload = file_digest(path)
@@ -48,6 +55,14 @@ def checkout_changes(graph):
             raise ValueError(f"cannot reuse a simulator graph with changed checkout entry {path}")
         changes[str(path)] = [mode, payload]
     return changes
+
+
+def same_tracked_mode(path, current_mode):
+    tracked_mode = subprocess.check_output(
+        ["git", "--literal-pathspecs", "ls-tree", "--format=%(objectmode)", "HEAD", "--", str(path)],
+        text=True,
+    ).strip()
+    return tracked_mode == ("100755" if current_mode & stat.S_IXUSR else "100644")
 
 
 def same_configured_sources(captured_commit, current_commit, graph):
@@ -63,10 +78,10 @@ def same_configured_sources(captured_commit, current_commit, graph):
     if diff.returncode:
         return False
     entries = diff.stdout.rstrip(b"\0").split(b"\0") if diff.stdout else []
-    sources = compiled_swift_sources(graph)
+    editable = editable_inputs(graph)
     for metadata, path in zip(entries[::2], entries[1::2], strict=True):
         before, after, _, _, status = metadata.removeprefix(b":").split()
-        if status != b"M" or before != after or before not in {b"100644", b"100755"} or os.fsdecode(path) not in sources:
+        if status != b"M" or before != after or before not in {b"100644", b"100755"} or os.fsdecode(path) not in editable:
             return False
     return True
 
