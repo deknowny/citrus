@@ -9,7 +9,7 @@ permissions:
 
 env:
   CI_BAZEL_RUN: '48938848710'
-  CI_CITRUS_RUN: '48934458906'
+  CI_CITRUS_RUN: '48946385895'
   CITRUS_NO_PIN: '1'
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
 
@@ -53,6 +53,14 @@ jobs:
           shasum -a 256 "$bazel_ipa" "$citrus_ipa" | tee "$report/ipa-sha256.txt"
           "$citrus" lane run heavy --priority agent-check -- python3 ci/telenok/ios-bundle-check.py \
             "$bazel_ipa" "$citrus_ipa" | tee "$report/optimized-bundle-parity.json"
+          for builder in bazel citrus; do
+            if [[ $builder == bazel ]]; then ipa=$bazel_ipa; else ipa=$citrus_ipa; fi
+            "$citrus" lane run heavy --priority agent-check -- /usr/bin/ditto -x -k "$ipa" "$RUNNER_TEMP/extracted-$builder"
+            app="$RUNNER_TEMP/extracted-$builder/Payload/Telenok.app"
+            "$citrus" lane run heavy --priority agent-check -- /usr/bin/codesign --verify --deep --strict "$app"
+            /usr/bin/codesign --display --entitlements - --xml "$app" > "$report/$builder-entitlements.plist"
+          done
+          diff -u "$report/bazel-entitlements.plist" "$report/citrus-entitlements.plist"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
