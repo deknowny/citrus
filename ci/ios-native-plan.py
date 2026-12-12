@@ -24,7 +24,7 @@ from ios_graph_snapshot import SWIFT_TL_SCHEMA, SWIFT_TL_SOURCE, SWIFT_TL_TARGET
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
 from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
-from ios_swift_sources import captured_swift_sources, current_swift_sources, refresh_swift_sources, swift_source_label
+from ios_swift_sources import TLK_MODEL, captured_tlk_model_sources, current_tlk_model_sources, refresh_tlk_model_sources
 
 
 PHASES = {
@@ -45,6 +45,7 @@ APP_VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+){1,2}")
 SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
 SWIFT_TL_FILE_COUNT = 44
 SWIFT_DRIVER_INPUT = Path(".citrus-host-tools/swiftc")
+BUNDLE_DIRECTORY_TOOL = Path(".citrus-host-tools/ios_bundle_directory.py")
 SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
 SWIFT_DRIVER_WRAPPER_FLAGS = {
     "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
@@ -433,8 +434,33 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
     else:
         destination.symlink_to(source)
 
+
+def fuse_simulator_bundle(actions, stage, target):
+    bundle, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith("/unprocessed_archive.zip")]
+    signer, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith(".ipa")]
+    archive, = bundle["outputs"]
+    if archive not in signer["inputs"] or any(archive in row["inputs"] for row in actions if row is not signer):
+        raise ValueError("the unsigned application archive has another consumer")
+    python, mode, tool, control = bundle["argv"]
+    if mode != "-B" or not tool.endswith("/bundletool/bundletool.py"):
+        raise ValueError("unexpected simulator bundle tool")
+    script = Path(signer["argv"][0]).relative_to(stage)
+    generated, = [row for row in actions if row["outputs"] == [str(script)] and "write" in row]
+    content = generated["write"]["content"]
+    unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
+    if content.count(unpack) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
+        raise ValueError("the simulator signing recipe has changed")
+    assemble = shlex.join([python, mode, str(BUNDLE_DIRECTORY_TOOL), control]) + ' "$WORK_DIR"'
+    generated["write"]["content"] = content.replace(unpack, assemble)
+    inputs = (set(signer["inputs"]) - {archive}) | set(bundle["inputs"]) | {str(BUNDLE_DIRECTORY_TOOL)}
+    signer["inputs"] = sorted(inputs)
+    signer["env"] = {**bundle["env"], **signer["env"]}
+    actions.remove(bundle)
+
+
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None, reuse_capture=False):
+               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None, reuse_capture=False,
+               fuse_bundle=False):
     selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
         raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
@@ -603,22 +629,23 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         record["inputs"] = sorted(map(str, inputs))
         actions.append(record)
 
-    if reuse_capture:
-        planned_labels = {action["label"] for action in actions}
-        for module, captured_sources in captured_swift_sources(graph, checkout).items():
-            label = swift_source_label(module)
-            if label not in planned_labels:
-                continue
-            current_sources = current_swift_sources(checkout, module)
-            if set(current_sources) == captured_sources.keys():
-                continue
-            if reference is not None:
-                raise ValueError(f"{label}: stage without a reference execroot after changing the source list")
-            refresh_swift_sources(actions, module, captured_sources, current_sources)
-            inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
-            inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
+    if reuse_capture and any(action["label"] == TLK_MODEL for action in actions):
+        captured_sources = captured_tlk_model_sources(graph)
+        if captured_sources:
+            current_sources = current_tlk_model_sources(checkout)
+            if set(current_sources) != captured_sources.keys():
+                if reference is not None:
+                    raise ValueError(f"{TLK_MODEL}: stage without a reference execroot after changing the source list")
+                refresh_tlk_model_sources(actions, captured_sources, current_sources)
+                inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
+                inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
 
     stage.mkdir(mode=0o700)
+    if fuse_bundle:
+        fuse_simulator_bundle(actions, stage, app_target)
+        tool = stage / BUNDLE_DIRECTORY_TOOL
+        tool.parent.mkdir(exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name(tool.name), tool)
     for artifact in sorted(native_sources):
         stage_input(artifact, checkout, stage, {})
     for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT} - rust_tool_inputs.keys(),
@@ -807,6 +834,7 @@ def main():
     parser.add_argument("--configuration", type=Path, help="simulator configuration used for --capture")
     parser.add_argument("--build-number", type=int, help="set CFBundleVersion when reusing an unsigned simulator capture")
     parser.add_argument("--app-version", help="set CFBundleShortVersionString when reusing an unsigned simulator capture")
+    parser.add_argument("--fuse-simulator-bundle", action="store_true", help="assemble the simulator bundle in its signing directory")
     parser.add_argument("--reference", type=Path, help="optional Bazel execution root for comparison")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
@@ -821,6 +849,8 @@ def main():
         parser.error("--build-number requires a positive integer and a simulator capture to stage")
     if args.app_version is not None and (not args.capture or args.compare or not APP_VERSION_PATTERN.fullmatch(args.app_version)):
         parser.error("--app-version requires an X.Y or X.Y.Z version and a simulator capture to stage")
+    if args.fuse_simulator_bundle and (not args.capture or args.reference or args.compare or args.phase or args.label):
+        parser.error("--fuse-simulator-bundle requires a standalone full simulator capture")
     reference = args.reference.resolve(strict=True) if args.reference else None
     stage = args.stage.resolve()
     if args.compare:
@@ -842,6 +872,7 @@ def main():
         plan = stage_plan(
             graph, reference, stage, set(args.label), developer_dir, phases,
             app_target=app_target, build_number=args.build_number, app_version=args.app_version, reuse_capture=bool(args.capture),
+            fuse_bundle=args.fuse_simulator_bundle,
         )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
