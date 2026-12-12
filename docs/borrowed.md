@@ -81,3 +81,19 @@ the owner's home or remote networking. It receives a ticket-scoped snapshot,
 a pinned executor and an isolated PostgreSQL instance. The condition sandbox
 has no external network or file writes. An update may lower the installed
 resource ceilings. It cannot grant an extra slot or bypass the fixed probe.
+
+## Availability and measurements
+
+Home calls `borrowed.prefer_native()` periodically before and after staging.
+Only already approved Cargo work can receive a first attempt. Limit reservation
+to free slots and restore the original requirements on claim. A subsequent
+sweep releases unused preferences once 25 seconds have elapsed or the laptop
+has become unavailable. Keep this sweep active while preferences exist.
+
+Apply cpu.sql for optional authenticated registration samples. Send one
+X-Citrus-CPU header with the service UID's sampled CPU percent divided by the
+machine CPU count. Do not send process identifiers, arguments or names.
+The CLI treats borrowed readings older than 40 seconds as unavailable.
+Older fixed registration clients send no metric. A signed task update cannot
+modify those clients. Slot occupancy comes from leases and measures a
+different quantity.

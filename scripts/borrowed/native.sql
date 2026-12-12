@@ -9,6 +9,49 @@ create table if not exists borrowed.offers (
     primary key(run,check_name),
     foreign key(run,check_name) references citrus.jobs on delete cascade
 );
+-- Home periodically offers at most the free slots to the laptop first.
+-- Remember original requirements and relinquish the preference on claim,
+-- expiry or loss of eligibility. Never reserve a release, a retry or a DB suite.
+create table if not exists borrowed.preference (
+    run text, check_name text, original text[] not null, until_at timestamptz not null,
+    primary key(run, check_name),
+    foreign key(run,check_name) references citrus.jobs on delete cascade
+);
+revoke all on borrowed.preference from public,citrus_borrowed;
+create or replace function borrowed.prefer_native() returns void
+language plpgsql set search_path=pg_catalog,pg_temp as $$
+declare available integer;
+begin
+    perform pg_advisory_xact_lock(74658);
+    select greatest(0,slots-running) into available from citrus.agents
+    where name='macbook' and state='ready' and seen>now()-interval '20 seconds';
+    update citrus.jobs j set requires=p.original from borrowed.preference p
+    where j.run=p.run and j.check_name=p.check_name
+      and j.requires=array_append(p.original,'borrowed')
+      and (p.until_at<=now() or coalesce(available,0)=0 or j.state<>'queued');
+    available:=coalesce(available,0)-(select count(*) from borrowed.preference p
+        join citrus.jobs j using(run,check_name)
+        where j.state='queued' and j.requires=array_append(p.original,'borrowed'));
+    if available<=0 then return; end if;
+    with picks as (
+        select j.run,j.check_name,j.requires from borrowed.offers o
+        join citrus.jobs j using(run,check_name) join citrus.runs r on r.id=j.run
+        join citrus.agents a on a.name='macbook'
+        where r.state='open' and j.state='queued' and j.resource_class='cargo'
+          and r.priority<20 and j.outputs='{}' and j.requires <@ a.labels
+          and not ('borrowed'=any(j.requires)) and j.check_name not like '%.db'
+          and not exists(select from borrowed.inputs i where i.run=j.run and i.check_name=j.check_name)
+          and not exists(select from borrowed.preference p where p.run=j.run and p.check_name=j.check_name)
+        order by r.priority desc,r.created,j.check_name limit available for update of j skip locked
+    ), reserved as (
+        insert into borrowed.preference select run,check_name,requires,now()+interval '25 seconds'
+        from picks returning *
+    )
+    update citrus.jobs j set requires=array_append(j.requires,'borrowed') from reserved p
+    where j.run=p.run and j.check_name=p.check_name;
+end $$;
+revoke all on function borrowed.prefer_native() from public,citrus_borrowed;
+
 -- Multiple slots share an agent heartbeat. A healthy sibling must not keep
 -- an abandoned ticket alive. Legacy workers still use the one-lease API.
 alter table borrowed.inputs add column if not exists worker_slot int;
@@ -83,12 +126,15 @@ begin
         and (web or j.check_name !~ '^web')
         and j.outputs='{}' and not exists(select from borrowed.inputs i
             where i.run=j.run and i.check_name=j.check_name)
-      order by r.priority desc,r.created,j.check_name limit 1 for update of j skip locked;
+      order by r.priority desc, ('borrowed'=any(j.requires)) desc,
+        (j.resource_class='cargo') desc nulls last,r.created,j.check_name limit 1 for update of j skip locked;
     if not found then return null; end if;
     insert into borrowed.inputs(run,check_name,files,argv,ticket,worker_slot,last_beat)
         values(job.run,job.check_name,'{}','{native}',lease,
                case when lane>=0 then lane end,case when lane>=0 then now() end);
-    update citrus.jobs set state='claimed', agent='macbook',claimed=now()
+    update citrus.jobs set state='claimed', agent='macbook',claimed=now(),
+        requires=coalesce((select p.original from borrowed.preference p where
+            p.run=job.run and p.check_name=job.check_name and array_append(p.original,'borrowed')=requires),requires)
       where run=job.run and check_name=job.check_name;
     update citrus.agents set running=busy+1 where name='macbook';
     insert into citrus.events(run,agent,line) values(job.run,'macbook','CITRUS_RUNNING'),

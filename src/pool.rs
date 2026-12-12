@@ -995,7 +995,7 @@ pub struct AgentRow {
     pub slots: i32,
     pub state: String,
     pub running: i32,
-    pub load: f32,
+    pub load: Option<f32>,
     pub budget: f32,
     pub throttle: String,
     pub lock_status: String,
@@ -1018,7 +1018,10 @@ pub fn overview() -> Result<Overview> {
     let mut client = connect(&url)?;
     let agents = client
         .query(
-            "select name, labels, container, cpus, share, slots, state, running, load, version,
+            "select name, labels, container, cpus, share, slots, state, running,
+                    case when not ('borrowed'=any(labels)) or
+                       (resources->>'cpu_sample_at')::timestamptz > now()-interval '40 seconds'
+                       then load end, version,
                     extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
              from citrus.agents order by name",
             &[],

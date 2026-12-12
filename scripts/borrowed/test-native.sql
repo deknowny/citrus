@@ -77,3 +77,25 @@ begin
     assert (select running=0 from citrus.agents where name='macbook');
 end $$;
 rollback;
+
+begin;
+insert into citrus.runs(id,repo,commit_sha,ref_name,version,priority) values
+ ('prefer','test','abc','test','pin',0);
+insert into citrus.jobs(run,check_name,resource_class) values
+ ('prefer','docs.links','heavy'),('prefer','misc.clippy','cargo'),('prefer','userbot.clippy','cargo');
+insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable');
+do $$
+declare j jsonb;
+begin
+    perform borrowed.take_slot(8,2,0,false,'v');
+    insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run='prefer';
+    perform borrowed.prefer_native();
+    assert (select count(*) from citrus.jobs where run='prefer' and 'borrowed'=any(requires))=2;
+    j:=borrowed.take_slot(8,2,0,false,'v');
+    assert j->>'target'='misc.clippy';
+    assert borrowed.report_slot(j->>'ticket','return',1);
+    update borrowed.preference set until_at=now()-interval '1 second';
+    perform borrowed.prefer_native();
+    assert not exists(select from citrus.jobs where run='prefer' and 'borrowed'=any(requires));
+end $$;
+rollback;

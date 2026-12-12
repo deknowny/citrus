@@ -1362,13 +1362,18 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             agent.state.clone()
         };
         println!(
-            "  {:<20} {:<12} {:>2}/{:<2} CPUs · {} at once · load {:.1}{} · {}",
+            "  {:<20} {:<12} {:>2}/{:<2} CPUs · {} at once · {}{} · {}",
             agent.name,
             state,
             agent.share,
             agent.cpus,
             agent.slots,
-            agent.load,
+            match agent.load {
+                Some(n) if agent.labels.iter().any(|label| label == "borrowed") =>
+                    format!("CPU {:.1}%", 100.0 * n / agent.cpus.max(1) as f32),
+                Some(n) => format!("load {n:.1}"),
+                None => "CPU n/a".to_string(),
+            },
             if agent.budget > 0.0 && agent.budget + 0.05 < agent.share as f32 {
                 format!(
                     " · limited to {:.1} CPUs{}",
