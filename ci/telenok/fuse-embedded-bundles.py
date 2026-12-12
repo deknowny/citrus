@@ -1,3 +1,20 @@
+def direct_bundle_script(content, python, mode, control, *, store_archive=False):
+    unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
+    test_archive = 'unzip -t -qq "$OUTPUT_PATH"'
+    if content.count(unpack) != 1 or content.count(test_archive) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
+        raise ValueError("the simulator signing recipe has changed")
+    tool = [python, mode, str(BUNDLE_DIRECTORY_TOOL)]
+    assemble = shlex.join([*tool, control]) + ' "$WORK_DIR"'
+    verify = shlex.join([*tool, "--verify"]) + ' "$OUTPUT_PATH"'
+    if store_archive:
+        # The app bundler reopens embedded ZIPs before compressing the IPA.
+        content = content.replace("readonly SHOULD_COMPRESS=1\n", "readonly SHOULD_COMPRESS=0\n")
+    return (
+        content.replace(unpack, assemble).replace(test_archive, verify)
+        .replace("Verify the CRC checksums in the zip file by running unzip -t", "Verify the CRC of each archive entry")
+    )
+
+
 def fuse_simulator_bundle(actions, stage, target):
     bundles = [row for row in actions if row["outputs"][0].endswith("/unprocessed_archive.zip")]
     if not any(row["label"] == target for row in bundles):
@@ -18,7 +35,9 @@ def fuse_simulator_bundle(actions, stage, target):
             raise ValueError(f"{archive}: unexpected simulator bundle tool")
         script = Path(signer["argv"][0]).relative_to(stage)
         generated = writes[str(script)]
-        generated["content"] = direct_bundle_script(generated["content"], python, mode, control)
+        generated["content"] = direct_bundle_script(
+            generated["content"], python, mode, control, store_archive=output.endswith(".zip"),
+        )
         inputs = (set(signer["inputs"]) - {archive}) | set(bundle["inputs"]) | {str(BUNDLE_DIRECTORY_TOOL)}
         signer["inputs"] = sorted(inputs)
         signer["env"] = {**bundle["env"], **signer["env"]}

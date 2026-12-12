@@ -8,6 +8,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from zipfile import ZipFile
 
 
 capture, config, output, recipe = map(Path, sys.argv[1:])
@@ -26,7 +27,13 @@ def build(name, recipes):
 
 
 def packaged_entries(stage, filenames):
-    results = {name: planner.artifact_contents(stage / name) for name in filenames}
+    results = {}
+    for name in filenames:
+        archive = stage / name
+        results[name] = planner.artifact_contents(archive)
+        with ZipFile(archive) as compressed:
+            results[name]['entry_modes'] = {item.filename: item.external_attr for item in compressed.infolist()}
+
     ipa, = [name for name in filenames if name.endswith('.ipa')]
     with tempfile.TemporaryDirectory() as extraction:
         subprocess.run(['/usr/bin/ditto', '-x', '-k', stage / ipa, extraction], check=True)
@@ -63,6 +70,7 @@ print('Populate the common stage', flush=True)
 build('prime', trials['application'])
 
 samples = {name: [] for name in trials}
+archive_bytes = {}
 for index in range(3):
     order = list(trials)
     if index % 2:
@@ -79,6 +87,8 @@ for index in range(3):
         assert packaging <= rebuilt <= packaging + scripts, (packaging, rebuilt)
         samples[name].append(measured['seconds'])
         if index == 0:
+            archive_bytes[name] = sum((stage / row['outputs'][0]).stat().st_size for row in recipes['actions']
+                                      if row['outputs'][0] in unsigned | signed)
             entries = packaged_entries(stage, signed)
             if name == 'application':
                 baseline = entries
@@ -86,7 +96,7 @@ for index in range(3):
                 assert entries == baseline, [path for path in signed if entries[path] != baseline[path]]
         print(name, measured['seconds'], flush=True)
 
-result = {'seconds': samples, 'median': {key: statistics.median(values) for key, values in samples.items()},
+result = {'seconds': samples, 'archive_bytes': archive_bytes, 'median': {key: statistics.median(values) for key, values in samples.items()},
           'entries_compared': {Path(path).name: len(row['entries']) for path, row in baseline.items()}}
 (output / 'embedded-bundles.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))
