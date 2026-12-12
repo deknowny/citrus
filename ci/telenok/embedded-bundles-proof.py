@@ -11,7 +11,8 @@ import tempfile
 
 capture, config, output, recipe = map(Path, sys.argv[1:])
 sys.path.insert(0, str(recipe))
-spec = importlib.util.spec_from_file_location('planning', recipe / 'ios-native-plan.py')
+planner_path = Path(__file__).with_name('optimized-plan.py')
+spec = importlib.util.spec_from_file_location('planning', planner_path)
 planner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(planner)
 
@@ -36,7 +37,7 @@ def packaged_entries(stage, filenames):
 output.mkdir()
 stage = output / 'stage'
 plan = output / 'plan.json'
-subprocess.run([sys.executable, recipe / 'ios-native-plan.py', '--capture', capture, '--configuration', config,
+subprocess.run([sys.executable, planner_path, '--capture', capture, '--configuration', config,
                 '--stage', stage, '--plan', plan], check=True)
 common = json.loads(plan.read_text())
 helper = stage / planner.BUNDLE_DIRECTORY_TOOL

@@ -9,6 +9,10 @@ def fuse_simulator_bundle(actions, stage, target):
         if len(consumers) != 1 or consumers[0]["label"] != bundle["label"]:
             raise ValueError(f"{archive}: expected one signing action to consume the unsigned archive")
         signer = consumers[0]
+        output, = signer["outputs"]
+        # A debug framework can use the bundle ZIP as-is without unpacking it.
+        if signer["argv"] == ["/bin/bash", "-c", f"cp -p '{archive}' '{output}'"]:
+            continue
         python, mode, tool, control = bundle["argv"]
         if mode != "-B" or not tool.endswith("/bundletool/bundletool.py"):
             raise ValueError(f"{archive}: unexpected simulator bundle tool")

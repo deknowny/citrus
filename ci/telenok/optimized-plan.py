@@ -24,6 +24,7 @@ from ios_graph_snapshot import SWIFT_TL_SCHEMA, SWIFT_TL_SOURCE, SWIFT_TL_TARGET
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
 from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
+from ios_swift_sources import captured_swift_sources, current_swift_sources, refresh_swift_sources, swift_source_label
 
 
 PHASES = {
@@ -34,9 +35,11 @@ PHASES = {
                   "ProcessEntitlementsFiles", "ProcessSimulatorEntitlementsFile", "ProcessDEREntitlements"},
     "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip", "Rustc", "ObjcBinarySymbolStrip",
              "FrameworkSymbolScan", "FrameworkExportedSymbols"},
+    "dsyms": {"DsymDwarf", "CompileDSYMInfoPlist", "DSYMBundleCopy"},
     "bundles": {"BundleApp", "ProcessAndSign"},
     "ipa": {"BundleApp", "ProcessAndSign", "SwiftStdlibCopy"},
 }
+SIMULATOR_PHASES = tuple(phase for phase in PHASES if phase != "dsyms")
 GENERATORS = {"FileWrite", "TemplateExpand"}
 LINK_ALIASES = {"Symlink", "SolibSymlink"}
 BUILD_NUMBER_PLIST = "//Telegram:BuildNumberInfoPlist"
@@ -46,6 +49,7 @@ APP_VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+){1,2}")
 SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
 SWIFT_TL_FILE_COUNT = 44
 SWIFT_DRIVER_INPUT = Path(".citrus-host-tools/swiftc")
+BUNDLE_DIRECTORY_TOOL = Path(".citrus-host-tools/ios_bundle_directory.py")
 SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
 SWIFT_DRIVER_WRAPPER_FLAGS = {
     "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
@@ -142,14 +146,18 @@ def replaced_bootstrap_inputs(graph, action, swift_driver=True, apple_tools=True
     return excluded
 
 
+def archive_actions(graph, target, sdk_platform):
+    return [
+        (index, path) for index, action in enumerate(graph.actions)
+        if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
+        and sdk_action(graph, action, sdk_platform)
+        for path in graph.outputs(action) if path.suffix == ".ipa"
+    ]
+
+
 def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False, native_apple_tools=False,
                            native_rust=False, sdk_platform="iPhoneSimulator"):
-    final = [
-        index for index, action in enumerate(graph.actions)
-        if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
-        and any(path.suffix == ".ipa" for path in graph.outputs(action))
-        and sdk_action(graph, action, sdk_platform)
-    ]
+    final = [index for index, _ in archive_actions(graph, target, sdk_platform)]
     if len(final) != 1:
         raise ValueError(f"expected a single {sdk_platform} IPA action for {target}, found {len(final)}")
     seen = set()
@@ -168,6 +176,31 @@ def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_dr
                      if not excluded or graph.artifact(artifact) not in excluded
                      for producer in graph.producers.get(artifact, ()))
     return seen
+
+
+def device_symbol_actions(graph, target):
+    archives = archive_actions(graph, target, "iPhoneOS")
+    if len(archives) != 1:
+        raise ValueError(f"expected a single iPhoneOS IPA action for {target}, found {len(archives)}")
+    symbol_root = archives[0][1].parent / "dSYMs"
+    pending = [
+        index for index, action in enumerate(graph.actions) if action["mnemonic"] == "DSYMBundleCopy"
+        and any(symbol_root in path.parents for path in graph.outputs(action))
+    ]
+    if not pending:
+        raise ValueError(f"no iPhoneOS dSYM bundles for {target}")
+    selected = set(pending)
+    while pending:
+        action = graph.actions[pending.pop()]
+        for artifact in graph.input_ids(action):
+            path = graph.artifact(artifact)
+            if path.suffix in {".mobileprovision", ".profile_metadata", ".entitlements"}:
+                raise ValueError(f"device dSYM action depends on signing material: {path}")
+            for index in graph.producers.get(artifact, ()):
+                if index not in selected and graph.actions[index]["mnemonic"] in PHASES["dsyms"]:
+                    selected.add(index)
+                    pending.append(index)
+    return selected
 
 
 def linker_filelists(graph, selected):
@@ -189,6 +222,10 @@ def linker_filelists(graph, selected):
 def action_slice(graph, labels, phases, app_target=None, sdk_platform="iPhoneSimulator"):
     available = (app_dependency_actions(graph, app_target, sdk_platform=sdk_platform)
                  if app_target else range(len(graph.actions)))
+    if "dsyms" in phases:
+        if not app_target or sdk_platform != "iPhoneOS":
+            raise ValueError("the dsyms phase requires a configured iPhoneOS app target")
+        available |= device_symbol_actions(graph, app_target)
     main = app_target or "//Telegram:Telegram"
     eligible = {
         index for index in available
@@ -437,6 +474,41 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
     else:
         destination.symlink_to(source)
 
+
+def direct_bundle_script(content, python, mode, control):
+    unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
+    test_archive = 'unzip -t -qq "$OUTPUT_PATH"'
+    if content.count(unpack) != 1 or content.count(test_archive) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
+        raise ValueError("the simulator signing recipe has changed")
+    tool = [python, mode, str(BUNDLE_DIRECTORY_TOOL)]
+    assemble = shlex.join([*tool, control]) + ' "$WORK_DIR"'
+    verify = shlex.join([*tool, "--verify"]) + ' "$OUTPUT_PATH"'
+    return (
+        content.replace(unpack, assemble).replace(test_archive, verify)
+        .replace("Verify the CRC checksums in the zip file by running unzip -t", "Verify the CRC of each archive entry")
+    )
+
+
+def fuse_simulator_bundle(actions, stage, target):
+    bundle, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith("/unprocessed_archive.zip")]
+    signer, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith(".ipa")]
+    archive, = bundle["outputs"]
+    if archive not in signer["inputs"] or any(archive in row["inputs"] for row in actions if row is not signer):
+        raise ValueError("the unsigned application archive has another consumer")
+    python, mode, tool, control = bundle["argv"]
+    if mode != "-B" or not tool.endswith("/bundletool/bundletool.py"):
+        raise ValueError("unexpected simulator bundle tool")
+    script = Path(signer["argv"][0]).relative_to(stage)
+    generated, = [row for row in actions if row["outputs"] == [str(script)] and "write" in row]
+    generated["write"]["content"] = direct_bundle_script(
+        generated["write"]["content"], python, mode, control,
+    )
+    inputs = (set(signer["inputs"]) - {archive}) | set(bundle["inputs"]) | {str(BUNDLE_DIRECTORY_TOOL)}
+    signer["inputs"] = sorted(inputs)
+    signer["env"] = {**bundle["env"], **signer["env"]}
+    actions.remove(bundle)
+
+
 def preserve_generated_resource_permissions(graph, selected, actions):
     """Match the bundle modes of resources materialized by Bazel actions."""
     resources = {
@@ -462,7 +534,8 @@ def preserve_generated_resource_permissions(graph, selected, actions):
 
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None):
+               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None, reuse_capture=False,
+               fuse_bundle=False):
     selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
         raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
@@ -633,10 +706,29 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         record["inputs"] = sorted(map(str, inputs))
         actions.append(record)
 
+    if reuse_capture:
+        planned_labels = {action["label"] for action in actions}
+        for module, captured_sources in captured_swift_sources(graph, checkout).items():
+            label = swift_source_label(module)
+            if label not in planned_labels:
+                continue
+            current_sources = current_swift_sources(checkout, module)
+            if set(current_sources) == captured_sources.keys():
+                continue
+            if reference is not None:
+                raise ValueError(f"{label}: stage without a reference execroot after changing the source list")
+            refresh_swift_sources(actions, module, captured_sources, current_sources)
+            inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
+            inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
+
     stage.mkdir(mode=0o700)
     if reference is None and sdk_platform == "iPhoneSimulator":
         preserve_generated_resource_permissions(graph, selected, actions)
-
+    if fuse_bundle:
+        fuse_simulator_bundle(actions, stage, app_target)
+        tool = stage / BUNDLE_DIRECTORY_TOOL
+        tool.parent.mkdir(exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name(tool.name), tool)
     for artifact in sorted(native_sources):
         stage_input(artifact, checkout, stage, {})
     for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT} - rust_tool_inputs.keys(),
@@ -825,11 +917,14 @@ def main():
     parser.add_argument("--configuration", type=Path, help="simulator configuration used for --capture")
     parser.add_argument("--build-number", type=int, help="set CFBundleVersion when reusing an unsigned simulator capture")
     parser.add_argument("--app-version", help="set CFBundleShortVersionString when reusing an unsigned simulator capture")
+    parser.add_argument("--fuse-simulator-bundle", action="store_true", help="assemble the simulator bundle in its signing directory")
     parser.add_argument("--reference", type=Path, help="optional Bazel execution root for comparison")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--phase", action="append", choices=PHASES, help="configured action group (default: clang)")
+    parser.add_argument("--phase", action="append", choices=SIMULATOR_PHASES,
+                        help="configured action group (default: clang)")
     parser.add_argument("--app-target", help="limit the configured graph to inputs of this simulator IPA")
+    parser.add_argument("--device-symbols", action="store_true", help="assemble iPhone dSYMs from built link outputs")
     parser.add_argument("--label", action="append", default=[], help="select one or more configured action labels")
     parser.add_argument("--compare", action="store_true", help="compare the already built stage")
     args = parser.parse_args()
@@ -839,6 +934,10 @@ def main():
         parser.error("--build-number requires a positive integer and a simulator capture to stage")
     if args.app_version is not None and (not args.capture or args.compare or not APP_VERSION_PATTERN.fullmatch(args.app_version)):
         parser.error("--app-version requires an X.Y or X.Y.Z version and a simulator capture to stage")
+    if args.fuse_simulator_bundle and (not args.capture or args.reference or args.compare or args.phase or args.label):
+        parser.error("--fuse-simulator-bundle requires a standalone full simulator capture")
+    if args.device_symbols and (args.capture or args.compare or not args.app_target or not args.reference or args.label or args.phase):
+        parser.error("--device-symbols requires --aquery, --app-target and --reference")
     reference = args.reference.resolve(strict=True) if args.reference else None
     stage = args.stage.resolve()
     if args.compare:
@@ -853,13 +952,14 @@ def main():
         graph_path = args.capture / "aquery.json" if args.capture else args.aquery
         graph = ActionGraph(json.loads(graph_path.read_text()))
         app_target = args.app_target
-        phases = args.phase or ("clang",)
+        phases = ("dsyms",) if args.device_symbols else args.phase or ("clang",)
         if args.capture:
             app_target = load_simulator_capture(args.capture, graph, graph_path, args.configuration, developer_dir)
-            phases = args.phase or ("resources", "swift", "clang", "link", "bundles", "ipa")
+            phases = args.phase or SIMULATOR_PHASES
         plan = stage_plan(
             graph, reference, stage, set(args.label), developer_dir, phases,
-            app_target=app_target, build_number=args.build_number, app_version=args.app_version,
+            app_target=app_target, build_number=args.build_number, app_version=args.app_version, reuse_capture=bool(args.capture),
+            fuse_bundle=args.fuse_simulator_bundle, sdk_platform="iPhoneOS" if args.device_symbols else "iPhoneSimulator",
         )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
