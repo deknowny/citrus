@@ -732,17 +732,15 @@ fn check(
     deadline: Option<Duration>,
 ) -> Result<Outcome> {
     let mut command = citrus_in(tree)?;
-    command.args(["run", "--base", tip, "--detach", "--json"]);
+    command
+        .args(["run", "--base", tip, "--detach", "--json"])
+        .env("CITRUS_PREFER_POOL", "1");
     let priority = std::env::var("CITRUS_RUN_PRIORITY")
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or_default()
         .max(crate::lanes::MERGE_QUEUE);
     command.env("CITRUS_RUN_PRIORITY", priority.to_string());
-    // The queue's checkout has no dependencies installed: checks go to the pool.
-    if crate::pool::has_live_agent() {
-        command.arg("--remote");
-    }
     let started = command.stderr(Stdio::inherit()).output()?;
     let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);
     let run = value["run"]["id"]
