@@ -32,6 +32,14 @@ if [ "$target" = telenok.connlab-unit ]; then
     (cd "$work"; echo '1bfdc7f67db265280110d0e575e09fd65ca40f5a38ec1832004286ec9a2f7e60  connlab.tar' | shasum -a 256 -c -)
     tar -xf "$work/connlab.tar" -C "$CARGO_HOME"
 fi
+# Home supplies the standalone macOS arm64 protoc 36.2 outside the tree.
+# Bind its bytes to this signed release before letting build scripts use it.
+if git cat-file -e 27f049397c135880626b339dfa715d172388b4f2 2>/dev/null; then
+    export PROTOC="$work/protoc"
+    git cat-file blob 27f049397c135880626b339dfa715d172388b4f2 >"$PROTOC"
+    (cd "$work"; echo '765ccb18be73e565bfc3e2ad94e85039ca28f928b3e62b487e51b7b8fdf1dcfb  protoc' | shasum -a 256 -c -)
+    chmod 500 "$PROTOC"
+fi
 "$CITRUS_BIN" --version | grep -F "$pin" >/dev/null
 if [ -f vendor/teloxide-core.patch ] && [ -d "$CARGO_HOME" ]; then
     tar -xzf "$tools/vendor.gz"
