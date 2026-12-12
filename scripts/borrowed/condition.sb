@@ -1,0 +1,6 @@
+(version 1)
+(allow default)
+(deny network* file-write* signal)
+(deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath (param "DATA")) (subpath (param "ROOT")))
+(allow file-read* (subpath (param "WORKER")) (subpath (string-append (param "ROOT") "/session")) (subpath (string-append (param "ROOT") "/control")))
+(deny mach-lookup (global-name "com.apple.securityd"))

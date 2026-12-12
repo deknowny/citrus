@@ -4,7 +4,7 @@
 (allow signal (target same-sandbox))
 (allow process-info* (target same-sandbox))
 (deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath (param "ROOT")) (subpath (param "DATA")))
-(allow file-read* (subpath (param "TOOLS")) (subpath (param "INPUT")))
+(allow file-read* (subpath (param "TOOLS")) (subpath (param "INPUT")) (subpath (param "WORKER")))
 (allow file-read* file-write* (subpath (param "WORK")))
 (allow file-write* (literal "/dev/null"))
 (allow network* (local unix-socket (subpath (param "WORK"))) (remote unix-socket (subpath (param "WORK"))))

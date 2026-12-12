@@ -14,6 +14,8 @@ use crate::{model::Work, pool};
 
 #[path = "borrowed_native.rs"]
 mod native;
+#[path = "borrowed_release.rs"]
+pub(crate) mod release;
 
 fn safe(path: &str) -> bool {
     !path.is_empty()
@@ -210,9 +212,34 @@ fn probe(group: u32) -> Option<i32> {
     if STOP.load(Ordering::SeqCst) {
         return None;
     }
-    let output = Command::new(root().ok()?.join("probe"))
-        .arg(group.to_string())
-        .output();
+    let mut guard = Command::new(root().ok()?.join("probe"));
+    if release::path().is_some() {
+        guard
+            .env_remove("CITRUS_BATTERY_MIN_PERCENT")
+            .env_remove("CITRUS_BATTERY_CORE_PERCENT");
+    }
+    let output = guard.arg(group.to_string()).output();
+    // A replacement may tighten the trusted probe, never waive its LAN,
+    // pause, power, temperature or aggregate memory checks.
+    let output = match (output, release::path()) {
+        (Ok(hard), Some(dir)) if hard.status.success() => {
+            let cap = admission(hard.status.code(), &hard.stdout, group)?;
+            match release::condition(&dir, group) {
+                Ok(extra)
+                    if admission(extra.status.code(), &extra.stdout, group)
+                        .is_some_and(|n| n > cap) =>
+                {
+                    Ok(hard)
+                }
+                Ok(extra) => Ok(extra),
+                Err(_) => {
+                    log("hold condition-launch-failed");
+                    return None;
+                }
+            }
+        }
+        (other, _) => other,
+    };
     let (result, state) = match output {
         Ok(out) => {
             let result = admission(out.status.code(), &out.stdout, group);

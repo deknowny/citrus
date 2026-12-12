@@ -135,7 +135,10 @@ static int ready(int group) {
     if (load > 12 + (group ? cores : 0)) return blocked("high-load");
     // All slots are children of the same Citrus process. Include every worker,
     // even after setsid(), in one shared RSS budget, also before a new claim.
-    if (!withinMemory(getppid(), (full ? 18ULL : 14ULL) << 30)) return blocked("memory-limit-or-unreadable");
+    int cap = full ? 18 : 14;
+    int gib = setting(full ? "CITRUS_IDLE_GIB" : "CITRUS_ACTIVE_GIB");
+    if (gib > 0 && gib < cap) cap = gib;
+    if (!withinMemory(getppid(), (unsigned long long)cap << 30)) return blocked("memory-limit-or-unreadable");
     if (battery) fprintf(stderr, "%s\n", reason);
     printf("%d\n", cores);
     return 1;
@@ -144,6 +147,11 @@ static int ready(int group) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 2) return 1;
+        if (!strcmp(argv[1], "self-test")) {
+            if (batteryBudget(50) != 0 || !withinMemory(getppid(), 18ULL << 30)) return 1;
+            puts("CITRUS_CONDITION_READY");
+            return 0;
+        }
         if (!registered()) {
             fprintf(stderr, "%s\n", reason);
             return 1;

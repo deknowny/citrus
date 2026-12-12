@@ -975,6 +975,11 @@ enum SelfAction {
 
 #[derive(Subcommand, Debug)]
 enum PoolAction {
+    #[command(hide = true)]
+    BorrowedTask {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Offer preemptible, restricted macOS slots.
     Borrowed {
         /// Maximum Cargo jobs. The active-user limit is always at most eight.
@@ -1007,6 +1012,9 @@ enum PoolAction {
     Binaries,
     /// Write the pool's build of a commit to a file (installers).
     Fetch {
+        /// Download only the signed MacBook channel into a private staging directory.
+        #[arg(long)]
+        borrowed: bool,
         commit: String,
         to: std::path::PathBuf,
         /// `linux-x86_64`, `macos-aarch64`…; default: this machine's.
@@ -1250,6 +1258,7 @@ fn metrics(pool: &pool::Overview) {
 
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
+        Some(PoolAction::BorrowedTask { args }) => return borrowed::release::task(args),
         Some(PoolAction::Borrowed {
             check,
             share,
@@ -1275,6 +1284,17 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             return Ok(0);
         }
         Some(PoolAction::Fetch {
+            borrowed: true,
+            commit,
+            to,
+            ..
+        }) => {
+            anyhow::ensure!(commit == "latest", "expected latest");
+            borrowed::release::fetch(to)?;
+            return Ok(0);
+        }
+        Some(PoolAction::Fetch {
+            borrowed: false,
             commit,
             to,
             platform,

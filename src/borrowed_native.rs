@@ -34,13 +34,23 @@ impl Slot {
             8 => 2,
             _ => 3,
         };
-        (total, slots.min(self.limit))
+        let configured = match total {
+            13 => setting("CITRUS_IDLE_SLOTS", 3),
+            8 => setting("CITRUS_ACTIVE_SLOTS", 2),
+            _ => slots,
+        };
+        (total, slots.min(self.limit).min(configured))
     }
     fn budget(self, raw: i32) -> i32 {
         let (total, slots) = self.capacity(raw);
         if self.index >= slots {
             return 0;
         }
+        let total = match total {
+            13 => setting("CITRUS_IDLE_JOBS", 13),
+            8 => setting("CITRUS_ACTIVE_JOBS", 8),
+            _ => total,
+        };
         // Distribute the remainder starting with the last slot.
         total / slots + i32::from(self.index >= slots - total % slots)
     }
@@ -48,6 +58,16 @@ impl Slot {
         probe(group).map(|p| self.budget(p))
     }
 }
+
+fn setting(name: &str, maximum: i32) -> i32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&n| n > 0 && n <= maximum)
+        .unwrap_or(maximum)
+}
+
+static DRAIN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
     std::thread::scope(|scope| {
@@ -58,7 +78,7 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                     limit,
                     share,
                 };
-                while !STOP.load(Ordering::SeqCst) {
+                while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
                     if let Some(raw) = probe(0)
                         && (index == 0 || slot.budget(raw) > 0)
                         && poll(url, raw, tools, slot).is_err()
@@ -208,18 +228,28 @@ fn execute_native(
     ] {
         cmd.arg("-D").arg(format!("{name}={}", path.display()));
     }
-    cmd.args([
-        "-p",
-        include_str!("../scripts/borrowed/native.sb"),
-        "/bin/bash",
-        "-c",
-        include_str!("../scripts/borrowed/native.sh"),
-        "citrus-native",
-    ])
-    .arg(tools)
-    .arg(input.path())
-    .arg(work.path())
-    .args([&n.head, &n.pin, &n.target, &n.profile]);
+    let worker = release::path();
+    cmd.arg("-D").arg(format!(
+        "WORKER={}",
+        worker.as_deref().unwrap_or(tools).display()
+    ));
+    cmd.args(["-p", include_str!("../scripts/borrowed/native.sb")]);
+    if let Some(dir) = worker {
+        cmd.env("CITRUS_NO_PIN", "1")
+            .arg(dir.join("citrus"))
+            .args(["pool", "borrowed-task"]);
+    } else {
+        cmd.args([
+            "/bin/bash",
+            "-c",
+            include_str!("../scripts/borrowed/native.sh"),
+            "citrus-native",
+        ]);
+    }
+    cmd.arg(tools)
+        .arg(input.path())
+        .arg(work.path())
+        .args([&n.head, &n.pin, &n.target, &n.profile]);
     guarded(c, job, cpus, start, cmd, |group| lane.sample(group))
 }
 
@@ -228,14 +258,28 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
     if probe(0) != Some(raw) {
         return Ok(());
     }
+    if lane.index == 0
+        && let Ok(current) = std::env::var("CITRUS_CHANNEL_GENERATION")
+    {
+        let head: i64 = c.query_one("select borrowed.generation()", &[])?.get(0);
+        if head > current.parse::<i64>()? {
+            log("signed channel changed; draining before update");
+            DRAIN.store(true, Ordering::SeqCst);
+        }
+    }
+    if DRAIN.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let (total, slots) = lane.capacity(raw);
     let cpus = lane.budget(raw);
     let web = tools.join("bin/node").is_file()
         && tools.join("pnpm/pnpm").is_file()
         && tools.join("web.tar.gz").is_file();
+    let version =
+        std::env::var("CITRUS_WORKER_VERSION").unwrap_or_else(|_| pool::VERSION.to_owned());
     let row = c.query_one(
         "select borrowed.take_slot($1,$2,$3,$4,$5)",
-        &[&total, &slots, &lane.index, &web, &pool::VERSION],
+        &[&total, &slots, &lane.index, &web, &version],
     )?;
     if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
         let n: Native = serde_json::from_value(value)?;

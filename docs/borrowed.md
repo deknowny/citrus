@@ -40,7 +40,7 @@ Missing or stale signals, a closed lid, a pause file or serious thermal
 pressure stop work. On AC, Cargo gets eight jobs and a 14 GiB RSS budget during use,
 thirteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.
 On battery, charge must exceed CITRUS_BATTERY_MIN_PERCENT (default 50).
-CITRUS_BATTERY_CORE_PERCENT selects 25, 50 (default) or 75 percent of the
+CITRUS_BATTERY_CORE_PERCENT selects 25 or 50 (default) percent of the
 eight active-use jobs. The battery budget stays at 14 GiB with one pool slot
 even at night. Install these variables in the agent launchd environment.
 Invalid settings block battery work. Apply native.sql before updating the worker.
@@ -57,3 +57,27 @@ blobs are published. Never publish credentials. A borrowed worker automatically
 uses `--from-pool` after a local miss and verifies the result before reuse.
 Toolchain, command, input paths and Citrus build must match. A stale dependency
 bundle or cache miss cannot turn a failed check into a successful one.
+
+## Signed worker updates
+
+Apply releases.sql on Home. A trusted publisher runs `citrus pool publish`
+for a clean macos-aarch64 build and signs a versioned manifest covering the
+exact binary, compiled condition probe, limits and native.sh. Keep the private
+key off the pool. Publish the channel row atomically. The borrowed role can
+read the current head through three functions and has no access to the
+binaries table or any signing key.
+
+The launchd service always runs as the non-admin user. Its fixed broker owns
+TLS, registration checks, resource ceilings and two sandbox profiles. When a
+new generation appears the broker drains leases. On restart the fixed launcher
+uses `citrus pool fetch latest DIR --borrowed` for untrusted bytes, verifies the
+signature with its installed public key and checks each digest. The new worker
+and probe must start in their sandboxes within a shared 60 seconds. Only then
+does an atomic pointer change activate the release. A failed trial retains
+the active version. A fresh generation is required to retry a rejected build.
+
+Run the mutable worker in the task sandbox with no access to the pool,
+the owner's home or remote networking. It receives a ticket-scoped snapshot,
+a pinned executor and an isolated PostgreSQL instance. The condition sandbox
+has no external network or file writes. An update may lower the installed
+resource ceilings. It cannot grant an extra slot or bypass the fixed probe.
