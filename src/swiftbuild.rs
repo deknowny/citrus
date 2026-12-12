@@ -317,9 +317,6 @@ pub(crate) struct FileStamp {
 
 impl FileStamp {
     pub(crate) fn read(path: &Path, follow: bool) -> Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-
         let metadata = if follow {
             path.metadata()?
         } else {
@@ -330,6 +327,13 @@ impl FileStamp {
             "not a regular artifact: {}",
             path.display()
         );
+        Self::from_metadata(&metadata)
+    }
+
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
         Ok(Self {
             size: metadata.len(),
             modified: metadata.modified()?,
