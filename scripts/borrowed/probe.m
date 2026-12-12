@@ -63,7 +63,7 @@ static int ready(int group) {
     struct tm local;
     if (!localtime_r(&now, &local)) return 0;
     bool full = idle.longLongValue > 600000000000LL || local.tm_hour < 7;
-    int cores = full ? 14 : 8;
+    int cores = full ? 13 : 8;
     double load = 0;
     if (getloadavg(&load, 1) != 1 || load > 12 + (group ? cores : 0)) return 0;
     if (!withinMemory(group, (full ? 18ULL : 14ULL) << 30)) return 0;

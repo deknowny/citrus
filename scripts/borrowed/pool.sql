@@ -32,7 +32,7 @@ declare
     lease uuid := gen_random_uuid();
 begin
     if p_cpus < 2 or p_cpus > 128 then return null; end if;
-    if p_cpus > (case when p_full then 14 else 8 end) then return null; end if;
+    if p_cpus > (case when p_full then 13 else 8 end) then return null; end if;
     perform pg_advisory_xact_lock(74658);
     -- A reconnect must never refresh an old lease. Let the normal stale reaper win.
     if exists (select from citrus.jobs where state='claimed' and agent=a)

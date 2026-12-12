@@ -158,7 +158,7 @@ fn probe(group: u32) -> Option<i32> {
         .trim()
         .parse()
         .ok()?;
-    (output.status.success() && matches!(cpus, 8 | 14)).then_some(cpus)
+    (output.status.success() && matches!(cpus, 8 | 13)).then_some(cpus)
 }
 
 fn watch(
@@ -231,7 +231,7 @@ fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool>
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
-    if probe(0) != Some(cpus) || !report(c, job, "beat", start)? {
+    if probe(0).is_none_or(|n| n < cpus) || !report(c, job, "beat", start)? {
         return Ok(false);
     }
     // Network stalls must never delay local pause or battery detection.
@@ -254,7 +254,11 @@ fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool>
     watch(cmd.spawn()?, cpus, &beats, probe)
 }
 
-pub fn serve(check: bool) -> Result<i32> {
+pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
+    ensure!(
+        slots == 1 && (8..=13).contains(&share),
+        "invalid slot budget"
+    );
     let url = pool::url().context("missing borrowed credentials")?;
     if check {
         let row=pool::borrowed_connection(&url)?.query_one(
@@ -269,12 +273,12 @@ pub fn serve(check: bool) -> Result<i32> {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
     }
     while !STOP.load(Ordering::SeqCst) {
-        if let Some(cpus) = probe(0) {
+        if let Some(cpus) = probe(0).map(|n| n.min(share)) {
             let mut c = pool::borrowed_connection(&url)?;
-            if probe(0) == Some(cpus) {
+            if probe(0).map(|n| n.min(share)) == Some(cpus) {
                 let row = c.query_one(
                     "select borrowed.take_job($1,$2,$3)",
-                    &[&cpus, &(cpus == 14), &pool::VERSION],
+                    &[&cpus, &(cpus > 8), &pool::VERSION],
                 )?;
                 if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
                     let job: Job = serde_json::from_value(value)?;
@@ -302,7 +306,10 @@ pub fn sandbox(argv: &[String]) -> Result<Command> {
     let sdk = root.join("sdk/bin");
     let cache = cwd.parent().context("cache")?;
     let jobs = std::env::var("CITRUS_POOL_SHARE")?;
-    ensure!(matches!(jobs.as_str(), "8" | "14"), "invalid budget");
+    ensure!(
+        jobs.parse::<i32>().is_ok_and(|n| (8..=13).contains(&n)),
+        "invalid budget"
+    );
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.env_clear()
         .env(
@@ -367,7 +374,7 @@ mod tests {
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            assert!(!watch(child, 14, &rx, |_| sample).unwrap());
+            assert!(!watch(child, 13, &rx, |_| sample).unwrap());
         }
     }
 }

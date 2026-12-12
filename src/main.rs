@@ -977,6 +977,12 @@ enum SelfAction {
 enum PoolAction {
     /// Offer one preemptible, restricted macOS slot.
     Borrowed {
+        /// Maximum Cargo jobs. The active-user limit is always at most eight.
+        #[arg(long, default_value_t = 13, value_parser = clap::value_parser!(i32).range(8..=13))]
+        share: i32,
+        /// One lease owns the entire Cargo budget.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=1))]
+        slots: i32,
         /// Verify the restricted pool connection without claiming a job.
         #[arg(long)]
         check: bool,
@@ -1244,7 +1250,11 @@ fn metrics(pool: &pool::Overview) {
 
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
-        Some(PoolAction::Borrowed { check }) => return borrowed::serve(*check),
+        Some(PoolAction::Borrowed {
+            check,
+            share,
+            slots,
+        }) => return borrowed::serve(*check, *share, *slots),
         Some(PoolAction::Drain { name }) => {
             pool::set_agent_state(name, "draining")?;
             println!("agent {name} drains: it finishes its checks and takes no more");

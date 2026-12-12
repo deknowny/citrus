@@ -29,13 +29,13 @@ or unsuccessful attempt hands the lease back once. A missing heartbeat uses
 the pool's ordinary 60-second timeout. Test the extension with test.sql on a
 clean v12 test database without active agents.
 
-Run `citrus pool borrowed` under a separate non-admin account, background QoS
-and nice 20. Install probe.m as a compiled sibling named probe, a Rust toolchain
+Run `citrus pool borrowed --share 13 --slots 1` under a separate non-admin account
+with launchd ProcessType Standard, Nice 20 and LowPriorityIO. Install probe.m as a compiled sibling named probe, a Rust toolchain
 in sdk, a locked vendor tree in vendor, and mount a bounded APFS cache at
 $HOME/cache. The owner app refreshes the Wi-Fi flag only on the approved LAN.
 Missing or stale signals, battery, a closed lid, a pause file or serious thermal
 pressure stop work. Cargo gets eight jobs and a 14 GiB RSS budget during use,
-fourteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.
+thirteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.
 A reduction returns the larger job to Home. These are parallelism and sampled
 memory budgets, not CPU affinity or a hard limit on instantaneous allocations.
 

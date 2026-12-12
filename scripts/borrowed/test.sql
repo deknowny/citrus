@@ -20,6 +20,9 @@ begin
        has_table_privilege('borrowed.policy','select') then
         raise exception 'excessive privilege';
     end if;
+    if borrowed.take_job(14,true,'test') is not null or borrowed.take_job(9,false,'test') is not null then
+        raise exception 'excessive CPU budget';
+    end if;
     ticket := borrowed.take_job(8,false,'test')->>'ticket';
     if ticket is null or borrowed.take_job(8,false,'test') is not null or
        not borrowed.report(ticket,'beat',1) or not borrowed.report(ticket,'return',1) then
@@ -31,7 +34,7 @@ begin
        borrowed.take_job(8,false,'test') is not null then
         raise exception 'ticket fencing or routing';
     end if;
-    if borrowed.take_job(14,true,'test') is not null then
+    if borrowed.take_job(13,true,'test') is not null then
         raise exception 'Xcode work offered';
     end if;
 end $$;
@@ -40,7 +43,7 @@ do $$
 begin
     if (select count(*) from citrus.jobs where state='queued' and agent is null and claimed is null)<>4
        or (select count(*) from citrus.jobs where state='done' and result='passed' and run='b')<>1
-       or not exists(select from citrus.agents where share=14 and slots=1 and labels @> '{rust,borrowed}' and not labels && '{xcode,release}') then
+       or not exists(select from citrus.agents where share=13 and slots=1 and labels @> '{rust,borrowed}' and not labels && '{xcode,release}') then
         raise exception 'unexpected queue state';
     end if;
 end $$;
