@@ -1858,7 +1858,13 @@ fn serve(
                     .map(|(_, w)| *w)
                     .max()
             {
-                let capacity = (m.available_gib / max).max(1) as usize;
+                let capacity = if m.paging() {
+                    // Modest paging with enough headroom admits one ordinary
+                    // job. The next one must wait for a quiet sample.
+                    1
+                } else {
+                    (m.available_gib / max).max(1) as usize
+                };
                 if capacity <= in_use && limit > 0 {
                     limit = 1;
                     release_only = true;
