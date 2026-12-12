@@ -1,4 +1,4 @@
-name: Telenok Citrus simulator
+name: Profile the Telenok iOS framework link
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: telenok-citrus-simulator
+  group: telenok-ios-framework-link-profile
   cancel-in-progress: false
 
 env:
@@ -187,13 +187,12 @@ jobs:
           du -sk "$output/stage" "$CITRUS_WORKTREE_CACHE" | tee "$output/disk.log"
           test ! -e bazel-out
           test ! -e build-input
-      - name: Verify the simulator signature, install and launch
-        timeout-minutes: 12
+      - name: Measure the existing TlkUI framework linker invocation
         working-directory: recipes/snapshot
         run: |
           citrus="$RUNNER_TEMP/telenok-build-inputs/citrus"
-          output="$RUNNER_TEMP/telenok-simulator"
-          "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
+          "$citrus" lane run heavy --priority agent-check -- python3 \
+            "$GITHUB_WORKSPACE/ci/telenok/host-link-profile.py" "$RUNNER_TEMP/telenok-simulator"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -201,6 +200,7 @@ jobs:
           path: |
             ${{ runner.temp }}/telenok-simulator/*.log
             ${{ runner.temp }}/telenok-simulator/build.json
+            ${{ runner.temp }}/telenok-simulator/framework-link-profile.json
             ${{ runner.temp }}/telenok-simulator/ipa-sha256.txt
             ${{ runner.temp }}/telenok-simulator/crashes/*.ips
           retention-days: 7
