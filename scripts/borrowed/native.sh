@@ -13,7 +13,7 @@ export GOMAXPROCS="$CARGO_BUILD_JOBS" UV_THREADPOOL_SIZE="$CARGO_BUILD_JOBS"
 echo "stage workspace for $target" >&2
 mkdir -p "$TMPDIR" "$CITRUS_POOL_CACHE" "$work/tree"
 case "$target" in
-    docs.*|ci.*|citrus.plan-tests) ;;
+    docs.*|ci.*|citrus.plan-tests|game.godot-headless) ;;
     *) echo "stage offline Rust dependencies" >&2; tar -xf "$tools/cargo.tar" -C "$work" ;;
 esac
 mkdir -p "$HOME/.cache/garvis"
@@ -47,6 +47,21 @@ if [[ "$target" == docs.macbook-xcode-* ]]; then
         ;;
       *) exit 1 ;;
     esac || exit 78
+    exit 0
+fi
+# The fixed broker already transports verified Git objects. Keep the Godot
+# executable outside the project's committed tree and pin it in this signed
+# recipe. The native sandbox supplies the only writable directories.
+if [[ "$target" == docs.macbook-godot-version || "$target" == game.godot-headless ]]; then
+    godot="$work/godot"
+    git cat-file blob f78df2c17aa1451d148a60294c45ca888c0fe059 >"$godot"
+    (cd "$work"; echo '407664a71b949402b52e5220a9e02c2e9f150ac7e4f2265d260f0c3cbf2483d2  godot' | shasum -a 256 -c -)
+    chmod 500 "$godot"
+    test "$("$godot" --headless --version)" = 4.7.2.stable.official.ed1daf0bf || exit 78
+    if [ "$target" = game.godot-headless ]; then
+        "$godot" --headless --path "$PWD" --import || exit 78
+        "$godot" --headless --path "$PWD" --script res://tools/test_bout.gd || exit 78
+    fi
     exit 0
 fi
 # Connlab has an independent lockfile. Home includes the eleven missing
