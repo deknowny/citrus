@@ -1,7 +1,7 @@
-name: Telenok installed simulator IPA verification
+name: Telenok simulator catalog seal verification
 on:
   push:
-    branches: [codex-ios-simulator-runtime-proof]
+    branches: [codex-ios-simulator-seal-proof]
 permissions:
   actions: read
   contents: read
@@ -27,20 +27,10 @@ jobs:
           chmod +x "$RUNNER_TEMP/app-graph/citrus"
           ipa=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
           printf '%s  %s\n' e2c925ef3821614b6cf455e28450e765a1087bbb03cf0860c019f25e5daffd9b "$ipa" | shasum -a 256 --check
-      - name: Verify the app remains running on its disposable simulator
+      - name: Verify expected catalog seal differences on the saved IPA
+        timeout-minutes: 12
         run: |
-          set -o pipefail
           output="$RUNNER_TEMP/native-app"
-          "$RUNNER_TEMP/app-graph/citrus" lane run heavy --priority agent-check -- bash ci/ios-smoke.sh "$output" 2>&1 | tee "$output/smoke.log"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: ios-public-simulator-launch-proof
-          path: |
-            ${{ runner.temp }}/native-app/smoke.log
-            ${{ runner.temp }}/native-app/app-stdout.log
-            ${{ runner.temp }}/native-app/app-stderr.log
-            ${{ runner.temp }}/native-app/launch-services.log
-            ${{ runner.temp }}/native-app/crashes/*.ips
-          if-no-files-found: warn
-          retention-days: 7
+          ipa=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
+          mkdir "$output/proof"
+          "$RUNNER_TEMP/app-graph/citrus" lane run heavy --priority agent-check -- python3 ci/telenok-simulator-seal-proof.py "$ipa" "$output/proof"
