@@ -1690,6 +1690,11 @@ fn serve(
             eprintln!("citrus agent {}: disk has room again", machine.name);
             disk_waiting = false;
         }
+        let release_reserved =
+            cfg!(target_os = "macos") && matches!(crate::lanes::heavy_release_pending(), Ok(true));
+        if release_reserved {
+            handoff.cancel_pending();
+        }
         let mut lease = Vec::new();
         if let Some((path, result)) = handoff.ready() {
             match result
@@ -1718,6 +1723,7 @@ fn serve(
         handoff_filter.defer_macos = delivery_backlog;
         normal_filter.defer_macos = delivery_backlog;
         if let Some(path) = locked
+            && !release_reserved
             && handoff.pending.is_none()
             && workers.is_empty()
             && allowed.load(Ordering::SeqCst) > 0
@@ -1777,7 +1783,13 @@ fn serve(
                 client,
                 machine,
                 limit,
-                if reserved { 10 } else { i32::MIN },
+                if release_reserved {
+                    crate::lanes::RELEASE
+                } else if reserved {
+                    10
+                } else {
+                    i32::MIN
+                },
                 locked.is_some(),
                 if lease.is_empty() {
                     &normal_filter

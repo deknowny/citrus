@@ -460,6 +460,14 @@ pub fn entries(lane: &str) -> Result<Vec<Entry>> {
     Ok(queue.entries.clone())
 }
 
+/// A release waiting for or using the Mac's heavy lane reserves the next
+/// admission across lanes. Running commands retain their existing leases.
+pub fn heavy_release_pending() -> Result<bool> {
+    Ok(entries("heavy")?
+        .iter()
+        .any(|entry| entry.priority >= RELEASE))
+}
+
 /// A command in a lane, started from under some directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Use {
@@ -685,13 +693,17 @@ fn argv(command: &[String]) -> Vec<String> {
     }
 }
 
-/// Sample only for the first eligible waiter. Missing metrics keep the gate closed.
-fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
+fn needs_cpu_headroom(github_hosted: bool, priority: i32) -> bool {
+    !github_hosted && priority < RELEASE
+}
+
+/// Sample only for the first eligible waiter. Missing safety metrics keep the gate closed.
+fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
     let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
         && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
     // A GitHub-hosted VM serves one job and has no co-located release queue.
     // Keep the lane and its lock and let the job use the VM's CPU and RAM.
-    if !github_hosted {
+    if needs_cpu_headroom(github_hosted, priority) {
         let Ok(cpus) = std::thread::available_parallelism() else {
             return Some("CPU count unavailable");
         };
@@ -700,9 +712,9 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
         {
             return Some("CPU headroom (needs two idle cores on the Mac)");
         }
-        if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
-            return Some("RAM headroom (needs 3 GiB available)");
-        }
+    }
+    if !github_hosted && !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
+        return Some("RAM headroom (needs 3 GiB available)");
     }
     let disk_gib = if github_hosted { 8 } else { 28 };
     if [cwd, home().as_path()]
@@ -851,6 +863,7 @@ pub fn run(request: &Request) -> Result<i32> {
     let mut said = false;
     let mut legacy: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
+    let reserve_xcode_for_release = request.lane == "mac-xcode" && priority < RELEASE;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
     let started = loop {
@@ -865,6 +878,9 @@ pub fn run(request: &Request) -> Result<i32> {
             };
             last_probe = Some(std::time::Instant::now());
         }
+        // Read the heavy queue before taking the mac-xcode queue lock. The
+        // heavy lane can inspect mac-xcode while trying to take the legacy lock.
+        let release_reserved = reserve_xcode_for_release && heavy_release_pending()?;
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -885,9 +901,13 @@ pub fn run(request: &Request) -> Result<i32> {
             });
         }
         let first = queue.may_start(&id, capacity);
-        let mut blocked = backlog.as_deref();
+        let mut blocked = if release_reserved {
+            Some("heavy lane reserved for release")
+        } else {
+            backlog.as_deref()
+        };
         if first && gate_heavy {
-            blocked = heavy_headroom(&here);
+            blocked = heavy_headroom(&here, priority);
             if blocked.is_none()
                 && let Some(path) = &policy.legacy_lock
             {
@@ -962,7 +982,8 @@ pub fn run(request: &Request) -> Result<i32> {
                     leave("cancelled", None, None);
                     return Ok(130);
                 }
-                if let Some(file) = try_flock(path) {
+                let release_reserved = reserve_xcode_for_release && heavy_release_pending()?;
+                if !release_reserved && let Some(file) = try_flock(path) {
                     legacy = Some(file);
                     break;
                 }
@@ -979,12 +1000,20 @@ pub fn run(request: &Request) -> Result<i32> {
                 if let Ok(mut queue) = Queue::open(request.lane) {
                     if let Some(entry) = queue.find(&id) {
                         entry.beat = now();
-                        entry.note = format!("{LEGACY_WAIT} {path}");
+                        entry.note = if release_reserved {
+                            format!("{LEGACY_WAIT} {path}; heavy lane reserved for release")
+                        } else {
+                            format!("{LEGACY_WAIT} {path}")
+                        };
                     }
                     let _ = queue.save();
                 }
                 // Short polls: a blocked lockf wakes at once when the lock frees.
                 for _ in 0..5 {
+                    if reserve_xcode_for_release && heavy_release_pending()? {
+                        std::thread::sleep(POLL);
+                        break;
+                    }
                     if let Some(file) = try_flock(path) {
                         legacy = Some(file);
                         break;
@@ -1951,6 +1980,14 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releases_do_not_wait_for_idle_cpu_cores() {
+        assert!(!needs_cpu_headroom(false, RELEASE));
+        assert!(needs_cpu_headroom(false, MERGE_QUEUE));
+        assert!(needs_cpu_headroom(false, 0));
+        assert!(!needs_cpu_headroom(true, 0));
+    }
 
     #[test]
     fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
