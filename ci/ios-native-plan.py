@@ -448,10 +448,16 @@ def fuse_simulator_bundle(actions, stage, target):
     generated, = [row for row in actions if row["outputs"] == [str(script)] and "write" in row]
     content = generated["write"]["content"]
     unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
-    if content.count(unpack) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
+    test_archive = 'unzip -t -qq "$OUTPUT_PATH"'
+    if content.count(unpack) != 1 or content.count(test_archive) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
         raise ValueError("the simulator signing recipe has changed")
-    assemble = shlex.join([python, mode, str(BUNDLE_DIRECTORY_TOOL), control]) + ' "$WORK_DIR"'
-    generated["write"]["content"] = content.replace(unpack, assemble)
+    tool = [python, mode, str(BUNDLE_DIRECTORY_TOOL)]
+    assemble = shlex.join([*tool, control]) + ' "$WORK_DIR"'
+    verify = shlex.join([*tool, "--verify"]) + ' "$OUTPUT_PATH"'
+    generated["write"]["content"] = (
+        content.replace(unpack, assemble).replace(test_archive, verify)
+        .replace("Verify the CRC checksums in the zip file by running unzip -t", "Verify the CRC of each archive entry")
+    )
     inputs = (set(signer["inputs"]) - {archive}) | set(bundle["inputs"]) | {str(BUNDLE_DIRECTORY_TOOL)}
     signer["inputs"] = sorted(inputs)
     signer["env"] = {**bundle["env"], **signer["env"]}

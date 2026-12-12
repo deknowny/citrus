@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import stat
 import sys
+import zipfile
 
 from tools.bundletool.bundletool import Bundler
 
@@ -52,6 +53,19 @@ def build_directory(control, destination):
         bundle._add_zip_contents(archive["src"], archive["dest"], writer, False)
 
 
+def verify_archive(path):
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if len(set(names)) != len(names):
+            raise ValueError(f"{path}: duplicate ZIP entry")
+        invalid = archive.testzip()
+        if invalid is not None:
+            raise ValueError(f"{path}: invalid CRC in {invalid}")
+
+
 if __name__ == "__main__":
-    control, destination = map(Path, sys.argv[1:])
-    build_directory(json.loads(control.read_text()), destination)
+    command, destination = sys.argv[1:]
+    if command == "--verify":
+        verify_archive(Path(destination))
+    else:
+        build_directory(json.loads(Path(command).read_text()), Path(destination))
