@@ -226,6 +226,17 @@ queue holding admission. Queue and release commands inherit their priority
 from the requester through the pool worker. Install the agent shims on the Mac
 so native pool checks use the host lane dispatcher alongside pinned executors.
 
+The shared Mac lease gives ready release commands priority after they enter a
+local lane. A release already running is protected by its lease. A queue entry
+still going through checks does not reserve the `heavy` lane.
+
+An ordinary `citrus lane run heavy` can hand a Cargo test or Clippy check,
+Node test, or pnpm check to a free native pool slot. The command must match
+one portable check declared in the checkout root and have no declared output
+files. The pool runs the declared check against the checkout snapshot. Use
+`citrus lane run heavy --local` when the command needs the current machine or
+shell environment. An existing `citrus run --local` stays local.
+
 For a clean checkout at a commit already in its merge queue, `citrus lane run
 mac-xcode` prints the matching `citrus queue wait <id>` command. The queue
 checks the branch in its merged context.

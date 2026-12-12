@@ -22,6 +22,7 @@ pub enum Mode {
     Auto,
     Local,
     Remote,
+    Pool,
 }
 
 #[derive(Debug)]
@@ -347,6 +348,9 @@ impl Context {
             return Ok(existing);
         }
         let explicit = !request.targets.is_empty();
+        if request.mode == Mode::Pool && !self.uses_pool() {
+            bail!("no agent pool is configured");
+        }
         let remote_available = !self.repo.config.run.remote.is_empty() || self.uses_pool();
         if request.mode == Mode::Remote && !remote_available {
             bail!(
@@ -417,13 +421,13 @@ impl Context {
         }
         let mut mode = match request.mode {
             Mode::Local => "local",
-            Mode::Remote => "remote",
+            Mode::Remote | Mode::Pool => "remote",
             Mode::Auto if explicit || !remote_available || self.all_quick(&pending)? => "local",
             Mode::Auto => "remote",
         };
         // A pool run of a check no live agent can take would wait for good (the queue and a
         // release gate ask for the pool whenever it has any agent): the run stays here.
-        if mode == "remote" && self.uses_pool() {
+        if mode == "remote" && request.mode != Mode::Pool && self.uses_pool() {
             let left = self.pool_cannot_take(&pending);
             if !left.is_empty() {
                 eprintln!(
@@ -466,6 +470,9 @@ impl Context {
         self.store.insert_run(&run, &decisions)?;
         if pending.is_empty() {
             return Ok(run);
+        }
+        if request.mode == Mode::Pool {
+            self.store.set_fact(&format!("native-lane:{id}"), "1")?;
         }
         if request.jobs > 1 {
             self.store
@@ -890,6 +897,7 @@ impl Context {
                     _ => Vec::new(),
                 };
                 extra.push(("CITRUS_CHECK".to_owned(), target.target.clone()));
+                extra.push(("CITRUS_LOCAL_CHECK".to_owned(), "1".to_owned()));
                 for step in steps {
                     println!(
                         "── {}  ({})",
