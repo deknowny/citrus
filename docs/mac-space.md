@@ -13,7 +13,7 @@ The job runs hourly, with one job at a time in the space-reclaim lane at owner-b
 - Only direct registered checkouts under ~/Code/{garvis,telenok,telenok-fork,citrus}-wt are eligible. Locked worktrees, docs-main, rel-main, claude-rel-kycok and mthell-ref stay untouched.
 - Whole worktrees require a named branch whose tip is an ancestor of the fetched default branch, over two hours of inactivity, clean status including untracked files and submodules, and no unknown ignored files. Removal uses Git without force and retains the branch. Closed tasks with unmerged tips require a separate check of task links and current branch identity.
 - Within an idle worktree older than six hours, only recognized ignored, untracked Cargo targets, Node dependencies, Next builds, Xcode DerivedData and Bazel output links are candidates. Source changes stay in place. The job checks modification times including build outputs, open files with lsof +D, process arguments, Git locks and HEAD. A recent build delays cleanup.
-- Bazel removal requires an absent workspace, a matching output-base digest and marker, and an idle, lockable base. Retired Citrus slots also require the slot lock. Shared caches, live output bases, Docker, simulators and archives are outside scheduled cleanup.
+- Bazel output bases are preserved in scheduled cleanup. An explicit `--reclaim-bazel-orphans` run requires an absent workspace, a matching output-base digest and marker, and an idle, lockable base. Retired Citrus slots also require the slot lock. Shared caches, live output bases, Docker, simulators and archives are outside scheduled cleanup.
 
 ## Host caches
 

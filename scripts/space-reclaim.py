@@ -322,12 +322,14 @@ def check_space(threshold, notify):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--reclaim-bazel-orphans", action="store_true")
     parser.add_argument("--warn-gib", type=int, default=100)
     args = parser.parse_args()
     if os.environ.get("CITRUS_LANE") != "space-reclaim" or os.getpriority(os.PRIO_PROCESS, 0) < 10:
         parser.error("use citrus lane run space-reclaim --priority owner-build -- nice -n 15 python3 -I ...")
     try:
-        sweep_bazel(args.apply)
+        if args.reclaim_bazel_orphans:
+            sweep_bazel(args.apply)
         sweep(args.apply)
     finally:
         check_space(args.warn_gib, args.apply)
