@@ -1,7 +1,6 @@
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import statistics
 import subprocess
 import sys
@@ -34,19 +33,22 @@ def check(builder):
 before = ipa_digest()
 for builder in versions:
     check(builder)
-    shutil.copyfile(receipts, output / f'receipts-{builder}.json')
+state = json.loads(receipts.read_text())
+file_count = len(state['files'])
+file_bytes = sum(Path(filename).stat().st_size for filename in state['files'])
+state['files'] = {}
+fixed_receipts = json.dumps(state)
 samples = {builder: [] for builder in versions}
-for index in range(5):
+for index in range(3):
     order = list(versions)
     if index % 2:
         order.reverse()
     for builder in order:
-        saved = output / f'receipts-{builder}.json'
-        shutil.copyfile(saved, receipts)
+        receipts.write_text(fixed_receipts)
         samples[builder].append(check(builder))
-        shutil.copyfile(receipts, saved)
 assert before == ipa_digest()
 result = {'samples': samples, 'median_wall_seconds': {builder: statistics.median(row['wall_seconds'] for row in runs)
-                                                      for builder, runs in samples.items()}, 'ipa_sha256': before}
+                                                      for builder, runs in samples.items()}, 'ipa_sha256': before,
+          'files_rehashed': file_count, 'bytes_rehashed': file_bytes}
 (output / 'file-receipts-proof.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))

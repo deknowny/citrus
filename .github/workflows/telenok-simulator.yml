@@ -1,4 +1,4 @@
-name: Profile repeated iOS artifact receipt checks
+name: Profile SHA-256 of retained iOS outputs
 on:
   workflow_dispatch:
     inputs:
@@ -102,7 +102,7 @@ jobs:
           key: ${{ steps.graph.outputs.cache-primary-key }}
       - uses: actions/checkout@v7
         with:
-          ref: ae5293bc74ed22e3cbf5d8ffebfd8d28a4601e9f
+          ref: 8755f1d303134aaf4e86fef8fe03d4e37daea9a9
           path: baseline
           persist-credentials: false
       - name: Build and attach the comparison binaries
@@ -197,7 +197,7 @@ jobs:
           du -sk "$output/stage" "$CITRUS_WORKTREE_CACHE" | tee "$output/disk.log"
           test ! -e bazel-out
           test ! -e build-input
-      - name: Measure both versions on the same retained stage
+      - name: Rehash the same retained app with both SHA-256 implementations
         run: |
           graph="$RUNNER_TEMP/telenok-build-inputs"
           chmod +x "$graph/citrus-baseline"
