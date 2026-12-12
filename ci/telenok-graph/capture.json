@@ -1,0 +1,49 @@
+{
+  "commit": "4f624ab0f1fc59bdcd80828249ca3055f4a56bda",
+  "target": "//Telegram:Telegram",
+  "options": [
+    "--//Telegram:disableProvisioningProfiles",
+    "--announce_rc",
+    "--features=swift.use_global_module_cache",
+    "--verbose_failures",
+    "--remote_cache_async",
+    "--@build_bazel_rules_swift//swift:copt=-Xfrontend",
+    "--@build_bazel_rules_swift//swift:copt=-disable-reflection-names",
+    "--define=buildNumber=100000",
+    "-c",
+    "dbg",
+    "--ios_multi_cpus=sim_arm64",
+    "--watchos_cpus=arm64_32",
+    "--@build_bazel_rules_swift//swift:copt=\"-j\"",
+    "--@build_bazel_rules_swift//swift:copt=\"2\"",
+    "--experimental_repository_cache_hardlinks",
+    "--disk_cache=",
+    "--remote_cache="
+  ],
+  "snapshot": {
+    "version": 1,
+    "graph_sha256": "a1aa6c18c27d84accea96af07c9282a0ab56d450b34bab72a4465e5d0491d1c3",
+    "configuration_sha256": "d84eb0e4496ff7845ea353ae098c386daa90c37bef768492b6fb7bd7cab83cbc",
+    "xcode": "Xcode 27.1\nBuild version 27A9275",
+    "changes": {
+      "third-party/libvpx/BUILD": [
+        33188,
+        "7f85e4d50dd547bfaa0de903eb7477261b5c796a8d32cca2e1ac38747d351139"
+      ],
+      "third-party/libvpx/build-libvpx-bazel.sh": [
+        33188,
+        "fa53ec1a387ac58925d959f401a82c6bdd62b64359d05cb036edbb355a36fac4"
+      ],
+      "third-party/yasm/BUILD": [
+        33188,
+        "53552634b8090d4951504efdf6bc0db9df97b1254b39e9237cb3c069986e3a0f"
+      ],
+      "third-party/yasm/package-tool.py": [
+        33188,
+        "cc129431f5d3da3d75f83dfab455fba7d75740513e57a1f2f75e79e7c824f374"
+      ]
+    },
+    "ignored_paths_sha256": "f29379b2749ae2c92a572c1d2214e9fee7bb9b3b2fbb1a61a7fa0cc48197d73b",
+    "ignored_build_files": {}
+  }
+}
