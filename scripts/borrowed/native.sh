@@ -26,6 +26,29 @@ echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
+# Exact, read-only host-tool probes. No build flags, credentials, signing
+# or device access are inherited from the project or the invoking account.
+if [[ "$target" == docs.macbook-xcode-* ]]; then
+    echo "stage Xcode probe $target" >&2
+    case "$target" in
+      docs.macbook-xcode-select) /usr/bin/xcode-select -p ;;
+      docs.macbook-xcode-version)
+        xcode_version=$(/usr/bin/xcodebuild -version) || exit 78
+        printf '%s\n' "$xcode_version"
+        grep -Fxq 'Xcode 26.3' <<< "$xcode_version"
+        ;;
+      docs.macbook-xcode-first-launch) /usr/bin/xcodebuild -checkFirstLaunchStatus ;;
+      docs.macbook-xcode-iphoneos)
+        sdk=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path) || exit 78
+        /usr/bin/xcrun --sdk iphoneos --show-sdk-version || exit 78
+        printf 'int citrus_unsigned(void) { return 0; }\n' >"$work/probe.c"
+        /usr/bin/xcrun --sdk iphoneos clang -arch arm64 -isysroot "$sdk" -c \
+            "$work/probe.c" -o "$work/probe.o" && test -s "$work/probe.o" || exit 78
+        ;;
+      *) exit 1 ;;
+    esac || exit 78
+    exit 0
+fi
 # Connlab has an independent lockfile. Home includes the eleven missing
 # checksum-verified crates as an unreferenced blob, outside the source tree.
 if [ "$target" = telenok.connlab-unit ]; then
