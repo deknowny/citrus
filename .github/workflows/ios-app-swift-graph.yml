@@ -45,6 +45,7 @@ jobs:
         working-directory: snapshot
         run: |
           df -g .
+          cp ../ci/flatc.BUILD third-party/flatc/BUILD
           cp ../ci/yasm.BUILD third-party/yasm/BUILD
           cp ../ci/package-yasm-tool.py third-party/yasm/package-tool.py
           pinned="$GITHUB_WORKSPACE/control/ci/mthell.json"

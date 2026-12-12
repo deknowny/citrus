@@ -18,6 +18,7 @@ genrule(
 """
 set -x
     core_count=$$(nproc 2>/dev/null || PATH="$$PATH:/usr/sbin" sysctl -n hw.logicalcpu 2>/dev/null || echo 4)
+    BUILD_ROOT="$$(pwd)"
     BUILD_DIR="$(RULEDIR)/build"
     rm -rf "$$BUILD_DIR"
     mkdir -p "$$BUILD_DIR"
@@ -43,7 +44,9 @@ set -x
     pushd "$$BUILD_DIR/yasm-1.3.0"
     mkdir build
     cd build
-    "$$CMAKE_BIN" .. -DYASM_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DPYTHON_EXECUTABLE="$$(which python3)"
+    "$$CMAKE_BIN" .. -DYASM_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \\
+        -DCMAKE_C_FLAGS="-ffile-prefix-map=$$BUILD_ROOT=." -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$$BUILD_ROOT=." \\
+        -DPYTHON_EXECUTABLE="$$(which python3)"
     make -j $$core_count
     popd
 
