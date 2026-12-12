@@ -719,7 +719,8 @@ fn check_next(context: &Context, base: &str, tip: &str, active: &Path) -> Result
     if next.is_empty() {
         return Ok(false);
     }
-    if resume_batch(context, tip, &next)?.is_some() {
+    if let Some((tree, batch, _)) = resume_batch(context, tip, &next)? {
+        start_check(context, &tree, &batch)?;
         return Ok(true);
     }
     let Some(slot) = queue_slot(context, Some(active), false)? else {
@@ -990,7 +991,11 @@ fn check(
     });
     let started = Instant::now();
     let mut prebuild_started = units.is_empty() || !prebuild_enabled();
-    let checking_since = now() as i64;
+    let checking_since = context
+        .store
+        .run(&run)?
+        .context("batch run disappeared")?
+        .started;
     let mut timed_out = false;
     let mut next_started = false;
     loop {
@@ -1007,6 +1012,15 @@ fn check(
                 timed_out = true;
             }
         }
+        if !prebuild_started && !timed_out {
+            match prebuild_poll(context, tree, checking_since, &batch.head, units) {
+                Ok(started) => prebuild_started = started,
+                Err(error) => {
+                    log(&format!("prebuild of {}: {error:#}", units.join(", ")));
+                    prebuild_started = true;
+                }
+            }
+        }
         if let Some(base) = next_base
             && !next_started
             && !timed_out
@@ -1018,15 +1032,6 @@ fn check(
                     true
                 }
             };
-        }
-        if !prebuild_started && !timed_out {
-            match prebuild_poll(context, tree, checking_since, &batch.head, units) {
-                Ok(started) => prebuild_started = started,
-                Err(error) => {
-                    log(&format!("prebuild of {}: {error:#}", units.join(", ")));
-                    prebuild_started = true;
-                }
-            }
         }
         if let Err(error) = advance_releases(context) {
             log(&format!("releases: {error:#}"));
