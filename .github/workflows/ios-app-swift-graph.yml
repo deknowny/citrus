@@ -1,4 +1,4 @@
-name: Telenok simulator IPA packaging profile
+name: Telenok native Swift source globs
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -74,25 +74,22 @@ jobs:
           version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
           test -n "$version"
           "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Measure the existing simulator IPA packaging steps
+      - name: Compile a new TlkFiles source from the verified glob
         working-directory: snapshot
         run: |
           output="$RUNNER_TEMP/native-app"
           graph="$RUNNER_TEMP/app-graph"
           citrus="$graph/citrus-candidate"
-          mkdir "$output"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py --capture "$graph" --configuration ../control/ci/configuration.json --stage "$output/stage" --plan "$output/plan.json"
-          "$citrus" lane run heavy --priority agent-check -- "$graph/citrus-profile" --json ios compile "$output/plan.json" --root "$output/stage" --jobs 2 > "$output/build-prime.json"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-ipa-packaging-profile.py "$output"
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-swift-glob-replay.py "$graph" ../control/ci/configuration.json "$output"
           test ! -e bazel-out
           test ! -d build-input
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-simulator-packaging-profile
+          name: ios-simulator-swift-source-glob
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/native-app/packaging-profile.json
+            ${{ runner.temp }}/native-app/glob-proof.json
             ${{ runner.temp }}/native-app/build-*.json
           if-no-files-found: warn
           retention-days: 7

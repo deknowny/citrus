@@ -8,7 +8,7 @@ import re
 import stat
 import subprocess
 
-from ios_swift_sources import captured_tlk_model_sources, tlk_model_source
+from ios_swift_sources import captured_swift_sources, source_module
 
 
 def file_digest(path):
@@ -96,7 +96,7 @@ def same_configured_sources(captured_commit, current_commit, graph):
     entries = diff.stdout.rstrip(b"\0").split(b"\0") if diff.stdout else []
     editable = editable_inputs(graph)
     native_swift_tl = captures_swift_tl(graph)
-    tlk_model_sources = captured_tlk_model_sources(graph) or {}
+    source_sets = captured_swift_sources(graph, Path.cwd())
     for metadata, path in zip(entries[::2], entries[1::2], strict=True):
         before, after, _, _, status = metadata.removeprefix(b":").split()
         name = os.fsdecode(path)
@@ -105,10 +105,11 @@ def same_configured_sources(captured_commit, current_commit, graph):
         # The native SwiftTL recipe enumerates its own source directory.
         if native_source and (status, before, after) in {(b"A", b"000000", b"100644"), (b"D", b"100644", b"000000")}:
             continue
-        if tlk_model_sources and tlk_model_source(source):
-            if status == b"A" and after == b"100644" and name not in tlk_model_sources:
+        module_sources = source_sets.get(source_module(source))
+        if module_sources:
+            if status == b"A" and after == b"100644" and name not in module_sources:
                 continue
-            if status == b"D" and before == b"100644" and name in tlk_model_sources:
+            if status == b"D" and before == b"100644" and name in module_sources:
                 continue
         content_edit = name in editable or native_source or (native_swift_tl and source == SWIFT_TL_SCHEMA)
         if status != b"M" or before != after or before not in {b"100644", b"100755"} or not content_edit:
