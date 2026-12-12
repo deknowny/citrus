@@ -7480,3 +7480,69 @@ fn hrust_reports_invalid_configuration() {
         assert!(stderr.contains(message), "{stderr}");
     }
 }
+
+/// Measure one CLI child, excluding other tests, the database and workers.
+/// RUSAGE_CHILDREN would return the peak over every child of this test binary.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[allow(clippy::zombie_processes)] // wait4 reaps the child and returns its individual RSS.
+fn large_hrust_project_stays_under_200_mb_peak_rss() {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut source = String::from("fn main() -> Result<(), String> {\n");
+    for i in 0..300 {
+        source.push_str(&format!(
+            "let x{i} = ci::check(\"demo{i}\")?;\nci::paths(x{i}, vec![\"src/{i}\".to_string()])?;\nci::command(x{i}, \"true\")?;\n"
+        ));
+    }
+    source.push_str("Ok(())\n}\n");
+    let project = Project::hrs(&source);
+    project.git(&["remote", "add", "origin", "unused"]);
+    project.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    project.git(&["switch", "-qc", "queue-fixture"]);
+    project.write("src/1", "one");
+    project.commit("select one check");
+    // Prevent any processor or remote push. Exercise the real submission path.
+    let state = project.root().join(".git/citrus");
+    fs::create_dir_all(&state).unwrap();
+    let processor = fs::File::create(state.join("queue.lock")).unwrap();
+    processor.lock().unwrap();
+
+    for args in [&["status"][..], &["works"], &["queue", "add"]] {
+        let mut output = tempfile::tempfile().unwrap();
+        let child = citrus_command()
+            .args(args)
+            .arg("--json")
+            .current_dir(project.root())
+            .stdout(output.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut status = 0;
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        loop {
+            // SAFETY: this test owns the child and both writable result slots.
+            let pid = unsafe { libc::wait4(child.id() as _, &mut status, 0, usage.as_mut_ptr()) };
+            if pid > 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        }
+        // SAFETY: a successful blocking wait4 initialized usage and reaped child.
+        let rss = unsafe { usage.assume_init() }.ru_maxrss as u64
+            * if cfg!(target_os = "linux") { 1024 } else { 1 };
+        std::io::Seek::rewind(&mut output).unwrap();
+        let mut result = String::new();
+        output.read_to_string(&mut result).unwrap();
+        assert!(
+            std::process::ExitStatus::from_raw(status).success(),
+            "{args:?}: {result}"
+        );
+        eprintln!("{args:?} peak RSS {rss} bytes");
+        assert!(
+            rss > 0 && rss < 200_000_000,
+            "{args:?} peak RSS {rss} bytes"
+        );
+    }
+}
