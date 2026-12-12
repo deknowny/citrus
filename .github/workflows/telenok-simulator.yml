@@ -1,13 +1,7 @@
-name: Telenok Citrus simulator
+name: Telenok Citrus optimized simulator
 on:
-  workflow_dispatch:
-    inputs:
-      snapshot_sha:
-        description: Commit SHA from the public Telenok iOS snapshot
-        required: true
-        type: string
   push:
-    branches: [codex-telenok-public-simulator-workflow]
+    branches: [codex-ios-release-sim-hosted]
 
 permissions:
   contents: read
@@ -17,16 +11,16 @@ defaults:
     shell: bash
 
 concurrency:
-  group: telenok-citrus-simulator
+  group: telenok-citrus-release-simulator
   cancel-in-progress: false
 
 env:
   CITRUS_NO_PIN: '1'
-  CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
+  CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-release-artifacts
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
   TELENOK_CONTROL: cddfc670c6115d71ae0dd91901b29f205b19724c
   TELENOK_RECIPES: 78f78f05a5c1e4009e3039bdddf8e535ed894df0
-  TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha || '4f624ab0f1fc59bdcd80828249ca3055f4a56bda' }}
+  TELENOK_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
 
 jobs:
   capture:
@@ -47,7 +41,7 @@ jobs:
         id: graph
         with:
           path: ${{ runner.temp }}/telenok-graph
-          key: telenok-graph-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_CONTROL }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
+          key: telenok-release-graph-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_CONTROL }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build Citrus
@@ -81,9 +75,10 @@ jobs:
           git submodule update --init --recursive --depth 1
           citrus="$GITHUB_WORKSPACE/target/release/citrus"
           "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
+          export PYTHONPATH="$GITHUB_WORKSPACE/recipes/ci"
+          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/capture.py" \
             --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
-            --reusable --output "$RUNNER_TEMP/telenok-graph"
+            --sim-mode release --reusable --output "$RUNNER_TEMP/telenok-graph"
           rm "$RUNNER_TEMP/telenok-graph/"*.log
       - uses: actions/cache/save@v5
         if: steps.graph.outputs.cache-hit != 'true'
@@ -102,7 +97,7 @@ jobs:
   simulator:
     needs: capture
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
@@ -147,20 +142,20 @@ jobs:
         id: artifacts
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
-          restore-keys: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
+          key: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
       - name: Compile, package and launch with Citrus
         working-directory: recipes/snapshot
         run: |
           graph="$RUNNER_TEMP/telenok-build-inputs"
           citrus="$graph/citrus"
-          output="$RUNNER_TEMP/telenok-simulator"
+          output="$RUNNER_TEMP/telenok-optimized-simulator"
           mkdir "$output"
           test ! -e bazel-out
           test ! -e build-input
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py \
             --capture "$graph" --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
             --stage "$output/stage" --plan "$output/plan.json"
+          jq -e 'any(.actions[]; .label == "//submodules/TlkModel:TlkModel" and ((.argv // []) | index("-O")))' "$output/plan.json"
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
@@ -175,8 +170,15 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: telenok-simulator-report
+          name: telenok-optimized-simulator-report
           path: |
-            ${{ runner.temp }}/telenok-simulator/*.log
-            ${{ runner.temp }}/telenok-simulator/build.json
+            ${{ runner.temp }}/telenok-optimized-simulator/*.log
+            ${{ runner.temp }}/telenok-optimized-simulator/build.json
           retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: success()
+        with:
+          name: telenok-optimized-simulator-ipa
+          path: ${{ runner.temp }}/telenok-optimized-simulator/stage/bazel-out/**/Telegram.ipa
+          if-no-files-found: error
+          retention-days: 3
