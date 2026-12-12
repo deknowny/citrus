@@ -392,17 +392,19 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
         ));
         let action = execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
             let category = if e.is::<postgres::Error>() {
-                "database"
+                "database-error"
             } else if e.is::<std::io::Error>() {
-                "local I/O"
+                "local-io"
             } else {
-                "input or lease"
+                "input-error"
             };
             log(&format!("native execution failed: {category}"));
+            diagnostics::job(c, &job, "prepare", category);
             "return"
         });
         log(&format!("{}: {action}", n.target));
         if action != "uploaded" {
+            diagnostics::job(c, &job, "executor", action);
             report(c, &job, action, start)?;
         }
     }

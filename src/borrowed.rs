@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::{model::Work, pool};
 
+#[path = "borrowed_diagnostics.rs"]
+mod diagnostics;
 #[path = "borrowed_native.rs"]
 mod native;
 #[path = "borrowed_release.rs"]

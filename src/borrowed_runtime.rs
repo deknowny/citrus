@@ -2,7 +2,7 @@
 //! a separate operation owned by the installed broker, under runtime.sb.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -96,6 +96,7 @@ pub(super) fn fetch(
     parent: &Path,
     key: &Path,
     current: i64,
+    diagnostics_enabled: bool,
     eligible: impl Fn() -> bool,
 ) -> Result<Option<(i64, tempfile::TempDir)>> {
     let Some(row) = c.query_opt("select * from borrowed.runtime_info()", &[])? else {
@@ -105,6 +106,7 @@ pub(super) fn fetch(
     if generation <= current {
         return Ok(None);
     }
+    diagnostics::runtime(c, diagnostics_enabled, generation, "download", "started");
     let raw: Vec<u8> = row.get(1);
     let signed: Vec<u8> = row.get(2);
     ensure!(signed.len() <= 1024, "oversized runtime signature");
@@ -148,6 +150,7 @@ pub(super) fn fetch(
     }
     // Return a staged generation. The caller validates in its fixed sandbox
     // and only then advances the current pointer.
+    diagnostics::runtime(c, diagnostics_enabled, generation, "download", "verified");
     Ok(Some((generation, dir)))
 }
 
@@ -265,6 +268,7 @@ impl Vm {
         let process = Self::command(&runtime, work.path())?
             .args(["start", "--tty=false", "--foreground", "--timeout=60s"])
             .arg(yaml)
+            .stderr(fs::File::create_new(work.path().join("launcher.log"))?)
             .spawn()?;
         Ok(Self {
             runtime,
@@ -311,37 +315,40 @@ impl Vm {
         anyhow::bail!("Lima did not pass its startup check")
     }
 
-    fn log_start_failure(&self) {
+    fn start_error_code(&self, fallback: &'static str) -> &'static str {
         let instance = self.work.path().join("i/citrus");
-        for name in ["ha.stderr.log", "ha.stdout.log"] {
-            let Ok(mut file) = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(instance.join(name))
-            else {
-                continue;
-            };
-            const LIMIT: u64 = 4096;
-            if let Ok(meta) = file.metadata()
-                && meta.is_file()
-                && file
-                    .seek(std::io::SeekFrom::Start(meta.len().saturating_sub(LIMIT)))
-                    .is_ok()
-            {
-                let mut tail = Vec::new();
-                if file.take(LIMIT).read_to_end(&mut tail).is_ok() {
-                    for line in String::from_utf8_lossy(&tail).lines() {
-                        let printable: String = line.chars().filter(|c| !c.is_control()).collect();
-                        log(&format!("limactl {name}: {printable}"));
-                    }
-                }
-            }
-        }
+        ["ha.stderr.log", "ha.stdout.log"]
+            .into_iter()
+            .filter_map(|name| diagnostics::tail(&instance.join(name)))
+            .find_map(|tail| diagnostics::lima_code(&tail))
+            .or_else(|| {
+                diagnostics::tail(&self.work.path().join("launcher.log"))
+                    .and_then(|tail| diagnostics::lima_code(&tail))
+            })
+            .unwrap_or(fallback)
     }
 
     fn start_check(&mut self, eligible: impl Fn() -> bool) -> Result<()> {
-        self.healthy(eligible)
-            .inspect_err(|_| self.log_start_failure())
+        self.healthy(&eligible).map_err(|error| {
+            let reason = if !eligible() {
+                "preempted"
+            } else if self.process.try_wait().is_ok_and(|status| status.is_some()) {
+                self.start_error_code("limactl-exit")
+            } else {
+                self.start_error_code("timeout")
+            };
+            log(&format!("limactl readiness: {reason}"));
+            error.context(RuntimeReadiness(reason))
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RuntimeReadiness(&'static str);
+
+impl std::fmt::Display for RuntimeReadiness {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
     }
 }
 
@@ -399,6 +406,7 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
         .filter(|n| *n > 0)
         .unwrap_or_default();
     let mut c = pool::borrowed_connection(url)?;
+    let diagnostics_enabled = diagnostics::available(&mut c);
     let last = std::cell::Cell::new(None::<Instant>);
     let download_eligible = || {
         if last
@@ -413,18 +421,44 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
         }
         ready
     };
-    let Some((generation, candidate)) = fetch(&mut c, &store, &key, current, download_eligible)?
+    let Some((generation, candidate)) = fetch(
+        &mut c,
+        &store,
+        &key,
+        current,
+        diagnostics_enabled,
+        download_eligible,
+    )?
     else {
         return Ok(());
     };
     let staged_dir = candidate;
-    let files = staged(staged_dir.path(), &key, generation)?;
+    let files = staged(staged_dir.path(), &key, generation).inspect_err(|_| {
+        diagnostics::runtime(&mut c, diagnostics_enabled, generation, "stage", "failed")
+    })?;
+    diagnostics::runtime(&mut c, diagnostics_enabled, generation, "stage", "verified");
     let image = files
         .iter()
         .find(|f| f.name == "ubuntu.img")
         .context("missing Lima image")?;
-    let mut vm = Vm::start(staged_dir.path().to_owned(), &vm_dir, &image.digest, cpus)?;
-    vm.start_check(&eligible)?;
+    let mut vm = Vm::start(staged_dir.path().to_owned(), &vm_dir, &image.digest, cpus)
+        .inspect_err(|_| {
+            diagnostics::runtime(&mut c, diagnostics_enabled, generation, "launch", "failed")
+        })?;
+    diagnostics::runtime(&mut c, diagnostics_enabled, generation, "launch", "started");
+    vm.start_check(&eligible).inspect_err(|error| {
+        let code = error
+            .downcast_ref::<RuntimeReadiness>()
+            .map_or("limactl-exit", |e| e.0);
+        diagnostics::runtime(&mut c, diagnostics_enabled, generation, "readiness", code);
+    })?;
+    diagnostics::runtime(
+        &mut c,
+        diagnostics_enabled,
+        generation,
+        "readiness",
+        "ready",
+    );
     drop(vm);
     ensure!(eligible(), "became ineligible during runtime activation");
     let old = store.join(current.to_string());
@@ -444,6 +478,7 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
     log(&format!(
         "runtime generation={generation} passed sandboxed Lima/Docker readiness"
     ));
+    diagnostics::runtime(&mut c, diagnostics_enabled, generation, "activate", "ready");
     Ok(())
 }
 
@@ -489,8 +524,16 @@ pub(super) fn run_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()>
         .context("missing Lima image")?;
     let eligible = || runtime_eligible(raw) && !native::draining();
     ensure!(eligible(), "became ineligible before VM start");
-    let mut vm = Vm::start(runtime, &cache.join("v"), &image.digest, raw)?;
-    vm.start_check(eligible)?;
+    let diagnostics_enabled = diagnostics::available(&mut c);
+    let mut vm = Vm::start(runtime, &cache.join("v"), &image.digest, raw).inspect_err(|_| {
+        diagnostics::runtime(&mut c, diagnostics_enabled, current, "launch", "failed")
+    })?;
+    vm.start_check(eligible).inspect_err(|error| {
+        let code = error
+            .downcast_ref::<RuntimeReadiness>()
+            .map_or("limactl-exit", |e| e.0);
+        diagnostics::runtime(&mut c, diagnostics_enabled, current, "readiness", code);
+    })?;
     // The database may have changed while the VM booted. Recheck admission
     // just before granting the Docker label and the exclusive lease.
     ensure!(eligible(), "became ineligible before VM claim");
@@ -521,6 +564,7 @@ pub(super) fn run_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()>
     // The VM dies with its private disks and socket before another job can
     // run. No guest log is written to the pool.
     drop(vm);
+    diagnostics::job(&mut c, &job, "executor", action);
     let verdict = report(&mut c, &job, action, start);
     c.query_one("select borrowed.vm_offline()", &[])?;
     verdict?;
