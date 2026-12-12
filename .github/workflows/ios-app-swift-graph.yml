@@ -96,6 +96,20 @@ jobs:
             ${{ runner.temp }}/combined/*.log
           if-no-files-found: warn
           retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-debug-bazel-reference-ipa
+          path: ${{ runner.temp }}/checkpoints/bazel/execroot/_main/bazel-out/**/bin/Telegram/Telegram.ipa
+          if-no-files-found: warn
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-debug-citrus-candidate-ipa
+          path: ${{ runner.temp }}/combined/stage-app/bazel-out/**/bin/Telegram/Telegram.ipa
+          if-no-files-found: warn
+          retention-days: 3
       - name: Save managed simulator artifacts
         if: ${{ !cancelled() && steps.ios-artifacts.outputs.cache-primary-key != '' && steps.ios-artifacts.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v5
