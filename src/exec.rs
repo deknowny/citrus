@@ -291,22 +291,17 @@ impl Context {
             }
             // A PASS of these inputs proves them wherever it ran: this
             // checkout, another worktree, another machine sharing the state.
-            let shared = self
-                .store
-                .evidence(target, "inputs", &current.value)?
-                .filter(|evidence| {
-                    evidence.result == "passed"
-                        && now().saturating_sub(evidence.created.max(0) as u64)
-                            < self.repo.receipts().max_age
-                });
-            if self.repo.receipts().valid(target, &current.value) || shared.is_some() {
+            let proof = self.store.evidence(target, "inputs", &current.value)?;
+            let shared = proof.as_ref().is_some_and(|evidence| {
+                evidence.result == "passed"
+                    && now().saturating_sub(evidence.created.max(0) as u64)
+                        < self.repo.receipts().max_age
+            });
+            if self.repo.receipts().valid(target, &current.value) || shared {
                 decision.result = "reused".into();
                 decision.reason = "inputs_unchanged".into();
-                decision.evidence_run = shared.map(|evidence| evidence.run).or(self
-                    .store
-                    .evidence(target, "inputs", &current.value)?
-                    .map(|evidence| evidence.run));
-            } else if self.store.latest_evidence(target, "inputs")?.is_some() {
+                decision.evidence_run = proof.map(|evidence| evidence.run);
+            } else if proof.is_some() || self.store.has_evidence(target, "inputs")? {
                 decision.reason = "input_changed".into();
             }
             return Ok(decision);
@@ -321,7 +316,7 @@ impl Context {
                     && now() as i64 - evidence.created < self.snapshot_max_age() =>
             {
                 decision.result = "reused".into();
-                decision.reason = if evidence.detail.starts_with("carried") {
+                decision.reason = if evidence.carried {
                     "carried_over".into()
                 } else {
                     "same_snapshot".into()
@@ -329,7 +324,7 @@ impl Context {
                 decision.evidence_run = Some(evidence.run);
             }
             Some(_) => decision.reason = "evidence_expired".into(),
-            None if self.store.latest_evidence(target, "snapshot")?.is_some() => {
+            None if self.store.has_evidence(target, "snapshot")? => {
                 decision.reason = "input_changed".into()
             }
             None => {}
