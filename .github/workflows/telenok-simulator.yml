@@ -23,7 +23,7 @@ env:
   CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
   TELENOK_CONTROL: cddfc670c6115d71ae0dd91901b29f205b19724c
-  TELENOK_RECIPES: 02de07e3a2192c399facd2b6cfdc0d9daf846a1c
+  TELENOK_RECIPES: db5deb351363e92ef1263703059ec5ea29fa321f
   TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha }}
 
 jobs:
