@@ -1,0 +1,61 @@
+name: Compare optimized Bazel and Citrus simulator IPAs
+on:
+  push:
+    branches: [codex-ios-paired-release-sim]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CI_BAZEL_RUN: '48938848710'
+  CI_CITRUS_RUN: '48934458906'
+  CITRUS_NO_PIN: '1'
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+
+jobs:
+  artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Wait for the optimized simulator IPA builds
+        run: |
+          gh run watch "$CI_BAZEL_RUN" --repo "$GITHUB_REPOSITORY" --interval 45 &
+          bazel_watch=$!
+          gh run watch "$CI_CITRUS_RUN" --repo "$GITHUB_REPOSITORY" --interval 45 &
+          citrus_watch=$!
+          wait "$bazel_watch"
+          wait "$citrus_watch"
+  parity:
+    needs: artifacts
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Compare both optimized unsigned simulator bundles
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/optimized-parity"
+          report="$RUNNER_TEMP/optimized-parity"
+          gh run download "$CI_BAZEL_RUN" --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-bazel-reference --dir "$RUNNER_TEMP/bazel"
+          gh run download "$CI_CITRUS_RUN" --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-ipa --dir "$RUNNER_TEMP/candidate"
+          gh run download 48929441380 --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$RUNNER_TEMP/graph"
+          citrus="$RUNNER_TEMP/graph/citrus-candidate"
+          chmod +x "$citrus"
+          bazel_ipa=$(find "$RUNNER_TEMP/bazel" -type f -name '*.ipa')
+          citrus_ipa=$(find "$RUNNER_TEMP/candidate" -type f -name '*.ipa')
+          shasum -a 256 "$bazel_ipa" "$citrus_ipa" | tee "$report/ipa-sha256.txt"
+          "$citrus" lane run heavy --priority agent-check -- python3 ci/telenok/ios-bundle-check.py \
+            "$bazel_ipa" "$citrus_ipa" | tee "$report/optimized-bundle-parity.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: optimized-simulator-parity
+          path: ${{ runner.temp }}/optimized-parity/
+          retention-days: 7
