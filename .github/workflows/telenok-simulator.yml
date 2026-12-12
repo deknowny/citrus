@@ -147,6 +147,7 @@ jobs:
       - name: Compare packaging of the same optimized simulator inputs
         working-directory: recipes/snapshot
         run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/recipes/ci"
           graph="$RUNNER_TEMP/telenok-build-inputs"
           "$graph/citrus" lane run heavy --priority agent-check -- python3 \
             "$GITHUB_WORKSPACE/ci/telenok/embedded-bundles-proof.py" "$graph" \
