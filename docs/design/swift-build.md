@@ -267,6 +267,18 @@ merge gate, если он проверяет результат слияния, 
 исходного запуска следует связывать с конкретной попыткой при rerun. [События GitHub Actions и
 токены](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
 
+Симуляторный workflow принимает SHA опубликованной ветки `snapshots/*`. Если совместимый граф найден
+в кэше, обе jobs проходят без вызова Bazel. Отчёт сохраняет SHA-256 IPA, время сборки и журнал запуска.
+В `PUBLIC_SNAPSHOT_SHA` передаётся полный SHA опубликованного снимка.
+
+```bash
+gh workflow run telenok-simulator.yml --repo deknowny/citrus --ref main \
+  --field snapshot_sha="$PUBLIC_SNAPSHOT_SHA"
+```
+
+[Workflow симулятора](https://github.com/deknowny/citrus/actions/workflows/telenok-simulator.yml) ·
+[Повторное использование 2 637 действий](https://github.com/deknowny/citrus/actions/runs/48938097137)
+
 ### Что запускать
 
 | Когда | Job и ожидаемая проверка |

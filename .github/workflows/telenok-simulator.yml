@@ -23,7 +23,7 @@ env:
   CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
   TELENOK_CONTROL: cddfc670c6115d71ae0dd91901b29f205b19724c
-  TELENOK_RECIPES: 78f78f05a5c1e4009e3039bdddf8e535ed894df0
+  TELENOK_RECIPES: db5deb351363e92ef1263703059ec5ea29fa321f
   TELENOK_SNAPSHOT: ${{ inputs.snapshot_sha }}
 
 jobs:
@@ -158,7 +158,9 @@ jobs:
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
           key: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-${{ hashFiles('src/ios_actions.rs', 'src/swiftbuild.rs') }}
-          restore-keys: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
+          restore-keys: |
+            telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
+            telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
       - name: Compile and package with Citrus
         id: build
         working-directory: recipes/snapshot
@@ -176,7 +178,7 @@ jobs:
           test ! -e build-input
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py \
             --capture "$graph" --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
-            --stage "$output/stage" --plan "$output/plan.json"
+            --stage "$output/stage" --plan "$output/plan.json" --fuse-simulator-bundle
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
