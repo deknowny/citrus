@@ -58,7 +58,8 @@ begin
        or slots_in < (cpus_in>0)::int or slots_in > (case cpus_in
           when 13 then 3 when 8 then 2 when 0 then 0 else 1 end)
        or lane < -1 or (lane=-1 and slots_in>1) or lane >= greatest(1,slots_in) then return null; end if;
-    if web then tags:=array_append(tags,'web'); end if;
+    if web then tags:=tags || '{web,node,pnpm}'::text[]; end if;
+    if lane>=0 then tags:=array_append(tags,'postgres-native'); end if;
     perform pg_advisory_xact_lock(74658);
     perform borrowed.expire_slots();
     select count(*) into busy from citrus.jobs where agent='macbook' and state='claimed';

@@ -65,7 +65,7 @@ reset role;
 do $$
 declare a text; b text;
 begin
-    assert (select running=2 from citrus.agents where name='macbook');
+    assert (select running=2 and labels @> '{postgres-native,rust}' and not labels && '{docker,xcode,release}' from citrus.agents where name='macbook');
     update borrowed.inputs set last_beat=now()-interval '50 seconds'
         where worker_slot=1 returning ticket into b;
     select ticket into a from borrowed.inputs where worker_slot=0;

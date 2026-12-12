@@ -25,6 +25,13 @@ echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
+# Connlab has an independent lockfile. Home includes the eleven missing
+# checksum-verified crates as an unreferenced blob, outside the source tree.
+if [ "$target" = telenok.connlab-unit ]; then
+    git cat-file blob ec28c0def36a8c54d0fd3a5fbe4147f3b6a97371 >"$work/connlab.tar"
+    (cd "$work"; echo '1bfdc7f67db265280110d0e575e09fd65ca40f5a38ec1832004286ec9a2f7e60  connlab.tar' | shasum -a 256 -c -)
+    tar -xf "$work/connlab.tar" -C "$CARGO_HOME"
+fi
 "$CITRUS_BIN" --version | grep -F "$pin" >/dev/null
 if [ -f vendor/teloxide-core.patch ] && [ -d "$CARGO_HOME" ]; then
     tar -xzf "$tools/vendor.gz"
