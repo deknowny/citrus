@@ -872,10 +872,22 @@ check peer {{
     let project = project_with(work.path(), &configuration);
     let cache = work.path().join("agents");
     let lanes = work.path().join("lanes");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(
+            Path::new(env!("CARGO_BIN_EXE_citrus"))
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+        )
+        .chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
     let command = |args: &[&str]| {
         let mut command = citrus(&project, &pool, &cache, args);
         command
             .env("CITRUS_STATE", &pool)
+            .env("PATH", &path)
             .env("CITRUS_LANES_DIR", &lanes);
         command
     };
