@@ -3056,11 +3056,11 @@ fn executor(
             .arg(format!("{}:/out", staging.display()))
             .args([
                 "-v",
-                "citrus-cargo-registry:/usr/local/cargo/registry",
+                &format!("{DOCKER_CARGO_REGISTRY}:/usr/local/cargo/registry"),
                 "-v",
-                "citrus-cargo-git:/usr/local/cargo/git",
+                &format!("{DOCKER_CARGO_GIT}:/usr/local/cargo/git"),
                 "-v",
-                "citrus-build-target:/citrus-target",
+                &format!("{DOCKER_CARGO_TARGET}:/citrus-target"),
                 "-e",
                 "CARGO_TARGET_DIR=/citrus-target",
                 "-e",
@@ -3321,8 +3321,7 @@ fn build_image(tree: &Path, image: &crate::model::Image) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The Cargo target directories an image's environment names (see `slots`).
-fn slot_targets(image: &str) -> Vec<String> {
+fn image_environment(image: &str) -> Result<String> {
     let output = Command::new("docker")
         .args([
             "image",
@@ -3332,54 +3331,80 @@ fn slot_targets(image: &str) -> Vec<String> {
             image,
         ])
         .stdin(Stdio::null())
-        .output();
-    let mut names = match output {
-        Ok(output) if output.status.success() => {
-            crate::slots::target_dirs(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
-    };
+        .output()
+        .context("inspect the Docker check image's environment")?;
+    if !output.status.success() {
+        bail!("cannot inspect the environment of Docker image {image}");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn target_names(environment: &str) -> Vec<String> {
+    let mut names = crate::slots::target_dirs(environment);
     if !names.iter().any(|name| name == "cargo-target") {
         names.insert(0, "cargo-target".to_owned());
     }
     names
 }
 
-/// A Docker target store is shared by all Desktop slots with the same
-/// dependency graph and build image. Hold its lease through container cleanup.
-fn desktop_cargo_key(repo: &str, tree: &Path, image: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let lock = std::fs::read(tree.join("Cargo.lock")).ok()?;
-    Some(short_hash(&format!(
-        "{repo}\n{image}\n{}",
-        hex::encode(Sha256::digest(lock))
-    )))
+const DOCKER_CHECK_CACHE: &str = "citrus-cache";
+const DOCKER_CARGO_TARGET: &str = "citrus-build-target";
+const DOCKER_CARGO_REGISTRY: &str = "citrus-cargo-registry";
+const DOCKER_CARGO_GIT: &str = "citrus-cargo-git";
+
+fn cargo_home(environment: &str) -> String {
+    let absolute = |name| {
+        environment
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(key, value)| {
+                (key == name && value.starts_with('/') && !value.contains([',', ':']))
+                    .then_some(value.trim_end_matches('/'))
+            })
+    };
+    absolute("CARGO_HOME")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}/.cargo", absolute("HOME").unwrap_or("/root")))
 }
 
-#[cfg(test)]
+fn volume_subpath(volume: &str, path: &str, destination: &str) -> String {
+    format!("type=volume,source={volume},target={destination},volume-subpath={path},volume-nocopy")
+}
+
+fn target_mount(repo: &str, name: &str, destination: &str) -> String {
+    volume_subpath(
+        DOCKER_CARGO_TARGET,
+        &format!("checks/{repo}/{name}"),
+        destination,
+    )
+}
+
 #[test]
-fn desktop_target_key_follows_lockfile_and_toolchain_not_slot() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    std::fs::write(a.path().join("Cargo.lock"), "same").unwrap();
-    std::fs::write(b.path().join("Cargo.lock"), "same").unwrap();
-    let key = desktop_cargo_key("garvis", a.path(), "image:v1").unwrap();
+fn docker_check_cache_matches_garvis_runner_environment() {
+    let env = "CARGO_HOME=/citrus-cache/cargo-home\nCARGO_TARGET_DIR=/citrus-cache/cargo-target\nCLYERBOT_CARGO_TARGET_DIR=/citrus-cache/cargo-target-clyerbot";
+    assert_eq!(cargo_home(env), "/citrus-cache/cargo-home");
+    assert_eq!(cargo_home("HOME=/home/ci"), "/home/ci/.cargo");
+    assert_eq!(target_names(env), ["cargo-target", "cargo-target-clyerbot"]);
     assert_eq!(
-        desktop_cargo_key("garvis", b.path(), "image:v1").as_deref(),
-        Some(key.as_str())
-    );
-    assert_ne!(
-        desktop_cargo_key("garvis", b.path(), "image:v2").as_deref(),
-        Some(key.as_str())
-    );
-    std::fs::write(b.path().join("Cargo.lock"), "different").unwrap();
-    assert_ne!(
-        desktop_cargo_key("garvis", b.path(), "image:v1").as_deref(),
-        Some(key.as_str())
+        target_mount("garvis-hash", "cargo-target", "/citrus-cache/cargo-target"),
+        "type=volume,source=citrus-build-target,target=/citrus-cache/cargo-target,volume-subpath=checks/garvis-hash/cargo-target,volume-nocopy"
     );
 }
 
-fn prepare_cargo_volume(image: &str, volume: &str, targets: &[String]) -> Result<()> {
+fn docker_check_cache_unused(repo: &str) -> bool {
+    Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=citrus.check-cache={repo}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().is_empty())
+}
+
+fn prepare_check_cache(image: &str, repo: &str, targets: &[String]) -> Result<()> {
     let status = Command::new("docker")
         .args([
             "run",
@@ -3393,52 +3418,66 @@ fn prepare_cargo_volume(image: &str, volume: &str, targets: &[String]) -> Result
         ])
         .arg("--mount")
         .arg(format!(
-            "type=volume,source={volume},target=/target,volume-nocopy"
+            "type=volume,source={DOCKER_CARGO_TARGET},target=/target,volume-nocopy"
+        ))
+        .arg("--mount")
+        .arg(format!(
+            "type=volume,source={DOCKER_CHECK_CACHE},target=/cache,volume-nocopy"
         ))
         .args([image, "-p", "--"])
-        .args(targets.iter().map(|name| format!("/target/{name}")))
+        .arg(format!("/cache/{repo}"))
+        .args(
+            targets
+                .iter()
+                .map(|name| format!("/target/checks/{repo}/{name}")),
+        )
         .stdin(Stdio::null())
         .status()?;
     if !status.success() {
-        bail!("cannot prepare Cargo volume {volume}");
+        bail!("cannot prepare the Docker check cache for {repo}");
     }
     Ok(())
 }
 
 /// Run after the executor and its test stacks have stopped, under the same
 /// slot lock. The helper uses only the target volume and the existing image.
-fn trim_target_volume(slot: &crate::slots::Slot, image: &str, volume: &str, limit_gib: u64) {
-    // Even if the Docker client lost its connection, its container may still
-    // be alive. Do not mount a volume another container still references.
-    if !volume
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        || !crate::slots::volume_unused(volume)
-    {
+fn trim_check_targets(
+    slot: &crate::slots::Slot,
+    lease: &std::fs::File,
+    image: &str,
+    repo: &str,
+    targets: &[String],
+    limit_gib: u64,
+) {
+    // A disconnected Docker client can leave its repository subtree in use.
+    if !docker_check_cache_unused(repo) {
         return;
     }
-    let mut command = Command::new("docker");
-    command
-        .args(["run", "--rm", "--network", "none", "--user", "0:0"])
-        .args(["--entrypoint", "/bin/sh", "--workdir", "/target", "--mount"])
-        .arg(format!(
-            "type=volume,source={volume},target=/target,volume-nocopy"
-        ))
-        .args([image, "-c", include_str!("trim-cargo-target.sh"), "citrus"])
-        .arg(limit_gib.saturating_mul(1 << 20).to_string())
-        .stdin(Stdio::null());
-    inherit_fd(&mut command, slot.lock_fd());
-    match command.output() {
-        Ok(output) if output.status.success() => {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                eprintln!("citrus agent: {volume}: {line}");
+    let limit_kib = limit_gib.saturating_mul(1 << 20) / targets.len().max(1) as u64;
+    for name in targets {
+        let mut command = Command::new("docker");
+        command
+            .args(["run", "--rm", "--network", "none", "--user", "0:0"])
+            .args(["--entrypoint", "/bin/sh", "--workdir", "/target", "--mount"])
+            .arg(target_mount(repo, name, "/target"))
+            .args([image, "-c", include_str!("trim-cargo-target.sh"), "citrus"])
+            .arg(limit_kib.to_string())
+            .stdin(Stdio::null());
+        inherit_fd(&mut command, slot.lock_fd());
+        use std::os::fd::AsRawFd;
+        inherit_fd(&mut command, lease.as_raw_fd());
+        match command.output() {
+            Ok(output) if output.status.success() => {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    eprintln!("citrus agent: {repo}/{name}: {line}");
+                }
             }
+            Ok(output) => eprintln!(
+                "citrus agent: trim {repo}/{name}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => eprintln!("citrus agent: trim {repo}/{name}: {error}"),
         }
-        Ok(output) => eprintln!(
-            "citrus agent: trim {volume}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
-        Err(error) => eprintln!("citrus agent: trim {volume}: {error}"),
     }
 }
 
@@ -3573,8 +3612,8 @@ fn execute(
     let desktop = in_container && std::env::consts::OS != "linux";
     let tree_volume = desktop.then(|| format!("{name}-tree"));
     let mut command;
-    let mut target_volumes = Vec::new();
-    let mut target_image = None;
+    let repo_cache = short_hash(&run.repo);
+    let mut check_targets = None;
     let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
     if in_container {
@@ -3585,24 +3624,20 @@ fn execute(
             &[format!("CITRUS_STAGE {} prepares the image", machine.name)],
         )?;
         let image = build_image(&tree, run.image.as_ref().context("image")?)?;
-        let cargo_key = desktop
-            .then(|| desktop_cargo_key(&run.repo, &tree, &image))
-            .flatten();
-        let target_names = slot_targets(&image);
-        let cargo_volume = if let Some(key) = cargo_key {
-            let volume = format!("citrus-cargo-{key}");
-            let lease = crate::worktree_cache::docker_lease(&volume, false)?;
-            if !crate::slots::volume_unused(&volume) {
-                bail!("Cargo volume {volume} is still mounted by an earlier batch");
-            }
-            prepare_cargo_volume(&image, &volume, &target_names)?;
-            lease.set_modified(std::time::SystemTime::now())?;
-            shared_cargo_lease = Some(lease);
-            target_volumes.push(volume.clone());
-            Some(volume)
-        } else {
-            None
-        };
+        let environment = image_environment(&image)?;
+        let target_names = target_names(&environment);
+        let cargo_home = cargo_home(&environment);
+        let configured_target = environment
+            .lines()
+            .any(|line| line.starts_with("CARGO_TARGET_DIR="));
+        let uses_cargo = tree.join("Cargo.toml").exists() || configured_target;
+        let lease =
+            crate::worktree_cache::docker_lease(&format!("check-cache-{repo_cache}"), false)?;
+        if !docker_check_cache_unused(&repo_cache) {
+            bail!("Docker check cache {repo_cache} is still in use by an earlier batch");
+        }
+        prepare_check_cache(&image, &repo_cache, &target_names)?;
+        shared_cargo_lease = Some(lease);
         command = Command::new("docker");
         command.args([
             "run",
@@ -3613,6 +3648,12 @@ fn execute(
             "--network",
             "host",
         ]);
+        command
+            .arg("--label")
+            .arg(format!("citrus.check-cache={repo_cache}"));
+        if !configured_target {
+            command.args(["-e", "CARGO_TARGET_DIR=/citrus-cache/cargo-target"]);
+        }
         command.arg("--cpus").arg(machine.share.to_string());
         // All batches together stay within the share: a cgroup (systemd
         // slice) the agent's installer caps at it.
@@ -3632,11 +3673,11 @@ fn execute(
                 .arg(format!(
                     "cp -a /citrus-source/. {0}/{1}",
                     shell_quote(&tree.to_string_lossy()),
-                    if cargo_volume.is_some() {
+                    if uses_cargo {
                         // Cargo trusts source mtimes. A shared target must not
                         // reuse local crate builds from another slot's tree.
                         format!(
-                            " && find {} -type f -exec touch -m {{}} +",
+                            " && find {} -name .git -prune -o -type f -exec touch -m {{}} +",
                             shell_quote(&tree.to_string_lossy())
                         )
                     } else {
@@ -3654,43 +3695,44 @@ fn execute(
                 .arg("-v")
                 .arg(format!("{volume}:{}", tree.display()));
         } else {
+            if uses_cargo {
+                let touched = Command::new("find")
+                    .arg(&tree)
+                    .args([
+                        "-name", ".git", "-prune", "-o", "-type", "f", "-exec", "touch", "-m",
+                        "{}", "+",
+                    ])
+                    .status()
+                    .context("refresh Cargo source mtimes for the shared target")?;
+                if !touched.success() {
+                    bail!(
+                        "could not refresh Cargo source mtimes in {}",
+                        tree.display()
+                    );
+                }
+            }
             command.arg("-v").arg(format!("{0}:{0}", tree.display()));
         }
         command.arg("-v").arg(format!("{0}:{0}", mirror.display()));
-        // Caches kept between runs, at a path images can name in ENV. Docker
-        // Desktop shares host folders through a file system on which mmap
-        // (linkers, databases) fails with SIGBUS: there the cache is a volume.
-        let cache = if std::env::consts::OS == "linux" {
-            shared.to_string_lossy().into_owned()
-        } else {
-            format!("citrus-cache-{}", short_hash(&run.repo))
-        };
-        command.arg("-v").arg(format!("{cache}:/citrus-cache"));
-        // Cargo's target directories belong to the slot: what Cargo built in
-        // this tree's path is only ever used in this tree's path.
-        for name in target_names {
-            if let Some(volume) = &cargo_volume {
-                command.arg("--mount").arg(format!(
-                    "type=volume,source={volume},target=/citrus-cache/{name},volume-subpath={name},volume-nocopy"
-                ));
-                continue;
-            }
-            let source = if !desktop {
-                let dir = slot.cache(&name);
-                std::fs::create_dir_all(&dir)?;
-                dir.to_string_lossy().into_owned()
-            } else {
-                let volume = format!(
-                    "citrus-slot-{}-{}-{name}",
-                    short_hash(&run.repo),
-                    slot.index
-                );
-                target_volumes.push(volume.clone());
-                volume
-            };
-            command
-                .arg("-v")
-                .arg(format!("{source}:/citrus-cache/{name}"));
+        // Keep repository caches in directories in fixed host-wide volumes.
+        // The registry and Git caches also serve the executor bootstrap.
+        command.arg("--mount").arg(volume_subpath(
+            DOCKER_CHECK_CACHE,
+            &repo_cache,
+            "/citrus-cache",
+        ));
+        command
+            .arg("-v")
+            .arg(format!("{DOCKER_CARGO_REGISTRY}:{cargo_home}/registry"));
+        command
+            .arg("-v")
+            .arg(format!("{DOCKER_CARGO_GIT}:{cargo_home}/git"));
+        for name in &target_names {
+            command.arg("--mount").arg(target_mount(
+                &repo_cache,
+                name,
+                &format!("/citrus-cache/{name}"),
+            ));
         }
         command
             .arg("-v")
@@ -3727,9 +3769,7 @@ fn execute(
             "-e",
             "GIT_CONFIG_VALUE_0=*",
         ]);
-        if desktop {
-            target_image = Some(image.clone());
-        }
+        check_targets = Some((image.clone(), target_names));
         command.arg(image).args(with_prepare(
             &run.prepare,
             "/usr/local/bin/citrus-pool",
@@ -4014,10 +4054,15 @@ fn execute(
             .stderr(Stdio::null())
             .status();
     }
-    if let Some(image) = target_image {
-        for volume in target_volumes {
-            trim_target_volume(&slot, &image, &volume, machine.cargo_target_gib);
-        }
+    if let (Some((image, targets)), Some(lease)) = (check_targets, shared_cargo_lease.as_ref()) {
+        trim_check_targets(
+            &slot,
+            lease,
+            &image,
+            &repo_cache,
+            &targets,
+            machine.cargo_target_gib,
+        );
     }
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
