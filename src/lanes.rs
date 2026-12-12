@@ -721,6 +721,18 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
 
 /// Wait for the lane, run the command, return its exit code.
 pub fn run(request: &Request) -> Result<i32> {
+    let priority = match inherited_priority() {
+        _ if std::env::var_os("CITRUS_RELEASE_ID").is_some() => request.priority.max(RELEASE),
+        value if value >= MERGE_QUEUE => request.priority.max(value),
+        _ => request.priority,
+    };
+    run_at_priority(&Request {
+        priority,
+        ..*request
+    })
+}
+
+fn run_at_priority(request: &Request) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     valid_name(request.lane)?;
     if request.command.is_empty() {
@@ -739,19 +751,10 @@ pub fn run(request: &Request) -> Result<i32> {
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
-    let priority = match inherited_priority() {
-        _ if std::env::var_os("CITRUS_RELEASE_ID").is_some() => request.priority.max(RELEASE),
-        value if value >= MERGE_QUEUE => request.priority.max(value),
-        _ => request.priority,
-    };
-    let request = &Request {
-        priority,
-        ..*request
-    };
     // A native pool job already passed the agent's admission check. Blocking
     // it here would hold a pool slot for the work it is waiting on.
     let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
-    let gated_xcode = request.lane == "mac-xcode" && priority < MERGE_QUEUE && !in_batch;
+    let gated_xcode = request.lane == "mac-xcode" && request.priority < MERGE_QUEUE && !in_batch;
     if gated_xcode
         && let Ok(repo) = crate::repo::Repo::discover_at(&here)
         && let Ok(Some(entry)) = crate::queue::matching_lane_entry(&repo)
@@ -2269,7 +2272,8 @@ mod tests {
     #[test]
     fn a_lane_runs_the_command_and_records_its_times() {
         isolate();
-        let code = run(&Request {
+        // Exercise the fixed priorities even when the suite itself is queued.
+        let code = run_at_priority(&Request {
             lane: "test-run",
             priority: 0,
             label: Some("true"),
@@ -2278,7 +2282,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, 0);
-        let code = run(&Request {
+        let code = run_at_priority(&Request {
             lane: "test-run",
             priority: 30,
             label: Some("exit 3"),
