@@ -142,7 +142,8 @@ jobs:
         id: artifacts
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
+          key: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-bundle-modes
+          restore-keys: telenok-release-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
       - name: Compile, package and launch with Citrus
         working-directory: recipes/snapshot
         run: |
@@ -180,7 +181,7 @@ jobs:
             ${{ runner.temp }}/telenok-optimized-simulator/warm.json
           retention-days: 7
       - uses: actions/upload-artifact@v7
-        if: success()
+        if: always()
         with:
           name: telenok-optimized-simulator-ipa
           path: ${{ runner.temp }}/telenok-optimized-simulator/stage/bazel-out/**/Telegram.ipa
