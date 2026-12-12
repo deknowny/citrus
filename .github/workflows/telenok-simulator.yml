@@ -1,7 +1,7 @@
 name: Compare embedded simulator packaging
 on:
   push:
-    branches: [codex-ios-release-sim-hosted]
+    branches: [codex-ios-embedded-bundles-hosted]
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: telenok-citrus-release-simulator
+  group: telenok-citrus-embedded-bundles
   cancel-in-progress: false
 
 env:
@@ -161,5 +161,7 @@ jobs:
         if: always()
         with:
           name: telenok-embedded-bundles-proof
-          path: ${{ runner.temp }}/telenok-optimized-simulator/*.json
+          path: |
+            ${{ runner.temp }}/telenok-optimized-simulator/build-*.json
+            ${{ runner.temp }}/telenok-optimized-simulator/embedded-bundles.json
           retention-days: 7
