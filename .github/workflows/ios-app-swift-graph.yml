@@ -1,4 +1,4 @@
-name: Telenok TlkModel source list from a saved graph
+name: Telenok full simulator action profile
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -9,6 +9,7 @@ env:
   CITRUS_NO_PIN: '1'
   TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+  CITRUS_PROFILE_CANDIDATE: 0ff8e4bc1561f937b48d7427cee4b82c1b25831f
 jobs:
   replay:
     runs-on: xcode-27
@@ -51,6 +52,20 @@ jobs:
           test ! -e bazel-out
           test ! -d build-input
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CITRUS_PROFILE_CANDIDATE }}
+          path: core
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Build Citrus with action profiling
+        working-directory: core
+        run: |
+          graph="$RUNNER_TEMP/app-graph"
+          "$graph/citrus-candidate" lane run heavy --priority agent-check -- cargo build --locked --release
+          cp target/release/citrus "$graph/citrus-profile"
       - name: Prepare simulator toolchains and sources
         working-directory: snapshot
         run: |
@@ -59,22 +74,25 @@ jobs:
           version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
           test -n "$version"
           "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Rebuild the app after a committed TlkModel source addition
+      - name: Profile three Swift body edits on a warm simulator stage
         working-directory: snapshot
         run: |
           output="$RUNNER_TEMP/native-app"
           graph="$RUNNER_TEMP/app-graph"
           citrus="$graph/citrus-candidate"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-tlk-model-replay.py "$graph" ../control/ci/configuration.json "$output"
+          mkdir "$output"
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py --capture "$graph" --configuration ../control/ci/configuration.json --stage "$output/stage" --plan "$output/plan.json"
+          "$citrus" lane run heavy --priority agent-check -- "$graph/citrus-profile" --json ios compile "$output/plan.json" --root "$output/stage" --jobs 2 > "$output/build-prime.json"
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-ios-action-profile.py "$graph/citrus-profile" "$output"
           test ! -e bazel-out
           test ! -d build-input
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-tlk-model-source-replay-evidence
+          name: ios-simulator-action-profile
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/native-app/proof.json
+            ${{ runner.temp }}/native-app/actions-profile.json
             ${{ runner.temp }}/native-app/build-*.json
           if-no-files-found: warn
           retention-days: 7
