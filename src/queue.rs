@@ -576,7 +576,7 @@ fn resume_batch(
                 .iter()
                 .zip(entries)
                 .all(|(id, entry)| *id == entry.id)
-            || git_in(&tree, &["rev-parse", "HEAD"]).as_deref().ok() != Some(&batch.head)
+            || git_in(&tree, &["rev-parse", "HEAD"]).as_deref().ok() != Some(batch.head.as_str())
         {
             continue;
         }
@@ -727,7 +727,7 @@ fn check_next(context: &Context, base: &str, tip: &str, active: &Path) -> Result
     };
     let (_, branch) = crate::integrate::split_base(context, base);
     if let Some((tree, batch, _)) = prepare_batch(context, base, &branch, tip, next, slot, true)? {
-        let run = start_check(&tree, &batch)?;
+        let run = start_check(context, &tree, &batch)?;
         log(&format!(
             "{}: checking ahead of the base at {} in run {run}",
             batch.id,
@@ -769,7 +769,7 @@ fn land(
                 prepare_batch(context, base, &branch, &tip, current, slot, false)?
             }
         };
-        let Some((tree, saved, merged)) = prepared else {
+        let Some((tree, saved, mut merged)) = prepared else {
             return Ok(());
         };
         let batch = &saved.id;
@@ -918,16 +918,23 @@ fn finish_landed(context: &Context, entry: &QueueEntry, commit: &str, note: &str
     Ok(())
 }
 
-fn start_check(tree: &Path, batch: &SavedBatch) -> Result<String> {
+fn start_check(context: &Context, tree: &Path, batch: &SavedBatch) -> Result<String> {
+    let expected = git_in(tree, &["rev-parse", &format!("{}^{{tree}}", batch.head)])?;
+    let key = batch.run_key();
+    if let Some(run) = context.store.run_by_key(&key)? {
+        anyhow::ensure!(
+            run.snapshot == expected,
+            "saved check covered a different tree"
+        );
+        return Ok(run.id);
+    }
+    anyhow::ensure!(
+        crate::repo::Repo::discover_at(tree)?.snapshot()? == expected,
+        "batch checkout changed before its check"
+    );
     let mut command = citrus_in(tree)?;
     command.args([
-        "run",
-        "--base",
-        &batch.tip,
-        "--key",
-        &batch.run_key(),
-        "--detach",
-        "--json",
+        "run", "--base", &batch.tip, "--key", &key, "--detach", "--json",
     ]);
     let priority = std::env::var("CITRUS_RUN_PRIORITY")
         .ok()
@@ -950,6 +957,10 @@ fn start_check(tree: &Path, batch: &SavedBatch) -> Result<String> {
             )
         })?
         .to_owned();
+    anyhow::ensure!(
+        value["run"]["snapshot"] == expected,
+        "batch check started on a different tree"
+    );
     Ok(run)
 }
 
@@ -963,7 +974,7 @@ fn check(
     entries: &[QueueEntry],
     deadline: Option<Duration>,
 ) -> Result<Outcome> {
-    let run = start_check(tree, batch)?;
+    let run = start_check(context, tree, batch)?;
     for entry in entries {
         context.store.queue_set(&entry.id, "run", &run)?;
     }
