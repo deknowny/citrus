@@ -316,15 +316,15 @@ fn hash_artifact(
         visiting.remove(&link);
         return Ok(hasher.finalize().into());
     }
-    let path = path
-        .canonicalize()
-        .with_context(|| format!("reading {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         field(&mut hasher, &metadata.permissions().mode().to_le_bytes());
     }
     if metadata.is_dir() {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("reading {}", path.display()))?;
         ensure!(
             visiting.insert(path.clone()),
             "directory input contains a symlink cycle: {}",
@@ -348,7 +348,11 @@ fn hash_artifact(
             path.display()
         );
         field(&mut hasher, b"file");
-        return receipts.hash_file(path, FileStamp::from_metadata(&metadata)?, hasher);
+        return receipts.hash_file(
+            path.to_owned(),
+            FileStamp::from_metadata(&metadata)?,
+            hasher,
+        );
     }
     Ok(hasher.finalize().into())
 }
@@ -948,6 +952,42 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("bundle")).unwrap(),
             "second\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repointed_input_parent_invalidates_a_file_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        for directory in ["first", "other"] {
+            let directory_path = root.join(directory);
+            std::fs::create_dir(&directory_path).unwrap();
+            std::fs::write(directory_path.join("input"), directory).unwrap();
+        }
+        let sources = root.join("sources");
+        std::os::unix::fs::symlink("first", &sources).unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test compiler",
+                "actions": [{"label": "compile", "argv": ["/bin/cp", "sources/input", "output"],
+                    "inputs": ["sources/input"], "outputs": ["output"]}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().built, 1);
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().reused, 1);
+        std::fs::remove_file(&sources).unwrap();
+        std::os::unix::fs::symlink("other", &sources).unwrap();
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().built, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("output")).unwrap(),
+            "other"
         );
     }
 
