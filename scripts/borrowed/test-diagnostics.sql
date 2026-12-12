@@ -5,6 +5,7 @@ insert into borrowed.runtime_head values (true,1);
 insert into citrus.runs(id,repo,commit_sha,ref_name,version)
 values ('test-diagnostics','local:diagnostics',repeat('a',40),'test',repeat('b',40));
 insert into citrus.jobs(run,check_name) values ('test-diagnostics','docs.fixture');
+insert into borrowed.admissions values ('local:diagnostics','docs.fixture','borrowed');
 insert into borrowed.offers values ('test-diagnostics','docs.fixture',repeat('c',64),repeat('d',64));
 
 set local role citrus_borrowed;

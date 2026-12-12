@@ -1,10 +1,11 @@
--- On an isolated pool after pool.sql and native.sql.
+-- On an isolated pool after pool.sql, trust.sql and native.sql.
 begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
  ('test-native','test','abc','test','pin');
 insert into citrus.jobs(run,check_name,requires) values
  ('test-native','docker','{docker}'),('test-native','web.unit','{web}'),
  ('test-native','docs.links','{}');
+insert into borrowed.admissions values ('test','docs.links','borrowed'),('test','web.unit','web');
 insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable'),('foreign',0,'private');
 insert into borrowed.offers(run,check_name,pack,exe) select run,check_name,'tree','pin' from citrus.jobs where run='test-native';
 set local role citrus_borrowed;
@@ -40,6 +41,7 @@ begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
  ('parallel','test','abc','test','pin');
 insert into citrus.jobs(run,check_name) select 'parallel','docs.'||n from generate_series(1,8) n;
+insert into borrowed.admissions select 'test',check_name,'postgres-native' from citrus.jobs where run='parallel';
 insert into borrowed.offers(run,check_name,pack,exe) select run,check_name,'tree','pin' from citrus.jobs where run='parallel';
 set local role citrus_borrowed;
 do $$
@@ -87,6 +89,7 @@ update citrus.runs set image = '{"dockerfile":"deploy/ci/runner.Dockerfile"}'::j
 insert into citrus.jobs(run,check_name,resource_class) values
  ('prefer','docs.links','heavy'),('prefer','misc.clippy','cargo'),('prefer','userbot.clippy','cargo'),
  ('prefer-release','rust.check','cargo'),('prefer-legacy-release','rust.check','cargo');
+insert into borrowed.admissions select distinct 'test',check_name,'rust' from citrus.jobs where run like 'prefer%';
 insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable');
 do $$
 declare j jsonb;
@@ -110,6 +113,7 @@ begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
  ('shrink','test','abc','test','pin');
 insert into citrus.jobs(run,check_name,resource_class) values ('shrink','misc.clippy','cargo');
+insert into borrowed.admissions values ('test','misc.clippy','rust');
 insert into borrowed.offers(run,check_name,pack,exe) values ('shrink','misc.clippy','tree','pin');
 set local role citrus_borrowed;
 do $$
@@ -131,6 +135,7 @@ begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
  ('verdict','test','abc','test','pin');
 insert into citrus.jobs(run,check_name) values ('verdict','webapp.types');
+insert into borrowed.admissions values ('test','webapp.types','web');
 insert into borrowed.offers(run,check_name,pack,exe) values ('verdict','webapp.types','tree','pin');
 set local role citrus_borrowed;
 do $$
@@ -144,8 +149,9 @@ end $$;
 reset role;
 do $$
 begin
-    assert (select result='failed' and agent='macbook' and seconds=4.5
+    assert (select state='queued' and result is null and agent is null
             from citrus.jobs where run='verdict');
-    assert exists(select from citrus.events where run='verdict' and line like '%status=FAIL%');
+    assert exists(select from borrowed.unreliable where run='verdict' and seconds=4.5 and retry_on_home);
+    assert exists(select from citrus.events where run='verdict' and line like '%retry on machome%');
 end $$;
 rollback;

@@ -1,4 +1,4 @@
--- Apply pool.sql, native.sql and render.sql to an isolated test database.
+-- Apply pool.sql, trust.sql, native.sql and render.sql to an isolated test database.
 begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version)
 values ('test-render','local:element-duel-demo',repeat('a',40),'test',repeat('b',40)),
@@ -8,6 +8,8 @@ values ('test-render','game.godot-render','{c-woodcut-cast.png,c-woodcut-impact.
        ('test-other','game.godot-render','{c-woodcut-cast.png,c-woodcut-impact.png,c-woodcut.mp4}');
 insert into borrowed.offers(run,check_name,pack,exe)
 select run,check_name,repeat('c',64),repeat('d',64) from citrus.jobs where run like 'test-%';
+insert into borrowed.admissions values
+ ('local:element-duel-demo','game.godot-render','godot');
 
 set local role citrus_borrowed;
 do $$

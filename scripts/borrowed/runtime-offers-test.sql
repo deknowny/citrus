@@ -5,6 +5,9 @@ insert into citrus.jobs(run,check_name,requires) values
  ('vm-test','docs.portable','{}'),
  ('vm-test','docker.real','{docker}'),('vm-test','docker.ios','{docker,xcode}'),
  ('vm-release','docker.release','{docker}');
+insert into borrowed.admissions values
+ ('test','docs.portable','borrowed'),('test','docker.real','docker'),
+ ('test','docker.ios','docker'),('test','docker.release','docker');
 insert into borrowed.offers(run,check_name,pack,exe,vm_assets)
     select run,check_name,'pack','linux-pin',case when check_name like 'docker.%' then repeat('a',64) end
     from citrus.jobs where run like 'vm-%';
