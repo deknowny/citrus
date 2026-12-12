@@ -1,4 +1,4 @@
-name: Telenok simulator parity and paired body edit
+name: Telenok simulator parity and paired body edit with direct bundling
 on:
   push:
     branches: [codex-ios-combined-full-modes-hosted]
@@ -11,7 +11,8 @@ jobs:
     env:
       CITRUS_NO_PIN: '1'
       CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
-      CITRUS_IOS_CANDIDATE: 81de4c5ef30997498a76f2f94d6443850a53c75f
+      CITRUS_IOS_CANDIDATE: a0c78a9b1dddd355b2c7c3adc75e4a397b32ff95
+      CITRUS_IOS_PROFILE_BASELINE: 81de4c5ef30997498a76f2f94d6443850a53c75f
       CITRUS_IOS_PREVIOUS: 9eedf39b4983bcc3fcb456305c7d8a6d326bb978
       TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
@@ -49,9 +50,10 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_CANDIDATE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-${{ hashFiles('ci/ios-*.py') }}
+          key: telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_CANDIDATE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-${{ hashFiles('ci/ios-*.py', 'ci/ios_*.py') }}
           restore-keys: |
             telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_CANDIDATE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-
+            telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_PROFILE_BASELINE }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-
             telenok-ios-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.CITRUS_IOS_PREVIOUS }}-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-
       - name: Capture the unsigned simulator app graph
         timeout-minutes: 8
@@ -81,7 +83,8 @@ jobs:
           mkdir "$RUNNER_TEMP/checkpoints"
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
             --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --output "$RUNNER_TEMP/combined" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel" --combined --body-edit --llvm-bcanalyzer "$analyzer"
+            --output "$RUNNER_TEMP/combined" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel" \
+            --combined --body-edit --fuse-simulator-bundle --llvm-bcanalyzer "$analyzer"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

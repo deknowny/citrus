@@ -92,16 +92,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture", required=True, type=Path)
     parser.add_argument("--citrus", required=True, type=Path)
+    parser.add_argument("--llvm-bcanalyzer", type=Path, help="verify the local debug Swift module's execroot paths")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--bazel-output-base", type=Path, help="reuse a reference build from a previous run")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--phase", action="append", choices=native_plan.PHASES)
     scope.add_argument("--combined", action="store_true", help="run all supported simulator IPA actions in one stage")
     parser.add_argument("--body-edit", action="store_true", help="measure the pilot Swift edit in the combined app")
-    parser.add_argument("--llvm-bcanalyzer", required=True, type=Path)
+    parser.add_argument("--fuse-simulator-bundle", action="store_true", help="measure direct assembly into the signing directory")
     args = parser.parse_args()
     if args.body_edit and not args.combined:
         parser.error("--body-edit requires --combined")
+    if args.fuse_simulator_bundle and not args.combined:
+        parser.error("--fuse-simulator-bundle requires --combined")
     if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
         parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
@@ -152,20 +155,25 @@ def main():
                     native_swift = native_plan.app_dependency_actions(
                         graph, inputs["target"], native_swift_tl=True, native_swift_driver=True,
                     )
+                    native_apple = native_plan.app_dependency_actions(
+                        graph, inputs["target"], native_swift_tl=True, native_swift_driver=True,
+                        native_apple_tools=True,
+                    )
                     native = native_plan.app_dependency_actions(
                         graph, inputs["target"], native_swift_tl=True, native_swift_driver=True,
-                        native_rust=True, native_apple_tools=True,
+                        native_apple_tools=True, native_rust=True,
                     )
                     result["native_swift_tl_removed_actions"] = len(original - native_tl)
                     result["native_swift_driver_removed_actions"] = len(native_tl - native_swift)
-                    result["other_removed_bootstrap_actions"] = len(native_swift - native)
+                    result["native_apple_tools_removed_actions"] = len(native_swift - native_apple)
+                    result["native_rust_removed_actions"] = len(native_apple - native)
                     remaining = native - set(selected)
                     result["bazel_bootstrap_actions"] = dict(sorted(Counter(
                         graph.actions[index]["mnemonic"] for index in remaining
                     ).items()))
                 plan = native_plan.stage_plan(
                     graph, reference, stage, set(), Path(developer), group, replacements,
-                    app_target=inputs["target"],
+                    app_target=inputs["target"], fuse_bundle=args.fuse_simulator_bundle,
                 )
                 plan_path = output / f"plan-{phase}.json"
                 plan_path.write_text(json.dumps(plan, indent=2) + "\n")
@@ -208,25 +216,26 @@ def main():
                     match = comparisons[ipa]
                     if not match["artifact_equal"] and ipa_matches(reference / ipa, stage / ipa):
                         match["simulator_catalog_seal_verified"] = True
-                for name, match in comparisons.items():
-                    if (not match["artifact_equal"] and Path(name).name == "_LocalDebugOptions.swiftmodule"
-                            and match["reference_execute_bits"] == match["citrus_execute_bits"]
-                            and debugger_paths_match(reference / name, stage / name, reference, stage,
-                                                     args.llvm_bcanalyzer.resolve(strict=True))):
-                        match["debugger_paths_verified"] = True
-                exact = {name for name, match in comparisons.items()
-                         if (match["artifact_equal"] or match.get("simulator_catalog_seal_verified")
-                             or match.get("debugger_paths_verified"))}
+                if args.llvm_bcanalyzer:
+                    for name, match in comparisons.items():
+                        if (not match["artifact_equal"] and Path(name).name == "_LocalDebugOptions.swiftmodule"
+                                and match["reference_execute_bits"] == match["citrus_execute_bits"]
+                                and debugger_paths_match(reference / name, stage / name, reference, stage,
+                                                         args.llvm_bcanalyzer.resolve(strict=True))):
+                            match["debugger_paths_verified"] = True
+                matched = {name for name, match in comparisons.items()
+                           if (match["artifact_equal"] or match.get("simulator_catalog_seal_verified")
+                               or match.get("debugger_paths_verified"))}
                 (output / f"parity-{phase}.json").write_text(json.dumps(comparisons, indent=2) + "\n")
                 result.update(
                     actions=len(plan["actions"]), first_citrus_s=prime, outputs=len(comparisons),
-                    matched=len(exact), warm=measurements,
+                    matched=len(matched), warm=measurements,
                     median={name: statistics.median(values) for name, values in measurements.items()},
                     citrus_cache_bytes=json.loads((output / f"{phase}-citrus_phase-2.log").read_text())["ios"]["cache_bytes"],
                 )
                 candidates.append((phase, candidate))
                 # Only equal outputs may feed the next action group.
-                replacements.update((Path(name), stage / name) for name in exact)
+                replacements.update((Path(name), stage / name) for name in matched)
             except (KeyError, ValueError, RuntimeError, subprocess.SubprocessError, OSError) as error:
                 result["error"] = str(error)
             finally:

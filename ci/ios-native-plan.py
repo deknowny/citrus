@@ -7,10 +7,10 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -20,9 +20,11 @@ from bazel_action_graph import ActionGraph
 from ios_archive import archive_digest
 from ios_catalog import catalog_digest
 from ios_clang_modules import has_module_map, module_map
+from ios_graph_snapshot import SWIFT_TL_SCHEMA, SWIFT_TL_SOURCE, SWIFT_TL_TARGET, load_simulator_capture
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
 from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
+from ios_swift_sources import TLK_MODEL, captured_tlk_model_sources, current_tlk_model_sources, refresh_tlk_model_sources
 
 
 PHASES = {
@@ -37,12 +39,13 @@ PHASES = {
 }
 GENERATORS = {"FileWrite", "TemplateExpand"}
 LINK_ALIASES = {"Symlink", "SolibSymlink"}
-SWIFT_TL_TARGET = "//submodules/TelegramApi:TelegramApiGenerated"
-SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
-SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
+BUILD_NUMBER_PLIST = "//Telegram:BuildNumberInfoPlist"
+APP_VERSION_PLIST = "//Telegram:VersionInfoPlist"
+APP_VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+){1,2}")
 SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
 SWIFT_TL_FILE_COUNT = 44
 SWIFT_DRIVER_INPUT = Path(".citrus-host-tools/swiftc")
+BUNDLE_DIRECTORY_TOOL = Path(".citrus-host-tools/ios_bundle_directory.py")
 SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
 SWIFT_DRIVER_WRAPPER_FLAGS = {
     "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
@@ -66,13 +69,14 @@ APPLE_PYTHON_TOOL_IMPORTS = {
     "xctoolrunner": ("wrapper_common",),
 }
 APPLE_CODESIGN_LABEL = "@@rules_apple+//tools/codesigningtool:codesigningtool"
+IOS_SDKS = {"iPhoneSimulator": "ios_sim_arm64", "iPhoneOS": "ios_arm64"}
 
 
-def simulator_action(graph, action):
+def sdk_action(graph, action, sdk_platform):
     environment = action_environment(action)
-    if environment.get("APPLE_SDK_PLATFORM") == "iPhoneSimulator":
+    if environment.get("APPLE_SDK_PLATFORM") == sdk_platform:
         return True
-    return any(len(path.parts) > 1 and path.parts[0] == "bazel-out" and path.parts[1].startswith("ios_sim_arm64")
+    return any(len(path.parts) > 1 and path.parts[0] == "bazel-out" and path.parts[1].startswith(IOS_SDKS[sdk_platform])
                for path in graph.outputs(action))
 
 
@@ -88,7 +92,7 @@ def swift_driver_invocation(graph, action):
     if action["mnemonic"] != "SwiftCompile":
         return None
     environment = action_environment(action)
-    if environment.get("APPLE_SDK_PLATFORM") != "iPhoneSimulator" or "TOOLCHAINS" in environment:
+    if environment.get("APPLE_SDK_PLATFORM") not in IOS_SDKS or "TOOLCHAINS" in environment:
         return None
     argv = graph.swift_argv(action)
     if argv[1:2] != ["swiftc"] or not argv[0].endswith("/tools/worker/worker"):
@@ -139,15 +143,15 @@ def replaced_bootstrap_inputs(graph, action, swift_driver=True, apple_tools=True
 
 
 def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False, native_apple_tools=False,
-                           native_rust=False):
+                           native_rust=False, sdk_platform="iPhoneSimulator"):
     final = [
         index for index, action in enumerate(graph.actions)
         if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
         and any(path.suffix == ".ipa" for path in graph.outputs(action))
-        and simulator_action(graph, action)
+        and sdk_action(graph, action, sdk_platform)
     ]
     if len(final) != 1:
-        raise ValueError(f"expected a single simulator IPA action for {target}, found {len(final)}")
+        raise ValueError(f"expected a single {sdk_platform} IPA action for {target}, found {len(final)}")
     seen = set()
     while final:
         index = final.pop()
@@ -182,12 +186,13 @@ def linker_filelists(graph, selected):
     return lists
 
 
-def action_slice(graph, labels, phases, app_target=None):
-    available = app_dependency_actions(graph, app_target) if app_target else range(len(graph.actions))
+def action_slice(graph, labels, phases, app_target=None, sdk_platform="iPhoneSimulator"):
+    available = (app_dependency_actions(graph, app_target, sdk_platform=sdk_platform)
+                 if app_target else range(len(graph.actions)))
     main = app_target or "//Telegram:Telegram"
     eligible = {
         index for index in available
-        if simulator_action(graph, graph.actions[index])
+        if sdk_action(graph, graph.actions[index], sdk_platform)
         and any(
             graph.actions[index]["mnemonic"] in PHASES[phase]
             and (phase != "bundles" or graph.label(graph.actions[index]) != main)
@@ -200,7 +205,7 @@ def action_slice(graph, labels, phases, app_target=None):
             index for index in available
             if graph.actions[index]["mnemonic"] == "Action"
             and graph.label(graph.actions[index]).endswith("//apple/internal:environment_plist_ios")
-            and simulator_action(graph, graph.actions[index])
+            and sdk_action(graph, graph.actions[index], sdk_platform)
         )
     if "link" in phases and labels:
         eligible.update(
@@ -214,7 +219,7 @@ def action_slice(graph, labels, phases, app_target=None):
     }
     missing = labels - {graph.label(graph.actions[index]) for index in selected}
     if missing:
-        raise ValueError(f"no configured simulator actions for {sorted(missing)}")
+        raise ValueError(f"no configured {sdk_platform} actions for {sorted(missing)}")
     filelists = linker_filelists(graph, selected)
     if "link" in phases:
         # rules_apple connects a link result to consumers through one or more
@@ -225,7 +230,7 @@ def action_slice(graph, labels, phases, app_target=None):
         aliases = {
             index: graph.input_ids(graph.actions[index]) for index in available
             if graph.actions[index]["mnemonic"] in LINK_ALIASES
-            and simulator_action(graph, graph.actions[index])
+            and sdk_action(graph, graph.actions[index], sdk_platform)
         }
         while added := {index for index, inputs in aliases.items() if len(inputs) == 1 and inputs <= generated}:
             for index in added:
@@ -279,6 +284,19 @@ def written_file(action, outputs, reference, filelists):
     executable = (bool((reference / outputs[0]).stat().st_mode & 0o111)
                   if reference is not None else content.startswith("#!"))
     return {"content": content, "executable": executable}
+
+
+def build_number_plist(content, build_number):
+    plist = plistlib.loads(content.encode())
+    if not isinstance(plist, dict) or set(plist) != {"CFBundleVersion"}:
+        raise ValueError("the captured build-number plist has changed format")
+    old_number = plist.get("CFBundleVersion")
+    if not isinstance(old_number, str) or not old_number.isascii() or not old_number.isdecimal():
+        raise ValueError("the captured build-number plist has changed format")
+    marker = f"<string>{old_number}</string>"
+    if content.count(marker) != 1:
+        raise ValueError("the captured build-number plist has no unique version field")
+    return content.replace(marker, f"<string>{build_number}</string>", 1)
 
 
 def swift_tl_actions(checkout, stage, outputs, tools_env):
@@ -416,11 +434,53 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
     else:
         destination.symlink_to(source)
 
+
+def fuse_simulator_bundle(actions, stage, target):
+    bundle, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith("/unprocessed_archive.zip")]
+    signer, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith(".ipa")]
+    archive, = bundle["outputs"]
+    if archive not in signer["inputs"] or any(archive in row["inputs"] for row in actions if row is not signer):
+        raise ValueError("the unsigned application archive has another consumer")
+    python, mode, tool, control = bundle["argv"]
+    if mode != "-B" or not tool.endswith("/bundletool/bundletool.py"):
+        raise ValueError("unexpected simulator bundle tool")
+    script = Path(signer["argv"][0]).relative_to(stage)
+    generated, = [row for row in actions if row["outputs"] == [str(script)] and "write" in row]
+    content = generated["write"]["content"]
+    unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
+    if content.count(unpack) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
+        raise ValueError("the simulator signing recipe has changed")
+    assemble = shlex.join([python, mode, str(BUNDLE_DIRECTORY_TOOL), control]) + ' "$WORK_DIR"'
+    generated["write"]["content"] = content.replace(unpack, assemble)
+    inputs = (set(signer["inputs"]) - {archive}) | set(bundle["inputs"]) | {str(BUNDLE_DIRECTORY_TOOL)}
+    signer["inputs"] = sorted(inputs)
+    signer["env"] = {**bundle["env"], **signer["env"]}
+    actions.remove(bundle)
+
+
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None):
-    selected = action_slice(graph, labels, phases, app_target)
+               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None, reuse_capture=False,
+               fuse_bundle=False):
+    selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
-        raise ValueError("the configured simulator graph contains no selected actions")
+        raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
+    build_number_action = None
+    if build_number is not None:
+        number_actions = [index for index in selected if graph.label(graph.actions[index]) == BUILD_NUMBER_PLIST]
+        if build_number < 1 or len(number_actions) != 1 or graph.actions[number_actions[0]]["mnemonic"] != "FileWrite":
+            raise ValueError("a new build number requires the app's build-number plist action")
+        build_number_action, = number_actions
+    app_version_action = None
+    if app_version is not None:
+        version_actions = [index for index in selected if graph.label(graph.actions[index]) == APP_VERSION_PLIST]
+        if not APP_VERSION_PATTERN.fullmatch(app_version) or len(version_actions) != 1:
+            raise ValueError("a new app version requires the app's marketing-version plist action")
+        app_version_action, = version_actions
+        version_action = graph.actions[app_version_action]
+        if (version_action["mnemonic"] != "Genrule" or
+                [path.name for path in graph.outputs(version_action)] != ["VersionInfoPlist.plist"] or
+                Path("versions.json") not in set(graph.inputs(version_action))):
+            raise ValueError("the configured marketing-version plist action has changed")
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
@@ -435,7 +495,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     staged_outputs.update(downloads)
     tools_env = {"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer_dir)}
     sdk = subprocess.check_output(
-        ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"],
+        ["/usr/bin/xcrun", "--sdk", sdk_platform.lower(), "--show-sdk-path"],
         env=tools_env, text=True,
     ).strip()
     actions = []
@@ -481,11 +541,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
-        if has_module_map(graph, action):
+        if index == app_version_action:
+            content = plistlib.dumps({"CFBundleShortVersionString": app_version}).decode()
+            record["write"] = {"content": content, "executable": False}
+            inputs.clear()
+        elif has_module_map(graph, action):
             output, = outputs
             record["write"] = {"content": module_map(graph.label(action), Path(output), checkout), "executable": True}
         elif action["mnemonic"] in GENERATORS:
             record["write"] = written_file(action, outputs, reference, filelists)
+            if index == build_number_action:
+                record["write"]["content"] = build_number_plist(record["write"]["content"], build_number)
         elif action["mnemonic"] in LINK_ALIASES:
             target, = inputs
             record["link"] = str(target)
@@ -563,7 +629,23 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         record["inputs"] = sorted(map(str, inputs))
         actions.append(record)
 
+    if reuse_capture and any(action["label"] == TLK_MODEL for action in actions):
+        captured_sources = captured_tlk_model_sources(graph)
+        if captured_sources:
+            current_sources = current_tlk_model_sources(checkout)
+            if set(current_sources) != captured_sources.keys():
+                if reference is not None:
+                    raise ValueError(f"{TLK_MODEL}: stage without a reference execroot after changing the source list")
+                refresh_tlk_model_sources(actions, captured_sources, current_sources)
+                inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
+                inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
+
     stage.mkdir(mode=0o700)
+    if fuse_bundle:
+        fuse_simulator_bundle(actions, stage, app_target)
+        tool = stage / BUNDLE_DIRECTORY_TOOL
+        tool.parent.mkdir(exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name(tool.name), tool)
     for artifact in sorted(native_sources):
         stage_input(artifact, checkout, stage, {})
     for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT} - rust_tool_inputs.keys(),
@@ -682,105 +764,20 @@ def artifact_contents(path):
     return {"execute_bits": executable, "sha256": digest(path)}
 
 
-def image_commands(path):
-    with path.open("rb") as stream:
-        header = stream.read(32)
-        if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":
-            return []
-        count, length = struct.unpack_from("<II", header, 16)
-        if length > path.stat().st_size - 32 or count > length // 8:
-            return []
-        commands = []
-        for _ in range(count):
-            start = stream.tell()
-            raw = stream.read(8)
-            if len(raw) != 8:
-                return []
-            command, size = struct.unpack("<II", raw)
-            if size < 8 or start + size > 32 + length:
-                return []
-            commands.append((command, start, size, stream.read(8) if command == 0x1d and size == 16 else None))
-            stream.seek(start + size)
-        return commands
-
-
-def load_command_at(commands, offset):
-    return next((
-        {"command": hex(command), "offset_in_command": offset - start}
-        for command, start, size, _ in commands if start <= offset < start + size
-    ), None)
-
-
-def different_byte(source, built, position=0, end=None):
+def binary_difference(source, built):
+    position = 0
     with source.open("rb") as reference, built.open("rb") as candidate:
-        reference.seek(position)
-        candidate.seek(position)
-        while end is None or position < end:
-            length = min(1024 * 1024, end - position) if end is not None else 1024 * 1024
-            old, new = reference.read(length), candidate.read(length)
+        while True:
+            old, new = reference.read(64 * 1024), candidate.read(64 * 1024)
             if old != new:
-                return position + next((index for index, (a, b) in enumerate(zip(old, new)) if a != b),
-                                       min(len(old), len(new)))
+                position += next((index for index, (a, b) in enumerate(zip(old, new)) if a != b),
+                                 min(len(old), len(new)))
+                break
             if not old:
                 return None
             position += len(old)
-    return None
-
-
-def code_signature(commands):
-    fields = [payload for _, _, _, payload in commands if payload is not None]
-    return struct.unpack("<II", fields[0]) if len(fields) == 1 and len(fields[0]) == 8 else None
-
-
-def binary_difference(source, built):
-    position = different_byte(source, built)
-    if position is None:
-        return None
-    before, after = image_commands(source), image_commands(built)
-    result = {"first_different_byte": position, "reference_size": source.stat().st_size,
-              "citrus_size": built.stat().st_size, "reference_load_command": load_command_at(before, position),
-              "citrus_load_command": load_command_at(after, position)}
-    for command, offset, length, _ in before:
-        if command == 0x1b and length == 24 and offset + 8 <= position < offset + length:
-            if (command, offset, length, None) in after:
-                result["first_difference_after_uuid"] = different_byte(source, built, offset + length)
-            break
-    reference_signature, citrus_signature = code_signature(before), code_signature(after)
-    if reference_signature and citrus_signature:
-        result.update(
-            reference_code_signature=reference_signature,
-            citrus_code_signature=citrus_signature,
-            first_difference_before_code_signature=different_byte(
-                source, built, end=min(reference_signature[0], citrus_signature[0]),
-            ),
-        )
-    return result
-
-
-def package_differences(source, built, entries):
-    result = {}
-    with zipfile.ZipFile(source) as reference, zipfile.ZipFile(built) as candidate:
-        shared = set(reference.namelist()) & set(candidate.namelist())
-        for entry in entries:
-            if entry not in shared:
-                continue
-            path = Path(entry)
-            if path.parent.name == "_CodeSignature" and path.name == "CodeResources":
-                before, after = (plistlib.loads(archive.read(entry)) for archive in (reference, candidate))
-                changed = {}
-                for table in ("files", "files2"):
-                    old, new = before.get(table, {}), after.get(table, {})
-                    changed[table] = sorted(name for name in old.keys() | new.keys()
-                                            if old.get(name) != new.get(name))[:20]
-                result[entry] = changed
-            elif path.parent.suffix == ".app" and path.name == path.parent.stem:
-                with tempfile.TemporaryDirectory(prefix="citrus-ipa-image-") as directory:
-                    old, new = Path(directory) / "reference", Path(directory) / "candidate"
-                    for archive, destination in ((reference, old), (candidate, new)):
-                        with archive.open(entry) as stream, destination.open("wb") as file:
-                            shutil.copyfileobj(stream, file)
-                    result[entry] = binary_difference(old, new)
-    return result
+    return {"first_different_byte": position, "reference_size": source.stat().st_size,
+            "citrus_size": built.stat().st_size}
 
 
 def compare(plan, reference, stage):
@@ -825,15 +822,19 @@ def compare(plan, reference, stage):
                 result["defined_symbols_equal"] = result["artifact_equal"] or object_symbols(source) == object_symbols(built)
             if result.get("payload_equal") is False and (source.suffix == ".a" or source.name.endswith("_bin")):
                 result["binary_difference"] = binary_difference(source, built)
-            if source.suffix == ".ipa" and result.get("different_entries"):
-                result["package_differences"] = package_differences(source, built, result["different_entries"])
             checks[name] = result
     return checks
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--aquery", type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--aquery", type=Path)
+    inputs.add_argument("--capture", type=Path, help="directory of a reusable unsigned simulator capture")
+    parser.add_argument("--configuration", type=Path, help="simulator configuration used for --capture")
+    parser.add_argument("--build-number", type=int, help="set CFBundleVersion when reusing an unsigned simulator capture")
+    parser.add_argument("--app-version", help="set CFBundleShortVersionString when reusing an unsigned simulator capture")
+    parser.add_argument("--fuse-simulator-bundle", action="store_true", help="assemble the simulator bundle in its signing directory")
     parser.add_argument("--reference", type=Path, help="optional Bazel execution root for comparison")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
@@ -842,6 +843,14 @@ def main():
     parser.add_argument("--label", action="append", default=[], help="select one or more configured action labels")
     parser.add_argument("--compare", action="store_true", help="compare the already built stage")
     args = parser.parse_args()
+    if args.capture and (not args.configuration or args.app_target):
+        parser.error("--capture requires --configuration and takes the app target from the capture")
+    if args.build_number is not None and (not args.capture or args.compare or args.build_number < 1):
+        parser.error("--build-number requires a positive integer and a simulator capture to stage")
+    if args.app_version is not None and (not args.capture or args.compare or not APP_VERSION_PATTERN.fullmatch(args.app_version)):
+        parser.error("--app-version requires an X.Y or X.Y.Z version and a simulator capture to stage")
+    if args.fuse_simulator_bundle and (not args.capture or args.reference or args.compare or args.phase or args.label):
+        parser.error("--fuse-simulator-bundle requires a standalone full simulator capture")
     reference = args.reference.resolve(strict=True) if args.reference else None
     stage = args.stage.resolve()
     if args.compare:
@@ -853,10 +862,17 @@ def main():
         developer_dir = Path(os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
             ["/usr/bin/xcode-select", "-p"], text=True,
         ).strip())
-        graph = ActionGraph(json.loads(args.aquery.read_text()))
+        graph_path = args.capture / "aquery.json" if args.capture else args.aquery
+        graph = ActionGraph(json.loads(graph_path.read_text()))
+        app_target = args.app_target
+        phases = args.phase or ("clang",)
+        if args.capture:
+            app_target = load_simulator_capture(args.capture, graph, graph_path, args.configuration, developer_dir)
+            phases = args.phase or ("resources", "swift", "clang", "link", "bundles", "ipa")
         plan = stage_plan(
-            graph, reference, stage, set(args.label), developer_dir, args.phase or ("clang",),
-            app_target=args.app_target,
+            graph, reference, stage, set(args.label), developer_dir, phases,
+            app_target=app_target, build_number=args.build_number, app_version=args.app_version, reuse_capture=bool(args.capture),
+            fuse_bundle=args.fuse_simulator_bundle,
         )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
