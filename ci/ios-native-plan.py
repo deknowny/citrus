@@ -37,6 +37,7 @@ PHASES = {
 }
 GENERATORS = {"FileWrite", "TemplateExpand"}
 LINK_ALIASES = {"Symlink", "SolibSymlink"}
+BUILD_NUMBER_PLIST = "//Telegram:BuildNumberInfoPlist"
 SWIFT_TL_TARGET = "//submodules/TelegramApi:TelegramApiGenerated"
 SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
 SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
@@ -283,6 +284,19 @@ def written_file(action, outputs, reference, filelists):
     return {"content": content, "executable": executable}
 
 
+def build_number_plist(content, build_number):
+    plist = plistlib.loads(content.encode())
+    if not isinstance(plist, dict) or set(plist) != {"CFBundleVersion"}:
+        raise ValueError("the captured build-number plist has changed format")
+    old_number = plist.get("CFBundleVersion")
+    if not isinstance(old_number, str) or not old_number.isascii() or not old_number.isdecimal():
+        raise ValueError("the captured build-number plist has changed format")
+    marker = f"<string>{old_number}</string>"
+    if content.count(marker) != 1:
+        raise ValueError("the captured build-number plist has no unique version field")
+    return content.replace(marker, f"<string>{build_number}</string>", 1)
+
+
 def swift_tl_actions(checkout, stage, outputs, tools_env):
     source_files = sorted(path.relative_to(checkout) for path in (checkout / SWIFT_TL_SOURCE).rglob("*.swift")
                           if path.is_file())
@@ -419,10 +433,16 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
         destination.symlink_to(source)
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None, sdk_platform="iPhoneSimulator"):
+               app_target=None, sdk_platform="iPhoneSimulator", build_number=None):
     selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
         raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
+    build_number_action = None
+    if build_number is not None:
+        number_actions = [index for index in selected if graph.label(graph.actions[index]) == BUILD_NUMBER_PLIST]
+        if build_number < 1 or len(number_actions) != 1 or graph.actions[number_actions[0]]["mnemonic"] != "FileWrite":
+            raise ValueError("a new build number requires the app's build-number plist action")
+        build_number_action, = number_actions
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
@@ -488,6 +508,8 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             record["write"] = {"content": module_map(graph.label(action), Path(output), checkout), "executable": True}
         elif action["mnemonic"] in GENERATORS:
             record["write"] = written_file(action, outputs, reference, filelists)
+            if index == build_number_action:
+                record["write"]["content"] = build_number_plist(record["write"]["content"], build_number)
         elif action["mnemonic"] in LINK_ALIASES:
             target, = inputs
             record["link"] = str(target)
@@ -752,6 +774,7 @@ def main():
     inputs.add_argument("--aquery", type=Path)
     inputs.add_argument("--capture", type=Path, help="directory of a reusable unsigned simulator capture")
     parser.add_argument("--configuration", type=Path, help="simulator configuration used for --capture")
+    parser.add_argument("--build-number", type=int, help="set CFBundleVersion when reusing an unsigned simulator capture")
     parser.add_argument("--reference", type=Path, help="optional Bazel execution root for comparison")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
@@ -762,6 +785,8 @@ def main():
     args = parser.parse_args()
     if args.capture and (not args.configuration or args.app_target):
         parser.error("--capture requires --configuration and takes the app target from the capture")
+    if args.build_number is not None and (not args.capture or args.compare or args.build_number < 1):
+        parser.error("--build-number requires a positive integer and a simulator capture to stage")
     reference = args.reference.resolve(strict=True) if args.reference else None
     stage = args.stage.resolve()
     if args.compare:
@@ -781,7 +806,8 @@ def main():
             app_target = load_simulator_capture(args.capture, graph, graph_path, args.configuration, developer_dir)
             phases = args.phase or ("resources", "swift", "clang", "link", "bundles", "ipa")
         plan = stage_plan(
-            graph, reference, stage, set(args.label), developer_dir, phases, app_target=app_target,
+            graph, reference, stage, set(args.label), developer_dir, phases,
+            app_target=app_target, build_number=args.build_number,
         )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
