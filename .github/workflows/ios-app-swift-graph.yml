@@ -1,7 +1,7 @@
-name: Telenok simulator artifact checkpoints
+name: Telenok combined native simulator comparison
 on:
   push:
-    branches: [codex-ios-checkpoints-hosted]
+    branches: [codex-ios-combined-native-hosted]
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     env:
       CITRUS_NO_PIN: '1'
       CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
-      CITRUS_IOS_CANDIDATE: b5ce98b590cfd2a08fbca675d07f67bb910ca04a
+      CITRUS_IOS_CANDIDATE: d91040124d1f6e6b97e588cc2668eaec30894d6d
       TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
@@ -68,42 +68,10 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Build the reference app and compare Citrus checkpoints
-        id: checkpoints
-        working-directory: snapshot
-        run: |
-          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py --capture "$RUNNER_TEMP/app-graph" \
-            --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --output "$RUNNER_TEMP/checkpoints" \
-            --phase resources --phase link --phase bundles --phase ipa
-      - name: Publish packaging and link checkpoints
-        if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ios-packaging-evidence
-          path: |
-            ${{ runner.temp }}/checkpoints/report.json
-            ${{ runner.temp }}/checkpoints/parity-*.json
-            ${{ runner.temp }}/checkpoints/*.log
-          if-no-files-found: warn
-          retention-days: 7
-      - name: Compare the staged Swift and simulator app chain
-        if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
-        working-directory: snapshot
-        run: |
-          if [[ ! -s "$RUNNER_TEMP/checkpoints/report.json" ]]; then exit 0; fi
-          find "$RUNNER_TEMP/checkpoints" -mindepth 1 -maxdepth 1 -type d -name 'stage-*' -exec rm -rf {} +
-          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
-            --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --output "$RUNNER_TEMP/phased" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel"
       - name: Compare one combined Citrus graph and its simulator IPA
-        if: ${{ !cancelled() && steps.checkpoints.outcome != 'skipped' }}
         working-directory: snapshot
         run: |
-          if [[ ! -s "$RUNNER_TEMP/checkpoints/report.json" ]]; then exit 0; fi
-          if [[ -d "$RUNNER_TEMP/phased" ]]; then
-            find "$RUNNER_TEMP/phased" -mindepth 1 -maxdepth 1 -type d -name 'stage-*' -exec rm -rf {} +
-          fi
+          mkdir "$RUNNER_TEMP/checkpoints"
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-replay-checkpoints.py \
             --capture "$RUNNER_TEMP/app-graph" --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --output "$RUNNER_TEMP/combined" --bazel-output-base "$RUNNER_TEMP/checkpoints/bazel" --combined --body-edit
@@ -116,9 +84,6 @@ jobs:
             ${{ runner.temp }}/combined/report.json
             ${{ runner.temp }}/combined/parity-*.json
             ${{ runner.temp }}/combined/*.log
-            ${{ runner.temp }}/phased/report.json
-            ${{ runner.temp }}/phased/parity-*.json
-            ${{ runner.temp }}/phased/*.log
           if-no-files-found: warn
           retention-days: 7
       - name: Save managed simulator artifacts

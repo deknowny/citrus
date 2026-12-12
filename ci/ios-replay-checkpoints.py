@@ -132,7 +132,14 @@ def main():
                     continue
                 result["actions"] = len(selected)
                 if args.combined:
-                    remaining = native_plan.app_dependency_actions(graph, inputs["target"]) - set(selected)
+                    original = native_plan.app_dependency_actions(graph, inputs["target"])
+                    native_tl = native_plan.app_dependency_actions(graph, inputs["target"], native_swift_tl=True)
+                    native = native_plan.app_dependency_actions(
+                        graph, inputs["target"], native_swift_tl=True, native_swift_driver=True,
+                    )
+                    result["native_swift_tl_removed_actions"] = len(original - native_tl)
+                    result["native_swift_driver_removed_actions"] = len(native_tl - native)
+                    remaining = native - set(selected)
                     result["bazel_bootstrap_actions"] = dict(sorted(Counter(
                         graph.actions[index]["mnemonic"] for index in remaining
                     ).items()))
