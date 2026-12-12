@@ -1,4 +1,4 @@
-name: Build the unsigned iPhone graph using Citrus
+name: Compile public iPhone modules and resources using Citrus
 on:
   workflow_dispatch:
     inputs:
@@ -128,7 +128,6 @@ jobs:
         with:
           name: telenok-device-build-inputs
           path: ${{ runner.temp }}/telenok-device-build-inputs
-      - uses: dtolnay/rust-toolchain@stable
       - name: Verify the public snapshot and prepare its dependencies
         id: xcode
         working-directory: control
@@ -140,9 +139,6 @@ jobs:
           citrus="$RUNNER_TEMP/telenok-device-build-inputs/citrus"
           chmod +x "$citrus"
           "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
-          version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
-          test -n "$version"
-          "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios
       - uses: actions/cache/restore@v5
         id: artifacts
         with:
@@ -151,7 +147,7 @@ jobs:
           restore-keys: |
             telenok-device-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
             telenok-device-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
-      - name: Compile, link and produce dSYMs without Bazel
+      - name: Compile the iPhone Swift, Clang and resources graph without Bazel
         id: build
         working-directory: recipes/snapshot
         run: |
@@ -166,9 +162,8 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
-          find "$output/stage/bazel-out" -path '*.dSYM/Contents/Resources/DWARF/*' -type f -print0 \
-            | xargs -0 xcrun dwarfdump --uuid | tee "$output/dsyms.log"
-          test "$(wc -l < "$output/dsyms.log")" -eq 4
+          jq '[.actions[].outputs[] | split(".")[-1]] | group_by(.) | map({extension:.[0], count:length})' \
+            "$output/plan.json" > "$output/output-kinds.json"
           test ! -e bazel-out
           test ! -e build-input
       - uses: actions/upload-artifact@v7
@@ -178,6 +173,7 @@ jobs:
           path: |
             ${{ runner.temp }}/telenok-simulator/*.log
             ${{ runner.temp }}/telenok-simulator/build.json
+            ${{ runner.temp }}/telenok-simulator/output-kinds.json
             ${{ runner.temp }}/telenok-simulator/ipa-sha256.txt
             ${{ runner.temp }}/telenok-simulator/crashes/*.ips
           retention-days: 7

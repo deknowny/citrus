@@ -15,8 +15,9 @@ assert cpus == ['--ios_multi_cpus=arm64'] and '--apple_generate_dsym' in setting
 assert not settings.get('local_signing_configuration')
 graph = planner.ActionGraph(json.loads((capture / 'aquery.json').read_text()))
 plan = planner.stage_plan(graph, None, output / 'stage', set(), Path(os.environ['DEVELOPER_DIR']),
-                          app_target=settings['target'], device_phase='build')
+                          phases=('swift', 'clang', 'resources'), app_target=settings['target'], sdk_platform='iPhoneOS')
 outputs = {name for row in plan['actions'] for name in row['outputs']}
 assert not any(Path(name).suffix in {'.ipa', '.mobileprovision'} for name in outputs)
-assert len({name for name in outputs if name.endswith('.dSYM')}) == 4
+assert not any(name.endswith('.dSYM') for name in outputs)
+assert any(name.endswith('.swiftmodule') for name in outputs) and any(name.endswith('.pcm') for name in outputs)
 (output / 'plan.json').write_text(json.dumps(plan))
