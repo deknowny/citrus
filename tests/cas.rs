@@ -211,3 +211,32 @@ fn a_pure_check_reuses_only_success_and_flags_are_inputs() {
     }
     assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "one\ntwo\n");
 }
+
+#[test]
+fn rejects_output_through_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("src"), "sample").unwrap();
+    std::os::unix::fs::symlink(dir, dir.join("link")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_citrus"))
+        .env("CITRUS_NO_PIN", "1")
+        .current_dir(dir)
+        .env("CITRUS_WORKTREE_CACHE", dir.join("cas"))
+        .args([
+            "cache",
+            "step",
+            "--input",
+            "src",
+            "--toolchain",
+            "test",
+            "--output",
+            "link/out",
+            "--",
+            "mkdir",
+            "link/out",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.join("out").exists());
+}

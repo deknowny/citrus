@@ -168,3 +168,10 @@ On macOS, use `citrus cache ios-run -- citrus lane run mac-xcode -- <command>`
 to run from a stable pool slot. Keep artifact installation and publishing
 outside the slot, using the versioned handoff produced by the build. Acquiring
 the slot before the Xcode lane avoids lock inversion with remote checks.
+
+### Reusing an output directory or a pure check
+
+Use [cache step](docs/artifact-cache.md) when a deterministic command can
+declare its inputs. Checkout paths stay out of its key. A cached directory
+is restored as independent APFS clones on the Mac. The same manifest and
+SHA-256 blobs can travel between a trusted Actions run and the Mac.

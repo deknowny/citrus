@@ -192,7 +192,7 @@ fn relative(path: &Path) -> Result<()> {
 }
 
 fn inside(path: &Path, target: &Path) -> Result<()> {
-    let mut depth = path.components().count() - 1;
+    let mut depth = path.components().count().saturating_sub(1);
     for part in target.components() {
         match part {
             Component::CurDir => (),
@@ -303,6 +303,18 @@ impl ResultTree {
         for entry in &self.entries {
             if let Node::Link(target) = &entry.node {
                 symlink(target, stage.join(&entry.path))?;
+            }
+        }
+        let real_stage = stage.canonicalize()?;
+        for entry in &self.entries {
+            if matches!(entry.node, Node::Link(_)) {
+                ensure!(
+                    stage
+                        .join(&entry.path)
+                        .canonicalize()?
+                        .starts_with(&real_stage),
+                    "link resolves outside output tree"
+                );
             }
         }
         for entry in self.entries.iter().rev() {
@@ -450,6 +462,13 @@ impl Step {
         let start = Instant::now();
         if let Some(path) = &self.output {
             relative(path)?;
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                ensure!(!parent.is_symlink(), "output parent traverses a symlink");
+            }
         }
         let key = self.key()?;
         let cas = Cas::open();

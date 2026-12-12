@@ -12,10 +12,10 @@ import sys
 import tempfile
 import time
 
-# The command verifies its input and creates an incompressible, reproducible artifact.
-command = """import hashlib, pathlib
-seed = pathlib.Path('source').read_bytes()
-assert seed == b'citrus'
+# Run the actual transport policy tests, then produce a fixed-size test artifact.
+command = """import hashlib, pathlib, subprocess, sys
+subprocess.run([sys.executable, "-I", "inputs/test-cas-actions.py"], check=True)
+seed = pathlib.Path("inputs/cas-actions.py").read_bytes()
 pathlib.Path('generated').mkdir()
 pathlib.Path('generated/table').write_bytes(hashlib.shake_256(seed).digest(1 << 20))
 """
@@ -42,10 +42,12 @@ def measure(args, root, cached):
     for index in range(args.copies):
         cwd = root / str(index)
         cwd.mkdir(parents=True)
-        (cwd / "source").write_bytes(b"citrus")
+        (cwd / "inputs").mkdir()
+        for name in ("test-cas-actions.py", "cas-actions.py"):
+            (cwd / "inputs" / name).write_bytes(Path(__file__).with_name(name).read_bytes())
         argv = ["python3", "-I", "-c", command]
         if cached:
-            step = [args.binary.resolve(), "cache", "step", "--input", "source", "--output",
+            step = [args.binary.resolve(), "cache", "step", "--input", "inputs", "--output",
                     "generated", "--toolchain", "cpython-%d.%d" % sys.version_info[:2]]
             if index == 0 and args.export:
                 step.extend(["--export", args.export.resolve()])
@@ -63,7 +65,8 @@ def measure(args, root, cached):
                 raise RuntimeError(run.stderr)
             hits += int(expected != "miss")
         file = cwd / "generated/table"
-        assert hashlib.shake_256(b"citrus").digest(1 << 20) == file.read_bytes()
+        seed = (cwd / "inputs/cas-actions.py").read_bytes()
+        assert hashlib.shake_256(seed).digest(1 << 20) == file.read_bytes()
         files.append(file)
     files.extend(root.glob("cas/*/blobs/*"))
     result = dict(copies=args.copies, hits=hits, total_ms=round(sum(durations), 1),
@@ -72,7 +75,7 @@ def measure(args, root, cached):
         ids = {clone_id(path) for path in files}
         # All files are byte-identical with no subsequent writes.
         result.update(distinct_clone_ids=len(ids), payload_MiB=len(ids))
-        if not cached and len(ids) != args.copies or cached and len(ids) != 1:
+        if len(ids) != (1 if cached else args.copies):
             raise RuntimeError(result)
     print("CAS" if cached else "before", json.dumps(result), flush=True)
 
