@@ -781,6 +781,7 @@ fn follow(
     // Every transaction below the snapshot's xmin has ended: lines of
     // transactions in [cursor, xmin) are final and read once, in order.
     let mut cursor = "0".to_owned();
+    let mut assigned = false;
     let mut checked = Instant::now() - Duration::from_secs(60);
     loop {
         let horizon: String = client
@@ -791,7 +792,10 @@ fn follow(
              where run = $1 and tx >= $2::text::xid8 and tx < $3::text::xid8 order by tx, id",
             &[&id, &cursor, &horizon],
         )? {
-            on_line(row.get(0))?;
+            let line: String = row.get(0);
+            // A short assignment can start and finish between two polls.
+            assigned |= line == "CITRUS_RUNNING";
+            on_line(line)?;
         }
         cursor = horizon;
         if checked.elapsed() >= Duration::from_secs(5) {
@@ -825,12 +829,19 @@ fn follow(
                 return Ok(3);
             }
         }
-        let open: i64 = client
-            .query_one(
-                "select count(*) from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
-                &[&id],
-            )?
-            .get(0);
+        let jobs = client.query_one(
+            "select count(*), count(*) filter (where state = 'claimed')
+             from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
+            &[&id],
+        )?;
+        let open: i64 = jobs.get(0);
+        let claimed: i64 = jobs.get(1);
+        // Execute emits CITRUS_RUNNING for each batch. Restore waiting
+        // between batches only after the last concurrent worker lets go.
+        if assigned && claimed == 0 && open > 0 {
+            on_line(format!("CITRUS_WAIT pool · {open} checks queued"))?;
+        }
+        assigned = claimed > 0;
         if open == 0 {
             // Lines written after the last check settled.
             // Agents settle a check after its lines commit: nothing is in flight.
@@ -1606,12 +1617,6 @@ fn serve(
             eprintln!("citrus agent {}: stopped", machine.name);
             break Ok(0);
         }
-        // Drained: connected, taking no work until `citrus pool resume`.
-        if draining.load(Ordering::SeqCst) {
-            handoff.discard_ready();
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        }
         if handoff.running && workers.is_empty() {
             handoff.running = false;
             handoff.released = Some(Instant::now());
@@ -1620,6 +1625,16 @@ fn serve(
                 machine.name
             );
             set_lock_status(client, machine, &mut lock_status, String::new())?;
+        }
+        // A drained agent can finish a batch but cannot use another turn.
+        // Settle a finished lease above even if resume never comes.
+        if draining.load(Ordering::SeqCst) {
+            handoff.cancel_pending();
+            if !handoff.running {
+                set_lock_status(client, machine, &mut lock_status, String::new())?;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
         }
         // Let the waiting lane take the lock before looking for the next turn.
         // After this grace period we only queue again if a build holds the lock.
@@ -2026,6 +2041,14 @@ impl LockHandoff {
             }
         };
         self.pending.take().map(|(path, _)| (path, result))
+    }
+
+    fn cancel_pending(&mut self) {
+        // Drop the receiver now. If the flock thread is still asleep, its
+        // send will release the file immediately when the syscall returns.
+        if self.pending.take().is_some() {
+            self.released = Some(Instant::now());
+        }
     }
 
     fn discard_ready(&mut self) {
@@ -4134,6 +4157,23 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_drain_refuses_a_late_lock_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let mut handoff = LockHandoff {
+            pending: Some((file.path().to_owned(), receiver)),
+            ..Default::default()
+        };
+        handoff.cancel_pending();
+        let lock = file.reopen().unwrap();
+        flock(&lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(sender.send(Ok(lock)).is_err());
+        assert!(!held(file.path()));
+        assert!(handoff.ready().is_none());
+        assert!(handoff.released.is_some());
+    }
 
     #[test]
     fn vm_stat_counts_free_and_reclaimable_pages() {
