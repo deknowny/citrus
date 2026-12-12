@@ -71,44 +71,33 @@ pub fn url() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether the configured pool can take work now: it answers and an agent has reported in the last
-/// ninety seconds. Anything else (no pool, unreachable, certificate refused, no agents) is false, so
-/// callers fall back to running here instead of failing on a pool nobody serves.
-pub fn has_live_agent() -> bool {
-    let Some(url) = url() else {
-        return false;
-    };
-    let Ok(mut client) = connect(&url) else {
-        return false;
-    };
-    client
-        .query_one(
-            "select count(*) from citrus.agents
-             where state <> 'gone' and seen > now() - make_interval(secs => 90)",
-            &[],
-        )
-        .map(|row| row.get::<_, i64>(0) > 0)
-        .unwrap_or(false)
+type AgentLabels = (Vec<String>, Vec<String>);
+
+#[derive(Default)]
+pub struct Admission {
+    pub accepting: Vec<AgentLabels>,
+    pub draining: Vec<AgentLabels>,
 }
 
-/// What each agent seen in the last ninety seconds offers: its labels (a check run natively) and
-/// its container labels (a check run in the run's image). Empty without a pool or when it does not
-/// answer.
-pub fn live_agents() -> Vec<(Vec<String>, Vec<String>)> {
-    let Some(url) = url() else {
-        return Vec::new();
-    };
-    let Ok(mut client) = connect(&url) else {
-        return Vec::new();
-    };
-    client
-        .query(
-            "select labels, container from citrus.agents
-             where state <> 'gone' and seen > now() - make_interval(secs => 90)",
-            &[],
-        )
-        .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
-        .unwrap_or_default()
+/// A busy agent still accepts new work into the queue. A draining one only finishes
+/// the jobs it has already claimed.
+pub fn admission() -> Result<Admission> {
+    let mut client = connect(&url().context("no pool configured")?)?;
+    let rows = client.query(
+        "select labels, container, state from citrus.agents
+         where state in ('ready', 'draining') and seen > now() - make_interval(secs => 90)",
+        &[],
+    )?;
+    let mut admission = Admission::default();
+    for row in rows {
+        let labels = (row.get(0), row.get(1));
+        if row.get::<_, &str>(2) == "draining" {
+            admission.draining.push(labels);
+        } else {
+            admission.accepting.push(labels);
+        }
+    }
+    Ok(admission)
 }
 
 /// Whether an agent offering `labels` natively or `container` in an image can take a check that
