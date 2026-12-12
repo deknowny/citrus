@@ -41,15 +41,17 @@ jobs:
           failures=0
           for builder in bazel citrus; do
             output="$RUNNER_TEMP/launch-$builder"
-            if "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" | tee "$output/smoke.log"; then
+            if "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" "${device:-}" | tee "$output/smoke.log"; then
               echo "$builder passed"
             else
               echo "$builder failed"
               failures=$((failures + 1))
             fi
             if [[ "$builder" == bazel ]]; then
-              device=$(xcrun simctl list devices booted --json | jq -r '
-                [.devices[][] | select(.state == "Booted")] | if length == 1 then .[0].udid else empty end')
+              device=''
+              if [[ -s "$output/booted-device.txt" ]]; then
+                device=$(cat "$output/booted-device.txt")
+              fi
               if [[ -n "$device" ]] && xcrun simctl get_app_container "$device" org.example.TelenokCI app >/dev/null 2>&1; then
                 "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- xcrun simctl uninstall "$device" org.example.TelenokCI
               fi

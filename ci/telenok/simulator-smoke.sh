@@ -7,6 +7,7 @@ if [[ ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
 fi
 
 output=$1
+booted_device=${2:-}
 ipa=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
 mkdir "$output/unpacked"
 ditto -x -k "$ipa" "$output/unpacked"
@@ -30,7 +31,11 @@ existing=$(xcrun simctl list devices --json | jq -r --arg runtime "$runtime" '
     | sort_by(if .state == "Booted" then 0 else 1 end) | first.uuid // empty
 ')
 for attempt in 1 2; do
-    if [[ $attempt == 1 && -n $existing ]]; then
+    if [[ -n "$booted_device" ]]; then
+        device=$booted_device
+        printf 'Reusing the simulator booted for the preceding IPA %s\n' "$device"
+        break
+    elif [[ $attempt == 1 && -n $existing ]]; then
         device=$existing
         printf 'Using the runner image simulator %s for %s\n' "$device" "$runtime"
     else
@@ -46,9 +51,9 @@ device, log = sys.argv[1:]
 with open(log, 'w') as stream:
     try:
         result = subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'],
-                                stdout=stream, stderr=subprocess.STDOUT, timeout=240)
+                                stdout=stream, stderr=subprocess.STDOUT, timeout=360)
     except subprocess.TimeoutExpired:
-        stream.write('Simulator boot did not complete in 240 seconds\n')
+        stream.write('Simulator boot did not complete in 360 seconds\n')
         sys.exit(124)
 sys.exit(result.returncode)
 PY
@@ -66,6 +71,7 @@ PY
     fi
     break
 done
+printf '%s\n' "$device" > "$output/booted-device.txt"
 if xcrun simctl get_app_container "$device" "$bundle" app >/dev/null 2>&1; then
     echo "The runner simulator already contains $bundle" >&2
     exit 1
