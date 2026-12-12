@@ -6541,6 +6541,143 @@ fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
 }
 
 #[test]
+fn queue_preflight_runs_between_a_waiting_release_and_agent_check() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let lint = ci::check("lint")?;
+    ci::paths(lint, vec!["lint/*".to_string()])?;
+    ci::command(lint, "sh lint.sh")?;
+    Ok(())
+}
+"#,
+    );
+    project.write(
+        "lint.sh",
+        r#"if test -f lint/red; then
+    "$TEST_CITRUS" lane run preflight-test --label preflight -- \
+        sh -c 'echo preflight >> "$1"' sh "$TEST_ORDER" || exit
+    exit 1
+fi
+"#,
+    );
+    project.commit("lint with a lane");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let lanes = tempfile::tempdir().unwrap();
+    let order = lanes.path().join("order");
+    let unblock = lanes.path().join("unblock");
+    let red = branch_with(&project, "preflight-red", "lint/red", "red");
+    let (seed, code) = citrus_at(
+        project.root(),
+        queue_dir.path(),
+        &["run", "lint", "--local"],
+    );
+    assert_eq!(code, 0, "{seed}");
+
+    let command = || {
+        let mut command = citrus_command();
+        command
+            .current_dir(&red)
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env("CITRUS_QUEUE_DIR", queue_dir.path());
+        command
+    };
+    let wait_for_lane = |label: &str, state: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = command()
+                .args(["lane", "status", "--json"])
+                .output()
+                .unwrap();
+            let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if status["lanes"].as_array().unwrap().iter().any(|lane| {
+                lane["lane"] == "preflight-test"
+                    && lane[state]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["label"] == label)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{label} never {state}: {status}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut blocker = command()
+        .args([
+            "lane",
+            "run",
+            "preflight-test",
+            "--label",
+            "blocker",
+            "--",
+            "sh",
+            "-c",
+            "for i in $(seq 1 800); do test ! -f \"$1\" || exit 0; sleep 0.1; done; exit 1",
+            "sh",
+        ])
+        .arg(&unblock)
+        .spawn()
+        .unwrap();
+    wait_for_lane("blocker", "running");
+
+    let waiter = |label: &str, priority: &str| {
+        command()
+            .args([
+                "lane",
+                "run",
+                "preflight-test",
+                "--label",
+                label,
+                "--priority",
+                priority,
+                "--",
+                "sh",
+                "-c",
+                "echo \"$1\" >> \"$2\"",
+                "sh",
+                label,
+            ])
+            .arg(&order)
+            .spawn()
+            .unwrap()
+    };
+    let mut agent = waiter("agent", "agent-check");
+    wait_for_lane("agent", "waiting");
+    let mut release = waiter("release", "release");
+    wait_for_lane("release", "waiting");
+
+    let add = command()
+        .args(["queue", "add", "--json"])
+        .env("TEST_CITRUS", env!("CARGO_BIN_EXE_citrus"))
+        .env("TEST_ORDER", &order)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_lane("preflight", "waiting");
+    fs::write(unblock, "").unwrap();
+    assert!(blocker.wait().unwrap().success());
+    assert!(release.wait().unwrap().success());
+    let refused = add.wait_with_output().unwrap();
+    assert!(!refused.status.success());
+    let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("not queued: quick checks failed"),
+        "{refused}"
+    );
+    assert!(agent.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(order).unwrap(),
+        "release\npreflight\nagent\n"
+    );
+}
+
+#[test]
 fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
     let project = Project::new(
         r#"

@@ -1674,6 +1674,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 Mode::Local
             } else if remote {
                 Mode::Remote
+            } else if std::env::var("CITRUS_PREFER_POOL").as_deref() == Ok("1") {
+                Mode::PreferPool
             } else {
                 Mode::Auto
             };
@@ -1684,6 +1686,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 key,
                 force,
                 jobs,
+                priority: None,
                 paths,
             })?;
             if detach || run.finished() {
@@ -3112,6 +3115,7 @@ fn integrate_command(
                     .and_then(|value| value.parse().ok())
                     .unwrap_or_else(default_jobs)
                     .max(1),
+                priority: None,
                 paths: None,
             })?;
             let run = if run.finished() {
