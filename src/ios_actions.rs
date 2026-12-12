@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -424,6 +424,7 @@ struct Build<'a> {
     cache: &'a Store,
     receipts: &'a Receipts,
     hashes: Mutex<HashMap<PathBuf, [u8; 32]>>,
+    stored_outputs: AtomicBool,
 }
 
 impl Build<'_> {
@@ -592,6 +593,7 @@ impl Build<'_> {
                     .with_context(|| format!("saving tool output {}", path.display()))?;
             }
             self.cache.commit(&key, &scratch)?;
+            self.stored_outputs.store(true, Ordering::Relaxed);
         }
         if let Ok(digests) = self.receipts.output_digests(&outputs) {
             self.remember_outputs(key, &outputs, digests);
@@ -680,21 +682,25 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     };
     let _lease = cache.lock()?;
     cache.clear_scratch()?;
-    let (_, mut evicted) = cache.prune(CACHE_LIMIT_BYTES)?;
+    let (mut cache_bytes, mut evicted) = cache.prune(CACHE_LIMIT_BYTES)?;
     let build = Build {
         root: &root,
         plan: &plan,
         cache: &cache,
         receipts: &receipts,
         hashes: Mutex::new(HashMap::new()),
+        stored_outputs: AtomicBool::new(false),
     };
     let result = waves.iter().try_fold(Vec::new(), |mut reports, wave| {
         reports.extend(build.run_wave(wave, jobs.max(1))?);
         Ok::<_, anyhow::Error>(reports)
     });
     cache.clear_scratch()?;
-    let (cache_bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
-    evicted += removed;
+    if build.stored_outputs.load(Ordering::Relaxed) {
+        let (bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
+        cache_bytes = bytes;
+        evicted += removed;
+    }
     let actions = result?;
     let state = receipts
         .current
