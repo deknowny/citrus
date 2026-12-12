@@ -1,0 +1,27 @@
+name: Measure simulator IPA integrity checking
+on:
+  push:
+    branches: [codex-ios-package-crc-hosted]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  compare:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CITRUS_NO_PIN: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch the public simulator IPA and run paired CRC checks
+        run: |
+          gh run download 48923285809 --repo "$GITHUB_REPOSITORY" --name ios-public-simulator-launch-reproducer --dir "$RUNNER_TEMP/ipa"
+          gh run download 48929441380 --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$RUNNER_TEMP/graph"
+          citrus="$RUNNER_TEMP/graph/citrus-candidate"
+          chmod +x "$citrus"
+          "$citrus" lane run heavy --priority agent-check -- python3 ci/telenok/measure-ipa-crc.py "$RUNNER_TEMP/ipa"
