@@ -65,6 +65,14 @@ fn main() -> Result<(), String> {
     ci::describe(fmt, "Format the code.")?;
     ci::command(fmt, "cargo fmt --all")?;
 
+    let space = ci::task("space-reclaim")?;
+    ci::describe(space, "Preview Mac Home worktree and Bazel cleanup. The installed hourly job applies it.")?;
+    ci::command(space, "citrus lane run space-reclaim --priority owner-build -- nice -n 15 python3 -I scripts/space-reclaim.py")?;
+
+    let space_test = ci::task("test-space-reclaim")?;
+    ci::describe(space_test, "Exercise cleanup on temporary Git repositories on macOS.")?;
+    ci::command(space_test, "citrus lane run space-reclaim --priority owner-build -- nice -n 15 python3 -I -B scripts/test-space-reclaim.py")?;
+
     ci::environment("github_repo", "null")?;
     let release = ci::release("github", "github_repo", "Tag a proven main commit for the release workflow.", "proven")?;
     let main = ci::step(release, "main", false)?;
