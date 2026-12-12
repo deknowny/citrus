@@ -6799,6 +6799,18 @@ fn a_forks_queue_and_releases_move_the_boards_task() {
             .any(|task| task["id"] == "t-fork-hand"),
         "{listed}"
     );
+    let (fresh, code) = board.json(&["work", "new", "After first list", "--id", "after-list"]);
+    assert_eq!(code, 0, "{fresh}");
+    let (listed, code) = at(&["works"]);
+    assert_eq!(code, 0, "{listed}");
+    assert!(
+        listed["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == "t-after-list"),
+        "{listed}"
+    );
 
     // Merged in the fork and released there by hand later: the release that
     // carries the merge (asked in the fork's Git directory) counts.

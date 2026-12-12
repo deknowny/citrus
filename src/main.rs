@@ -1615,7 +1615,11 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     } else {
         None
     };
-    let mut context = Context::open(profile)?;
+    let mut context = if matches!(command, Some(Command::Works { stuck: false, .. })) {
+        Context::open_board(profile)?
+    } else {
+        Context::open(profile)?
+    };
     let Some(command) = command else {
         return overview(&mut context, json);
     };

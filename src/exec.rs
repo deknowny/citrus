@@ -49,7 +49,123 @@ pub struct Context {
     pub board: std::cell::OnceCell<Store>,
 }
 
+/// A board listing only needs the routing and profile declarations. Keep the
+/// database live and cache only the configuration that selects it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BoardConfig {
+    version: String,
+    sources: std::collections::BTreeMap<std::path::PathBuf, String>,
+    work_board: Option<String>,
+    profiles: Vec<String>,
+    source: String,
+}
+
+impl BoardConfig {
+    fn digest(bytes: impl AsRef<[u8]>) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn current(&self, root: &std::path::Path) -> bool {
+        self.version == crate::pool::VERSION
+            && self
+                .sources
+                .contains_key(std::path::Path::new(crate::lang::hrust_config::FILE))
+            && self.work_board.as_ref().is_none_or(|schema| {
+                schema.len() <= 63
+                    && schema.starts_with("citrus_")
+                    && schema
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+            && self.sources.iter().all(|(path, digest)| {
+                path.components()
+                    .all(|p| matches!(p, std::path::Component::Normal(_)))
+                    && fs::read(root.join(path)).is_ok_and(|bytes| Self::digest(bytes) == *digest)
+            })
+    }
+
+    fn load(repo: &Repo) -> Result<Option<Self>> {
+        let state = repo.state_dir().join("board-config");
+        let cache = state.join(Self::digest(repo.root.as_os_str().as_encoded_bytes()));
+        if let Ok(bytes) = fs::read(&cache)
+            && let Ok(config) = serde_json::from_slice::<Self>(&bytes)
+            && config.current(&repo.root)
+        {
+            return Ok(Some(config));
+        }
+        let Some((project, sources)) =
+            crate::model::load(&repo.root).map_err(anyhow::Error::msg)?
+        else {
+            return Ok(None);
+        };
+        let config = Self {
+            version: crate::pool::VERSION.to_owned(),
+            source: sources.files.first().map_or_else(
+                || "project configuration".into(),
+                |(path, _)| path.display().to_string(),
+            ),
+            sources: sources
+                .files
+                .into_iter()
+                .map(|(path, text)| (path, Self::digest(text)))
+                .collect(),
+            work_board: project.work_board,
+            profiles: project.profiles,
+        };
+        // The cache is optional. Write through a temporary file so concurrent
+        // board readers see one complete configuration.
+        let write = || -> Result<()> {
+            crate::repo::private_dir(&state)?;
+            let mut file = tempfile::NamedTempFile::new_in(&state)?;
+            serde_json::to_writer(&mut file, &config)?;
+            file.persist(&cache)?;
+            Ok(())
+        };
+        let _ = write();
+        Ok(Some(config))
+    }
+}
+
 impl Context {
+    pub fn open_board(profile: Option<String>) -> Result<Self> {
+        let mut repo = Repo::discover()?;
+        let project = BoardConfig::load(&repo)?
+            .map(|config| {
+                let requested = profile.or_else(|| {
+                    std::env::var("CITRUS_PROFILE")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                });
+                repo.config.plan.profile = match requested {
+                    Some(name) if config.profiles.contains(&name) => Some(name),
+                    Some(name) => bail!(
+                        "no profile `{name}` in {}; declared: {}",
+                        config.source,
+                        if config.profiles.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            config.profiles.join(", ")
+                        },
+                    ),
+                    None => config.profiles.first().cloned(),
+                };
+                Ok::<_, anyhow::Error>(crate::model::Project {
+                    work_board: config.work_board,
+                    ..Default::default()
+                })
+            })
+            .transpose()?;
+        let store = Store::open(&repo.state_dir())?;
+        Ok(Self {
+            repo,
+            store,
+            manifest: Manifest::default(),
+            project,
+            board: std::cell::OnceCell::new(),
+        })
+    }
+
     /// `profile`: `--profile`; otherwise `CITRUS_PROFILE`, otherwise the
     /// project's first profile.
     pub fn open(profile: Option<String>) -> Result<Context> {
@@ -1738,6 +1854,36 @@ pub fn random16() -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn board_config_cache_is_invalidated_by_an_import_edit() {
+        use super::BoardConfig;
+        use std::{fs, path::PathBuf};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entry = crate::lang::hrust_config::FILE;
+        fs::write(root.join(entry), "root config").unwrap();
+        fs::write(root.join("board.hrs"), "first board").unwrap();
+        let config = BoardConfig {
+            version: crate::pool::VERSION.into(),
+            sources: [
+                (PathBuf::from(entry), BoardConfig::digest("root config")),
+                (
+                    PathBuf::from("board.hrs"),
+                    BoardConfig::digest("first board"),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            work_board: Some("citrus_test".into()),
+            profiles: vec![],
+            source: entry.into(),
+        };
+        assert!(config.current(root));
+        fs::write(root.join("board.hrs"), "other board").unwrap();
+        assert!(!config.current(root));
+    }
+
     use super::*;
 
     #[test]
