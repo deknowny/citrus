@@ -2297,15 +2297,19 @@ fn claim(
     low_priority: bool,
     filter: &ClaimFilter,
 ) -> Result<Option<(RunRow, Vec<String>)>> {
+    // Older clients submit release gates at 20. Match lane admission
+    // both when filtering under pressure and when sorting the backlog.
+    let release = crate::lanes::RELEASE;
+    let priority = format!("case when r.priority = 20 then {release} else r.priority end");
     let query = format!(
         "with oldest as (
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
-             where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
+             where j.state = 'queued' and r.state = 'open' and ({priority}) >= $7 and {CLAIM_FITS}
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
-             order by r.priority desc, r.created limit 1),
+             order by {priority} desc, r.created limit 1),
          picked as (
              select j.run, j.check_name, ({JOB_CLASS}) as class from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
