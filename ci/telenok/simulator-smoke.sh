@@ -25,8 +25,38 @@ selection=$(xcrun simctl list runtimes --json | jq -er '
     | select(. != null) | [.identifier, .phone] | @tsv
 ')
 IFS=$'\t' read -r runtime device_type <<< "$selection"
-device=$(xcrun simctl create "Telenok Citrus CI" "$device_type" "$runtime")
-xcrun simctl bootstatus "$device" -b
+for attempt in 1 2; do
+    device=$(xcrun simctl create "Telenok Citrus CI $attempt" "$device_type" "$runtime")
+    boot_log="$output/simulator-boot-$attempt.log"
+    boot_status=0
+    python3 - "$device" "$boot_log" <<'PY' || boot_status=$?
+import subprocess
+import sys
+
+device, log = sys.argv[1:]
+with open(log, 'w') as stream:
+    try:
+        result = subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'],
+                                stdout=stream, stderr=subprocess.STDOUT, timeout=240)
+    except subprocess.TimeoutExpired:
+        stream.write('Simulator boot did not complete in 240 seconds\n')
+        sys.exit(124)
+sys.exit(result.returncode)
+PY
+    cat "$boot_log"
+    if grep -Fq 'Data Migration Failed' "$boot_log"; then
+        if [[ $attempt == 1 ]]; then
+            echo 'CoreSimulator data migration failed. Booting a fresh simulator.' >&2
+            continue
+        fi
+        echo 'CoreSimulator data migration failed on both simulators.' >&2
+        exit 1
+    fi
+    if [[ $boot_status != 0 ]]; then
+        exit "$boot_status"
+    fi
+    break
+done
 xcrun simctl install "$device" "$app"
 executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
 touch "$output/launched-at"
