@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 
@@ -13,12 +14,16 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def checkout_changes(graph):
-    swift_sources = {
+def compiled_swift_sources(graph):
+    return {
         str(path) for action in graph.actions if action["mnemonic"] == "SwiftCompile"
         for path in graph.inputs(action)
         if path.suffix == ".swift" and path.parts[0] in {"Telegram", "submodules"}
     }
+
+
+def checkout_changes(graph):
+    swift_sources = compiled_swift_sources(graph)
     status = subprocess.check_output(
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"],
     )
@@ -43,6 +48,27 @@ def checkout_changes(graph):
             raise ValueError(f"cannot reuse a simulator graph with changed checkout entry {path}")
         changes[str(path)] = [mode, payload]
     return changes
+
+
+def same_configured_sources(captured_commit, current_commit, graph):
+    if captured_commit == current_commit:
+        return True
+    if not isinstance(captured_commit, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", captured_commit):
+        return False
+    diff = subprocess.run(
+        ["git", "diff", "--raw", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+         "-z", captured_commit, current_commit, "--"],
+        capture_output=True,
+    )
+    if diff.returncode:
+        return False
+    entries = diff.stdout.rstrip(b"\0").split(b"\0") if diff.stdout else []
+    sources = compiled_swift_sources(graph)
+    for metadata, path in zip(entries[::2], entries[1::2], strict=True):
+        before, after, _, _, status = metadata.removeprefix(b":").split()
+        if status != b"M" or before != after or before not in {b"100644", b"100755"} or os.fsdecode(path) not in sources:
+            return False
+    return True
 
 
 def graph_snapshot(graph, graph_path, configuration, developer_dir):
@@ -77,9 +103,11 @@ def load_simulator_capture(capture, graph, graph_path, configuration, developer_
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     options = metadata.get("options", [])
     cpus = [option for option in options if option.startswith("--ios_multi_cpus=")]
-    if (metadata.get("commit") != commit or metadata.get("target") != "//Telegram:Telegram"
-            or cpus != ["--ios_multi_cpus=sim_arm64"] or "--//Telegram:disableProvisioningProfiles" not in options):
-        raise ValueError("the capture must match this checkout and the unsigned simulator app")
+    if (metadata.get("target") != "//Telegram:Telegram" or cpus != ["--ios_multi_cpus=sim_arm64"]
+            or "--//Telegram:disableProvisioningProfiles" not in options):
+        raise ValueError("the capture must describe the unsigned simulator app")
+    if not same_configured_sources(metadata.get("commit"), commit, graph):
+        raise ValueError("the checkout has changed graph inputs or is missing the captured commit")
     if metadata.get("snapshot") != graph_snapshot(graph, graph_path, configuration, developer_dir):
         raise ValueError("the simulator graph, configuration, Xcode or build definition has changed since capture")
     return metadata["target"]

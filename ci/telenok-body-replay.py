@@ -48,6 +48,10 @@ def main():
         raise RuntimeError('The unedited simulator graph was not warm')
     try:
         source.write_bytes(edit)
+        subprocess.run(['git', '-c', 'user.name=Citrus CI', '-c', 'user.email=citrus@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '--only', '-m', 'Measure an iOS Swift body edit', name],
+                       check=True)
+        edited_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
         load_simulator_capture(capture, graph, graph_path, configuration, developer_dir)
         changed = compile_app(citrus, output, 'edited')
         if changed['built'] == 0:
@@ -60,7 +64,7 @@ def main():
             checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
     finally:
         source.write_bytes(original)
-    report = {'edited_file': name, 'prime': prime, 'warm': warm, 'body_edit': changed,
+    report = {'edited_file': name, 'edited_commit': edited_commit, 'prime': prime, 'warm': warm, 'body_edit': changed,
               'ipa_sha256': checksum, 'application': inventory}
     (output / 'replay.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))

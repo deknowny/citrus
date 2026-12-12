@@ -1,4 +1,4 @@
-name: Telenok verify and reuse a configured simulator graph
+name: Telenok reuse a configured graph across a Swift source commit
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -10,48 +10,7 @@ env:
   TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
 jobs:
-  configure:
-    runs-on: xcode-27
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: deknowny/telenok-ios
-          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
-          path: control
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: deknowny/telenok-ios
-          ref: ${{ env.TELENOK_PUBLIC_SNAPSHOT }}
-          path: snapshot
-          submodules: recursive
-          persist-credentials: false
-      - name: Capture the unsigned graph and its input identity
-        working-directory: snapshot
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tools="$RUNNER_TEMP/previous-tools"
-          gh run download 48921990472 --repo "$GITHUB_REPOSITORY" --name ios-standalone-inputs --dir "$tools"
-          citrus="$tools/citrus-candidate"
-          chmod +x "$citrus"
-          "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json --reusable --output "$RUNNER_TEMP/app-graph"
-          cp "$citrus" "$RUNNER_TEMP/app-graph/citrus-candidate"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ios-reusable-graph
-          path: |
-            ${{ runner.temp }}/app-graph/aquery.json
-            ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/app-graph/citrus-candidate
-          retention-days: 7
   replay:
-    needs: configure
     runs-on: xcode-27
     timeout-minutes: 75
     env:
@@ -86,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           graph="$RUNNER_TEMP/app-graph"
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$graph"
+          gh run download 48929441380 --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$graph"
           chmod +x "$graph/citrus-candidate"
           test "$(jq -er .commit "$graph/capture.json")" = "$(git rev-parse HEAD)"
           test ! -e bazel-out
