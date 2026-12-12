@@ -44,9 +44,26 @@ fi
 if [ -f vendor/teloxide-core.patch ] && [ -d "$CARGO_HOME" ]; then
     tar -xzf "$tools/vendor.gz"
 fi
-if [ -d web ] && [[ "$target" == web.* || "$target" == *webapp-build ]]; then
-    (cd web; shasum -a 256 -c "$tools/web.sha256"; tar -xf "$tools/web.tar.gz")
-fi
+case "$target" in
+    webapp.unit|webapp.types|clyer.webapp-build|kycok.webapp-build)
+        # The 12.8.1 build uses TMPDIR for its lock files. Its store and
+        # cache live only in this workspace, with no install network access.
+        mkdir -p "$work/bin"
+        git cat-file blob c35ba30d346b7b8d6873372ef666defbc0ec721e >"$work/bin/pnpm"
+        (cd "$work/bin"; echo 'a1867c69e8781e849a28708805db0d5e06c22513a71c94f2e8842e6962519afc  pnpm' | shasum -a 256 -c -)
+        chmod 500 "$work/bin/pnpm"
+        export PATH="$work/bin:$PATH" PNPM_BINARY="$work/bin/pnpm"
+        export pnpm_config_store_dir="$work/store" pnpm_config_offline=true pnpm_config_pm_on_fail=ignore
+        (cd "$work"; test "$(pnpm --version)" = 12.8.1)
+        (
+            cd web
+            shasum -a 256 -c "$tools/web.sha256"
+            test "$(node -p "require('./package.json').packageManager")" = pnpm@12.8.1
+            tar -xf "$tools/web.tar.gz"
+            sed -i '' "s|^[[:space:]]*\"storeDir\":.*|  \"storeDir\": \"$work/store/v11\",|" node_modules/.modules.yaml
+        )
+        ;;
+esac
 export PGHOST="$work/db" PGUSER=postgres PGDATABASE=postgres LC_ALL=C
 mkdir "$PGHOST"
 initdb -D "$work/pg" -A trust --no-sync --no-locale -E UTF8 -U postgres >"$work/init.log"
@@ -62,5 +79,8 @@ export CITRUS_STATE="host=$PGHOST user=postgres dbname=postgres sslmode=disable"
 export CITRUS_TEST_STATE="$CITRUS_STATE" GARVIS_TEST_DATABASE_URL="postgresql://postgres@localhost/postgres?host=$PGHOST"
 args=(run --local --force --text --jobs 1)
 [ -z "$profile" ] || args+=(--profile "$profile")
-"$CITRUS_BIN" "${args[@]}" "$target" | tee "$work/protocol"
+"$CITRUS_BIN" "${args[@]}" "$target" >"$work/protocol" 2>&1 || {
+    tail -40 "$work/protocol" >&2
+    exit 1
+}
 grep -Fq "CITRUS_TARGET target=$target status=PASS " "$work/protocol"
