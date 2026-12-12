@@ -1214,6 +1214,9 @@ fn metrics(pool: &pool::Overview) {
         report_waits(&resources.lanes, &name, true);
         if let Some(m) = &resources.memory {
             for (key, value) in [
+                ("pageouts_per_second", m.pageouts_per_second),
+                ("swapins_per_second", m.swapins_per_second),
+                ("swapouts_per_second", m.swapouts_per_second),
                 ("swap_used_bytes", m.swap_used_mib * 1048576.),
                 ("swap_total_bytes", m.swap_total_mib * 1048576.),
                 (
@@ -1350,7 +1353,7 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
                     m.pressure_free_percent,
                     m.swap_used_mib,
                     m.swap_total_mib,
-                    m.blocked(3).unwrap_or("base memory OK")
+                    m.blocked().unwrap_or("base memory OK")
                 );
             } else {
                 println!("    memory sample unavailable");

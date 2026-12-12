@@ -1,5 +1,5 @@
 //! Memory admission shared by Mac lanes and the pool. The sample lives on
-//! the host so a fresh lane process sees growth measured by the agent.
+//! the host so a fresh lane process sees paging measured by the agent.
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
@@ -53,36 +53,49 @@ pub struct Memory {
     pub pressure_free_percent: u8,
     pub swap_used_mib: f64,
     pub swap_total_mib: f64,
-    pub growing_until: f64,
+    pub pageouts: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+    pub pageouts_per_second: f64,
+    pub swapins_per_second: f64,
+    pub swapouts_per_second: f64,
+    pub window_seconds: f64,
 }
 
 impl Memory {
-    pub fn blocked(&self, weight: u64) -> Option<&'static str> {
-        if self.swap_used_mib > self.swap_total_mib * 0.70 {
-            Some("swap above 70%")
-        } else if self.at < self.growing_until {
-            Some("swap growing or warming up")
-        } else if self.pressure_free_percent < 15 {
-            Some("memory pressure (under 15% free)")
-        } else if self.available_gib < weight {
-            Some("insufficient RAM for class")
+    pub fn blocked(&self) -> Option<&'static str> {
+        if self.pressure_free_percent < 20 {
+            Some("memory pressure (under 20% free)")
+        } else if self.window_seconds == 0. {
+            Some("sampling paging activity")
+        } else if self.pageouts_per_second > 0. || self.swapouts_per_second > 0. {
+            Some("active pageouts or swapouts")
         } else {
             None
         }
     }
 
     fn observe(&mut self, previous: Option<&Self>) {
-        self.growing_until = match previous {
-            Some(old) if (0.0..=30.0).contains(&(self.at - old.at)) => {
-                if self.swap_used_mib > old.swap_used_mib {
-                    self.at + 10.0
-                } else {
-                    old.growing_until
-                }
-            }
-            _ => self.at + 2.0,
-        };
+        let Some(old) = previous else { return };
+        let dt = self.at - old.at;
+        if !(2.0..=30.0).contains(&dt) {
+            return;
+        }
+        self.window_seconds = dt;
+        self.pageouts_per_second = self.pageouts.saturating_sub(old.pageouts) as f64 / dt;
+        self.swapins_per_second = self.swapins.saturating_sub(old.swapins) as f64 / dt;
+        self.swapouts_per_second = self.swapouts.saturating_sub(old.swapouts) as f64 / dt;
     }
+}
+
+fn counter(stats: &str, key: &str) -> Option<u64> {
+    stats
+        .lines()
+        .find_map(|line| line.strip_prefix(key))?
+        .trim()
+        .trim_end_matches('.')
+        .parse()
+        .ok()
 }
 
 fn swap(line: &str) -> Option<(f64, f64)> {
@@ -138,7 +151,7 @@ pub fn sample() -> Option<Memory> {
         return None;
     }
     let at = crate::lanes::now();
-    let path = dir.join("memory.sample");
+    let path = dir.join("paging.sample");
     let previous: Option<Memory> = std::fs::read(&path)
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok());
@@ -148,15 +161,23 @@ pub fn sample() -> Option<Memory> {
     {
         return previous;
     }
-    let (swap_used_mib, swap_total_mib) =
-        swap(&output("/usr/sbin/sysctl", &["-n", "vm.swapusage"])?)?;
+    let (swap_used_mib, swap_total_mib) = output("/usr/sbin/sysctl", &["-n", "vm.swapusage"])
+        .and_then(|line| swap(&line))
+        .unwrap_or_default();
+    let stats = output("/usr/bin/vm_stat", &[])?;
     let mut memory = Memory {
         at,
         swap_used_mib,
         swap_total_mib,
         pressure_free_percent: pressure(&output("/usr/bin/memory_pressure", &["-Q"])?)?,
-        available_gib: crate::pool::available_memory_gib()?,
-        growing_until: 0.0,
+        available_gib: crate::pool::vm_stat_available_gib(&stats).unwrap_or_default(),
+        pageouts: counter(&stats, "Pageouts:")?,
+        swapins: counter(&stats, "Swapins:")?,
+        swapouts: counter(&stats, "Swapouts:")?,
+        pageouts_per_second: 0.,
+        swapins_per_second: 0.,
+        swapouts_per_second: 0.,
+        window_seconds: 0.,
     };
     memory.observe(previous.as_ref());
     let tmp = dir.join("memory.tmp");
@@ -165,15 +186,11 @@ pub fn sample() -> Option<Memory> {
     Some(memory)
 }
 
-pub fn blocked(class: &str) -> Option<&'static str> {
-    if !managed() {
+pub fn blocked(priority: i32) -> Option<&'static str> {
+    if priority >= crate::lanes::RELEASE || !managed() {
         return None;
     }
-    let Some(m) = sample() else {
-        return Some("memory sample unavailable");
-    };
-    let weight = CLASSES.iter().find(|(name, _)| *name == class)?.1;
-    m.blocked(weight)
+    sample().map_or(Some("memory sample unavailable"), |m| m.blocked())
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -232,29 +249,44 @@ mod tests {
         let mut m = Memory {
             at: 50.,
             available_gib: 4,
-            pressure_free_percent: 15,
-            swap_used_mib: 70.,
+            pressure_free_percent: 20,
+            swap_used_mib: 99.,
             swap_total_mib: 100.,
-            growing_until: 0.,
+            pageouts: 123,
+            swapins: 25,
+            swapouts: 0,
+            pageouts_per_second: 0.,
+            swapins_per_second: 0.,
+            swapouts_per_second: 0.,
+            window_seconds: 0.,
         };
-        assert_eq!(m.blocked(4), None);
-        assert!(m.blocked(5).is_some());
-        m.swap_used_mib = 70.01;
-        assert!(m.blocked(3).is_some());
-        m.swap_used_mib = 0.;
-        m.swap_total_mib = 0.;
-        assert_eq!(m.blocked(3), None);
-        m.pressure_free_percent = 14;
-        assert!(m.blocked(3).is_some());
-        m.pressure_free_percent = 50;
+        assert_eq!(
+            counter("Pageouts:    123.\nSwapins: 25.", "Pageouts:"),
+            Some(123)
+        );
+        assert!(m.blocked().is_some());
         let old = m.clone();
         m.at += 2.;
-        m.swap_used_mib = 1.;
-        m.swap_total_mib = 100.;
+        m.swapins += 4;
+        m.swap_used_mib = 100.;
         m.observe(Some(&old));
-        assert!(m.blocked(3).is_some());
-        m.at += 10.;
-        assert_eq!(m.blocked(3), None);
+        assert_eq!(m.swapins_per_second, 2.);
+        assert_eq!(m.blocked(), None);
+        m.pressure_free_percent = 19;
+        assert!(m.blocked().is_some());
+        m.pressure_free_percent = 52;
+        m.pageouts += 1;
+        m.observe(Some(&old));
+        assert_eq!(m.pageouts_per_second, 0.5);
+        assert!(m.blocked().is_some());
+        let old = m.clone();
+        m.at += 2.;
+        m.observe(Some(&old));
+        assert_eq!(m.blocked(), None);
+        m.swapouts += 1;
+        m.observe(Some(&old));
+        assert!(m.blocked().is_some());
+        assert_eq!(blocked(crate::lanes::RELEASE), None);
     }
     #[test]
     fn wrapped_commands() {
