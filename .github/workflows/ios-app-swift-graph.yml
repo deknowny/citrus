@@ -45,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           graph="$RUNNER_TEMP/app-graph"
-          gh run download 48921990472 --name ios-standalone-inputs --dir "$graph"
+          gh run download 48921990472 --repo "$GITHUB_REPOSITORY" --name ios-standalone-inputs --dir "$graph"
           chmod +x "$graph/citrus-candidate"
           test "$(jq -er .commit "$graph/capture.json")" = "$(git rev-parse HEAD)"
           test ! -e bazel-out
