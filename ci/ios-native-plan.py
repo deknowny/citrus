@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import plistlib
 from pathlib import Path
 import shutil
@@ -13,7 +14,9 @@ import tempfile
 import zipfile
 
 from bazel_action_graph import ActionGraph
+from ios_archive import archive_digest
 from ios_catalog import catalog_digest
+from ios_macho import object_digest
 
 
 PHASES = {
@@ -28,6 +31,11 @@ PHASES = {
 }
 GENERATORS = {"FileWrite", "TemplateExpand"}
 LINK_ALIASES = {"Symlink", "SolibSymlink"}
+SWIFT_TL_TARGET = "//submodules/TelegramApi:TelegramApiGenerated"
+SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
+SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
+SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
+SWIFT_TL_FILE_COUNT = 44
 
 
 def simulator_action(graph, action):
@@ -42,7 +50,11 @@ def action_environment(action):
     return {entry["key"]: entry.get("value", "") for entry in action.get("environmentVariables", [])}
 
 
-def app_dependency_actions(graph, target):
+def swift_tl_generator(graph, action):
+    return action["mnemonic"] == "Genrule" and graph.label(action) == SWIFT_TL_TARGET
+
+
+def app_dependency_actions(graph, target, native_swift_tl=False):
     final = [
         index for index, action in enumerate(graph.actions)
         if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
@@ -57,6 +69,8 @@ def app_dependency_actions(graph, target):
         if index in seen:
             continue
         seen.add(index)
+        if native_swift_tl and swift_tl_generator(graph, graph.actions[index]):
+            continue
         final.extend(producer for artifact in graph.input_ids(graph.actions[index])
                      for producer in graph.producers.get(artifact, ()))
     return seen
@@ -124,7 +138,10 @@ def action_slice(graph, labels, phases, app_target=None):
                 generated.update(graph.actions[index].get("outputIds", []))
     pending = list(selected)
     while pending:
-        for artifact in graph.input_ids(graph.actions[pending.pop()]):
+        action = graph.actions[pending.pop()]
+        if swift_tl_generator(graph, action):
+            continue
+        for artifact in graph.input_ids(action):
             producers = graph.producers.get(artifact, [])
             if len(producers) != 1 or producers[0] in selected:
                 continue
@@ -158,6 +175,43 @@ def written_file(action, outputs, reference, filelists):
     content = written_content(action, outputs, filelists)
     executable = bool((reference / outputs[0]).stat().st_mode & 0o111)
     return {"content": content, "executable": executable}
+
+
+def swift_tl_actions(checkout, stage, outputs, tools_env):
+    source_files = sorted(path.relative_to(checkout) for path in (checkout / SWIFT_TL_SOURCE).rglob("*.swift")
+                          if path.is_file())
+    if SWIFT_TL_SOURCE / "main.swift" not in source_files:
+        raise ValueError(f"missing SwiftTL sources in {checkout}")
+    generated = next((Path(name).parent for name in outputs if Path(name).name == "Api0.swift"), None)
+    if generated is None:
+        raise ValueError(f"{SWIFT_TL_TARGET}: missing configured Api0.swift output")
+    expected = {generated / f"Api{index}.swift" for index in range(SWIFT_TL_FILE_COUNT)}
+    fixtures = generated / "Tests/SchemaFixtures.swift"
+    expected.update((generated / "TLApiSchemaData.swift", fixtures, fixtures.with_name("SchemaAccessorProbes.swift")))
+    if set(map(Path, outputs)) != expected:
+        raise ValueError(f"{SWIFT_TL_TARGET}: configured output list changed")
+    swiftc = subprocess.check_output(["/usr/bin/xcrun", "--find", "swiftc"], env=tools_env, text=True).strip()
+    sdk = subprocess.check_output(
+        ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], env=tools_env, text=True,
+    ).strip()
+    sources = list(map(str, source_files))
+    compiler = {
+        "label": "//build-system/SwiftTL:SwiftTL",
+        "argv": [swiftc, "-sdk", sdk, "-module-name", "SwiftTL", "-swift-version", "5", "-O",
+                 "-whole-module-optimization", "-j", "2", "-lz", *sources, "-o", SWIFT_TL_BINARY],
+        "env": {"DEVELOPER_DIR": tools_env["DEVELOPER_DIR"]},
+        "inputs": sources,
+        "outputs": [SWIFT_TL_BINARY],
+    }
+    generator = {
+        "label": SWIFT_TL_TARGET,
+        "argv": [str(stage / SWIFT_TL_BINARY), str(SWIFT_TL_SCHEMA), str(generated),
+                 f"--swift-file-count={SWIFT_TL_FILE_COUNT}", f"--schema-data-output={generated}",
+                 f"--fixtures-output={fixtures}"],
+        "inputs": [SWIFT_TL_BINARY, str(SWIFT_TL_SCHEMA)],
+        "outputs": outputs,
+    }
+    return (compiler, generator), {*source_files, SWIFT_TL_SCHEMA}
 
 
 def stage_input(relative, reference, stage, replacements, materialize=False):
@@ -200,6 +254,8 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     actions = []
     inputs_to_stage = set()
     catalog_files = set()
+    native_sources = set()
+    checkout = Path.cwd()
     filelists = linker_filelists(graph, selected)
     for index in selected:
         action = graph.actions[index]
@@ -211,6 +267,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 parent.suffix in {".icon", ".xcassets"} for parent in path.parents
             ))
         outputs = sorted(map(str, graph.outputs(action)))
+        if swift_tl_generator(graph, action):
+            records, native_sources = swift_tl_actions(checkout, stage, outputs, tools_env)
+            actions.extend(records)
+            continue
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
             record["write"] = written_file(action, outputs, reference, filelists)
@@ -224,12 +284,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 inputs.add(program)
                 argv[0] = str(stage / program)
             env = action_environment(action)
-            env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
+            if env.get("APPLE_SDK_PLATFORM"):
+                # Bazel's Apple wrapper resolves these for Apple tool
+                # actions. Generic Genrules configure their own SDK.
+                env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             execute_bits = {}
             for name in outputs:
                 original = reference / name
-                if original.is_file() and not original.is_symlink():
-                    execute_bits[name] = stat.S_IMODE(original.stat().st_mode) & 0o111
+                files = original.rglob("*") if original.is_dir() and not original.is_symlink() else (original,)
+                for path in files:
+                    if path.is_file() and not path.is_symlink():
+                        execute_bits[str(path.relative_to(reference))] = stat.S_IMODE(path.stat().st_mode) & 0o111
             record.update(argv=argv, env=env, execute_bits=execute_bits)
         inputs_to_stage.update(path for path in inputs
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
@@ -237,7 +302,9 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         actions.append(record)
 
     stage.mkdir(mode=0o700)
-    for artifact in sorted(inputs_to_stage, key=lambda path: (len(path.parts), path)):
+    for artifact in sorted(native_sources):
+        stage_input(artifact, checkout, stage, {})
+    for artifact in sorted(inputs_to_stage - native_sources, key=lambda path: (len(path.parts), path)):
         stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
@@ -296,6 +363,10 @@ def verify_pcm_consumers(plan, reference, stage):
 
 
 def digest(path):
+    if path.suffix == ".a":
+        return archive_digest(path)
+    if path.suffix == ".o":
+        return object_digest(path)
     if path.suffix == ".car":
         return catalog_digest(path)
     if path.suffix == ".plist":
@@ -357,8 +428,14 @@ def compare(plan, reference, stage):
     for action in plan["actions"]:
         for name in action["outputs"]:
             source, built = reference / name, stage / name
-            if not source.exists() or not built.exists():
+            if not built.exists():
                 raise ValueError(f"missing compiler output {name}")
+            if name == SWIFT_TL_BINARY:
+                # The host tool uses a different compiler recipe. Its generated
+                # Swift sources are the artifacts consumed by the application.
+                continue
+            if not source.exists():
+                raise ValueError(f"missing reference output {name}")
             if "link" in action:
                 original_target = source.resolve(strict=True)
                 replayed_target = built.resolve(strict=True)
@@ -371,6 +448,13 @@ def compare(plan, reference, stage):
             else:
                 original, replayed = artifact_contents(source), artifact_contents(built)
                 result = {"artifact_equal": original == replayed}
+                if not result["artifact_equal"]:
+                    for kind in ("children", "entries"):
+                        if kind in original and kind in replayed:
+                            old, new = original[kind], replayed[kind]
+                            result["different_entries"] = sorted(
+                                name for name in old.keys() | new.keys() if old.get(name) != new.get(name)
+                            )[:20]
                 if not result["artifact_equal"] and "execute_bits" in original and "execute_bits" in replayed:
                     result.update(
                         reference_execute_bits=original.pop("execute_bits"),
@@ -402,7 +486,9 @@ def main():
         checks = compare(json.loads(args.plan.read_text()), reference, stage)
         print(json.dumps(checks, indent=2))
     else:
-        developer_dir = Path(subprocess.check_output(["/usr/bin/xcode-select", "-p"], text=True).strip())
+        developer_dir = Path(os.environ.get("DEVELOPER_DIR") or subprocess.check_output(
+            ["/usr/bin/xcode-select", "-p"], text=True,
+        ).strip())
         graph = ActionGraph(json.loads(args.aquery.read_text()))
         plan = stage_plan(
             graph, reference, stage, set(args.label), developer_dir, args.phase or ("clang",),

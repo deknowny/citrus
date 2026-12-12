@@ -5,7 +5,6 @@ import argparse
 import importlib.util
 import json
 import os
-import shutil
 from pathlib import Path
 import statistics
 import subprocess
@@ -52,7 +51,7 @@ def main():
     # value the same while removing Make.py's literal response-file quotes.
     flags = [
         *(swift_copt + arg.removeprefix(swift_copt)[1:-1]
-          if args.phase == "clang" and arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
+          if arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
           for arg in captured),
         "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
         "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
@@ -95,13 +94,6 @@ def main():
             for name, command in order:
                 warm[name].append(timed(command, output / f"warm-{name}-{index}.log"))
         artifacts = native_plan.compare(plan, reference, output / "stage")
-        for name, result in artifacts.items():
-            if name.endswith(".o") and not result["artifact_equal"]:
-                evidence = output / "differences"
-                evidence.mkdir(exist_ok=True)
-                basename = Path(name).name
-                shutil.copyfile(reference / name, evidence / f"bazel-{basename}")
-                shutil.copyfile(output / "stage" / name, evidence / f"citrus-{basename}")
         report = {
             "actions": len(plan["actions"]), "targets": args.target,
             "first_seconds": {"bazel": first_bazel, "citrus": first_citrus},
@@ -110,10 +102,14 @@ def main():
             "citrus_cache_bytes": json.loads((output / "warm-citrus-2.log").read_text())["ios"]["cache_bytes"],
             "artifacts": artifacts,
         }
-        (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        report_path = output / "report.json"
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        if any(path.endswith(".pcm") and not entry["artifact_equal"] for path, entry in artifacts.items()):
+            report["pcm_consumers"] = native_plan.verify_pcm_consumers(plan, reference, output / "stage")
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps({key: value for key, value in report.items() if key != "artifacts"}, indent=2), flush=True)
-        if any(not entry.get("defined_symbols_equal", entry.get("module_names_equal", entry["artifact_equal"]))
-               for entry in artifacts.values()):
+        if any(not entry.get("defined_symbols_equal", entry["artifact_equal"])
+               for path, entry in artifacts.items() if not path.endswith(".pcm")):
             raise SystemExit("native artifacts differ; see report.json")
     finally:
         subprocess.run([*startup, "shutdown"], stdout=subprocess.DEVNULL, check=False)

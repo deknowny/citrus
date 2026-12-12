@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import struct
 import subprocess
@@ -61,6 +62,7 @@ def canonical_catalog(data, info):
 
 
 def catalog_digest(path):
+    path = Path(path)
     info = subprocess.check_output(["/usr/bin/xcrun", "assetutil", "--info", path])
     canonical = canonical_catalog(path.read_bytes(), json.loads(info))
     return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
