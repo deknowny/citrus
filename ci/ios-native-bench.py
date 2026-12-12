@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure warm Bazel and Citrus on the same configured simulator targets."""
+"""Measure warm Bazel and Citrus on the same configured iOS targets."""
 
 import argparse
 import importlib.util
@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from bazel_action_graph import ActionGraph
+from ios_host_tools import HOST_TOOLS
 
 
 spec = importlib.util.spec_from_file_location("native_plan", Path(__file__).with_name("ios-native-plan.py"))
@@ -34,12 +35,17 @@ def main():
     parser.add_argument("--citrus", type=Path, required=True)
     parser.add_argument("--target", action="append", required=True, help="configured Bazel target to compile")
     parser.add_argument("--phase", choices=native_plan.PHASES, default="clang")
+    parser.add_argument("--device", action="store_true", help="compare Swift compilation for an arm64 iPhone")
     parser.add_argument("--only-targets", action="store_true", help="replay actions owned by the given targets")
     parser.add_argument("--ios-minimum-os", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.device and args.phase != "swift":
+        parser.error("--device requires --phase swift")
     if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
         parser.error("run through citrus lane run heavy --priority agent-check")
+    sdk_platform = "iPhoneOS" if args.device else "iPhoneSimulator"
+    cpu = native_plan.IOS_SDKS[sdk_platform]
     output = args.output.resolve()
     output.mkdir(mode=0o700)
     version = json.loads(Path("versions.json").read_text())["bazel"].split(":")[0]
@@ -53,10 +59,12 @@ def main():
         *(swift_copt + arg.removeprefix(swift_copt)[1:-1]
           if arg.startswith(swift_copt + '"') and arg.endswith('"') else arg
           for arg in captured),
-        "--apple_platform_type=ios", "--cpu=ios_sim_arm64",
-        "--platforms=@build_bazel_apple_support//platforms:ios_sim_arm64",
+        "--apple_platform_type=ios", f"--cpu={cpu}",
+        f"--platforms=@build_bazel_apple_support//platforms:{cpu}",
         f"--ios_minimum_os={args.ios_minimum_os}", "--jobs=2", "--disk_cache=", "--remote_cache=",
     ]
+    if args.device:
+        flags.append("--ios_multi_cpus=arm64")
     baseline = [*startup, "build", *args.target, *flags]
     candidate = [
         "/usr/bin/env", "CITRUS_NO_PIN=1", str(args.citrus.resolve(strict=True)), "--json",
@@ -72,6 +80,10 @@ def main():
         mnemonics = set(native_plan.PHASES[args.phase])
         if args.phase != "clang":
             mnemonics.update(native_plan.GENERATORS)
+        if HOST_TOOLS.intersection(args.target) or any(
+            target.startswith("@@apple_support+//crosstool:") for target in args.target
+        ):
+            mnemonics.add("Genrule")
         query = f"mnemonic('({'|'.join(sorted(mnemonics))})',{' union '.join(f'deps({target})' for target in args.target)})"
         with (output / "aquery.json").open("wb") as stream, (output / "aquery.log").open("wb") as log:
             subprocess.run(
@@ -83,7 +95,9 @@ def main():
         reference = Path(subprocess.check_output([*startup, "info", "execution_root"], text=True).strip())
         graph = ActionGraph(json.loads((output / "aquery.json").read_text()))
         labels = set(args.target) if args.only_targets else set()
-        plan = native_plan.stage_plan(graph, reference, output / "stage", labels, Path(developer), [args.phase])
+        plan = native_plan.stage_plan(
+            graph, reference, output / "stage", labels, Path(developer), [args.phase], sdk_platform=sdk_platform,
+        )
         (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
         first_citrus = timed(candidate, output / "prime-citrus.log")
         warm = {"bazel": [], "citrus": []}

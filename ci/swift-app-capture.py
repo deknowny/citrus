@@ -27,7 +27,7 @@ def main():
              "--bazelArguments=--experimental_repository_cache_hardlinks --disk_cache= --remote_cache=",
              "build", "--unsignedSimulator", "--analyzeOnly",
              "--configurationPath", str(args.configuration.resolve(strict=True)),
-             "--configuration=debug_sim_arm64", "--buildNumber=100000", "--target=//Telegram:Telegram"],
+             "--configuration=release_sim_arm64", "--buildNumber=100000", "--target=//Telegram:Telegram"],
             stdout=stream, stderr=subprocess.STDOUT, check=True,
         )
     lines = (output / "make.log").read_text().splitlines()

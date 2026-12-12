@@ -7,9 +7,11 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -19,7 +21,7 @@ from ios_catalog import catalog_digest
 from ios_clang_modules import has_module_map, module_map
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
-from ios_rust import archive_command, archive_invocation, installed_tools
+from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
 
 
 PHASES = {
@@ -44,13 +46,33 @@ SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
 SWIFT_DRIVER_WRAPPER_FLAGS = {
     "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
 }
+APPLE_RULES = Path("build-system/bazel-rules/rules_apple")
+APPLE_SUPPORT = Path("build-system/bazel-rules/apple_support")
+EXTERNAL_SOURCES = {
+    "apple_support+": APPLE_SUPPORT,
+    "rules_apple+": APPLE_RULES,
+    "rules_swift+": Path("build-system/bazel-rules/rules_swift"),
+}
+APPLE_CROSSTOOL_RULES = {
+    "exec_wrapped_clang.target_config", "exec_wrapped_clang_pp.target_config",
+    "exec_libtool.target_config", "generate_layering_check_modulemap",
+}
+APPLE_PYTHON_TOOL_IMPORTS = {
+    "bundletool": (),
+    "codesigningtool": ("wrapper_common",),
+    "plisttool": (),
+    "swift_stdlib_tool": ("bitcode_strip", "wrapper_common"),
+    "xctoolrunner": ("wrapper_common",),
+}
+APPLE_CODESIGN_LABEL = "@@rules_apple+//tools/codesigningtool:codesigningtool"
+IOS_SDKS = {"iPhoneSimulator": "ios_sim_arm64", "iPhoneOS": "ios_arm64"}
 
 
-def simulator_action(graph, action):
+def sdk_action(graph, action, sdk_platform):
     environment = action_environment(action)
-    if environment.get("APPLE_SDK_PLATFORM") == "iPhoneSimulator":
+    if environment.get("APPLE_SDK_PLATFORM") == sdk_platform:
         return True
-    return any(len(path.parts) > 1 and path.parts[0] == "bazel-out" and path.parts[1].startswith("ios_sim_arm64")
+    return any(len(path.parts) > 1 and path.parts[0] == "bazel-out" and path.parts[1].startswith(IOS_SDKS[sdk_platform])
                for path in graph.outputs(action))
 
 
@@ -66,7 +88,7 @@ def swift_driver_invocation(graph, action):
     if action["mnemonic"] != "SwiftCompile":
         return None
     environment = action_environment(action)
-    if environment.get("APPLE_SDK_PLATFORM") != "iPhoneSimulator" or "TOOLCHAINS" in environment:
+    if environment.get("APPLE_SDK_PLATFORM") not in IOS_SDKS or "TOOLCHAINS" in environment:
         return None
     argv = graph.swift_argv(action)
     if argv[1:2] != ["swiftc"] or not argv[0].endswith("/tools/worker/worker"):
@@ -78,19 +100,54 @@ def swift_driver_invocation(graph, action):
     return None
 
 
-def swift_worker_inputs(worker):
-    return {Path(worker), Path(worker + ".runfiles")}
+def tool_wrapper_inputs(tool):
+    return {Path(tool), Path(tool + ".runfiles")}
 
 
-def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False, native_rust=False):
+def apple_tool_name(program):
+    name = Path(program).name
+    expected = ("rules_apple+", "tools", name, name)
+    if (name == "environment_plist" or name in APPLE_PYTHON_TOOL_IMPORTS) and Path(program).parts[-4:] == expected:
+        return name
+    return None
+
+
+def apple_crosstool_rule(graph, action):
+    repo, _, rule = graph.label(action).partition(":")
+    return action["mnemonic"] == "Genrule" and repo == "@@apple_support+//crosstool" and rule in APPLE_CROSSTOOL_RULES
+
+
+def codesign_program(graph, action):
+    if action["mnemonic"] == "ProcessAndSign":
+        return next((path for path in graph.inputs(action) if apple_tool_name(path) == "codesigningtool"), None)
+    return None
+
+
+def replaced_bootstrap_inputs(graph, action, swift_driver=True, apple_tools=True, rust=True):
+    driver = swift_driver_invocation(graph, action) if swift_driver else None
+    excluded = tool_wrapper_inputs(driver[0]) if driver else set()
+    program, *_ = action.get("arguments") or ("",)
+    if apple_tools and apple_tool_name(program):
+        excluded.update(tool_wrapper_inputs(program))
+    signer = codesign_program(graph, action) if apple_tools else None
+    if signer:
+        excluded.update(tool_wrapper_inputs(str(signer)))
+    rust_command = archive_invocation(graph, action) if rust else None
+    if rust_command:
+        excluded.update(rust_command[1])
+    return excluded
+
+
+def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False, native_apple_tools=False,
+                           native_rust=False, sdk_platform="iPhoneSimulator"):
     final = [
         index for index, action in enumerate(graph.actions)
         if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
         and any(path.suffix == ".ipa" for path in graph.outputs(action))
-        and simulator_action(graph, action)
+        and sdk_action(graph, action, sdk_platform)
     ]
     if len(final) != 1:
-        raise ValueError(f"expected a single simulator IPA action for {target}, found {len(final)}")
+        raise ValueError(f"expected a single {sdk_platform} IPA action for {target}, found {len(final)}")
     seen = set()
     while final:
         index = final.pop()
@@ -100,11 +157,9 @@ def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_dr
         action = graph.actions[index]
         if native_swift_tl and swift_tl_generator(graph, action):
             continue
-        driver = swift_driver_invocation(graph, action) if native_swift_driver else None
-        excluded = swift_worker_inputs(driver[0]) if driver else set()
-        rust = archive_invocation(graph, action) if native_rust else None
-        if rust:
-            excluded.update(rust[1])
+        excluded = replaced_bootstrap_inputs(
+            graph, action, swift_driver=native_swift_driver, apple_tools=native_apple_tools, rust=native_rust,
+        )
         final.extend(producer for artifact in graph.input_ids(action)
                      if not excluded or graph.artifact(artifact) not in excluded
                      for producer in graph.producers.get(artifact, ()))
@@ -127,12 +182,13 @@ def linker_filelists(graph, selected):
     return lists
 
 
-def action_slice(graph, labels, phases, app_target=None):
-    available = app_dependency_actions(graph, app_target) if app_target else range(len(graph.actions))
+def action_slice(graph, labels, phases, app_target=None, sdk_platform="iPhoneSimulator"):
+    available = (app_dependency_actions(graph, app_target, sdk_platform=sdk_platform)
+                 if app_target else range(len(graph.actions)))
     main = app_target or "//Telegram:Telegram"
     eligible = {
         index for index in available
-        if simulator_action(graph, graph.actions[index])
+        if sdk_action(graph, graph.actions[index], sdk_platform)
         and any(
             graph.actions[index]["mnemonic"] in PHASES[phase]
             and (phase != "bundles" or graph.label(graph.actions[index]) != main)
@@ -145,12 +201,13 @@ def action_slice(graph, labels, phases, app_target=None):
             index for index in available
             if graph.actions[index]["mnemonic"] == "Action"
             and graph.label(graph.actions[index]).endswith("//apple/internal:environment_plist_ios")
-            and simulator_action(graph, graph.actions[index])
+            and sdk_action(graph, graph.actions[index], sdk_platform)
         )
     if "link" in phases and labels:
         eligible.update(
             index for index in available
-            if graph.label(graph.actions[index]) in labels and host_tool_action(graph, graph.actions[index])
+            if graph.label(graph.actions[index]) in labels
+            and (host_tool_action(graph, graph.actions[index]) or apple_crosstool_rule(graph, graph.actions[index]))
         )
     selected = {
         index for index in eligible
@@ -158,7 +215,7 @@ def action_slice(graph, labels, phases, app_target=None):
     }
     missing = labels - {graph.label(graph.actions[index]) for index in selected}
     if missing:
-        raise ValueError(f"no configured simulator actions for {sorted(missing)}")
+        raise ValueError(f"no configured {sdk_platform} actions for {sorted(missing)}")
     filelists = linker_filelists(graph, selected)
     if "link" in phases:
         # rules_apple connects a link result to consumers through one or more
@@ -169,7 +226,7 @@ def action_slice(graph, labels, phases, app_target=None):
         aliases = {
             index: graph.input_ids(graph.actions[index]) for index in available
             if graph.actions[index]["mnemonic"] in LINK_ALIASES
-            and simulator_action(graph, graph.actions[index])
+            and sdk_action(graph, graph.actions[index], sdk_platform)
         }
         while added := {index for index, inputs in aliases.items() if len(inputs) == 1 and inputs <= generated}:
             for index in added:
@@ -181,16 +238,23 @@ def action_slice(graph, labels, phases, app_target=None):
         action = graph.actions[pending.pop()]
         if swift_tl_generator(graph, action):
             continue
+        excluded = replaced_bootstrap_inputs(graph, action)
         for artifact in graph.input_ids(action):
+            if excluded and graph.artifact(artifact) in excluded:
+                continue
             producers = graph.producers.get(artifact, [])
             if len(producers) != 1 or producers[0] in selected:
                 continue
             index = producers[0]
             producer = graph.actions[index]
-            if index in eligible or host_tool_action(graph, producer) or has_module_map(graph, producer) or (
-                producer["mnemonic"] in GENERATORS
-                and ("fileContents" in producer or "templateContent" in producer
-                     or any(str(output) in filelists for output in graph.outputs(producer)))
+            if (
+                index in eligible or apple_crosstool_rule(graph, producer) or has_module_map(graph, producer)
+                or host_tool_action(graph, producer)
+                or (
+                    producer["mnemonic"] in GENERATORS
+                    and ("fileContents" in producer or "templateContent" in producer
+                         or any(str(output) in filelists for output in graph.outputs(producer)))
+                )
             ):
                 selected.add(index)
                 pending.append(index)
@@ -213,7 +277,8 @@ def written_content(action, outputs, filelists):
 
 def written_file(action, outputs, reference, filelists):
     content = written_content(action, outputs, filelists)
-    executable = bool((reference / outputs[0]).stat().st_mode & 0o111)
+    executable = (bool((reference / outputs[0]).stat().st_mode & 0o111)
+                  if reference is not None else content.startswith("#!"))
     return {"content": content, "executable": executable}
 
 
@@ -280,14 +345,62 @@ def swift_driver_command(swiftc, configured, stage, developer_dir, sdk, env):
     return argv
 
 
-def stage_input(relative, reference, stage, replacements, materialize=False):
-    source = reference / relative
+def apple_tool_command(name, argv, inputs, checkout, env):
+    extension = ".sh" if name == "environment_plist" else ".py"
+    tool = APPLE_RULES / "tools" / name / (name + extension)
+    if not (checkout / tool).is_file():
+        raise ValueError(f"missing checked out Apple tool {tool}")
+    captured_source = Path("external", *Path(argv[0]).parts[-4:]).with_suffix(extension)
+    inputs.difference_update(tool_wrapper_inputs(argv[0]) | {captured_source})
+    sources = {tool}
+    if name == "environment_plist":
+        # The script writes BuildMachineOSBuild into the plist. Include it in
+        # the action key when two runners use the same Xcode on different macOS builds.
+        env["CITRUS_BUILD_MACHINE_OS_BUILD"] = subprocess.check_output(
+            ["/usr/bin/sw_vers", "-buildVersion"], text=True,
+        ).strip()
+        launcher = ["/bin/bash"]
+    else:
+        env["PYTHONPATH"] = str(APPLE_RULES)
+        launcher = [sys.executable, "-B"]
+        for package in APPLE_PYTHON_TOOL_IMPORTS[name]:
+            sources.update(path.relative_to(checkout) for path in
+                           (checkout / APPLE_RULES / "tools" / package).glob("*.py"))
+    inputs.update(sources)
+    return [*launcher, str(tool), *argv[1:]], sources
+
+
+def codesign_launcher(program, checkout):
+    env = {}
+    argv, sources = apple_tool_command("codesigningtool", [str(program)], set(), checkout, env)
+    content = f'#!/bin/sh\nexport PYTHONPATH={shlex.quote(env["PYTHONPATH"])}\nexec {shlex.join(argv)} "$@"\n'
+    return {
+        "label": APPLE_CODESIGN_LABEL,
+        "write": {"content": content, "executable": True},
+        "inputs": [],
+        "outputs": [str(program)],
+    }, sources
+
+
+def checkout_source(checkout, relative):
+    if relative.parts[0] == "external":
+        if len(relative.parts) > 2 and relative.parts[1] in EXTERNAL_SOURCES:
+            return checkout / EXTERNAL_SOURCES[relative.parts[1]] / Path(*relative.parts[2:])
+    elif relative.parts[0] != "bazel-out":
+        return checkout / relative
+    return None
+
+
+def stage_input(relative, reference, stage, replacements, materialize=False, *, checkout=None):
+    source = reference / relative if reference is not None else None
     for parent in (relative, *relative.parents):
         if parent in replacements:
             source = replacements[parent] / relative.relative_to(parent)
             break
-    if not source.exists():
-        raise ValueError(f"Bazel did not materialize {relative}")
+    if source is None and checkout is not None:
+        source = checkout_source(checkout, relative)
+    if source is None or not source.exists():
+        raise ValueError(f"missing compiler input {relative}")
     destination = stage / relative
     if destination.exists():
         if destination.resolve() != source.resolve():
@@ -305,13 +418,17 @@ def stage_input(relative, reference, stage, replacements, materialize=False):
         destination.symlink_to(source)
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None):
-    selected = action_slice(graph, labels, phases, app_target)
+               app_target=None, sdk_platform="iPhoneSimulator"):
+    selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
-        raise ValueError("the configured simulator graph contains no selected actions")
+        raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
+    signers = {
+        signer for index in selected if (signer := codesign_program(graph, graph.actions[index]))
+    }
+    staged_outputs.update(signers)
     downloads = {
         path: name for index in selected if host_tool_action(graph, graph.actions[index])
         for path in graph.inputs(graph.actions[index]) if (name := host_download_name(path))
@@ -319,25 +436,36 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     staged_outputs.update(downloads)
     tools_env = {"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer_dir)}
     sdk = subprocess.check_output(
-        ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"],
+        ["/usr/bin/xcrun", "--sdk", sdk_platform.lower(), "--show-sdk-path"],
         env=tools_env, text=True,
     ).strip()
     actions = []
     inputs_to_stage = set()
     catalog_files = set()
     native_sources = set()
+    swift_tl_staged = False
     sdk_aliases = set()
     swiftc = None
     rust_tools = None
     rust_tool_inputs = {}
+    mac_sdk = None
+    crosstool_sources = {}
+    signer_inputs = {}
     checkout = Path.cwd()
     if downloads:
         manifest = (checkout / "MODULE.bazel").read_text()
         actions.extend(download_action(name, path, manifest) for path, name in sorted(downloads.items()))
+    for signer in sorted(signers):
+        wrapper, sources = codesign_launcher(signer, checkout)
+        actions.append(wrapper)
+        signer_inputs[signer] = sources
+        native_sources.update(sources)
     filelists = linker_filelists(graph, selected)
     for index in selected:
         action = graph.actions[index]
         inputs = set(graph.inputs(action))
+        if graph.label(action) == "//third-party/libvpx:libvpx_build":
+            inputs = {path for path in inputs if ".git" not in path.parts}
         if action["mnemonic"] == "AssetCatalogCompile":
             # actool's Icon Composer reader requires regular files inside
             # .icon packages. Use the same layout for asset catalogs.
@@ -347,9 +475,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         outputs = sorted(map(str, graph.outputs(action)))
         if swift_tl_generator(graph, action):
             (compiler, generator), sources = swift_tl_actions(checkout, stage, outputs, tools_env)
-            if not native_sources:
+            if not swift_tl_staged:
                 actions.append(compiler)
-                native_sources = sources
+                native_sources.update(sources)
+                swift_tl_staged = True
             actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
@@ -363,7 +492,25 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             record["link"] = str(target)
         else:
             env = action_environment(action)
-            if env.get("APPLE_SDK_PLATFORM"):
+            if action["mnemonic"] in PHASES["link"] - {"Rustc"}:
+                launched = graph.argv(action)
+                inputs.difference_update(path for path in CPP_TOOLCHAIN_SCRIPTS
+                                         if not any(str(path) in arg for arg in launched))
+            signer = codesign_program(graph, action)
+            if signer:
+                inputs.discard(Path(str(signer) + ".runfiles"))
+                inputs.discard(Path("external/rules_apple+/tools/codesigningtool/codesigningtool.py"))
+                inputs.update(signer_inputs[signer])
+                env["CITRUS_CODESIGN_PYTHON"] = sys.version
+            if apple_crosstool_rule(graph, action):
+                if mac_sdk is None:
+                    mac_sdk = subprocess.check_output(
+                        ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], env=tools_env, text=True,
+                    ).strip()
+                env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=mac_sdk)
+                root = Path("external/apple_support+")
+                crosstool_sources.update((path, checkout / APPLE_SUPPORT / path.relative_to(root)) for path in inputs)
+            elif env.get("APPLE_SDK_PLATFORM"):
                 # Bazel's Apple wrapper resolves these for Apple tool
                 # actions. Generic Genrules configure their own SDK.
                 env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
@@ -383,7 +530,7 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                     swiftc = subprocess.check_output(
                         ["/usr/bin/xcrun", "--find", "swiftc"], env=tools_env, text=True,
                     ).strip()
-                inputs.difference_update(swift_worker_inputs(driver[0]))
+                inputs.difference_update(tool_wrapper_inputs(driver[0]))
                 inputs.add(SWIFT_DRIVER_INPUT)
                 argv = swift_driver_command(swiftc, driver, stage, developer_dir, sdk, env)
                 version = env.get("XCODE_VERSION_OVERRIDE", "").replace(".", "_")
@@ -394,18 +541,24 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                     argv = genrule_command(argv, inputs)
                 if host_tool_action(graph, action):
                     native_sources.update(path for path in inputs if path.parts[0] == "third-party")
-                program = Path(argv[0])
-                if not program.is_absolute():
-                    inputs.add(program)
-                    argv[0] = str(stage / program)
-            execute_bits = {}
-            for name in outputs:
-                original = reference / name
-                files = original.rglob("*") if original.is_dir() and not original.is_symlink() else (original,)
-                for path in files:
-                    if path.is_file() and not path.is_symlink():
-                        execute_bits[str(path.relative_to(reference))] = stat.S_IMODE(path.stat().st_mode) & 0o111
-            record.update(argv=argv, env=env, execute_bits=execute_bits)
+                apple_tool = apple_tool_name(argv[0])
+                if apple_tool:
+                    argv, sources = apple_tool_command(apple_tool, argv, inputs, checkout, env)
+                    native_sources.update(sources)
+                else:
+                    program = Path(argv[0])
+                    if not program.is_absolute():
+                        inputs.add(program)
+                        argv[0] = str(stage / program)
+            output_modes = {}
+            if reference is not None:
+                for name in outputs:
+                    original = reference / name
+                    files = original.rglob("*") if original.is_dir() and not original.is_symlink() else (original,)
+                    for path in files:
+                        if path.is_file() and not path.is_symlink():
+                            output_modes[str(path.relative_to(reference))] = stat.S_IMODE(path.stat().st_mode) & 0o777
+            record.update(argv=argv, env=env, output_modes=output_modes)
         inputs_to_stage.update(path for path in inputs
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
         record["inputs"] = sorted(map(str, inputs))
@@ -416,7 +569,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         stage_input(artifact, checkout, stage, {})
     for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT} - rust_tool_inputs.keys(),
                            key=lambda path: (len(path.parts), path)):
-        stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
+        if artifact in crosstool_sources:
+            stage_input(artifact, checkout, stage, crosstool_sources)
+        else:
+            stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files,
+                        checkout=checkout)
     if swiftc is not None:
         (stage / SWIFT_DRIVER_INPUT.parent).mkdir(parents=True, exist_ok=True)
         (stage / SWIFT_DRIVER_INPUT).symlink_to(swiftc)
@@ -549,7 +706,7 @@ def compare(plan, reference, stage):
             source, built = reference / name, stage / name
             if not built.exists():
                 raise ValueError(f"missing compiler output {name}")
-            if name == SWIFT_TL_BINARY:
+            if name == SWIFT_TL_BINARY or action["label"] == APPLE_CODESIGN_LABEL:
                 # The host tool uses a different compiler recipe. Its generated
                 # Swift sources are the artifacts consumed by the application.
                 continue
@@ -591,7 +748,7 @@ def compare(plan, reference, stage):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aquery", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, required=True, help="warm Bazel's execution_root")
+    parser.add_argument("--reference", type=Path, help="optional Bazel execution root for comparison")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--phase", action="append", choices=PHASES, help="configured action group (default: clang)")
@@ -599,9 +756,11 @@ def main():
     parser.add_argument("--label", action="append", default=[], help="select one or more configured action labels")
     parser.add_argument("--compare", action="store_true", help="compare the already built stage")
     args = parser.parse_args()
-    reference = args.reference.resolve(strict=True)
+    reference = args.reference.resolve(strict=True) if args.reference else None
     stage = args.stage.resolve()
     if args.compare:
+        if reference is None:
+            parser.error("--compare requires --reference")
         checks = compare(json.loads(args.plan.read_text()), reference, stage)
         print(json.dumps(checks, indent=2))
     else:
