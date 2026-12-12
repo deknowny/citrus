@@ -24,6 +24,7 @@ from ios_graph_snapshot import SWIFT_TL_SCHEMA, SWIFT_TL_SOURCE, SWIFT_TL_TARGET
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
 from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
+from ios_swift_sources import TLK_MODEL, captured_tlk_model_sources, current_tlk_model_sources, refresh_tlk_model_sources
 
 
 PHASES = {
@@ -433,7 +434,7 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
         destination.symlink_to(source)
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None):
+               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None, reuse_capture=False):
     selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
         raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
@@ -601,6 +602,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                                if not any(parent in staged_outputs for parent in (path, *path.parents)))
         record["inputs"] = sorted(map(str, inputs))
         actions.append(record)
+
+    if reuse_capture and any(action["label"] == TLK_MODEL for action in actions):
+        captured_sources = captured_tlk_model_sources(graph)
+        if captured_sources:
+            current_sources = current_tlk_model_sources(checkout)
+            if set(current_sources) != captured_sources.keys():
+                if reference is not None:
+                    raise ValueError(f"{TLK_MODEL}: stage without a reference execroot after changing the source list")
+                refresh_tlk_model_sources(actions, captured_sources, current_sources)
+                inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
+                inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
 
     stage.mkdir(mode=0o700)
     for artifact in sorted(native_sources):
@@ -825,7 +837,7 @@ def main():
             phases = args.phase or ("resources", "swift", "clang", "link", "bundles", "ipa")
         plan = stage_plan(
             graph, reference, stage, set(args.label), developer_dir, phases,
-            app_target=app_target, build_number=args.build_number, app_version=args.app_version,
+            app_target=app_target, build_number=args.build_number, app_version=args.app_version, reuse_capture=bool(args.capture),
         )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
