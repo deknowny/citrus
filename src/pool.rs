@@ -3321,13 +3321,13 @@ fn build_image(tree: &Path, image: &crate::model::Image) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn image_environment(image: &str) -> Result<String> {
+fn image_config(image: &str) -> Result<(String, String)> {
     let output = Command::new("docker")
         .args([
             "image",
             "inspect",
             "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
+            "{{println .Config.User}}{{range .Config.Env}}{{println .}}{{end}}",
             image,
         ])
         .stdin(Stdio::null())
@@ -3336,7 +3336,9 @@ fn image_environment(image: &str) -> Result<String> {
     if !output.status.success() {
         bail!("cannot inspect the environment of Docker image {image}");
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let output = String::from_utf8_lossy(&output.stdout);
+    let (user, environment) = output.split_once('\n').context("Docker image config")?;
+    Ok((user.to_owned(), environment.to_owned()))
 }
 
 fn target_names(environment: &str) -> Vec<String> {
@@ -3352,7 +3354,7 @@ const DOCKER_CARGO_TARGET: &str = "citrus-build-target";
 const DOCKER_CARGO_REGISTRY: &str = "citrus-cargo-registry";
 const DOCKER_CARGO_GIT: &str = "citrus-cargo-git";
 
-fn cargo_home(environment: &str) -> String {
+fn cargo_home(environment: &str, home: &str) -> String {
     let absolute = |name| {
         environment
             .lines()
@@ -3364,7 +3366,44 @@ fn cargo_home(environment: &str) -> String {
     };
     absolute("CARGO_HOME")
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{}/.cargo", absolute("HOME").unwrap_or("/root")))
+        .unwrap_or_else(|| format!("{}/.cargo", absolute("HOME").unwrap_or(home)))
+}
+
+fn check_cache_identity(image: &str, user: &str) -> Result<(String, String)> {
+    if matches!(user, "" | "0" | "root" | "0:0" | "root:root") {
+        return Ok(("0:0".into(), "/root".into()));
+    }
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-c",
+        ])
+        .arg("printf '%s:%s\\n%s\\n' \"$(id -u)\" \"$(id -g)\" \"$HOME\"")
+        .stdin(Stdio::null())
+        .output()
+        .context("resolve the Docker check user's cache permissions")?;
+    let result = String::from_utf8_lossy(&output.stdout);
+    let (owner, home) = result
+        .trim_end()
+        .split_once('\n')
+        .context("Docker check UID, GID and home")?;
+    let valid_number = |id: &str| id.parse::<u32>().is_ok();
+    if !output.status.success()
+        || !owner
+            .split_once(':')
+            .is_some_and(|(uid, gid)| valid_number(uid) && valid_number(gid))
+        || !home.starts_with('/')
+        || home.contains([',', ':', '\n'])
+    {
+        bail!("could not resolve cache permissions for image {image}");
+    }
+    Ok((owner.into(), home.trim_end_matches('/').into()))
 }
 
 fn volume_subpath(volume: &str, path: &str, destination: &str) -> String {
@@ -3382,8 +3421,9 @@ fn target_mount(repo: &str, name: &str, destination: &str) -> String {
 #[test]
 fn docker_check_cache_matches_garvis_runner_environment() {
     let env = "CARGO_HOME=/citrus-cache/cargo-home\nCARGO_TARGET_DIR=/citrus-cache/cargo-target\nCLYERBOT_CARGO_TARGET_DIR=/citrus-cache/cargo-target-clyerbot";
-    assert_eq!(cargo_home(env), "/citrus-cache/cargo-home");
-    assert_eq!(cargo_home("HOME=/home/ci"), "/home/ci/.cargo");
+    assert_eq!(cargo_home(env, "/root"), "/citrus-cache/cargo-home");
+    assert_eq!(cargo_home("HOME=/home/ci", "/root"), "/home/ci/.cargo");
+    assert_eq!(cargo_home("", "/home/runner"), "/home/runner/.cargo");
     assert_eq!(target_names(env), ["cargo-target", "cargo-target-clyerbot"]);
     assert_eq!(
         target_mount("garvis-hash", "cargo-target", "/citrus-cache/cargo-target"),
@@ -3404,8 +3444,15 @@ fn docker_check_cache_unused(repo: &str) -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().is_empty())
 }
 
-fn prepare_check_cache(image: &str, repo: &str, targets: &[String]) -> Result<()> {
-    let status = Command::new("docker")
+fn prepare_check_cache(
+    image: &str,
+    repo: &str,
+    owner: &str,
+    scope: Option<&str>,
+    targets: &[String],
+) -> Result<()> {
+    let mut command = Command::new("docker");
+    command
         .args([
             "run",
             "--rm",
@@ -3414,7 +3461,7 @@ fn prepare_check_cache(image: &str, repo: &str, targets: &[String]) -> Result<()
             "--user",
             "0:0",
             "--entrypoint",
-            "mkdir",
+            "/bin/sh",
         ])
         .arg("--mount")
         .arg(format!(
@@ -3423,16 +3470,36 @@ fn prepare_check_cache(image: &str, repo: &str, targets: &[String]) -> Result<()
         .arg("--mount")
         .arg(format!(
             "type=volume,source={DOCKER_CHECK_CACHE},target=/cache,volume-nocopy"
-        ))
-        .args([image, "-p", "--"])
+        ));
+    if scope.is_some() {
+        for (volume, destination) in [
+            (DOCKER_CARGO_REGISTRY, "/registry"),
+            (DOCKER_CARGO_GIT, "/git"),
+        ] {
+            command.arg("--mount").arg(format!(
+                "type=volume,source={volume},target={destination},volume-nocopy"
+            ));
+        }
+    }
+    command
+        .args([
+            image,
+            "-c",
+            "owner=$1; shift; mkdir -p -- \"$@\" && chown -- \"$owner\" \"$@\"",
+            "citrus",
+            owner,
+        ])
         .arg(format!("/cache/{repo}"))
         .args(
             targets
                 .iter()
                 .map(|name| format!("/target/checks/{repo}/{name}")),
         )
-        .stdin(Stdio::null())
-        .status()?;
+        .stdin(Stdio::null());
+    if let Some(scope) = scope {
+        command.args([format!("/registry/{scope}"), format!("/git/{scope}")]);
+    }
+    let status = command.status()?;
     if !status.success() {
         bail!("cannot prepare the Docker check cache for {repo}");
     }
@@ -3450,7 +3517,7 @@ fn trim_check_targets(
     limit_gib: u64,
 ) {
     // A disconnected Docker client can leave its repository subtree in use.
-    if !docker_check_cache_unused(repo) {
+    if !docker_check_cache_unused(repo) || !crate::slots::volume_unused(DOCKER_CARGO_TARGET) {
         return;
     }
     let limit_kib = limit_gib.saturating_mul(1 << 20) / targets.len().max(1) as u64;
@@ -3612,7 +3679,7 @@ fn execute(
     let desktop = in_container && std::env::consts::OS != "linux";
     let tree_volume = desktop.then(|| format!("{name}-tree"));
     let mut command;
-    let repo_cache = short_hash(&run.repo);
+    let mut repo_cache = short_hash(&run.repo);
     let mut check_targets = None;
     let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
@@ -3624,9 +3691,15 @@ fn execute(
             &[format!("CITRUS_STAGE {} prepares the image", machine.name)],
         )?;
         let image = build_image(&tree, run.image.as_ref().context("image")?)?;
-        let environment = image_environment(&image)?;
+        let (user, environment) = image_config(&image)?;
+        let (owner, home) = check_cache_identity(&image, &user)?;
+        let user_key = owner.replace(':', "-");
+        let user_scope = (owner != "0:0").then(|| format!("users/{user_key}"));
+        if user_scope.is_some() {
+            repo_cache.push_str(&format!("-{user_key}"));
+        }
         let target_names = target_names(&environment);
-        let cargo_home = cargo_home(&environment);
+        let cargo_home = cargo_home(&environment, &home);
         let configured_target = environment
             .lines()
             .any(|line| line.starts_with("CARGO_TARGET_DIR="));
@@ -3636,7 +3709,13 @@ fn execute(
         if !docker_check_cache_unused(&repo_cache) {
             bail!("Docker check cache {repo_cache} is still in use by an earlier batch");
         }
-        prepare_check_cache(&image, &repo_cache, &target_names)?;
+        prepare_check_cache(
+            &image,
+            &repo_cache,
+            &owner,
+            user_scope.as_deref(),
+            &target_names,
+        )?;
         shared_cargo_lease = Some(lease);
         command = Command::new("docker");
         command.args([
@@ -3721,12 +3800,19 @@ fn execute(
             &repo_cache,
             "/citrus-cache",
         ));
-        command
-            .arg("-v")
-            .arg(format!("{DOCKER_CARGO_REGISTRY}:{cargo_home}/registry"));
-        command
-            .arg("-v")
-            .arg(format!("{DOCKER_CARGO_GIT}:{cargo_home}/git"));
+        for (volume, directory) in [
+            (DOCKER_CARGO_REGISTRY, "registry"),
+            (DOCKER_CARGO_GIT, "git"),
+        ] {
+            let destination = format!("{cargo_home}/{directory}");
+            if let Some(scope) = &user_scope {
+                command
+                    .arg("--mount")
+                    .arg(volume_subpath(volume, scope, &destination));
+            } else {
+                command.arg("-v").arg(format!("{volume}:{destination}"));
+            }
+        }
         for name in &target_names {
             command.arg("--mount").arg(target_mount(
                 &repo_cache,
