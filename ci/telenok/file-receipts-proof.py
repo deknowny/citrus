@@ -26,6 +26,7 @@ def check(builder):
     elapsed = time.monotonic() - started
     report = json.loads(raw)['ios']
     assert report['built'] == 0 and all(row['kept_outputs'] for row in report['actions']), (builder, report['built'])
+    assert report['cache_bytes'] > 0, 'use the same managed artifact store as the app build'
     return {'wall_seconds': elapsed, 'engine_seconds': report['seconds'], 'actions': report['reused'],
             'cache_bytes': report['cache_bytes']}
 
