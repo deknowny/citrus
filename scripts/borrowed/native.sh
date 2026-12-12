@@ -52,16 +52,25 @@ fi
 # The fixed broker already transports verified Git objects. Keep the Godot
 # executable outside the project's committed tree and pin it in this signed
 # recipe. The native sandbox supplies the only writable directories.
-if [[ "$target" == docs.macbook-godot-version || "$target" == game.godot-headless ]]; then
+if [[ "$target" == docs.macbook-godot-version || "$target" == docs.macbook-godot-metal || "$target" == game.godot-headless ]]; then
     godot="$work/godot"
     git cat-file blob f78df2c17aa1451d148a60294c45ca888c0fe059 >"$godot"
     (cd "$work"; echo '407664a71b949402b52e5220a9e02c2e9f150ac7e4f2265d260f0c3cbf2483d2  godot' | shasum -a 256 -c -)
     chmod 500 "$godot"
     test "$("$godot" --headless --version)" = 4.7.2.stable.official.ed1daf0bf || exit 78
-    if [ "$target" = game.godot-headless ]; then
-        "$godot" --headless --path "$PWD" --import || exit 78
-        "$godot" --headless --path "$PWD" --script res://tools/test_bout.gd || exit 78
-    fi
+    case "$target" in
+        game.godot-headless)
+            "$godot" --headless --path "$PWD" --import || exit 78
+            "$godot" --headless --path "$PWD" --script res://tools/test_bout.gd || exit 78
+            ;;
+        docs.macbook-godot-metal)
+            /usr/bin/perl -e 'alarm 45; exec @ARGV or exit 1' "$godot" \
+                --display-driver macos --rendering-method mobile --rendering-driver metal \
+                --audio-driver Dummy --position -2000,-2000 --resolution 64x64 \
+                --path "$PWD" --script res://probe.gd || exit 78
+            test -s "$TMPDIR/metal.png" || exit 78
+            ;;
+    esac
     exit 0
 fi
 # Connlab has an independent lockfile. Home includes the eleven missing
