@@ -688,6 +688,7 @@ mod tests {
         let repo = dir.path().join("d5f3947fda80a99a");
         let busy = claim(&repo, 1, "build").unwrap();
         let idle = claim(&repo, 2, "build").unwrap();
+        idle.lock.unlock().unwrap();
         drop(idle);
         let listing = "citrus-slot-d5f3947fda80a99a-0-cargo-target\n\
                        citrus-slot-d5f3947fda80a99a-1-cargo-target-extra\n\

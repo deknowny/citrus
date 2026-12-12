@@ -718,6 +718,8 @@ mod tests {
         assert!(leased.exists());
         assert!(!old.exists());
         assert!(recent.exists());
+        // A concurrent test can briefly inherit the descriptor before exec.
+        lease.unlock().unwrap();
         drop(lease);
         evict(root.path(), 0, false).unwrap();
         assert!(!leased.exists());
