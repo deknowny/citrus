@@ -15,6 +15,10 @@ pub const CLASSES: &[(&str, u64)] = &[
     ("heavy", 3),
 ];
 
+const MAX_BACKGROUND_PAGING_PER_SECOND: f64 = 64.0;
+const PAGING_HEADROOM_GIB: u64 = 4;
+const PAGING_HEADROOM_FREE_PERCENT: u8 = 30;
+
 pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-sim" {
         return "sim";
@@ -63,13 +67,24 @@ pub struct Memory {
 }
 
 impl Memory {
+    pub fn paging(&self) -> bool {
+        self.pageouts_per_second > 0. || self.swapouts_per_second > 0.
+    }
+
     pub fn blocked(&self) -> Option<&'static str> {
         if self.pressure_free_percent < 20 {
             Some("memory pressure (under 20% free)")
         } else if self.window_seconds == 0. {
             Some("sampling paging activity")
-        } else if self.pageouts_per_second > 0. || self.swapouts_per_second > 0. {
+        } else if self.pageouts_per_second > MAX_BACKGROUND_PAGING_PER_SECOND
+            || self.swapouts_per_second > MAX_BACKGROUND_PAGING_PER_SECOND
+        {
             Some("active pageouts or swapouts")
+        } else if self.paging()
+            && (self.available_gib < PAGING_HEADROOM_GIB
+                || self.pressure_free_percent < PAGING_HEADROOM_FREE_PERCENT)
+        {
+            Some("paging without enough free memory")
         } else {
             None
         }
@@ -278,14 +293,25 @@ mod tests {
         m.pageouts += 1;
         m.observe(Some(&old));
         assert_eq!(m.pageouts_per_second, 0.5);
-        assert!(m.blocked().is_some());
+        assert!(m.paging());
+        assert_eq!(m.blocked(), None);
+        m.available_gib = 3;
+        assert_eq!(m.blocked(), Some("paging without enough free memory"));
+        m.available_gib = 4;
+        m.pressure_free_percent = 29;
+        assert_eq!(m.blocked(), Some("paging without enough free memory"));
+        m.pressure_free_percent = 30;
+        assert_eq!(m.blocked(), None);
         let old = m.clone();
         m.at += 2.;
         m.observe(Some(&old));
         assert_eq!(m.blocked(), None);
-        m.swapouts += 1;
+        m.swapouts += 129;
         m.observe(Some(&old));
-        assert!(m.blocked().is_some());
+        assert_eq!(m.blocked(), Some("active pageouts or swapouts"));
+        m.swapouts_per_second = 0.;
+        m.pageouts_per_second = 65.;
+        assert_eq!(m.blocked(), Some("active pageouts or swapouts"));
         assert_eq!(blocked(crate::lanes::RELEASE), None);
     }
     #[test]
