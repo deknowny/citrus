@@ -26,12 +26,6 @@ selection=$(xcrun simctl list runtimes --json | jq -er '
 ')
 IFS=$'\t' read -r runtime device_type <<< "$selection"
 device=$(xcrun simctl create "Telenok Citrus CI" "$device_type" "$runtime")
-cleanup() {
-    xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
-    xcrun simctl delete "$device" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
