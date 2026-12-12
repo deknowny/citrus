@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -38,6 +39,8 @@ PHASES = {
 GENERATORS = {"FileWrite", "TemplateExpand"}
 LINK_ALIASES = {"Symlink", "SolibSymlink"}
 BUILD_NUMBER_PLIST = "//Telegram:BuildNumberInfoPlist"
+APP_VERSION_PLIST = "//Telegram:VersionInfoPlist"
+APP_VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+){1,2}")
 SWIFT_TL_TARGET = "//submodules/TelegramApi:TelegramApiGenerated"
 SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
 SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
@@ -433,7 +436,7 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
         destination.symlink_to(source)
 
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
-               app_target=None, sdk_platform="iPhoneSimulator", build_number=None):
+               app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None):
     selected = action_slice(graph, labels, phases, app_target, sdk_platform)
     if not selected:
         raise ValueError(f"the configured {sdk_platform} graph contains no selected actions")
@@ -443,6 +446,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         if build_number < 1 or len(number_actions) != 1 or graph.actions[number_actions[0]]["mnemonic"] != "FileWrite":
             raise ValueError("a new build number requires the app's build-number plist action")
         build_number_action, = number_actions
+    app_version_action = None
+    if app_version is not None:
+        version_actions = [index for index in selected if graph.label(graph.actions[index]) == APP_VERSION_PLIST]
+        if not APP_VERSION_PATTERN.fullmatch(app_version) or len(version_actions) != 1:
+            raise ValueError("a new app version requires the app's marketing-version plist action")
+        app_version_action, = version_actions
+        version_action = graph.actions[app_version_action]
+        if (version_action["mnemonic"] != "Genrule" or
+                [path.name for path in graph.outputs(version_action)] != ["VersionInfoPlist.plist"] or
+                Path("versions.json") not in set(graph.inputs(version_action))):
+            raise ValueError("the configured marketing-version plist action has changed")
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
@@ -503,7 +517,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
-        if has_module_map(graph, action):
+        if index == app_version_action:
+            content = plistlib.dumps({"CFBundleShortVersionString": app_version}).decode()
+            record["write"] = {"content": content, "executable": False}
+            inputs.clear()
+        elif has_module_map(graph, action):
             output, = outputs
             record["write"] = {"content": module_map(graph.label(action), Path(output), checkout), "executable": True}
         elif action["mnemonic"] in GENERATORS:
@@ -775,6 +793,7 @@ def main():
     inputs.add_argument("--capture", type=Path, help="directory of a reusable unsigned simulator capture")
     parser.add_argument("--configuration", type=Path, help="simulator configuration used for --capture")
     parser.add_argument("--build-number", type=int, help="set CFBundleVersion when reusing an unsigned simulator capture")
+    parser.add_argument("--app-version", help="set CFBundleShortVersionString when reusing an unsigned simulator capture")
     parser.add_argument("--reference", type=Path, help="optional Bazel execution root for comparison")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--plan", type=Path, required=True)
@@ -787,6 +806,8 @@ def main():
         parser.error("--capture requires --configuration and takes the app target from the capture")
     if args.build_number is not None and (not args.capture or args.compare or args.build_number < 1):
         parser.error("--build-number requires a positive integer and a simulator capture to stage")
+    if args.app_version is not None and (not args.capture or args.compare or not APP_VERSION_PATTERN.fullmatch(args.app_version)):
+        parser.error("--app-version requires an X.Y or X.Y.Z version and a simulator capture to stage")
     reference = args.reference.resolve(strict=True) if args.reference else None
     stage = args.stage.resolve()
     if args.compare:
@@ -807,7 +828,7 @@ def main():
             phases = args.phase or ("resources", "swift", "clang", "link", "bundles", "ipa")
         plan = stage_plan(
             graph, reference, stage, set(args.label), developer_dir, phases,
-            app_target=app_target, build_number=args.build_number,
+            app_target=app_target, build_number=args.build_number, app_version=args.app_version,
         )
         args.plan.write_text(json.dumps(plan, indent=2) + "\n")
 
