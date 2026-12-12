@@ -38,7 +38,7 @@ begin
         select j.run,j.check_name,j.requires from borrowed.offers o
         join citrus.jobs j using(run,check_name) join citrus.runs r on r.id=j.run
         join citrus.agents a on a.name='macbook'
-        where r.state='open' and j.state='queued' and r.image is null
+        where r.state='open' and j.state='queued'
           and (j.resource_class='cargo' or (j.resource_class='heavy' and 'web'=any(j.requires)))
           and r.priority<50 and r.priority<>20 and j.outputs='{}' and j.requires <@ a.labels
           and not ('borrowed'=any(j.requires)) and j.check_name not like '%.db'

@@ -83,6 +83,7 @@ insert into citrus.runs(id,repo,commit_sha,ref_name,version,priority) values
  ('prefer','test','abc','test','pin',40),
  ('prefer-release','test','abc','test','pin',50),
  ('prefer-legacy-release','test','abc','test','pin',20);
+update citrus.runs set image = '{"dockerfile":"deploy/ci/runner.Dockerfile"}'::jsonb where id='prefer';
 insert into citrus.jobs(run,check_name,resource_class) values
  ('prefer','docs.links','heavy'),('prefer','misc.clippy','cargo'),('prefer','userbot.clippy','cargo'),
  ('prefer-release','rust.check','cargo'),('prefer-legacy-release','rust.check','cargo');
