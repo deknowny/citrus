@@ -2,7 +2,7 @@
 //! a separate operation owned by the installed broker, under runtime.sb.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -183,7 +183,14 @@ fn staged(dir: &Path, key: &Path, generation: i64) -> Result<Vec<File>> {
             "invalid local runtime file"
         );
         let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
+        let mut block = [0; 65536];
+        loop {
+            let count = file.read(&mut block)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&block[..count]);
+        }
         ensure!(
             hex::encode(hash.finalize()) == item.digest,
             "local runtime digest mismatch"
