@@ -58,6 +58,10 @@ def in_scope(path):
     return path.parent in ROOTS and path.name not in PROTECTED and path.resolve() == path
 
 
+def retired_slot_name(name, digest):
+    return re.fullmatch(rf"(?:\.retired-{digest}-\d+|{digest}\.retired-\d+)", name)
+
+
 def orphan(base, apply):
     marker = base / "DO_NOT_BUILD_HERE"
     if (base.resolve() != base or base.is_mount() or marker.is_symlink() or not marker.is_file()
@@ -67,7 +71,7 @@ def orphan(base, apply):
     if not workspace.is_absolute() or not missing(workspace):
         return
     digest = hashlib.md5(os.fsencode(workspace)).hexdigest()
-    retired = re.fullmatch(r"\.retired-" + digest + r"-\d+", base.name)
+    retired = retired_slot_name(base.name, digest)
     if retired:
         if not (workspace.is_relative_to(SLOTS) and workspace.resolve() == workspace
                 and re.fullmatch(r"[a-f0-9]{16}/\d+/tree", str(workspace.relative_to(SLOTS)))):
@@ -120,7 +124,7 @@ def orphan(base, apply):
 
 def sweep_bazel(apply):
     for base in sorted(BAZEL.glob("*")):
-        if re.fullmatch(r"[a-f0-9]{32}|\.retired-[a-f0-9]{32}-\d+", base.name):
+        if re.fullmatch(r"[a-f0-9]{32}", base.name) or retired_slot_name(base.name, r"[a-f0-9]{32}"):
             try:
                 orphan(base, apply)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
