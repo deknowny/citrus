@@ -10,11 +10,10 @@ permissions:
 env:
   CI_GRAPH_RUN: '48929441380'
   CITRUS_NO_PIN: '1'
-  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
 
 jobs:
   smoke:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -33,7 +32,9 @@ jobs:
             app=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
             shasum -a 256 "$app" | tee "$output/ipa-sha256.txt"
           done
+          test "$(uname -m)" = arm64
           xcodebuild -version
+          xcrun simctl list runtimes
       - name: Launch both IPAs on the same hosted runner
         run: |
           set -o pipefail
