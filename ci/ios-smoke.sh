@@ -34,13 +34,23 @@ trap cleanup EXIT
 
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
-launch=$(xcrun simctl launch "$device" "$bundle")
+executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
+touch "$output/launched-at"
+launch=$(xcrun simctl launch --stdout="$output/app-stdout.log" --stderr="$output/app-stderr.log" "$device" "$bundle")
 pid=${launch##*: }
 [[ $pid =~ ^[0-9]+$ ]]
+printf 'Installed and launched %s on %s with PID %s\n' "$bundle" "$runtime" "$pid"
 sleep 10
 if ! kill -0 "$pid"; then
-    executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
-    xcrun simctl spawn "$device" log show --last 1m --predicate "process == '$executable'" >&2 || true
+    mkdir "$output/crashes"
+    for location in "$HOME/Library/Logs/DiagnosticReports" "$HOME/Library/Developer/CoreSimulator/Devices/$device/data/Library/Logs/DiagnosticReports"; do
+        if [[ -d $location ]]; then
+            find "$location" -maxdepth 2 -name "$executable*.ips" -newer "$output/launched-at" -exec cp {} "$output/crashes/" \;
+        fi
+    done
+    xcrun simctl spawn "$device" log show --last 1m --style compact \
+        --predicate "eventMessage CONTAINS[c] '$bundle' OR process == 'ReportCrash'" > "$output/launch-services.log" 2>&1 || true
+    echo "The application exited during the launch check" >&2
     exit 1
 fi
 printf '%s launched on %s and remained running for ten seconds\n' "$bundle" "$runtime"

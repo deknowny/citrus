@@ -8,8 +8,6 @@ permissions:
 env:
   CITRUS_NO_PIN: '1'
   CITRUS_IOS_CANDIDATE: d91040124d1f6e6b97e588cc2668eaec30894d6d
-  CITRUS_WARM_REFERENCE: 9eedf39b4983bcc3fcb456305c7d8a6d326bb978
-  CITRUS_WARM_CANDIDATE: e36e631c735f471626ca4a6f7b55a99c11c10284
   TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
 jobs:
@@ -53,21 +51,6 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
             --configuration ../control/ci/configuration.json --output "$RUNNER_TEMP/app-graph"
           cp "$citrus" "$RUNNER_TEMP/app-graph/citrus"
-      - name: Build the reference and candidate warm-build profilers
-        working-directory: candidate
-        run: |
-          output="$RUNNER_TEMP/app-graph"
-          for name in reference candidate; do
-            if [[ "$name" == reference ]]; then
-              ref="$CITRUS_WARM_REFERENCE"
-            else
-              ref="$CITRUS_WARM_CANDIDATE"
-            fi
-            git fetch --depth=1 origin "$ref"
-            git checkout --detach "$ref"
-            "$output/citrus" lane run heavy --priority agent-check -- cargo build --release --locked
-            cp target/release/citrus "$output/citrus-$name"
-          done
       - uses: actions/upload-artifact@v7
         with:
           name: ios-standalone-inputs
@@ -75,8 +58,6 @@ jobs:
             ${{ runner.temp }}/app-graph/aquery.json
             ${{ runner.temp }}/app-graph/capture.json
             ${{ runner.temp }}/app-graph/citrus
-            ${{ runner.temp }}/app-graph/citrus-reference
-            ${{ runner.temp }}/app-graph/citrus-candidate
           retention-days: 7
 
   compile:
@@ -115,7 +96,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$GITHUB_RUN_ID" --name ios-standalone-inputs --dir "$RUNNER_TEMP/app-graph"
-          chmod +x "$RUNNER_TEMP/app-graph/citrus" "$RUNNER_TEMP/app-graph/citrus-reference" "$RUNNER_TEMP/app-graph/citrus-candidate"
+          chmod +x "$RUNNER_TEMP/app-graph/citrus"
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare the simulator toolchains and sources
         working-directory: snapshot
@@ -150,14 +131,8 @@ jobs:
             jq -e ".extensions | length == 2" "$output/inventory.json"
             shasum -a 256 "$ipa" > "$output/ipa-sha256.txt"
           ' bash "$citrus"
-      - name: Profile both Citrus versions on the same warm simulator graph
-        working-directory: snapshot
-        run: |
-          tools="$RUNNER_TEMP/app-graph"
-          output="$RUNNER_TEMP/native-app"
-          "$tools/citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-warm-ios.py "$output/plan.json" "$output/stage" "$tools/citrus-reference" "$tools/citrus-candidate" > "$output/warm-profile.json"
-          jq '.medians' "$output/warm-profile.json"
       - name: Install and launch the Citrus simulator IPA
+        id: smoke
         timeout-minutes: 12
         working-directory: snapshot
         run: |
@@ -174,8 +149,18 @@ jobs:
             ${{ runner.temp }}/native-app/inventory.json
             ${{ runner.temp }}/native-app/ipa-sha256.txt
             ${{ runner.temp }}/native-app/smoke.log
-            ${{ runner.temp }}/native-app/warm-profile.json
+            ${{ runner.temp }}/native-app/app-stdout.log
+            ${{ runner.temp }}/native-app/app-stderr.log
+            ${{ runner.temp }}/native-app/launch-services.log
+            ${{ runner.temp }}/native-app/crashes/*.ips
           if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() && steps.smoke.conclusion == 'failure' }}
+        with:
+          name: ios-public-simulator-launch-reproducer
+          path: ${{ runner.temp }}/native-app/stage/bazel-out/**/Telegram.ipa
+          if-no-files-found: error
           retention-days: 7
       - name: Save managed simulator artifacts
         if: ${{ !cancelled() && steps.ios-artifacts.outputs.cache-primary-key != '' && steps.ios-artifacts.outputs.cache-hit != 'true' }}
