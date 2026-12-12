@@ -147,7 +147,7 @@ jobs:
         id: artifacts
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}
+          key: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-${{ hashFiles('src/ios_actions.rs', 'src/swiftbuild.rs') }}
           restore-keys: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
       - name: Compile, package and launch with Citrus
         working-directory: recipes/snapshot
@@ -164,6 +164,7 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
+          du -sk "$output/stage" "$CITRUS_WORKTREE_CACHE" | tee "$output/disk.log"
           test ! -e bazel-out
           test ! -e build-input
           "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
