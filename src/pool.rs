@@ -202,7 +202,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -276,6 +276,8 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
+        alter table citrus.agents add column if not exists resources jsonb;
+        alter table citrus.jobs add column if not exists resource_class text;
         alter table citrus.agents add column if not exists lock_status text not null default '';
         alter table citrus.events add column if not exists tx xid8 not null default pg_current_xact_id();
         create index if not exists events_by_run on citrus.events (run, id);
@@ -700,9 +702,18 @@ pub fn run(
                 .get(check)
                 .map(|target| target.outputs.clone())
                 .unwrap_or_default();
+            let class = context.manifest.targets.get(check).map(|target| {
+                let mut words = target.resources.clone();
+                for step in &target.steps {
+                    if let crate::model::Work::Process { argv, .. } = &step.work {
+                        words.extend(argv.iter().cloned());
+                    }
+                }
+                crate::admission::class("heavy", &words.join(" "))
+            });
             tx.execute(
-                "insert into citrus.jobs (run, check_name, requires, outputs) values ($1, $2, $3, $4)",
-                &[&id, check, &needs, &outputs],
+                "insert into citrus.jobs (run, check_name, requires, outputs,resource_class) values ($1, $2, $3, $4,$5)",
+                &[&id, check, &needs, &outputs,&class],
             )?;
         }
         tx.execute("select pg_notify('citrus_jobs', $1)", &[&id])?;
@@ -792,6 +803,7 @@ fn follow(
     // Every transaction below the snapshot's xmin has ended: lines of
     // transactions in [cursor, xmin) are final and read once, in order.
     let mut cursor = "0".to_owned();
+    let mut assigned = false;
     let mut checked = Instant::now() - Duration::from_secs(60);
     loop {
         let horizon: String = client
@@ -802,7 +814,10 @@ fn follow(
              where run = $1 and tx >= $2::text::xid8 and tx < $3::text::xid8 order by tx, id",
             &[&id, &cursor, &horizon],
         )? {
-            on_line(row.get(0))?;
+            let line: String = row.get(0);
+            // A short assignment can start and finish between two polls.
+            assigned |= line == "CITRUS_RUNNING";
+            on_line(line)?;
         }
         cursor = horizon;
         if checked.elapsed() >= Duration::from_secs(5) {
@@ -836,12 +851,19 @@ fn follow(
                 return Ok(3);
             }
         }
-        let open: i64 = client
-            .query_one(
-                "select count(*) from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
-                &[&id],
-            )?
-            .get(0);
+        let jobs = client.query_one(
+            "select count(*), count(*) filter (where state = 'claimed')
+             from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
+            &[&id],
+        )?;
+        let open: i64 = jobs.get(0);
+        let claimed: i64 = jobs.get(1);
+        // Execute emits CITRUS_RUNNING for each batch. Restore waiting
+        // between batches only after the last concurrent worker lets go.
+        if assigned && claimed == 0 && open > 0 {
+            on_line(format!("CITRUS_WAIT pool · {open} checks queued"))?;
+        }
+        assigned = claimed > 0;
         if open == 0 {
             // Lines written after the last check settled.
             // Agents settle a check after its lines commit: nothing is in flight.
@@ -947,6 +969,7 @@ pub struct AgentRow {
     pub budget: f32,
     pub throttle: String,
     pub lock_status: String,
+    pub resources: Option<crate::admission::Status>,
     pub version: String,
     pub seen_seconds: f64,
 }
@@ -956,6 +979,7 @@ pub struct Overview {
     pub pool: String,
     pub agents: Vec<AgentRow>,
     pub queued: i64,
+    pub waits: crate::admission::Waits,
     pub running: Vec<(String, String, String)>,
 }
 
@@ -965,7 +989,7 @@ pub fn overview() -> Result<Overview> {
     let agents = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
-                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status
+                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
              from citrus.agents order by name",
             &[],
         )?
@@ -985,6 +1009,8 @@ pub fn overview() -> Result<Overview> {
             budget: row.get(11),
             throttle: row.get(12),
             lock_status: row.get(13),
+            resources: row.get::<_, Option<serde_json::Value>>(14)
+                .and_then(|v| serde_json::from_value(v).ok()),
         })
         .collect();
     let queued: i64 = client
@@ -1002,7 +1028,28 @@ pub fn overview() -> Result<Overview> {
         .iter()
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect();
+    let waits = client
+        .query(
+            &format!(
+                "select {JOB_CLASS},count(*),extract(epoch from now()-min(r.created))::float8
+        from citrus.jobs j join citrus.runs r on r.id=j.run
+        where j.state='queued' and r.state='open' group by 1"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|r| {
+            (
+                r.get(0),
+                crate::admission::Wait {
+                    count: r.get(1),
+                    oldest_seconds: r.get(2),
+                },
+            )
+        })
+        .collect();
     Ok(Overview {
+        waits,
         pool: redact(&url),
         agents,
         queued,
@@ -1502,7 +1549,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             while !stop.load(Ordering::SeqCst) {
                 let rows = client.query(
                     "update citrus.agents set seen = now(), load = $2, running = $3,
-                            budget = $4, throttle = $5
+                            budget = $4, throttle = $5, resources=$6
                      where name = $1 returning state",
                     &[
                         &name,
@@ -1510,6 +1557,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                         &(running.load(Ordering::SeqCst) as i32),
                         &(budget.load(Ordering::SeqCst) as f32 / 1000.0),
                         &throttle.lock().unwrap().to_string(),
+                        &crate::admission::status(),
                     ],
                 )?;
                 let state: String = rows.first().map(|row| row.get(0)).unwrap_or_default();
@@ -1581,6 +1629,7 @@ fn serve(
             .cloned()
             .collect(),
         defer_macos: false,
+        classes: None,
     };
     let mut normal_filter = ClaimFilter {
         decline: machine.decline.clone(),
@@ -1617,12 +1666,6 @@ fn serve(
             eprintln!("citrus agent {}: stopped", machine.name);
             break Ok(0);
         }
-        // Drained: connected, taking no work until `citrus pool resume`.
-        if draining.load(Ordering::SeqCst) {
-            handoff.discard_ready();
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        }
         if handoff.running && workers.is_empty() {
             handoff.running = false;
             handoff.released = Some(Instant::now());
@@ -1631,6 +1674,16 @@ fn serve(
                 machine.name
             );
             set_lock_status(client, machine, &mut lock_status, String::new())?;
+        }
+        // A drained agent can finish a batch but cannot use another turn.
+        // Settle a finished lease above even if resume never comes.
+        if draining.load(Ordering::SeqCst) {
+            handoff.cancel_pending();
+            if !handoff.running {
+                set_lock_status(client, machine, &mut lock_status, String::new())?;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
         }
         // Let the waiting lane take the lock before looking for the next turn.
         // After this grace period we only queue again if a build holds the lock.
@@ -1675,6 +1728,22 @@ fn serve(
             eprintln!("citrus agent {}: disk has room again", machine.name);
             disk_waiting = false;
         }
+        let release_reserved = crate::admission::managed() && crate::lanes::release_pending("")?;
+        let mac = crate::admission::managed();
+        let memory = crate::admission::sample();
+        if mac
+            && let Some(reason) = memory
+                .as_ref()
+                .map_or(Some("memory sample unavailable"), |m| m.blocked(3))
+        {
+            handoff.cancel_pending();
+            set_lock_status(client, machine, &mut lock_status, reason.into())?;
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        if release_reserved {
+            handoff.cancel_pending();
+        }
         let mut lease = Vec::new();
         if let Some((path, result)) = handoff.ready() {
             match result
@@ -1703,6 +1772,7 @@ fn serve(
         handoff_filter.defer_macos = delivery_backlog;
         normal_filter.defer_macos = delivery_backlog;
         if let Some(path) = locked
+            && !release_reserved
             && handoff.pending.is_none()
             && workers.is_empty()
             && allowed.load(Ordering::SeqCst) > 0
@@ -1755,6 +1825,39 @@ fn serve(
         if locked.is_some() {
             limit = limit.min(1);
         }
+        // The Docker executor builds its image outside the interactive shims.
+        // Reserve before claiming and keep the descriptor through the batch.
+        let mut mac_guard = if mac && limit > 0 && locked.is_none() {
+            crate::lanes::mac_lease()
+        } else {
+            None
+        };
+        let filter = if lease.is_empty() {
+            &mut normal_filter
+        } else {
+            &mut handoff_filter
+        };
+        filter.classes = None;
+        if let Some(m) = memory {
+            let classes: Vec<&str> = crate::admission::CLASSES
+                .iter()
+                .filter(|(class, weight)| {
+                    m.blocked(*weight).is_none() && (*class != "docker" || mac_guard.is_some())
+                })
+                .map(|(class, _)| *class)
+                .collect();
+            // Reserve enough for the largest job in this claim, including
+            // concurrent jobs that have not yet allocated their working set.
+            if let Some(max) = crate::admission::CLASSES
+                .iter()
+                .filter(|(name, _)| classes.contains(name))
+                .map(|(_, w)| *w)
+                .max()
+            {
+                limit = limit.min(((m.available_gib / max) as usize).saturating_sub(in_use));
+            }
+            filter.classes = Some(classes);
+        }
         // Reserve the last slot for delivery, including queue runs submitted by older clients.
         let reserved = machine.slots > 1 && free_now == 1;
         let claimed = if limit > 0 {
@@ -1762,18 +1865,23 @@ fn serve(
                 client,
                 machine,
                 limit,
-                if reserved { 10 } else { i32::MIN },
-                locked.is_some(),
-                if lease.is_empty() {
-                    &normal_filter
+                if release_reserved {
+                    crate::lanes::RELEASE
+                } else if reserved {
+                    10
                 } else {
-                    &handoff_filter
+                    i32::MIN
                 },
+                locked.is_some(),
+                filter,
             )?
         } else {
             None
         };
         if let Some((run, checks)) = claimed {
+            if !run.docker_lease {
+                mac_guard = None;
+            }
             if !lease.is_empty() {
                 handoff.running = true;
                 let paths = options
@@ -1801,6 +1909,7 @@ fn serve(
             workers.push(std::thread::spawn(move || {
                 let result = work(&url, &machine, &run, &checks, &batch, &free);
                 drop(lease);
+                drop(mac_guard);
                 ACTIVE
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1812,6 +1921,7 @@ fn serve(
             idle_since = Instant::now();
             continue;
         }
+        drop(mac_guard);
         if !lease.is_empty() {
             handoff.released = Some(Instant::now());
             drop(lease);
@@ -2039,6 +2149,14 @@ impl LockHandoff {
         self.pending.take().map(|(path, _)| (path, result))
     }
 
+    fn cancel_pending(&mut self) {
+        // Drop the receiver now. If the flock thread is still asleep, its
+        // send will release the file immediately when the syscall returns.
+        if self.pending.take().is_some() {
+            self.released = Some(Instant::now());
+        }
+    }
+
     fn discard_ready(&mut self) {
         if self.ready().is_some() {
             self.released = Some(Instant::now());
@@ -2127,7 +2245,14 @@ struct RunRow {
     prepare: Vec<String>,
     priority: i32,
     low_priority: bool,
+    docker_lease: bool,
 }
+
+// Older requesters have no class. Keep their images and platform
+// requirements subject to the same admission policy.
+const JOB_CLASS: &str = "case when r.image is not null or 'docker'=any(j.requires) then 'docker'
+ when j.resource_class in ('sim','swift') then j.resource_class
+ when 'macos'=any(j.requires) then 'swift' else coalesce(j.resource_class,'heavy') end";
 
 // Keep eligibility identical when looking for aged work and claiming it.
 const CLAIM_FITS: &str = "(case when r.image is null then j.requires <@ $1::text[]
@@ -2139,6 +2264,7 @@ struct ClaimFilter {
     build_locks: Vec<String>,
     decline: Vec<String>,
     defer_macos: bool,
+    classes: Option<Vec<&'static str>>,
 }
 
 fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Result<bool> {
@@ -2167,18 +2293,20 @@ fn claim(
              where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
+               and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
              order by r.priority desc, r.created limit 1),
          picked as (
-             select j.run, j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             select j.run, j.check_name, ({JOB_CLASS}) as class from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
                and not (j.check_name like any($8::text[]))
+               and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
              order by coalesce(d.seconds, 90) desc, j.check_name limit $5 for update of j skip locked)
          update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
          from picked where j.run = picked.run and j.check_name = picked.check_name
-         returning j.run, j.check_name"
+         returning j.run, j.check_name,picked.class"
     );
     let native = machine.native || !machine.docker;
     let slots = limit as i64;
@@ -2197,6 +2325,7 @@ fn claim(
                 &f64::from(filter.min_age),
                 &filter.build_locks,
                 &filter.defer_macos,
+                &filter.classes,
             ],
         )
     })?;
@@ -2222,6 +2351,7 @@ fn claim(
         prepare: row.get(7),
         priority: row.get(8),
         low_priority,
+        docker_lease: rows.iter().any(|row| row.get::<_, String>(2) == "docker"),
     };
     Ok(Some((run, checks)))
 }
@@ -4145,6 +4275,23 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_drain_refuses_a_late_lock_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let mut handoff = LockHandoff {
+            pending: Some((file.path().to_owned(), receiver)),
+            ..Default::default()
+        };
+        handoff.cancel_pending();
+        let lock = file.reopen().unwrap();
+        flock(&lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(sender.send(Ok(lock)).is_err());
+        assert!(!held(file.path()));
+        assert!(handoff.ready().is_none());
+        assert!(handoff.released.is_some());
+    }
 
     #[test]
     fn vm_stat_counts_free_and_reclaimable_pages() {

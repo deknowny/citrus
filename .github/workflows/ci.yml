@@ -62,7 +62,7 @@ jobs:
           cargo test --locked
       - run: CITRUS_STATE="$CITRUS_TEST_STATE" target/debug/citrus test
       - name: Upload checked Mac binary
-        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
           name: citrus-checked-macos

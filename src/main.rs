@@ -6,6 +6,7 @@
 //! so closing the terminal does not lose them.
 #![allow(clippy::print_stdout, clippy::print_stderr)] // A CLI: stdout is the interface.
 
+mod admission;
 mod apply;
 mod batch;
 mod budget;
@@ -970,6 +971,10 @@ enum SelfAction {
 
 #[derive(Subcommand, Debug)]
 enum PoolAction {
+    /// Agent resources and queue waits (same as citrus pool).
+    Status,
+    /// Prometheus textfile format for node_exporter.
+    Metrics,
     /// Let an agent finish its checks and take no more (it stays connected).
     Drain { name: String },
     /// Let a drained agent take checks again (when it runs).
@@ -1005,6 +1010,18 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
             jobs,
             dry_run,
         } => {
+            // The graph builder invokes the compiler via an absolute path.
+            if crate::admission::managed() && !*dry_run && !lanes::mac_held() {
+                let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
+                command.extend(std::env::args().skip(1));
+                return lanes::run(&lanes::Request {
+                    lane: "heavy",
+                    priority: 0,
+                    label: Some("swift build"),
+                    command: &command,
+                    quiet: json,
+                });
+            }
             let jobs = jobs.unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get().saturating_sub(2).max(1))
@@ -1163,6 +1180,55 @@ fn print_lane_times(times: &[lanes::Times]) {
     }
 }
 
+fn report_waits(waits: &admission::Waits, agent: &str, metrics: bool) {
+    for (class, _) in admission::CLASSES {
+        let empty = admission::Wait::default();
+        let wait = waits.get(*class).unwrap_or(&empty);
+        if metrics {
+            let labels = format!("agent=\"{agent}\",class=\"{class}\"");
+            println!("citrus_waiting{{{labels}}} {}", wait.count);
+            println!(
+                "citrus_oldest_wait_seconds{{{labels}}} {:.1}",
+                wait.oldest_seconds
+            );
+        } else if wait.count > 0 {
+            println!(
+                "    {class} · {} waiting · oldest {:.0}s",
+                wait.count, wait.oldest_seconds
+            );
+        }
+    }
+}
+
+fn metrics(pool: &pool::Overview) {
+    report_waits(&pool.waits, "", true);
+    for agent in pool.agents.iter().filter(|a| a.seen_seconds < 60.0) {
+        let Some(resources) = &agent.resources else {
+            continue;
+        };
+        let name = agent
+            .name
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        report_waits(&resources.lanes, &name, true);
+        if let Some(m) = &resources.memory {
+            for (key, value) in [
+                ("swap_used_bytes", m.swap_used_mib * 1048576.),
+                ("swap_total_bytes", m.swap_total_mib * 1048576.),
+                (
+                    "memory_available_bytes",
+                    m.available_gib as f64 * 1073741824.,
+                ),
+                ("pressure_free_percent", f64::from(m.pressure_free_percent)),
+                ("memory_sample_timestamp_seconds", m.at),
+            ] {
+                println!("citrus_{key}{{agent=\"{name}\"}} {value}");
+            }
+        }
+    }
+}
+
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
         Some(PoolAction::Drain { name }) => {
@@ -1227,9 +1293,13 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             }
             return Ok(0);
         }
-        None => {}
+        None | Some(PoolAction::Status | PoolAction::Metrics) => {}
     }
     let overview = pool::overview()?;
+    if matches!(action, Some(PoolAction::Metrics)) {
+        metrics(&overview);
+        return Ok(0);
+    }
     if json {
         println!(
             "{}",
@@ -1238,6 +1308,7 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
         return Ok(0);
     }
     println!("pool {}", overview.pool);
+    report_waits(&overview.waits, "", false);
     for agent in &overview.agents {
         let state = if agent.seen_seconds > 60.0 {
             "gone".to_owned()
@@ -1269,6 +1340,23 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             },
             agent.labels.join(",")
         );
+        if agent.seen_seconds < 60.0
+            && let Some(resources) = &agent.resources
+        {
+            if let Some(m) = &resources.memory {
+                println!(
+                    "    RAM {} GiB available · pressure {}% free · swap {:.1}/{:.1} MiB · {}",
+                    m.available_gib,
+                    m.pressure_free_percent,
+                    m.swap_used_mib,
+                    m.swap_total_mib,
+                    m.blocked(3).unwrap_or("base memory OK")
+                );
+            } else {
+                println!("    memory sample unavailable");
+            }
+            report_waits(&resources.lanes, &agent.name, false);
+        }
         if agent.seen_seconds < 60.0 && !agent.lock_status.is_empty() {
             println!("    {}", agent.lock_status);
         }

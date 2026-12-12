@@ -121,6 +121,8 @@ pub struct Entry {
     /// agent tells a check waiting for the lane from one running in it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub check: String,
+    #[serde(default)]
+    pub class: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -149,7 +151,7 @@ fn home() -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
@@ -324,7 +326,7 @@ impl Queue {
         let reason = self.entries.iter().find_map(|entry| {
             if entry.started.is_none() && entry.priority >= OWNER_BUILD && entry.note.is_empty() {
                 Some(format!("owner build {} waits", entry.label))
-            } else if entry.started.is_some() && entry.note.starts_with(LEGACY_WAIT) {
+            } else if entry.note.starts_with(LEGACY_WAIT) {
                 Some(format!("{} waits for the legacy lock", entry.label))
             } else {
                 None
@@ -407,23 +409,33 @@ impl Queue {
             .filter(|entry| entry.started.is_some())
             .count();
         let free = capacity.max(1).saturating_sub(running);
-        waiting_order(&self.entries)
+        waiting_order(&self.lane, &self.entries, now())
             .iter()
             .take(free)
             .any(|entry| entry.id == id)
     }
 }
 
-/// Waiters in the order they start.
-pub fn waiting_order(entries: &[Entry]) -> Vec<&Entry> {
+/// In the ad hoc queue, stop letting fresh builds overtake checks
+/// after half an hour. This rank never propagates to the iOS lock or
+/// the pool, and merge and release work still takes precedence.
+fn rank(lane: &str, entry: &Entry, at: f64) -> i32 {
+    if lane == "heavy" && entry.priority <= 10 && at - entry.enqueued >= 1800.0 {
+        OWNER_BUILD
+    } else {
+        entry.priority
+    }
+}
+
+/// Waiters in the order they start, with one timestamp for the whole sort.
+fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry> {
     let mut waiting: Vec<&Entry> = entries
         .iter()
         .filter(|entry| entry.started.is_none())
         .collect();
     waiting.sort_by(|left, right| {
-        right
-            .priority
-            .cmp(&left.priority)
+        rank(lane, right, at)
+            .cmp(&rank(lane, left, at))
             .then(left.enqueued.total_cmp(&right.enqueued))
             .then(left.id.cmp(&right.id))
     });
@@ -448,6 +460,33 @@ pub fn entries(lane: &str) -> Result<Vec<Entry>> {
     let queue = Queue::open(lane)?;
     queue.save()?;
     Ok(queue.entries.clone())
+}
+
+const MAC_LANES: &[&str] = &["heavy", "mac-xcode", "mac-sim"];
+
+pub fn mac_held() -> bool {
+    std::env::var("CITRUS_LANE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| MAC_LANES.contains(&name))
+}
+
+/// Consult peers before opening our queue. No nested queue locks.
+pub fn release_pending(except: &str) -> Result<bool> {
+    for lane in MAC_LANES {
+        if *lane != except && entries(lane)?.iter().any(|e| e.priority >= RELEASE) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keep this separate from the legacy lock. A child script may inherit
+/// responsibility for the latter and release it before the command exits.
+pub fn mac_lease() -> Option<File> {
+    let dir = root();
+    std::fs::create_dir_all(&dir).ok()?;
+    try_flock(dir.join("mac.admission").to_str()?)
 }
 
 /// A command in a lane, started from under some directory.
@@ -675,13 +714,17 @@ fn argv(command: &[String]) -> Vec<String> {
     }
 }
 
-/// Sample only for the first eligible waiter. Missing metrics keep the gate closed.
-fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
+fn needs_cpu_headroom(github_hosted: bool, priority: i32) -> bool {
+    !github_hosted && priority < RELEASE
+}
+
+/// Sample only for the first eligible waiter. Missing safety metrics keep the gate closed.
+fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
     let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
         && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
     // A GitHub-hosted VM serves one job and has no co-located release queue.
     // Keep the lane and its lock and let the job use the VM's CPU and RAM.
-    if !github_hosted {
+    if needs_cpu_headroom(github_hosted, priority) {
         let Ok(cpus) = std::thread::available_parallelism() else {
             return Some("CPU count unavailable");
         };
@@ -690,10 +733,8 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
         {
             return Some("CPU headroom (needs two idle cores on the Mac)");
         }
-        if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
-            return Some("RAM headroom (needs 3 GiB available)");
-        }
     }
+
     let disk_gib = if github_hosted { 8 } else { 28 };
     if [cwd, home().as_path()]
         .into_iter()
@@ -722,7 +763,27 @@ pub fn run(request: &Request) -> Result<i32> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
-    if held.iter().any(|name| name == request.lane) {
+    let mac = cfg!(target_os = "macos") && MAC_LANES.contains(&request.lane);
+    let class = crate::admission::class(request.lane, &argv.join(" "));
+    if mac
+        && request.lane == "mac-sim"
+        && matches!(
+            crate::admission::class("heavy", &argv.join(" ")),
+            "swift" | "docker"
+        )
+    {
+        bail!("a build cannot use mac-sim");
+    }
+    if mac
+        && ((request.lane == "mac-sim" && held.iter().any(|l| l == "mac-xcode"))
+            || (request.lane == "mac-xcode" && held.iter().any(|l| l == "mac-sim")))
+    {
+        bail!("mac-sim and mac-xcode cannot nest");
+    }
+    if held
+        .iter()
+        .any(|name| name == request.lane || (mac && MAC_LANES.contains(&name.as_str())))
+    {
         // Already inside this lane: run in place.
         let error = Command::new(&argv[0]).args(&argv[1..]).exec();
         bail!("run {}: {error}", argv[0]);
@@ -764,7 +825,10 @@ pub fn run(request: &Request) -> Result<i32> {
     if !in_batch && let Some(why) = crate::slots::unheld(&here) {
         bail!("{why}");
     }
-    let policy = policy(request.lane);
+    let mut policy = policy(request.lane);
+    if mac && policy.legacy_lock.is_none() {
+        policy.legacy_lock = crate::lanes::policy("heavy").legacy_lock;
+    }
     // Inside an old script that holds the legacy lock the resource is already
     // held: run in place. Waiting for the lane here deadlocks (the lane's
     // holder waits for that same lock, 2026-11-16).
@@ -817,6 +881,7 @@ pub fn run(request: &Request) -> Result<i32> {
             beat: enqueued,
             note: String::new(),
             check: check.clone(),
+            class: class.into(),
         });
         queue.save()?;
     }
@@ -841,6 +906,7 @@ pub fn run(request: &Request) -> Result<i32> {
     let mut said = false;
     let mut legacy: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
+    let _mac_guard;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
     let started = loop {
@@ -855,6 +921,11 @@ pub fn run(request: &Request) -> Result<i32> {
             };
             last_probe = Some(std::time::Instant::now());
         }
+        let release_reserved = mac && priority < RELEASE && release_pending(request.lane)?;
+        let owner_waiting = gate_heavy
+            && entries("mac-xcode")?
+                .iter()
+                .any(|e| e.priority > priority && e.started.is_none());
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -872,24 +943,33 @@ pub fn run(request: &Request) -> Result<i32> {
                 beat: now(),
                 note: String::new(),
                 check: check.clone(),
+                class: class.into(),
             });
         }
         let first = queue.may_start(&id, capacity);
-        let mut blocked = backlog.as_deref();
-        if first && gate_heavy {
-            blocked = heavy_headroom(&here);
-            if blocked.is_none()
-                && let Some(path) = &policy.legacy_lock
-            {
-                let owner_waiting = entries("mac-xcode")?.iter().any(|entry| {
-                    entry.priority > request.priority
-                        && (entry.started.is_none() || entry.note.starts_with(LEGACY_WAIT))
-                });
-                if !owner_waiting {
+        let mut blocked = if release_reserved {
+            Some("heavy lane reserved for release")
+        } else {
+            backlog.as_deref()
+        };
+        let mut guard = None;
+        if first && mac && blocked.is_none() {
+            blocked = crate::admission::blocked(class);
+            if blocked.is_none() && gate_heavy {
+                blocked = heavy_headroom(&here, priority);
+            }
+            if blocked.is_none() && owner_waiting {
+                blocked = Some("higher-priority iOS waiter");
+            }
+            if blocked.is_none() {
+                guard = mac_lease();
+                if guard.is_none() {
+                    blocked = Some("Mac build or simulator active");
+                } else if let Some(path) = &policy.legacy_lock {
                     legacy = try_flock(path);
-                }
-                if legacy.is_none() {
-                    blocked = Some("iOS build lock or higher-priority iOS waiter");
+                    if legacy.is_none() {
+                        blocked = Some(LEGACY_WAIT);
+                    }
                 }
             }
         }
@@ -898,12 +978,12 @@ pub fn run(request: &Request) -> Result<i32> {
         let ahead: Vec<String> = queue
             .entries
             .iter()
-            .filter(|entry| entry.id != id)
-            .filter(|entry| {
-                entry.started.is_some()
-                    || entry.priority > request.priority
-                    || (entry.priority == request.priority && entry.enqueued < enqueued)
-            })
+            .filter(|entry| entry.started.is_some())
+            .chain(
+                waiting_order(request.lane, &queue.entries, at)
+                    .into_iter()
+                    .take_while(|entry| entry.id != id),
+            )
             .map(|entry| {
                 format!(
                     "{} ({}{})",
@@ -927,8 +1007,10 @@ pub fn run(request: &Request) -> Result<i32> {
         queue.save()?;
         drop(queue);
         if go {
+            _mac_guard = guard;
             break at;
         }
+        drop(guard);
         if !said && !request.quiet {
             eprintln!(
                 "citrus lane {}: waiting ({} {}): {}",
@@ -944,7 +1026,7 @@ pub fn run(request: &Request) -> Result<i32> {
         std::thread::sleep(POLL);
     };
     // Older scripts' lock: held beside the lane until they all use lanes.
-    if !gate_heavy && let Some(path) = &policy.legacy_lock {
+    if !mac && let Some(path) = &policy.legacy_lock {
         {
             let mut said = false;
             loop {
@@ -1073,6 +1155,7 @@ pub fn run(request: &Request) -> Result<i32> {
                         beat: now(),
                         note: String::new(),
                         check: check.clone(),
+                        class: class.into(),
                     });
                 }
                 let _ = queue.save();
@@ -1144,7 +1227,10 @@ pub fn states() -> Vec<LaneState> {
                     .filter(|entry| entry.started.is_some())
                     .cloned()
                     .collect(),
-                waiting: waiting_order(&entries).into_iter().cloned().collect(),
+                waiting: waiting_order(&lane, &entries, now())
+                    .into_iter()
+                    .cloned()
+                    .collect(),
                 lane,
             })
         })
@@ -1850,9 +1936,16 @@ CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --
 
 const SHIM_XCRUN: &str = r#"#!/bin/sh
 # Citrus lane shim (citrus lane install): `xcrun xcodebuild` and `xcrun simctl
-# boot` take turns in the lane mac-xcode; everything else runs directly.
+# boot` use mutually exclusive build and simulator lanes.
 case ",$CITRUS_LANE," in *,mac-xcode,*) exec /usr/bin/xcrun "$@" ;; esac
-if [ "$1" = xcodebuild ] || { [ "$1" = simctl ] && [ "$2" = boot ]; }; then
+if [ "$1" = simctl ]; then
+  case ",$CITRUS_LANE," in *,mac-sim,*) exec /usr/bin/xcrun "$@" ;; esac
+  case "$2" in
+    boot|install|launch|io|spawn)
+      CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-sim --label "xcrun $*" -- /usr/bin/xcrun "$@" ;;
+  esac
+fi
+if [ "$1" = xcodebuild ]; then
   CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --label "xcrun $*" -- /usr/bin/xcrun "$@"
 fi
 exec /usr/bin/xcrun "$@"
@@ -1938,6 +2031,23 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_exclusion_lasts_until_the_owner_leaves() {
+        isolate();
+        let lease = mac_lease().unwrap();
+        assert!(mac_lease().is_none());
+        drop(lease);
+        assert!(mac_lease().is_some());
+    }
+
+    #[test]
+    fn releases_do_not_wait_for_idle_cpu_cores() {
+        assert!(!needs_cpu_headroom(false, RELEASE));
+        assert!(needs_cpu_headroom(false, MERGE_QUEUE));
+        assert!(needs_cpu_headroom(false, 0));
+        assert!(!needs_cpu_headroom(true, 0));
+    }
 
     #[test]
     fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
@@ -2035,6 +2145,7 @@ mod tests {
             beat: now(),
             note: String::new(),
             check: String::new(),
+            class: String::new(),
         }
     }
 
@@ -2046,11 +2157,36 @@ mod tests {
             entry("check-b", 0, 2.0, false),
             entry("release", 20, 4.0, false),
         ];
-        let order: Vec<&str> = waiting_order(&entries)
+        let order: Vec<&str> = waiting_order("mac-xcode", &entries, 5.0)
             .iter()
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(order, ["owner", "release", "check-a", "check-b"]);
+    }
+
+    #[test]
+    fn harness_heavy_aging_is_local_and_preserves_delivery_priority() {
+        let entries = vec![
+            entry("owner", OWNER_BUILD, 1799.0, false),
+            entry("old", 0, 0.0, false),
+            entry("new", 0, 1790.0, false),
+            entry("merge", MERGE_QUEUE, 1800.0, false),
+            entry("release", RELEASE, 1800.0, false),
+        ];
+        let order = |lane: &str, at| {
+            waiting_order(lane, &entries, at)
+                .into_iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        let normal = ["release", "merge", "owner", "old", "new"];
+        assert_eq!(order("heavy", 1799.0), normal);
+        assert_eq!(order("mac-xcode", 1800.0), normal);
+        assert_eq!(
+            order("heavy", 1800.0),
+            ["release", "merge", "old", "owner", "new"]
+        );
+        assert_eq!(entries[1].priority, 0);
     }
 
     #[test]
