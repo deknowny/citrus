@@ -16,7 +16,10 @@ import zipfile
 from bazel_action_graph import ActionGraph
 from ios_archive import archive_digest
 from ios_catalog import catalog_digest
+from ios_clang_modules import has_module_map, module_map
+from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
+from ios_rust import archive_command, archive_invocation, installed_tools
 
 
 PHASES = {
@@ -25,7 +28,7 @@ PHASES = {
     "resources": {"AssetCatalogCompile", "MetalCompile", "MetallibCompile", "XibCompile", "CopyPng",
                   "CompileInfoPlist", "CompileRootInfoPlist", "IntentGenerate", "Genrule",
                   "ProcessEntitlementsFiles", "ProcessSimulatorEntitlementsFile", "ProcessDEREntitlements"},
-    "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip"},
+    "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip", "Rustc"},
     "bundles": {"BundleApp", "ProcessAndSign"},
     "ipa": {"BundleApp", "ProcessAndSign", "SwiftStdlibCopy"},
 }
@@ -79,7 +82,7 @@ def swift_worker_inputs(worker):
     return {Path(worker), Path(worker + ".runfiles")}
 
 
-def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False):
+def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False, native_rust=False):
     final = [
         index for index, action in enumerate(graph.actions)
         if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
@@ -99,6 +102,9 @@ def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_dr
             continue
         driver = swift_driver_invocation(graph, action) if native_swift_driver else None
         excluded = swift_worker_inputs(driver[0]) if driver else set()
+        rust = archive_invocation(graph, action) if native_rust else None
+        if rust:
+            excluded.update(rust[1])
         final.extend(producer for artifact in graph.input_ids(action)
                      if not excluded or graph.artifact(artifact) not in excluded
                      for producer in graph.producers.get(artifact, ()))
@@ -141,6 +147,11 @@ def action_slice(graph, labels, phases, app_target=None):
             and graph.label(graph.actions[index]).endswith("//apple/internal:environment_plist_ios")
             and simulator_action(graph, graph.actions[index])
         )
+    if "link" in phases and labels:
+        eligible.update(
+            index for index in available
+            if graph.label(graph.actions[index]) in labels and host_tool_action(graph, graph.actions[index])
+        )
     selected = {
         index for index in eligible
         if not labels or graph.label(graph.actions[index]) in labels
@@ -176,7 +187,7 @@ def action_slice(graph, labels, phases, app_target=None):
                 continue
             index = producers[0]
             producer = graph.actions[index]
-            if index in eligible or (
+            if index in eligible or host_tool_action(graph, producer) or has_module_map(graph, producer) or (
                 producer["mnemonic"] in GENERATORS
                 and ("fileContents" in producer or "templateContent" in producer
                      or any(str(output) in filelists for output in graph.outputs(producer)))
@@ -301,6 +312,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     staged_outputs = {
         output for index in selected for output in graph.outputs(graph.actions[index])
     }
+    downloads = {
+        path: name for index in selected if host_tool_action(graph, graph.actions[index])
+        for path in graph.inputs(graph.actions[index]) if (name := host_download_name(path))
+    }
+    staged_outputs.update(downloads)
     tools_env = {"PATH": "/usr/bin:/bin", "DEVELOPER_DIR": str(developer_dir)}
     sdk = subprocess.check_output(
         ["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"],
@@ -312,7 +328,12 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     native_sources = set()
     sdk_aliases = set()
     swiftc = None
+    rust_tools = None
+    rust_tool_inputs = {}
     checkout = Path.cwd()
+    if downloads:
+        manifest = (checkout / "MODULE.bazel").read_text()
+        actions.extend(download_action(name, path, manifest) for path, name in sorted(downloads.items()))
     filelists = linker_filelists(graph, selected)
     for index in selected:
         action = graph.actions[index]
@@ -332,7 +353,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
-        if action["mnemonic"] in GENERATORS:
+        if has_module_map(graph, action):
+            output, = outputs
+            record["write"] = {"content": module_map(graph.label(action), Path(output), checkout), "executable": True}
+        elif action["mnemonic"] in GENERATORS:
             record["write"] = written_file(action, outputs, reference, filelists)
         elif action["mnemonic"] in LINK_ALIASES:
             target, = inputs
@@ -344,7 +368,17 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 # actions. Generic Genrules configure their own SDK.
                 env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             driver = swift_driver_invocation(graph, action)
-            if driver:
+            rust = archive_invocation(graph, action)
+            if rust:
+                configured, replaced = rust
+                if rust_tools is None:
+                    rust_tools = installed_tools(checkout, tools_env)
+                argv, tool_inputs = archive_command(configured, rust_tools, stage, env)
+                rust_tool_inputs.update(tool_inputs)
+                inputs.difference_update(replaced)
+                native_sources.update(path for path in inputs if path.parts[0] not in {"external", "bazel-out"})
+                inputs.update(tool_inputs)
+            elif driver:
                 if swiftc is None:
                     swiftc = subprocess.check_output(
                         ["/usr/bin/xcrun", "--find", "swiftc"], env=tools_env, text=True,
@@ -356,6 +390,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 sdk_aliases.add(f"__bazel_developer_dir_{version}" if version else "__bazel_developer_dir")
             else:
                 argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
+                if action["mnemonic"] == "Genrule":
+                    argv = genrule_command(argv, inputs)
+                if host_tool_action(graph, action):
+                    native_sources.update(path for path in inputs if path.parts[0] == "third-party")
                 program = Path(argv[0])
                 if not program.is_absolute():
                     inputs.add(program)
@@ -376,12 +414,15 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     stage.mkdir(mode=0o700)
     for artifact in sorted(native_sources):
         stage_input(artifact, checkout, stage, {})
-    for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT},
+    for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT} - rust_tool_inputs.keys(),
                            key=lambda path: (len(path.parts), path)):
         stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
     if swiftc is not None:
         (stage / SWIFT_DRIVER_INPUT.parent).mkdir(parents=True, exist_ok=True)
         (stage / SWIFT_DRIVER_INPUT).symlink_to(swiftc)
+    for relative, source in sorted(rust_tool_inputs.items()):
+        (stage / relative.parent).mkdir(parents=True, exist_ok=True)
+        (stage / relative).symlink_to(source)
     for name in sorted(sdk_aliases):
         (stage / name).symlink_to(developer_dir, target_is_directory=True)
     xcode = subprocess.check_output(
