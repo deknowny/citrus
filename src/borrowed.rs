@@ -16,6 +16,8 @@ use crate::{model::Work, pool};
 mod native;
 #[path = "borrowed_release.rs"]
 pub(crate) mod release;
+#[path = "borrowed_render.rs"]
+mod render;
 #[path = "borrowed_runtime.rs"]
 mod runtime;
 

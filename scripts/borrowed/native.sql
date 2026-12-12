@@ -146,7 +146,8 @@ begin
     return ok;
 end $$;
 
-create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean, ver text)
+create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean,
+        ver text, render_outputs boolean)
 returns jsonb language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
     tags text[] := '{aarch64,mac,macos,builder,borrowed,rust}';
@@ -181,7 +182,10 @@ begin
       join citrus.runs r on r.id=j.run
       where o.vm_assets is null and j.state='queued' and r.state='open' and j.requires <@ tags
         and (web or j.check_name !~ '^web')
-        and j.outputs='{}' and not exists(select from borrowed.inputs i
+        and ((j.outputs='{}' and j.check_name<>'game.godot-render') or (render_outputs and lane>=0
+            and r.repo='local:element-duel-demo' and j.check_name='game.godot-render'
+            and j.outputs='{c-woodcut-cast.png,c-woodcut-impact.png,c-woodcut.mp4}'))
+        and not exists(select from borrowed.inputs i
             where i.run=j.run and i.check_name=j.check_name)
       order by r.priority desc, ('borrowed'=any(j.requires)) desc,
         (j.resource_class='cargo') desc nulls last,r.created,j.check_name limit 1 for update of j skip locked;
@@ -199,13 +203,19 @@ begin
     return jsonb_build_object('ticket',lease,'pack',job.pack,'exe',job.exe,
         'head',job.commit_sha,'pin',job.version,'profile',job.profile,'target',job.check_name);
 end $$;
+create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean, ver text)
+returns jsonb language sql security definer set search_path=pg_catalog,pg_temp as $$
+    select borrowed.take_slot(cpus_in,slots_in,lane,web,ver,false)
+$$;
 create or replace function borrowed.take_native(cpus_in int, web boolean, ver text)
 returns jsonb language sql security definer set search_path=pg_catalog,pg_temp as $$
     select borrowed.take_slot(cpus_in,(cpus_in>0)::int,-1,web,ver)
 $$;
 revoke all on function borrowed.take_slot(int,int,int,boolean,text),
+    borrowed.take_slot(int,int,int,boolean,text,boolean),
     borrowed.report_slot(text,text,real,int,int) from public;
 grant execute on function borrowed.take_slot(int,int,int,boolean,text),
+    borrowed.take_slot(int,int,int,boolean,text,boolean),
     borrowed.report_slot(text,text,real,int,int) to citrus_borrowed;
 create or replace function borrowed.part(token text, digest_in text, n int)
 returns bytea language sql security definer set search_path=pg_catalog,pg_temp as $$

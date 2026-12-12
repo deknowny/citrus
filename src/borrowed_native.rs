@@ -255,6 +255,9 @@ fn execute_native(
         .write(true)
         .create_new(true)
         .open(work.path().join("executor.log"))?;
+    let render_files = (n.target == render::TARGET)
+        .then(|| render::create(work.path()))
+        .transpose()?;
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -297,6 +300,15 @@ fn execute_native(
         .args([&n.head, &n.pin, &n.target, &n.profile]);
     let status = guarded(c, job, cpus, start, cmd, |group| lane.sample(group))?;
     let action = match status.and_then(|status| status.code()) {
+        Some(0) if render_files.is_some() => {
+            render::finish(
+                c,
+                job,
+                start,
+                render_files.context("missing render outputs")?,
+            )?;
+            return Ok("uploaded");
+        }
         Some(0) => "pass",
         Some(78) => "fail",
         _ => "return",
@@ -350,10 +362,20 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
         && tools.join("web.tar.gz").is_file();
     let version =
         std::env::var("CITRUS_WORKER_VERSION").unwrap_or_else(|_| pool::VERSION.to_owned());
-    let row = c.query_one(
-        "select borrowed.take_slot($1,$2,$3,$4,$5)",
-        &[&total, &slots, &lane.index, &web, &version],
-    )?;
+    let row = if c.query_one(
+        "select to_regprocedure('borrowed.finish_render(text,real,bytea,bytea,bytea)') is not null",
+        &[],
+    )?.get::<_, bool>(0) {
+        c.query_one(
+            "select borrowed.take_slot($1,$2,$3,$4,$5,true)",
+            &[&total, &slots, &lane.index, &web, &version],
+        )?
+    } else {
+        c.query_one(
+            "select borrowed.take_slot($1,$2,$3,$4,$5)",
+            &[&total, &slots, &lane.index, &web, &version],
+        )?
+    };
     if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
         let n: Native = serde_json::from_value(value)?;
         ensure!(cpus > 0, "ticket without budget");
@@ -380,7 +402,9 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
             "return"
         });
         log(&format!("{}: {action}", n.target));
-        report(c, &job, action, start)?;
+        if action != "uploaded" {
+            report(c, &job, action, start)?;
+        }
     }
     Ok(())
 }
