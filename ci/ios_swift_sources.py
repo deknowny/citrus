@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 
-SWIFT_SOURCE_MODULES = {"TlkModel", "TlkFiles", "TlkFeedCore"}
 OUTPUT_SUFFIXES = {"ast-dump": ".ast", "const-values": ".swiftconstvalues", "object": ".o"}
 
 
@@ -19,7 +18,7 @@ def swift_source_label(module):
 
 def source_module(path):
     package = path.parent.parent.name
-    if path.suffix == ".swift" and package in SWIFT_SOURCE_MODULES and path.parent == swift_source_directory(package):
+    if path.suffix == ".swift" and package.isidentifier() and path.parent == swift_source_directory(package):
         return package
     return None
 
@@ -73,18 +72,47 @@ def uses_source_glob(checkout, module):
 
 
 def captured_swift_sources(graph, checkout):
-    labels = {swift_source_label(module): module for module in SWIFT_SOURCE_MODULES if uses_source_glob(checkout, module)}
-    maps = {}
+    candidates = {}
     for action in graph.actions:
-        module = labels.get(graph.label(action)) if action["mnemonic"] == "FileWrite" else None
-        if module and any(path.name == f"{module}.output_file_map.json" for path in graph.outputs(action)):
-            maps.setdefault(module, []).append(json.loads(action.get("fileContents", "")))
-    return {
-        module: rows[0] for module, rows in maps.items()
-        if len(rows) == 1 and isinstance(rows[0], dict) and rows[0]
-        and all(source_module(Path(source)) == module and isinstance(outputs, dict) and set(outputs) == OUTPUT_SUFFIXES.keys()
-                for source, outputs in rows[0].items())
-    }
+        mnemonic = action["mnemonic"]
+        if mnemonic not in {"FileWrite", "SwiftCompile", "CppArchive"}:
+            continue
+        label = graph.label(action)
+        module = label.rpartition(":")[2]
+        if module.isidentifier() and label == swift_source_label(module):
+            candidates.setdefault(module, {}).setdefault(mnemonic, []).append(action)
+    discovered = {}
+    for module, actions in candidates.items():
+        writes = [action for action in actions.get("FileWrite", []) if "fileContents" in action
+                  and any(path.name == f"{module}.output_file_map.json" for path in graph.outputs(action))]
+        compiles = actions.get("SwiftCompile", [])
+        archives = [action for action in actions.get("CppArchive", [])
+                    if any(path.name == f"lib{module}.a" for path in graph.outputs(action))]
+        if len(writes) != 1 or len(compiles) != 1 or len(archives) != 1 or not uses_source_glob(checkout, module):
+            continue
+        file_map = json.loads(writes[0]["fileContents"])
+        if not isinstance(file_map, dict) or not file_map or not all(
+            source_module(Path(source)) == module and isinstance(outputs, dict) and set(outputs) == OUTPUT_SUFFIXES.keys()
+            and all(isinstance(value, str) for value in outputs.values())
+            for source, outputs in file_map.items()
+        ):
+            continue
+        # Check the captured Swift and libtool argv and output contracts before
+        # accepting membership edits on this checkout.
+        label = swift_source_label(module)
+        recipes = [
+            {"label": label, "write": {}, "inputs": list(map(str, graph.inputs(writes[0]))),
+             "outputs": list(map(str, graph.outputs(writes[0])))},
+            *({"label": label, "argv": graph.argv(action),
+               "inputs": list(map(str, graph.inputs(action))), "outputs": list(map(str, graph.outputs(action)))}
+              for action in (compiles[0], archives[0])),
+        ]
+        try:
+            refresh_swift_sources(recipes, module, file_map, sorted(file_map))
+        except ValueError:
+            continue
+        discovered[module] = file_map
+    return discovered
 
 
 def current_swift_sources(checkout, module):
@@ -115,7 +143,8 @@ def refresh_swift_sources(actions, module, old_map, sources):
         raise ValueError(f"{label}: the source directory is empty")
     previous = sorted(old_map)
     module_actions = [row for row in actions if row["label"] == label]
-    filemap, = [row for row in module_actions if "write" in row]
+    filemap, = [row for row in module_actions if "write" in row
+                and Path(row["outputs"][0]).name == f"{module}.output_file_map.json"]
     compile_swift, = [row for row in module_actions if "-emit-object" in row.get("argv", [])]
     archive, = [row for row in module_actions if Path(row["outputs"][0]).name == f"lib{module}.a"]
     first_object = Path(old_map[previous[0]]["object"])

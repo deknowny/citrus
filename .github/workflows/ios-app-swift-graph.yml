@@ -1,7 +1,7 @@
 name: Telenok native Swift source globs
 on:
   push:
-    branches: [codex-ios-no-bazel-execroot-hosted]
+    branches: [codex-ios-discovered-globs-hosted]
 permissions:
   actions: read
   contents: read
@@ -74,7 +74,7 @@ jobs:
           version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
           test -n "$version"
           "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Compile a new TlkFiles source from the verified glob
+      - name: Compile a new HexColor source using the discovered recipe
         working-directory: snapshot
         run: |
           output="$RUNNER_TEMP/native-app"

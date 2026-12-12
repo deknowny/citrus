@@ -11,17 +11,17 @@ capture, config, output = map(Path, sys.argv[1:])
 citrus = capture / 'citrus-profile'
 planner = Path(__file__).with_name('ios-native-plan.py')
 stage = output / 'stage'
-module = 'TlkFiles'
+module = 'HexColor'
 label = swift_source_label(module)
 source = swift_source_directory(module) / 'TlkMigrationProbe.swift'
 source.write_text('public func citrusGlobSourceProbe(_ value: Int) -> Int { value + 1 }\n')
 subprocess.run(['git', 'add', '--', source], check=True)
 subprocess.run(['git', '-c', 'user.name=Citrus CI', '-c', 'user.email=citrus@example.invalid',
-                'commit', '-m', 'Add a TlkFiles source'], check=True)
+                'commit', '-m', 'Add a HexColor source'], check=True)
 
 graph = ActionGraph(json.loads((capture / 'aquery.json').read_text()))
 source_maps = captured_swift_sources(graph, Path.cwd())
-assert set(source_maps) == {'TlkModel', 'TlkFiles', 'TlkFeedCore'}, source_maps.keys()
+assert {'TlkModel', 'TlkFiles', 'TlkFeedCore', 'HexColor', 'UrlEscaping'} <= source_maps.keys()
 output.mkdir()
 plan = output / 'plan.json'
 subprocess.run([sys.executable, planner, '--capture', capture, '--configuration', config,
@@ -29,7 +29,7 @@ subprocess.run([sys.executable, planner, '--capture', capture, '--configuration'
 recipes = json.loads(plan.read_text())
 actions = recipes['actions']
 archive_index, = [index for index, row in enumerate(actions)
-                  if row['label'] == label and Path(row['outputs'][0]).name == 'libTlkFiles.a']
+                  if row['label'] == label and Path(row['outputs'][0]).name == f'lib{module}.a']
 producers = {Path(path): index for index, action in enumerate(actions) for path in action['outputs']}
 pending = [archive_index]
 needed = {archive_index}
