@@ -288,7 +288,7 @@ fn watch(
     cpus: i32,
     beats: &std::sync::mpsc::Receiver<()>,
     sample: impl Fn(u32) -> Option<i32>,
-) -> Result<bool> {
+) -> Result<Option<std::process::ExitStatus>> {
     let mut last = SystemTime::now();
     let mut live = Instant::now();
     let start = Instant::now();
@@ -301,11 +301,19 @@ fn watch(
             }
             Err(_) => {}
         }
-        if !last.elapsed().is_ok_and(|d| d <= Duration::from_secs(8))
-            || start.elapsed() > Duration::from_secs(900)
-            || live.elapsed() > Duration::from_secs(15)
-            || sample(child.id()).is_none_or(|budget| budget < cpus)
-        {
+        let reason = if !last.elapsed().is_ok_and(|d| d <= Duration::from_secs(8)) {
+            "suspended"
+        } else if start.elapsed() > Duration::from_secs(900) {
+            "time limit"
+        } else if live.elapsed() > Duration::from_secs(15) {
+            "lease heartbeat delayed"
+        } else if sample(child.id()).is_none_or(|budget| budget < cpus) {
+            "eligibility or budget changed"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            log(&format!("stopping executor: {reason}"));
             break;
         }
         last = SystemTime::now();
@@ -313,11 +321,10 @@ fn watch(
             if !status.success() {
                 log(&format!("executor exited {status}"));
             }
-            return Ok(status.success());
+            return Ok(Some(status));
         }
         std::thread::sleep(Duration::from_millis(750));
     }
-    log("stopping executor: lost eligibility, lease or time limit");
     #[cfg(target_os = "macos")]
     {
         let mut pids = Vec::new();
@@ -334,7 +341,7 @@ fn watch(
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     child.wait()?;
-    Ok(false)
+    Ok(None)
 }
 
 fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool> {
@@ -371,7 +378,7 @@ fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool>
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
-    guarded(c, job, cpus, start, cmd, probe)
+    Ok(guarded(c, job, cpus, start, cmd, probe)?.is_some_and(|status| status.success()))
 }
 
 fn guarded(
@@ -381,9 +388,9 @@ fn guarded(
     start: Instant,
     mut cmd: Command,
     sample: impl Fn(u32) -> Option<i32>,
-) -> Result<bool> {
+) -> Result<Option<std::process::ExitStatus>> {
     if sample(0).is_none_or(|n| n < cpus) || !report(c, job, "beat", start)? {
-        return Ok(false);
+        return Ok(None);
     }
     // The slot lends its single TLS connection to the heartbeat thread.
     // The local resource monitor must still preempt a child during a network stall.
@@ -563,7 +570,7 @@ mod tests {
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            assert!(!watch(child, cpus, &rx, |_| sample).unwrap());
+            assert!(watch(child, cpus, &rx, |_| sample).unwrap().is_none());
         }
     }
 }

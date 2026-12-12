@@ -178,7 +178,7 @@ fn execute_native(
     start: Instant,
     lane: Slot,
     tools: &Path,
-) -> Result<bool> {
+) -> Result<&'static str> {
     for id in [&n.head, &n.pin] {
         ensure!(
             id.len() == 40 && id.bytes().all(|x| x.is_ascii_hexdigit()),
@@ -210,14 +210,17 @@ fn execute_native(
         lane,
     )?;
     let root = root()?;
+    // The sandbox only writes its own transcript. Bound what we copy to
+    // the local rotated agent log. Never send it over the pool connection.
+    let output = fs::File::create(work.path().join("executor.log"))?;
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("CARGO_BUILD_JOBS", cpus.to_string())
         .current_dir(work.path())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
         .process_group(0);
     for (name, path) in [
         ("ROOT", root.as_path()),
@@ -250,7 +253,26 @@ fn execute_native(
         .arg(input.path())
         .arg(work.path())
         .args([&n.head, &n.pin, &n.target, &n.profile]);
-    guarded(c, job, cpus, start, cmd, |group| lane.sample(group))
+    let status = guarded(c, job, cpus, start, cmd, |group| lane.sample(group))?;
+    let action = match status.and_then(|status| status.code()) {
+        Some(0) => "pass",
+        Some(78) => "fail",
+        _ => "return",
+    };
+    if action != "pass" {
+        use std::io::{Read, Seek};
+        let mut output = fs::File::open(work.path().join("executor.log"))?;
+        let size = output.metadata()?.len();
+        output.seek(std::io::SeekFrom::Start(size.saturating_sub(8192)))?;
+        let mut tail = Vec::new();
+        output.take(8192).read_to_end(&mut tail)?;
+        log(&format!("slot {} {}: {action}", lane.index, n.target));
+        for line in String::from_utf8_lossy(&tail).lines() {
+            let printable: String = line.chars().filter(|c| !c.is_control()).collect();
+            log(&format!("executor: {printable}"));
+        }
+    }
+    Ok(action)
 }
 
 fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
@@ -295,7 +317,7 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
             "slot {}: native lease received jobs={cpus}",
             lane.index
         ));
-        let ok = execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
+        let action = execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
             let category = if e.is::<postgres::Error>() {
                 "database"
             } else if e.is::<std::io::Error>() {
@@ -304,14 +326,10 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
                 "input or lease"
             };
             log(&format!("native execution failed: {category}"));
-            false
+            "return"
         });
-        log(if ok {
-            "native check passed"
-        } else {
-            "returning lease"
-        });
-        report(c, &job, if ok { "pass" } else { "return" }, start)?;
+        log(&format!("{}: {action}", n.target));
+        report(c, &job, action, start)?;
     }
     Ok(())
 }

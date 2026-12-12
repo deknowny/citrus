@@ -126,3 +126,26 @@ begin
 end $$;
 reset role;
 rollback;
+
+begin;
+insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
+ ('verdict','test','abc','test','pin');
+insert into citrus.jobs(run,check_name) values ('verdict','webapp.types');
+insert into borrowed.offers(run,check_name,pack,exe) values ('verdict','webapp.types','tree','pin');
+set local role citrus_borrowed;
+do $$
+declare t text;
+begin
+    t:=borrowed.take_slot(8,2,0,true,'v')->>'ticket';
+    assert t is not null;
+    assert borrowed.report_slot(t,'fail',4.5,8,2);
+    assert not borrowed.report_slot(t,'pass',5,8,2);
+end $$;
+reset role;
+do $$
+begin
+    assert (select result='failed' and agent='macbook' and seconds=4.5
+            from citrus.jobs where run='verdict');
+    assert exists(select from citrus.events where run='verdict' and line like '%status=FAIL%');
+end $$;
+rollback;

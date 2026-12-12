@@ -79,8 +79,23 @@ export CITRUS_STATE="host=$PGHOST user=postgres dbname=postgres sslmode=disable"
 export CITRUS_TEST_STATE="$CITRUS_STATE" GARVIS_TEST_DATABASE_URL="postgresql://postgres@localhost/postgres?host=$PGHOST"
 args=(run --local --force --text --jobs 1)
 [ -z "$profile" ] || args+=(--profile "$profile")
-"$CITRUS_BIN" "${args[@]}" "$target" >"$work/protocol" 2>&1 || {
+
+# Exit 78 is reserved for a completed failed target. The trusted broker
+# handles a signal, missing tool or incomplete run as an interrupted lease.
+status=0
+"$CITRUS_BIN" "${args[@]}" "$target" >"$work/protocol" 2>&1 || status=$?
+result=$(awk -v target="$target" '
+    $1=="CITRUS_TARGET" && $2=="target=" target {
+        if ($3=="status=PASS" || $3=="status=FAIL") result=$3
+    }
+    END { print result }
+' "$work/protocol")
+if [ "$status" = 0 ] && [ "$result" = status=PASS ]; then exit 0; fi
+if [ "$status" -gt 0 ] && [ "$status" -lt 126 ] && [ "$result" = status=FAIL ] &&
+   grep -Fxq "CITRUS_BEGIN target=$target" "$work/protocol"; then
     tail -40 "$work/protocol" >&2
-    exit 1
-}
-grep -Fq "CITRUS_TARGET target=$target status=PASS " "$work/protocol"
+    exit 78
+fi
+echo "Citrus returned $status without a completed verdict for $target" >&2
+tail -40 "$work/protocol" >&2
+exit 1

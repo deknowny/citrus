@@ -1,6 +1,45 @@
 -- Additive migration after pool.sql. Home alone stages approved commits and
 -- names. The borrowed login can fetch only its current ticket's two blobs.
 begin;
+create or replace function borrowed.report(token text, action text, elapsed real)
+returns boolean language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare
+    a constant text := 'macbook';
+    job record;
+begin
+    select j.run,j.check_name,r.state into job from citrus.jobs j
+      join borrowed.inputs i using(run,check_name) join citrus.runs r on r.id=j.run
+      where i.ticket=token::uuid and j.agent=a and j.state='claimed'
+      for update of j;
+    if not found then return false; end if;
+    if action='beat' then
+        if job.state <> 'open' then return false; end if;
+        update citrus.agents set seen=now() where name=a and seen>now()-interval '45 seconds';
+        return found;
+    end if;
+    if job.state <> 'open' then
+        update citrus.jobs set state='done',result='cancelled',finished=now()
+          where run=job.run and check_name=job.check_name;
+    elsif action in ('pass','fail') and elapsed between 0 and 900 and exists
+        (select from citrus.agents where name=a and seen>now()-interval '45 seconds') then
+        update citrus.jobs set state='done',result=case action when 'pass' then 'passed' else 'failed' end,
+            finished=now(),seconds=elapsed
+          where run=job.run and check_name=job.check_name;
+        insert into citrus.events(run,agent,line) values(job.run,a,
+          'CITRUS_TARGET target='||job.check_name||' status='||upper(action)||' seconds='||elapsed);
+    else
+        -- Give Home the retry, including when a tool is missing on the laptop.
+        update citrus.jobs set state='queued',claimed=null,agent=null
+          where run=job.run and check_name=job.check_name;
+        insert into citrus.events(run,agent,line) values(job.run,a,
+          'CITRUS_STAGE borrowed agent returned '||job.check_name||' to queue');
+        perform pg_notify('citrus_jobs',job.run);
+    end if;
+    update citrus.agents set running=0,seen=now() where name=a;
+    perform pg_notify('citrus_events',job.run);
+    return true;
+end $$;
+
 create table if not exists borrowed.packs (
     digest text, part int, data bytea not null, primary key(digest,part)
 );

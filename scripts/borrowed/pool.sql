@@ -62,7 +62,7 @@ begin
     return jsonb_build_object('ticket',lease,'files',job.files,'argv',job.argv);
 end $$;
 
-create function borrowed.report(token text, action text, elapsed real)
+create or replace function borrowed.report(token text, action text, elapsed real)
 returns boolean language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
     a constant text := 'macbook';
@@ -81,12 +81,13 @@ begin
     if job.state <> 'open' then
         update citrus.jobs set state='done',result='cancelled',finished=now()
           where run=job.run and check_name=job.check_name;
-    elsif action='pass' and elapsed between 0 and 900 and exists
+    elsif action in ('pass','fail') and elapsed between 0 and 900 and exists
         (select from citrus.agents where name=a and seen>now()-interval '45 seconds') then
-        update citrus.jobs set state='done',result='passed',finished=now(),seconds=elapsed
+        update citrus.jobs set state='done',result=case action when 'pass' then 'passed' else 'failed' end,
+            finished=now(),seconds=elapsed
           where run=job.run and check_name=job.check_name;
         insert into citrus.events(run,agent,line) values(job.run,a,
-          'CITRUS_TARGET target='||job.check_name||' status=PASS seconds='||elapsed);
+          'CITRUS_TARGET target='||job.check_name||' status='||upper(action)||' seconds='||elapsed);
     else
         -- Give Home the retry, including when a tool is missing on the laptop.
         update citrus.jobs set state='queued',claimed=null,agent=null
