@@ -1,4 +1,4 @@
-"""Verify the ad-hoc seal of a simulator IPA after catalog comparison."""
+"""Verify simulator seals after equivalent catalog and linker differences."""
 
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -9,6 +9,8 @@ import struct
 import subprocess
 import tempfile
 from zipfile import ZipFile
+
+from ios_linker_stubs import equivalent_objc_stubs
 
 
 def executable_bytes(image):
@@ -36,26 +38,28 @@ def executable_bytes(image):
     return image[:signature] if cursor == end and signature is not None else None
 
 
-def other_resources(package, app, resource_seal):
-    catalog = package.read(str(app / "Assets.car"))
+def other_resources(package, app, resource_seal, changed_resources):
     seal = plistlib.loads(package.read(str(resource_seal)))
-    for table in ("files", "files2"):
-        entries = seal.get(table, {})
-        record = entries.get("Assets.car")
-        if table == "files":
-            if record != hashlib.sha1(catalog).digest():
-                return None
-            del entries["Assets.car"]
-        else:
-            if not isinstance(record, dict) or record.get("hash2") != hashlib.sha256(catalog).digest():
-                return None
-            if "hash" in record and record["hash"] != hashlib.sha1(catalog).digest():
-                return None
-            entries["Assets.car"] = {key: value for key, value in record.items() if key not in {"hash", "hash2"}}
+    for name in changed_resources:
+        data = package.read(str(app / name))
+        digest = hashlib.sha1(data).digest()
+        for table in ("files", "files2"):
+            entries = seal.get(table, {})
+            record = entries.get(str(name))
+            if table == "files":
+                if record != digest:
+                    return None
+                del entries[str(name)]
+            else:
+                if not isinstance(record, dict) or record.get("hash2") != hashlib.sha256(data).digest():
+                    return None
+                if "hash" in record and record["hash"] != digest:
+                    return None
+                entries[str(name)] = {key: value for key, value in record.items() if key not in {"hash", "hash2"}}
     return seal
 
 
-def verified_signature(ipa, app):
+def verified_signature(ipa, app, framework_image):
     with ZipFile(ipa) as package:
         links = set()
         paths = []
@@ -77,20 +81,29 @@ def verified_signature(ipa, app):
         subprocess.run(["/usr/bin/ditto", "-x", "-k", ipa, directory], capture_output=True, check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", bundle],
                        capture_output=True, check=True)
-        description = subprocess.run(["/usr/bin/codesign", "--display", "--verbose=4", bundle],
-                                     capture_output=True, text=True, check=True).stderr.splitlines()
-        if "Signature=adhoc" not in description:
-            return None
-        flags = next((line.split(" flags=", 1)[1].split(" ", 1)[0] for line in description
-                      if line.startswith("CodeDirectory ") and " flags=" in line), None)
-        data = subprocess.run(["/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", bundle],
-                              capture_output=True, check=True).stdout
-        return (flags, plistlib.loads(data) if data else {}) if flags else None
+        signatures = []
+        for relative in (app, framework_image) if framework_image else (app,):
+            signed = Path(directory) / relative
+            if framework_image == relative:
+                subprocess.run(["/usr/bin/codesign", "--verify", "--strict", signed],
+                               capture_output=True, check=True)
+            description = subprocess.run(["/usr/bin/codesign", "--display", "--verbose=4", signed],
+                                         capture_output=True, text=True, check=True).stderr.splitlines()
+            if "Signature=adhoc" not in description:
+                return None
+            flags = next((line.split(" flags=", 1)[1].split(" ", 1)[0] for line in description
+                          if line.startswith("CodeDirectory ") and " flags=" in line), None)
+            if not flags:
+                return None
+            data = subprocess.run(["/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", signed],
+                                  capture_output=True, check=True).stdout
+            signatures.append((flags, plistlib.loads(data) if data else {}))
+        return signatures
 
 
 def catalog_seal_matches(reference, candidate, differences):
     seals = [PurePosixPath(name) for name in differences if name.endswith("/_CodeSignature/CodeResources")]
-    if len(differences) != 2 or len(seals) != 1:
+    if len(differences) not in {2, 3} or len(seals) != 1:
         return False
     seal, = seals
     app = seal.parent.parent
@@ -99,15 +112,23 @@ def catalog_seal_matches(reference, candidate, differences):
     with ZipFile(reference) as before, ZipFile(candidate) as after:
         info = plistlib.loads(before.read(str(app / "Info.plist")))
         image = str(app / info["CFBundleExecutable"])
-        if set(differences) != {image, str(seal)}:
+        framework_image = app / "Frameworks" / "TlkUI.framework" / "TlkUI" if len(differences) == 3 else None
+        expected = {image, str(seal)}
+        changed_resources = [PurePosixPath("Assets.car")]
+        if framework_image:
+            expected.add(str(framework_image))
+            changed_resources.append(framework_image.relative_to(app))
+        if set(differences) != expected:
+            return False
+        if framework_image and not equivalent_objc_stubs(before.read(str(framework_image)), after.read(str(framework_image))):
             return False
         if any(before.getinfo(name).external_attr != after.getinfo(name).external_attr for name in differences):
             return False
         original = executable_bytes(before.read(image))
         if original is None or original != executable_bytes(after.read(image)):
             return False
-        resources = other_resources(before, app, seal)
-        if resources is None or resources != other_resources(after, app, seal):
+        resources = other_resources(before, app, seal, changed_resources)
+        if resources is None or resources != other_resources(after, app, seal, changed_resources):
             return False
-    signature = verified_signature(reference, app)
-    return signature is not None and signature == verified_signature(candidate, app)
+    signature = verified_signature(reference, app, framework_image)
+    return signature is not None and signature == verified_signature(candidate, app, framework_image)

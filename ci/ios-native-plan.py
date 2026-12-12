@@ -435,6 +435,20 @@ def stage_input(relative, reference, stage, replacements, materialize=False, *, 
         destination.symlink_to(source)
 
 
+def direct_bundle_script(content, python, mode, control):
+    unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
+    test_archive = 'unzip -t -qq "$OUTPUT_PATH"'
+    if content.count(unpack) != 1 or content.count(test_archive) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
+        raise ValueError("the simulator signing recipe has changed")
+    tool = [python, mode, str(BUNDLE_DIRECTORY_TOOL)]
+    assemble = shlex.join([*tool, control]) + ' "$WORK_DIR"'
+    verify = shlex.join([*tool, "--verify"]) + ' "$OUTPUT_PATH"'
+    return (
+        content.replace(unpack, assemble).replace(test_archive, verify)
+        .replace("Verify the CRC checksums in the zip file by running unzip -t", "Verify the CRC of each archive entry")
+    )
+
+
 def fuse_simulator_bundle(actions, stage, target):
     bundle, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith("/unprocessed_archive.zip")]
     signer, = [row for row in actions if row["label"] == target and row["outputs"][0].endswith(".ipa")]
@@ -446,17 +460,8 @@ def fuse_simulator_bundle(actions, stage, target):
         raise ValueError("unexpected simulator bundle tool")
     script = Path(signer["argv"][0]).relative_to(stage)
     generated, = [row for row in actions if row["outputs"] == [str(script)] and "write" in row]
-    content = generated["write"]["content"]
-    unpack = 'unzip -qq -d "$WORK_DIR" "$UNPROCESSED_ARCHIVE_PATH"'
-    test_archive = 'unzip -t -qq "$OUTPUT_PATH"'
-    if content.count(unpack) != 1 or content.count(test_archive) != 1 or "readonly SHOULD_VERIFY=1\n" not in content:
-        raise ValueError("the simulator signing recipe has changed")
-    tool = [python, mode, str(BUNDLE_DIRECTORY_TOOL)]
-    assemble = shlex.join([*tool, control]) + ' "$WORK_DIR"'
-    verify = shlex.join([*tool, "--verify"]) + ' "$OUTPUT_PATH"'
-    generated["write"]["content"] = (
-        content.replace(unpack, assemble).replace(test_archive, verify)
-        .replace("Verify the CRC checksums in the zip file by running unzip -t", "Verify the CRC of each archive entry")
+    generated["write"]["content"] = direct_bundle_script(
+        generated["write"]["content"], python, mode, control,
     )
     inputs = (set(signer["inputs"]) - {archive}) | set(bundle["inputs"]) | {str(BUNDLE_DIRECTORY_TOOL)}
     signer["inputs"] = sorted(inputs)

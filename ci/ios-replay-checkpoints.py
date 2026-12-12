@@ -11,10 +11,13 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import sys
 import time
+from zipfile import ZipFile
 
 from bazel_action_graph import ActionGraph
 from ios_debug_swiftmodule import debugger_paths_match
+from ios_linker_stubs import equivalent_objc_stubs
 from ios_package_inventory import application, extensions
 from ios_simulator_seal import catalog_seal_matches
 
@@ -44,6 +47,54 @@ def ipa_matches(reference, candidate):
     old, new = before["entries"], after["entries"]
     differences = sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
     return catalog_seal_matches(reference, candidate, differences)
+
+
+def verify_fused_signing_recipe(plan, graph, reference, stage, target, comparisons):
+    signer, = [action for action in plan["actions"] if action["label"] == target
+               and action["outputs"][0].endswith(".ipa")]
+    script = Path(signer["argv"][0]).relative_to(stage)
+    result = comparisons[str(script)]
+    if result["artifact_equal"]:
+        raise ValueError(f"{target}: direct bundling did not change the signing recipe")
+    bundle, = [action for action in graph.actions if graph.label(action) == target
+               and action["mnemonic"] == "BundleApp"
+               and any(path.name == "unprocessed_archive.zip" for path in graph.outputs(action))]
+    tool, control = bundle["arguments"]
+    if not tool.endswith("/bundletool/bundletool"):
+        raise ValueError(f"{target}: unexpected Bazel bundling tool")
+    expected = native_plan.direct_bundle_script((reference / script).read_bytes().decode(),
+                                                sys.executable, "-B", control)
+    if (result["reference_execute_bits"] == result["citrus_execute_bits"]
+            and expected.encode() == (stage / script).read_bytes()):
+        result["fused_signing_recipe_verified"] = True
+
+
+def framework_stubs_match(path, result, reference, stage):
+    located = Path(path)
+    name = located.name
+    original, built = reference / located, stage / located
+    if name in {"TelegramUIFramework.zip", "unprocessed_archive.zip"}:
+        if name == "unprocessed_archive.zip" and located.parent.name != "TelegramUIFramework-intermediates":
+            return False
+        binary = "TlkUI.framework/TlkUI"
+        if result.get("different_entries") != [binary]:
+            return False
+        if result["reference_execute_bits"] != result["citrus_execute_bits"]:
+            return False
+        with ZipFile(original) as before, ZipFile(built) as after:
+            return (before.getinfo(binary).external_attr == after.getinfo(binary).external_attr
+                    and equivalent_objc_stubs(before.read(binary), after.read(binary)))
+    if name not in {"TelegramUIFramework_bin", "TelegramUIFramework_lipobin.dylib"} and (
+            name != "TlkUI" or located.parent.name != "TelegramUIFramework-intermediates"):
+        return False
+    if original.is_symlink() or built.is_symlink():
+        if not original.is_symlink() or not built.is_symlink():
+            return False
+        if original.resolve().relative_to(reference.resolve()) != built.resolve().relative_to(stage.resolve()):
+            return False
+    elif result["reference_execute_bits"] != result["citrus_execute_bits"]:
+        return False
+    return equivalent_objc_stubs(original.read_bytes(), built.read_bytes())
 
 
 def paired_body_edit(baseline, candidate, reference, stage, ipa, output):
@@ -96,7 +147,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--bazel-output-base", type=Path, help="reuse a reference build from a previous run")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--phase", action="append", choices=native_plan.PHASES)
+    scope.add_argument("--phase", action="append", choices=tuple(native_plan.PHASES))
     scope.add_argument("--combined", action="store_true", help="run all supported simulator IPA actions in one stage")
     parser.add_argument("--body-edit", action="store_true", help="measure the pilot Swift edit in the combined app")
     parser.add_argument("--fuse-simulator-bundle", action="store_true", help="measure direct assembly into the signing directory")
@@ -126,7 +177,7 @@ def main():
         ["/usr/bin/xcode-select", "-p"], text=True
     ).strip()
     phases = args.phase or ["resources", "swift", "clang", "link", "bundles", "ipa"]
-    groups = [("app", list(native_plan.PHASES))] if args.combined else [(phase, [phase]) for phase in phases]
+    groups = [("app", tuple(native_plan.PHASES))] if args.combined else [(phase, [phase]) for phase in phases]
     for _, group in groups:
         selected = native_plan.action_slice(graph, set(), group, app_target=inputs["target"])
         filelists = native_plan.linker_filelists(graph, selected)
@@ -190,6 +241,8 @@ def main():
                     for name, command in pairs:
                         measurements[name].append(timed(command, output / f"{phase}-{name}-{index}.log"))
                 comparisons = native_plan.compare(plan, reference, stage)
+                if args.fuse_simulator_bundle:
+                    verify_fused_signing_recipe(plan, graph, reference, stage, inputs["target"], comparisons)
                 if phase in ("bundles", "app"):
                     result["extensions"] = {}
                     for index in selected:
@@ -223,9 +276,14 @@ def main():
                                 and debugger_paths_match(reference / name, stage / name, reference, stage,
                                                          args.llvm_bcanalyzer.resolve(strict=True))):
                             match["debugger_paths_verified"] = True
+                for name, match in comparisons.items():
+                    if not match["artifact_equal"] and framework_stubs_match(name, match, reference, stage):
+                        match["equivalent_framework_stubs_verified"] = True
                 matched = {name for name, match in comparisons.items()
                            if (match["artifact_equal"] or match.get("simulator_catalog_seal_verified")
-                               or match.get("debugger_paths_verified"))}
+                               or match.get("debugger_paths_verified")
+                               or match.get("fused_signing_recipe_verified")
+                               or match.get("equivalent_framework_stubs_verified"))}
                 (output / f"parity-{phase}.json").write_text(json.dumps(comparisons, indent=2) + "\n")
                 result.update(
                     actions=len(plan["actions"]), first_citrus_s=prime, outputs=len(comparisons),
