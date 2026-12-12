@@ -146,13 +146,14 @@ jobs:
       - name: Compile, package and launch with Citrus
         working-directory: recipes/snapshot
         run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/recipes/ci"
           graph="$RUNNER_TEMP/telenok-build-inputs"
           citrus="$graph/citrus"
           output="$RUNNER_TEMP/telenok-optimized-simulator"
           mkdir "$output"
           test ! -e bazel-out
           test ! -e build-input
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py \
+          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/optimized-plan.py" \
             --capture "$graph" --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
             --stage "$output/stage" --plan "$output/plan.json"
           jq -e 'any(.actions[]; .label == "//submodules/TlkModel:TlkModel" and
