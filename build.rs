@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CITRUS_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=RUSTC");
     // An edit not yet added changes no Git file but makes the build dirty.
     for path in ["src", "build.rs", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={path}");
@@ -39,6 +40,26 @@ fn main() {
         })
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=CITRUS_COMMIT={commit}");
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .expect("query rustc identity for cache compatibility");
+    assert!(output.status.success(), "rustc -vV failed");
+    let identity = String::from_utf8(output.stdout)
+        .expect("rustc -vV output is UTF-8")
+        .lines()
+        .filter(|line| {
+            line.starts_with("rustc ")
+                || line.starts_with("host: ")
+                || line.starts_with("commit-hash: ")
+                || line.starts_with("release: ")
+                || line.starts_with("LLVM version: ")
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    println!("cargo:rustc-env=CITRUS_BUILD_RUSTC={identity}");
 }
 
 fn git(args: &[&str]) -> Option<String> {

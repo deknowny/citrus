@@ -464,10 +464,11 @@ fn fingerprint_matches_the_documented_format() {
         .unwrap()
         .unwrap()
         .file_name();
-    assert_eq!(
-        receipt.to_string_lossy(),
-        "ok-400096b708f41a065d8a51d3a379731e4504ee69d50adf1d9c9f993518257018.pass"
-    );
+    let receipt = receipt.to_string_lossy();
+    assert!(receipt.starts_with("ok-") && receipt.ends_with(".pass"));
+    let receipt_fingerprint = &receipt[3..receipt.len() - 5];
+    assert_eq!(receipt_fingerprint.len(), 64);
+    assert!(receipt_fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let (targets, _) = project.json(&["targets", "--fingerprints"]);
     let ok = targets["targets"]
         .as_array()
@@ -475,10 +476,7 @@ fn fingerprint_matches_the_documented_format() {
         .iter()
         .find(|row| row["target"] == "ok")
         .unwrap();
-    assert_eq!(
-        ok["fingerprint"],
-        "400096b708f41a065d8a51d3a379731e4504ee69d50adf1d9c9f993518257018"
-    );
+    assert_eq!(ok["fingerprint"], receipt_fingerprint);
 }
 
 #[test]
