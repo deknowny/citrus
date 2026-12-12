@@ -2,39 +2,83 @@ pub fn tests(suite: &str, state_var: &str, flags: Vec<String>) -> Result<(), Str
     let id = ci::var("CITRUS_POOL_RUN")?;
     let run = if id.is_empty() { "local".to_string() } else { id.clone() };
     let name = format!("citrus-{suite}-pg-{run}");
+    let target = ci::var("CARGO_TARGET_DIR")?;
+    let target = if target.is_empty() { "target".to_string() } else { target };
+    let port = if id.is_empty() { None } else { Some(runner_port(suite, &id, &target)?) };
     let cleanup = vec!["docker".to_string(), "rm".to_string(), "-f".to_string(), name.clone()];
     ci::run(cleanup.clone(), 30)?;
-    ci::run(vec![
+    let mut docker = vec![
         "docker".to_string(), "run".to_string(), "-d".to_string(),
         "--name".to_string(), name.clone(), "-e".to_string(), "POSTGRES_PASSWORD=t".to_string(),
-        "-p".to_string(), "127.0.0.1::5432".to_string(), "postgres:17-alpine".to_string(),
-        "-c".to_string(), "max_connections=1000".to_string(),
-    ], 120)?;
-    let result = run_suite(suite, state_var, &name, !id.is_empty(), flags);
+    ];
+    if let Some(port) = &port {
+        docker.extend(vec!["--network".to_string(), "host".to_string()]);
+        docker.extend(vec![
+            "postgres:17-alpine".to_string(), "-c".to_string(), format!("port={port}"),
+            "-c".to_string(), "listen_addresses=127.0.0.1".to_string(),
+        ]);
+    } else {
+        docker.extend(vec!["-p".to_string(), "127.0.0.1::5432".to_string(), "postgres:17-alpine".to_string()]);
+    }
+    docker.extend(vec!["-c".to_string(), "max_connections=1000".to_string()]);
+    ci::run(docker, 120)?;
+    let result = run_suite(suite, state_var, &name, port, target, flags);
     let stopped = ci::run(cleanup, 30);
     result?;
     stopped?;
     Ok(())
 }
 
-fn run_suite(suite: &str, state_var: &str, name: &str, agent: bool, flags: Vec<String>) -> Result<(), String> {
-    ci::run(vec![
-        "docker".to_string(), "exec".to_string(), name.to_string(), "sh".to_string(), "-c".to_string(),
-        "until pg_isready -U postgres -h 127.0.0.1 -q; do sleep 0.2; done".to_string(),
-    ], 60)?;
-    let port = ci::run(vec!["docker".to_string(), "port".to_string(), name.to_string(), "5432".to_string()], 10)?;
-    let pieces: Vec<&str> = port.trim().split(":").collect();
-    let port_number = pieces[pieces.len() - 1];
+fn runner_port(suite: &str, id: &str, target: &str) -> Result<String, String> {
+    let path = format!("{target}/citrus-{suite}-{id}.env");
+    ci::run(vec!["mkdir".to_string(), "-p".to_string(), target.to_string()], 10)?;
+    ci::run(vec!["touch".to_string(), path.clone()], 10)?;
+    let allocated = ci::exec_env(
+        vec!["citrus".to_string(), "ports".to_string(), path.clone(), "PGPORT+".to_string()],
+        vec![format!("CITRUS_POOL_RUN={id}-{suite}")],
+        10,
+    )?;
+    if allocated[0] != "0" {
+        return Err(format!("allocating runner-local Postgres port failed: {}\n{}", allocated[1], allocated[2]));
+    }
+    let contents = ci::exec_env(vec!["cat".to_string(), path], Vec::new(), 10)?;
+    if contents[0] != "0" {
+        return Err(format!("reading runner-local Postgres port failed: {}\n{}", contents[1], contents[2]));
+    }
+    for line in contents[1].lines() {
+        if let Some(port) = line.strip_prefix("PGPORT=") {
+            if port.parse::<u16>().is_ok() {
+                return Ok(port.to_string());
+            }
+        }
+    }
+    Err(format!("citrus ports did not write PGPORT in {}", contents[1].trim()))
+}
+
+fn run_suite(suite: &str, state_var: &str, name: &str, port: Option<String>, target: String, flags: Vec<String>) -> Result<(), String> {
+    let agent = port.is_some();
+    let port_number = if let Some(port) = port {
+        ci::run(vec![
+            "docker".to_string(), "exec".to_string(), name.to_string(), "sh".to_string(), "-c".to_string(),
+            format!("until pg_isready -U postgres -h 127.0.0.1 -p {port} -q; do sleep 0.2; done"),
+        ], 60)?;
+        port
+    } else {
+        ci::run(vec![
+            "docker".to_string(), "exec".to_string(), name.to_string(), "sh".to_string(), "-c".to_string(),
+            "until pg_isready -U postgres -h 127.0.0.1 -q; do sleep 0.2; done".to_string(),
+        ], 60)?;
+        let published = ci::run(vec!["docker".to_string(), "port".to_string(), name.to_string(), "5432".to_string()], 10)?;
+        let pieces: Vec<&str> = published.trim().split(":").collect();
+        pieces[pieces.len() - 1].to_string()
+    };
     let url = format!("postgres://postgres:t@127.0.0.1:{port_number}/postgres?sslmode=disable");
-    let target = ci::var("CARGO_TARGET_DIR")?;
-    let target = if target.is_empty() { "target".to_string() } else { target };
-    let docker = if agent { "unix:///nonexistent" } else { "" };
     let mut argv = vec!["cargo".to_string(), "test".to_string(), "--locked".to_string()];
     argv.extend(flags);
     let output = ci::exec_env(argv, vec![
         format!("{state_var}={url}"),
         format!("CARGO_TARGET_DIR={target}/citrus-{suite}"),
-        format!("DOCKER_HOST={docker}"),
+        format!("DOCKER_HOST={}", if agent { "unix:///nonexistent" } else { "" }),
         "CITRUS_BIN=".to_string(),
         "CITRUS_NO_PIN=1".to_string(),
     ], 1500)?;
