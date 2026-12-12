@@ -199,7 +199,7 @@ impl Vm {
             .env("USER", "citrus")
             .env("HOME", work.join("home"))
             .env("TMPDIR", work.join("tmp"))
-            .env("LIMA_HOME", work.join("instances"))
+            .env("LIMA_HOME", work.join("i"))
             .env("XDG_CACHE_HOME", work.join("cache"))
             .env(
                 "PATH",
@@ -232,8 +232,8 @@ impl Vm {
             13 => (8, 8),
             _ => anyhow::bail!("VM has no CPU budget"),
         };
-        let work = tempfile::Builder::new().prefix("vm-").tempdir_in(vm_dir)?;
-        for part in ["home", "tmp", "instances", "cache"] {
+        let work = tempfile::Builder::new().prefix("v").tempdir_in(vm_dir)?;
+        for part in ["home", "tmp", "i", "cache"] {
             fs::create_dir(work.path().join(part))?;
         }
         // This guest script is installed with the broker. The channel cannot
@@ -347,6 +347,9 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
     let cache = home.join("cache");
     ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
     let store = cache.join("runtimes");
+    // OpenSSH's temporary Unix socket must fit Darwin's 104-byte address.
+    let vm_dir = cache.join("v");
+    fs::create_dir_all(&vm_dir)?;
     let key = root()?.join("release.pem");
     fs::create_dir_all(&store)?;
     let current = fs::read_to_string(store.join("current"))
@@ -379,7 +382,7 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
         .iter()
         .find(|f| f.name == "ubuntu.img")
         .context("missing Lima image")?;
-    let mut vm = Vm::start(staged_dir.path().to_owned(), &store, &image.digest, cpus)?;
+    let mut vm = Vm::start(staged_dir.path().to_owned(), &vm_dir, &image.digest, cpus)?;
     vm.healthy(&eligible)?;
     drop(vm);
     ensure!(eligible(), "became ineligible during runtime activation");
