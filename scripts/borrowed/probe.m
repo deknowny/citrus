@@ -21,7 +21,7 @@ static id property(const char *service, CFStringRef name) {
 }
 
 static bool withinMemory(int group, unsigned long long bytes) {
-    if (!group) return true;
+    if (group <= 1) return false;
     pid_t pids[1024];
     // Citrus local workers call setsid(). Include their descendants too.
     pids[0] = group;
@@ -133,7 +133,9 @@ static int ready(int group) {
     double load = 0;
     if (getloadavg(&load, 1) != 1) return blocked("load-unavailable");
     if (load > 12 + (group ? cores : 0)) return blocked("high-load");
-    if (!withinMemory(group, (full ? 18ULL : 14ULL) << 30)) return blocked("memory-limit-or-unreadable");
+    // All slots are children of the same Citrus process. Include every worker,
+    // even after setsid(), in one shared RSS budget, also before a new claim.
+    if (!withinMemory(getppid(), (full ? 18ULL : 14ULL) << 30)) return blocked("memory-limit-or-unreadable");
     if (battery) fprintf(stderr, "%s\n", reason);
     printf("%d\n", cores);
     return 1;

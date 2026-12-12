@@ -975,13 +975,13 @@ enum SelfAction {
 
 #[derive(Subcommand, Debug)]
 enum PoolAction {
-    /// Offer one preemptible, restricted macOS slot.
+    /// Offer preemptible, restricted macOS slots.
     Borrowed {
         /// Maximum Cargo jobs. The active-user limit is always at most eight.
         #[arg(long, default_value_t = 13, value_parser = clap::value_parser!(i32).range(8..=13))]
         share: i32,
-        /// One lease owns the entire Cargo budget.
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=1))]
+        /// Maximum native leases sharing the CPU and RSS budgets.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=3))]
         slots: i32,
         /// Verify the restricted pool connection without claiming a job.
         #[arg(long)]

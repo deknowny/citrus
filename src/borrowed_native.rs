@@ -16,6 +16,71 @@ struct Native {
     profile: String,
 }
 
+// Keep the first two lanes at four jobs during a 13 -> 8 transition.
+// Only the last lane receives the remainder. No running task can gain threads.
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    index: i32,
+    limit: i32,
+    share: i32,
+}
+
+impl Slot {
+    pub(super) fn capacity(self, raw: i32) -> (i32, i32) {
+        let total = if raw > self.share { 8 } else { raw };
+        let slots = match total {
+            0 => 0,
+            1..=6 => 1,
+            8 => 2,
+            _ => 3,
+        };
+        (total, slots.min(self.limit))
+    }
+    fn budget(self, raw: i32) -> i32 {
+        let (total, slots) = self.capacity(raw);
+        if self.index >= slots {
+            return 0;
+        }
+        // Distribute the remainder starting with the last slot.
+        total / slots + i32::from(self.index >= slots - total % slots)
+    }
+    fn sample(self, group: u32) -> Option<i32> {
+        probe(group).map(|p| self.budget(p))
+    }
+}
+
+pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
+    std::thread::scope(|scope| {
+        for index in 0..limit {
+            scope.spawn(move || {
+                let slot = Slot {
+                    index,
+                    limit,
+                    share,
+                };
+                while !STOP.load(Ordering::SeqCst) {
+                    if let Some(raw) = probe(0)
+                        && (index == 0 || slot.budget(raw) > 0)
+                        && poll(url, raw, tools, slot).is_err()
+                    {
+                        log(&format!(
+                            "slot {index}: pool connection, poll or report failed; retrying"
+                        ));
+                    }
+                    for _ in 0..5 {
+                        if STOP.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            });
+        }
+    });
+    log("stop requested");
+    Ok(0)
+}
+
 fn blob(
     c: &mut Client,
     job: &Job,
@@ -23,6 +88,7 @@ fn blob(
     dest: &Path,
     cpus: i32,
     start: Instant,
+    lane: Slot,
 ) -> Result<()> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|x| x.is_ascii_hexdigit()),
@@ -39,6 +105,9 @@ fn blob(
             } else {
                 "last-pack"
             });
+    // A different slot can be downloading another commit. Keep its verified
+    // inode separate from ours until all hard links in that workspace are gone.
+    let slot = slot.with_extension(lane.index.to_string());
     if let Ok(mut old) = fs::File::open(&slot) {
         let mut hash = Sha256::new();
         let mut buf = [0u8; 65536];
@@ -61,7 +130,7 @@ fn blob(
     for n in 0..1024i32 {
         if beat.elapsed().as_millis() > 750 {
             ensure!(
-                probe(0).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
+                lane.sample(0).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
                 "lease lost"
             );
             beat = Instant::now();
@@ -87,6 +156,7 @@ fn execute_native(
     n: &Native,
     cpus: i32,
     start: Instant,
+    lane: Slot,
     tools: &Path,
 ) -> Result<bool> {
     for id in [&n.head, &n.pin] {
@@ -108,7 +178,7 @@ fn execute_native(
     let input = tempfile::tempdir_in(&cache)?;
     let work = tempfile::tempdir_in(&cache)?;
     let exe = input.path().join("citrus");
-    blob(c, job, &n.exe, &exe, cpus, start)?;
+    blob(c, job, &n.exe, &exe, cpus, start, lane)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o500))?;
     blob(
         c,
@@ -117,6 +187,7 @@ fn execute_native(
         &input.path().join("tree.pack"),
         cpus,
         start,
+        lane,
     )?;
     let root = root()?;
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -149,27 +220,38 @@ fn execute_native(
     .arg(input.path())
     .arg(work.path())
     .args([&n.head, &n.pin, &n.target, &n.profile]);
-    guarded(c, job, cpus, start, cmd)
+    guarded(c, job, cpus, start, cmd, |group| lane.sample(group))
 }
 
-pub(super) fn poll(c: &mut Client, cpus: i32, tools: &Path) -> Result<()> {
+fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
+    let c = &mut pool::borrowed_connection(url)?;
+    if probe(0) != Some(raw) {
+        return Ok(());
+    }
+    let (total, slots) = lane.capacity(raw);
+    let cpus = lane.budget(raw);
     let web = tools.join("bin/node").is_file()
         && tools.join("pnpm/pnpm").is_file()
         && tools.join("web.tar.gz").is_file();
     let row = c.query_one(
-        "select borrowed.take_native($1,$2,$3)",
-        &[&cpus, &web, &pool::VERSION],
+        "select borrowed.take_slot($1,$2,$3,$4,$5)",
+        &[&total, &slots, &lane.index, &web, &pool::VERSION],
     )?;
     if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
         let n: Native = serde_json::from_value(value)?;
+        ensure!(cpus > 0, "ticket without budget");
         let job = Job {
+            native: Some(lane),
             ticket: n.ticket.clone(),
             files: BTreeMap::new(),
             argv: Vec::new(),
         };
         let start = Instant::now();
-        log("native lease received");
-        let ok = execute_native(c, &job, &n, cpus, start, tools).unwrap_or_else(|e| {
+        log(&format!(
+            "slot {}: native lease received jobs={cpus}",
+            lane.index
+        ));
+        let ok = execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
             let category = if e.is::<postgres::Error>() {
                 "database"
             } else if e.is::<std::io::Error>() {
@@ -188,4 +270,41 @@ pub(super) fn poll(c: &mut Client, cpus: i32, tools: &Path) -> Result<()> {
         report(c, &job, if ok { "pass" } else { "return" }, start)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shares_fit_and_extra_slots_stop_on_a_drop() {
+        let shares = |raw| {
+            [0, 1, 2].map(|index| {
+                Slot {
+                    index,
+                    limit: 3,
+                    share: 13,
+                }
+                .budget(raw)
+            })
+        };
+        assert_eq!(shares(13), [4, 4, 5]);
+        assert_eq!(shares(8), [4, 4, 0]);
+        assert_eq!(shares(4), [4, 0, 0]);
+        assert_eq!(shares(0), [0, 0, 0]);
+        for limit in 1..=3 {
+            for raw in [0, 2, 4, 6, 8, 13] {
+                let sum: i32 = (0..limit)
+                    .map(|index| {
+                        Slot {
+                            index,
+                            limit,
+                            share: 13,
+                        }
+                        .budget(raw)
+                    })
+                    .sum();
+                assert_eq!(sum, raw);
+            }
+        }
+    }
 }

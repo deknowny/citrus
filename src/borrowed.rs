@@ -1,4 +1,4 @@
-//! A single, preemptible, unprivileged slot. The normal agent can publish
+//! Preemptible, unprivileged slots. The normal agent can publish
 //! binaries, overlay machine files and administer schemas. This one cannot.
 use anyhow::{Context, Result, ensure};
 use postgres::{Client, Transaction};
@@ -121,6 +121,8 @@ fn supported(argv: &[String]) -> bool {
 
 #[derive(serde::Deserialize)]
 struct Job {
+    #[serde(skip)]
+    native: Option<native::Slot>,
     ticket: String,
     files: BTreeMap<String, String>,
     argv: Vec<String>,
@@ -132,6 +134,21 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 fn report(c: &mut Client, job: &Job, action: &str, start: Instant) -> Result<bool> {
+    if let Some(slot) = job.native {
+        let (cpus, slots) = slot.capacity(probe(1).unwrap_or(0));
+        return Ok(c
+            .query_one(
+                "select borrowed.report_slot($1,$2,$3,$4,$5)",
+                &[
+                    &job.ticket,
+                    &action,
+                    &start.elapsed().as_secs_f32(),
+                    &cpus,
+                    &slots,
+                ],
+            )?
+            .get(0));
+    }
     Ok(c.query_one(
         "select borrowed.report($1,$2,$3)",
         &[&job.ticket, &action, &start.elapsed().as_secs_f32()],
@@ -327,36 +344,43 @@ fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool>
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
-    guarded(c, job, cpus, start, cmd)
+    guarded(c, job, cpus, start, cmd, probe)
 }
 
-fn guarded(c: &mut Client, job: &Job, cpus: i32, start: Instant, mut cmd: Command) -> Result<bool> {
-    if probe(0).is_none_or(|n| n < cpus) || !report(c, job, "beat", start)? {
+fn guarded(
+    c: &mut Client,
+    job: &Job,
+    cpus: i32,
+    start: Instant,
+    mut cmd: Command,
+    sample: impl Fn(u32) -> Option<i32>,
+) -> Result<bool> {
+    if sample(0).is_none_or(|n| n < cpus) || !report(c, job, "beat", start)? {
         return Ok(false);
     }
-    // Network stalls must never delay local pause or battery detection.
-    let (send, beats) = std::sync::mpsc::channel();
-    let ticket = job.ticket.clone();
-    let url = pool::url().context("missing borrowed credentials")?;
-    std::thread::spawn(move || -> Result<()> {
-        let mut db = pool::borrowed_connection(&url)?;
-        while send.send(()).is_ok() {
-            std::thread::sleep(Duration::from_secs(4));
-            if !db
-                .query_one("select borrowed.report($1,'beat',0)", &[&ticket])?
-                .get::<_, bool>(0)
+    // The slot lends its single TLS connection to the heartbeat thread.
+    // The local resource monitor must still preempt a child during a network stall.
+    std::thread::scope(|scope| {
+        let (send, beats) = std::sync::mpsc::channel();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop.recv_timeout(Duration::from_secs(4))
             {
-                break;
+                if !report(c, job, "beat", start).unwrap_or(false) || send.send(()).is_err() {
+                    break;
+                }
             }
-        }
-        Ok(())
-    });
-    watch(cmd.spawn()?, cpus, &beats, probe)
+        });
+        let result = watch(cmd.spawn()?, cpus, &beats, sample);
+        drop(done);
+        result
+    })
 }
 
 pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
     ensure!(
-        slots == 1 && (8..=13).contains(&share),
+        (1..=3).contains(&slots) && (8..=13).contains(&share),
         "invalid slot budget"
     );
     let url = pool::url().context("missing borrowed credentials")?;
@@ -377,28 +401,26 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
         pool::VERSION,
         std::process::id()
     ));
+    let tools = root()?.join("native");
+    if tools.is_dir() {
+        return native::serve(&url, share, slots, &tools);
+    }
+    ensure!(slots == 1, "multiple slots require the native bundle");
     while !STOP.load(Ordering::SeqCst) {
         if let Some(cpus) = probe(0).map(|n| n.min(share)) {
             let mut c = pool::borrowed_connection(&url)
                 .inspect_err(|_| log("pool connection failed; exiting for launchd restart"))?;
             if probe(0).map(|n| n.min(share)) == Some(cpus) {
-                let tools = root()?.join("native");
-                if tools.is_dir() {
-                    native::poll(&mut c, cpus, &tools).inspect_err(|_| {
-                        log("native poll or report failed; exiting for launchd restart")
-                    })?;
-                } else {
-                    let row = c.query_one(
-                        "select borrowed.take_job($1,$2,$3)",
-                        &[&cpus, &(cpus > 8), &pool::VERSION],
-                    )?;
-                    if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
-                        let job: Job = serde_json::from_value(value)?;
-                        let start = Instant::now();
-                        let ok = execute(&mut c, &job, cpus, start).unwrap_or(false);
-                        report(&mut c, &job, if ok { "pass" } else { "return" }, start)?;
-                        crate::worktree_cache::gc(35, 0)?;
-                    }
+                let row = c.query_one(
+                    "select borrowed.take_job($1,$2,$3)",
+                    &[&cpus, &(cpus > 8), &pool::VERSION],
+                )?;
+                if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
+                    let job: Job = serde_json::from_value(value)?;
+                    let start = Instant::now();
+                    let ok = execute(&mut c, &job, cpus, start).unwrap_or(false);
+                    report(&mut c, &job, if ok { "pass" } else { "return" }, start)?;
+                    crate::worktree_cache::gc(35, 0)?;
                 }
             }
         }

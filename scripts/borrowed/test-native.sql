@@ -35,3 +35,45 @@ begin
                   and state='queued' and agent is null);
 end $$;
 rollback;
+
+begin;
+insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
+ ('parallel','test','abc','test','pin');
+insert into citrus.jobs(run,check_name) select 'parallel','docs.'||n from generate_series(1,8) n;
+insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run='parallel';
+set local role citrus_borrowed;
+do $$
+declare a text; b text; c text;
+begin
+    assert not has_function_privilege('borrowed.expire_slots()','execute');
+    assert borrowed.take_slot(4,2,0,false,'v') is null;
+    assert borrowed.take_slot(8,3,0,false,'v') is null;
+    assert borrowed.take_slot(13,4,0,false,'v') is null;
+    assert borrowed.take_slot(13,3,3,false,'v') is null;
+    a:=borrowed.take_slot(8,2,0,false,'v')->>'ticket';
+    assert a is not null;
+    assert borrowed.take_slot(8,2,0,false,'v') is null;
+    b:=borrowed.take_slot(8,2,1,false,'v')->>'ticket';
+    assert b is not null and a<>b;
+    assert borrowed.take_native(8,false,'v') is null;
+    c:=borrowed.take_slot(13,3,2,false,'v')->>'ticket';
+    assert c is not null;
+    assert borrowed.report_slot(c,'pass',1);
+    assert borrowed.report_slot(a,'beat',1);
+end $$;
+reset role;
+do $$
+declare a text; b text;
+begin
+    assert (select running=2 from citrus.agents where name='macbook');
+    update borrowed.inputs set last_beat=now()-interval '50 seconds'
+        where worker_slot=1 returning ticket into b;
+    select ticket into a from borrowed.inputs where worker_slot=0;
+    assert borrowed.report_slot(a,'beat',1);
+    assert not borrowed.report_slot(b,'pass',1);
+    assert (select running=1 from citrus.agents where name='macbook');
+    assert borrowed.report_slot(a,'return',1);
+    assert (select count(*) from citrus.jobs where run='parallel' and state='queued')=7;
+    assert (select running=0 from citrus.agents where name='macbook');
+end $$;
+rollback;

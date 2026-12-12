@@ -1,10 +1,10 @@
 # A borrowed Mac
 
-A borrowed Mac pulls one approved Rust check from a Home pool. It never accepts
+A borrowed Mac pulls approved checks from a Home pool. It never accepts
 connections. Install scripts/borrowed/pool.sql once as the administrator of an
 existing v12 pool, set a unique SCRAM password out of band and require TLS in
-pg_hba.conf. Keep the listener on loopback. On Home install an IPv4 pf redirect
-only for the reserved Wi-Fi address of the laptop and the Home LAN address.
+pg_hba.conf. Keep the listener on loopback. On Home forward PostgreSQL TLS only for the current peer of the pinned
+LAN registration service.
 Test the role with `citrus pool borrowed --check` and the private CA in
 CITRUS_POOL_CA. The connection string belongs in the agent account's private
 .config/citrus/pool file. Keep all other pool credentials off the laptop.
@@ -29,7 +29,7 @@ or unsuccessful attempt hands the lease back once. A missing heartbeat uses
 the pool's ordinary 60-second timeout. Test the extension with test.sql on a
 clean v12 test database without active agents.
 
-Run `citrus pool borrowed --share 13 --slots 1` under a separate non-admin account
+For the native bundle run `citrus pool borrowed --share 13 --slots 3` under a separate non-admin account
 with launchd ProcessType Standard, Nice 20 and LowPriorityIO. Install probe.m as a compiled sibling named probe, a Rust toolchain
 in sdk, a locked vendor tree in vendor, and mount a bounded APFS cache at
 $HOME/cache. A separate service registers with Home over TLS every 15 seconds.
@@ -44,7 +44,11 @@ CITRUS_BATTERY_CORE_PERCENT selects 25, 50 (default) or 75 percent of the
 eight active-use jobs. The battery budget stays at 14 GiB with one pool slot
 even at night. Install these variables in the agent launchd environment.
 Invalid settings block battery work. Apply native.sql before updating the worker.
-A reduction returns the larger job to Home. These are parallelism and sampled
+During active use two slots each get four jobs. At night or when idle the
+third gets five. Battery operation enables only the first slot. A reduction
+returns excess leases to Home. Sample the combined RSS of the agent tree.
+Every slot uses one TLS connection, reports its own heartbeat, and has a
+separate verified input cache. Run test-native.sql on an isolated test pool. These are parallelism and sampled
 memory budgets, not CPU affinity or a hard limit on instantaneous allocations.
 
 For a trusted deterministic step, run `citrus cache step --publish-pool` with
