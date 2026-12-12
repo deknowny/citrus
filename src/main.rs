@@ -1615,7 +1615,24 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     } else {
         None
     };
-    let mut context = if matches!(command, Some(Command::Works { stuck: false, .. })) {
+    let state_read = matches!(
+        command,
+        Some(Command::Release {
+            action: Some(ReleaseAction::History { .. }),
+        })
+    ) || json
+        && matches!(
+            command,
+            Some(Command::Queue {
+                action: None | Some(QueueAction::List { .. }),
+            })
+        );
+    let explicit_profile =
+        profile.is_some() || std::env::var("CITRUS_PROFILE").is_ok_and(|value| !value.is_empty());
+    let mut context = if state_read && !explicit_profile {
+        // These views use only the repository's persisted queue and release state.
+        Context::open_waiter(None)?
+    } else if matches!(command, Some(Command::Works { stuck: false, .. })) {
         Context::open_board(profile)?
     } else {
         Context::open(profile)?

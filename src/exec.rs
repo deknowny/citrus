@@ -94,9 +94,13 @@ impl BoardConfig {
         {
             return Ok(Some(config));
         }
-        let Some((project, sources)) =
-            crate::model::load(&repo.root).map_err(anyhow::Error::msg)?
-        else {
+        let root_file = repo.root.join(crate::lang::hrust_config::FILE);
+        let loaded = if root_file.exists() {
+            crate::lang::hrust_config::load_board(&repo.root).map(Some)
+        } else {
+            crate::model::load(&repo.root)
+        };
+        let Some((project, sources)) = loaded.map_err(anyhow::Error::msg)? else {
             return Ok(None);
         };
         let config = Self {

@@ -20,6 +20,39 @@ fn failure(failure: super::interp::Failure) -> Error {
     Error::at(failure.span, failure.message)
 }
 
+pub(super) fn work_board_schema<'a>(
+    span: Span,
+    keys: impl IntoIterator<Item = &'a str>,
+    text: impl Fn(&str) -> Option<&'a str>,
+) -> Compiled<String> {
+    let usage = "#![work_board(origin = \"git@github.com:owner/monorepo.git\")]";
+    if let Some(other) = keys
+        .into_iter()
+        .find(|key| !matches!(*key, "0" | "origin" | "schema"))
+    {
+        return Err(Error::at(span, format!("`#![work_board]` has no `{other}`")).help(usage));
+    }
+    match (text("origin").or_else(|| text("0")), text("schema")) {
+        (Some(origin), None) if !origin.trim().is_empty() => {
+            Ok(crate::state::schema_of(origin.trim()))
+        }
+        (None, Some(schema))
+            if schema.len() <= 63
+                && schema.starts_with("citrus_")
+                && schema.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                }) =>
+        {
+            Ok(schema.to_owned())
+        }
+        _ => Err(Error::at(
+            span,
+            "`#![work_board]` takes the board repository's origin (or a citrus_ schema)",
+        )
+        .help(usage)),
+    }
+}
+
 /// An item's external name: `group::check` → `group.check`.
 /// An item's name outside the language (command line, plans, JSON): the
 /// identifier with `-` for `_`, as Cargo does for crate names.
@@ -1193,39 +1226,11 @@ pub fn compile(
             }
             "work_board" => {
                 let fields = compiler.attr_object(attr)?;
-                let text = |key: &str| fields.get(key).and_then(Json::as_str).map(str::to_owned);
-                let usage = "#![work_board(origin = \"git@github.com:owner/monorepo.git\")]";
-                if let Some(other) = fields
-                    .keys()
-                    .find(|key| !matches!(key.as_str(), "0" | "origin" | "schema"))
-                {
-                    return Err(
-                        Error::at(attr.span, format!("`#![work_board]` has no `{other}`"))
-                            .help(usage),
-                    );
-                }
-                let schema = match (text("origin").or_else(|| text("0")), text("schema")) {
-                    (Some(origin), None) if !origin.trim().is_empty() => {
-                        crate::state::schema_of(origin.trim())
-                    }
-                    (None, Some(schema))
-                        if schema.len() <= 63
-                            && schema.starts_with("citrus_")
-                            && schema.bytes().all(|byte| {
-                                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                            }) =>
-                    {
-                        schema
-                    }
-                    _ => {
-                        return Err(Error::at(
-                            attr.span,
-                            "`#![work_board]` takes the board repository's origin (or a citrus_ schema)",
-                        )
-                        .help(usage));
-                    }
-                };
-                project.work_board = Some(schema);
+                project.work_board = Some(work_board_schema(
+                    attr.span,
+                    fields.keys().map(String::as_str),
+                    |key| fields.get(key).and_then(Json::as_str),
+                )?);
             }
             "private" => {
                 for (_, arg) in &attr.args {
