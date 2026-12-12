@@ -15,46 +15,52 @@ env:
 jobs:
   smoke:
     runs-on: xcode-27
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - builder: bazel
-            run: '48938848710'
-            artifact: telenok-optimized-simulator-bazel-reference
-          - builder: citrus
-            run: '48946385895'
-            artifact: telenok-optimized-simulator-ipa
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      IPA_ARTIFACT: ${{ matrix.artifact }}
-      IPA_RUN: ${{ matrix.run }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Fetch and identify the public simulator IPA
+      - name: Fetch and identify the public simulator IPAs
         run: |
-          output="$RUNNER_TEMP/launch"
-          gh run download "$IPA_RUN" --repo "$GITHUB_REPOSITORY" --name "$IPA_ARTIFACT" --dir "$output/stage/bazel-out"
+          gh run download 48938848710 --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-bazel-reference --dir "$RUNNER_TEMP/launch-bazel/stage/bazel-out"
+          gh run download 48946385895 --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-ipa --dir "$RUNNER_TEMP/launch-citrus/stage/bazel-out"
           gh run download "$CI_GRAPH_RUN" --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$RUNNER_TEMP/graph"
           chmod +x "$RUNNER_TEMP/graph/citrus-candidate"
-          app=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
-          find "$output/stage/bazel-out" -name '*.log' -type f -delete
-          shasum -a 256 "$app" | tee "$output/ipa-sha256.txt"
+          for builder in bazel citrus; do
+            output="$RUNNER_TEMP/launch-$builder"
+            app=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
+            shasum -a 256 "$app" | tee "$output/ipa-sha256.txt"
+          done
           xcodebuild -version
-      - name: Run the same isolated simulator launch check on this IPA
+      - name: Launch both IPAs on the same hosted runner
         run: |
           set -o pipefail
-          output="$RUNNER_TEMP/launch"
-          "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" | tee "$output/smoke.log"
+          failures=0
+          for builder in bazel citrus; do
+            output="$RUNNER_TEMP/launch-$builder"
+            if "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" | tee "$output/smoke.log"; then
+              echo "$builder passed"
+            else
+              echo "$builder failed"
+              failures=$((failures + 1))
+            fi
+            if [[ "$builder" == bazel ]]; then
+              device=$(xcrun simctl list devices booted --json | jq -r '
+                [.devices[][] | select(.state == "Booted")] | if length == 1 then .[0].udid else empty end')
+              if [[ -n "$device" ]] && xcrun simctl get_app_container "$device" org.example.TelenokCI app >/dev/null 2>&1; then
+                "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- xcrun simctl uninstall "$device" org.example.TelenokCI
+              fi
+            fi
+          done
+          test "$failures" -eq 0
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: launch-${{ matrix.builder }}
+          name: optimized-paired-launch
           path: |
-            ${{ runner.temp }}/launch/*.log
-            ${{ runner.temp }}/launch/ipa-sha256.txt
-            ${{ runner.temp }}/launch/crashes/*.ips
+            ${{ runner.temp }}/launch-*/*.log
+            ${{ runner.temp }}/launch-*/ipa-sha256.txt
+            ${{ runner.temp }}/launch-*/crashes/*.ips
           retention-days: 7
