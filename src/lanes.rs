@@ -775,6 +775,7 @@ pub fn run(request: &Request) -> Result<i32> {
 
 fn run_at_priority(request: &Request) -> Result<i32> {
     use std::os::unix::process::CommandExt;
+    let priority = request.priority;
     valid_name(request.lane)?;
     if request.command.is_empty() {
         bail!("citrus lane run {} -- <command>", request.lane);
