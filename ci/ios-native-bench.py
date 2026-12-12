@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from bazel_action_graph import ActionGraph
+from ios_host_tools import HOST_TOOLS
 
 
 spec = importlib.util.spec_from_file_location("native_plan", Path(__file__).with_name("ios-native-plan.py"))
@@ -72,6 +73,10 @@ def main():
         mnemonics = set(native_plan.PHASES[args.phase])
         if args.phase != "clang":
             mnemonics.update(native_plan.GENERATORS)
+        if HOST_TOOLS.intersection(args.target) or any(
+            target.startswith("@@apple_support+//crosstool:") for target in args.target
+        ):
+            mnemonics.add("Genrule")
         query = f"mnemonic('({'|'.join(sorted(mnemonics))})',{' union '.join(f'deps({target})' for target in args.target)})"
         with (output / "aquery.json").open("wb") as stream, (output / "aquery.log").open("wb") as log:
             subprocess.run(

@@ -1,7 +1,7 @@
-name: Telenok native Rust archive comparison
+name: Telenok native FlatBuffers and Yasm tools
 on:
   push:
-    branches: [codex-ios-rust-archives-hosted]
+    branches: [codex-ios-host-tools-hosted]
 permissions:
   contents: read
 jobs:
@@ -45,6 +45,8 @@ jobs:
         working-directory: snapshot
         run: |
           df -g .
+          cp ../ci/yasm.BUILD third-party/yasm/BUILD
+          cp ../ci/package-yasm-tool.py third-party/yasm/package-tool.py
           pinned="$GITHUB_WORKSPACE/control/ci/mthell.json"
           asset=$(jq -er .asset "$pinned")
           url=$(jq -er .url "$pinned")
@@ -55,31 +57,24 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Install the pinned simulator Rust toolchain
-        working-directory: snapshot
-        run: |
-          version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
-          test -n "$version"
-          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- \
-            rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Compare both static libraries against the configured Bazel targets
+      - name: Compare both host tools against the configured Bazel targets
         working-directory: snapshot
         run: |
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
             --phase link --only-targets \
-            --target='//submodules/tlottie:tlottie_archive' --target='//third-party/telenok-relay:telenok_relay_ffi_archive' \
-            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/native-rust"
-          jq -e '(.actions | length) == 2 and all(.actions[]; (.argv[0]|endswith("/rustc")) and
-            all(.inputs[]; (contains("process_wrapper")|not)))' "$RUNNER_TEMP/native-rust/plan.json"
-          jq -e '(.artifacts | length) == 2 and all(.artifacts[]; .artifact_equal)' "$RUNNER_TEMP/native-rust/report.json"
+            --target='//third-party/flatc:flatc' --target='//third-party/yasm:yasm' \
+            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/host-tools"
+          jq -e '(.actions | length) == 4 and all(.actions[]; all(.inputs[]; (contains("genrule-setup")|not)))' "$RUNNER_TEMP/host-tools/plan.json"
+          jq -e '(.artifacts | length) == 4 and all(.artifacts[]; .artifact_equal)' "$RUNNER_TEMP/host-tools/report.json"
       - name: Preserve differing archive pairs
         if: failure()
         run: |
-          result="$RUNNER_TEMP/native-rust"
+          result="$RUNNER_TEMP/host-tools"
           if [[ -s "$result/report.json" ]]; then
             jq -r '.artifacts | to_entries[] | select(.value.artifact_equal == false) | .key' "$result/report.json" |
             while read -r name; do
+              if [[ "$name" == */downloaded ]]; then continue; fi
               mkdir -p "$result/differences"
               for reference in "$result/bazel/execroot/"*/"$name"; do
                 if [[ -f "$reference" ]]; then
@@ -93,11 +88,11 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-rust-archives-evidence
+          name: ios-host-tools-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/native-rust/report.json
-            ${{ runner.temp }}/native-rust/*.log
-            ${{ runner.temp }}/native-rust/differences/*.a
+            ${{ runner.temp }}/host-tools/report.json
+            ${{ runner.temp }}/host-tools/*.log
+            ${{ runner.temp }}/host-tools/differences/*
           if-no-files-found: warn
           retention-days: 7
