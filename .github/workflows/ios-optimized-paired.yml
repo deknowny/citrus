@@ -59,3 +59,26 @@ jobs:
           name: optimized-simulator-parity
           path: ${{ runner.temp }}/optimized-parity/
           retention-days: 7
+  resource-details:
+    needs: artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Locate payload and permission differences in the optimized IPAs
+        run: |
+          gh run download "$CI_BAZEL_RUN" --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-bazel-reference --dir "$RUNNER_TEMP/bazel"
+          gh run download "$CI_CITRUS_RUN" --repo "$GITHUB_REPOSITORY" --name telenok-optimized-simulator-ipa --dir "$RUNNER_TEMP/citrus"
+          first=$(find "$RUNNER_TEMP/bazel" -type f -name '*.ipa')
+          second=$(find "$RUNNER_TEMP/citrus" -type f -name '*.ipa')
+          python3 ci/telenok/compare-optimized-resources.py "$first" "$second" > "$RUNNER_TEMP/optimized-resources.json"
+          jq '{mode_only,payload_also_differs,missing,added}' "$RUNNER_TEMP/optimized-resources.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: optimized-simulator-resource-differences
+          path: ${{ runner.temp }}/optimized-resources.json
+          retention-days: 7
