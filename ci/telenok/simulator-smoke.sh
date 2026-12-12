@@ -25,8 +25,17 @@ selection=$(xcrun simctl list runtimes --json | jq -er '
     | select(. != null) | [.identifier, .phone] | @tsv
 ')
 IFS=$'\t' read -r runtime device_type <<< "$selection"
+existing=$(xcrun simctl list devices --json | jq -r --arg runtime "$runtime" '
+    [.devices[$runtime][]? | select(.isAvailable and ((.deviceTypeIdentifier // "") | contains("iPhone")))]
+    | sort_by(if .state == "Booted" then 0 else 1 end) | first.uuid // empty
+')
 for attempt in 1 2; do
-    device=$(xcrun simctl create "Telenok Citrus CI $attempt" "$device_type" "$runtime")
+    if [[ $attempt == 1 && -n $existing ]]; then
+        device=$existing
+        printf 'Using the runner image simulator %s for %s\n' "$device" "$runtime"
+    else
+        device=$(xcrun simctl create "Telenok Citrus CI $attempt" "$device_type" "$runtime")
+    fi
     boot_log="$output/simulator-boot-$attempt.log"
     boot_status=0
     python3 - "$device" "$boot_log" <<'PY' || boot_status=$?
@@ -57,6 +66,10 @@ PY
     fi
     break
 done
+if xcrun simctl get_app_container "$device" "$bundle" app >/dev/null 2>&1; then
+    echo "The runner simulator already contains $bundle" >&2
+    exit 1
+fi
 xcrun simctl install "$device" "$app"
 executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
 touch "$output/launched-at"
