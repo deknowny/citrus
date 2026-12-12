@@ -513,17 +513,18 @@ impl Build<'_> {
             .iter()
             .map(|path| self.output_path(path))
             .collect::<Result<Vec<_>>>()?;
-        let hit = self.cache.has(&key);
-        if hit
-            && let Some(previous) = self.receipts.previous.outputs.get(&key)
+        let cached = self.cache.has(&key);
+        if let Some(previous) = self.receipts.previous.outputs.get(&key)
             && let Ok(current) = self.receipts.output_digests(&outputs)
             && previous == &current
         {
-            self.cache.touch(&key)?;
+            if cached {
+                self.cache.touch(&key)?;
+            }
             self.receipts.remember_outputs(key, current);
             return Ok(ActionReport {
                 label: action.label.clone(),
-                hit,
+                hit: true,
                 seconds: started.elapsed().as_secs_f64(),
                 key_seconds,
                 kept_outputs: true,
@@ -537,7 +538,7 @@ impl Build<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if hit {
+        if cached {
             let entry = self.cache.entry(&key);
             for (i, path) in outputs.iter().enumerate() {
                 copy_artifact(&entry.join(i.to_string()), path)?;
@@ -580,7 +581,7 @@ impl Build<'_> {
         }
         Ok(ActionReport {
             label: action.label.clone(),
-            hit,
+            hit: cached,
             seconds: started.elapsed().as_secs_f64(),
             key_seconds,
             kept_outputs: false,
@@ -761,6 +762,26 @@ mod tests {
                 .unwrap()
                 .kept_outputs
         );
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/final")).unwrap(),
+            "first"
+        );
+
+        let store = Store { dir: cache.clone() };
+        {
+            let _lease = store.lock().unwrap();
+            assert_eq!(store.prune(0).unwrap(), (0, 2));
+        }
+        let retained = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!(
+            (retained.built, retained.reused, retained.cache_bytes),
+            (0, 2, 0)
+        );
+        assert!(retained.actions.iter().all(|action| action.kept_outputs));
+
+        std::fs::remove_file(root.join("out/final")).unwrap();
+        let missing = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!((missing.built, missing.reused), (1, 1));
         assert_eq!(
             std::fs::read_to_string(root.join("out/final")).unwrap(),
             "first"
