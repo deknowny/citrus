@@ -23,9 +23,13 @@ static id property(const char *service, CFStringRef name) {
 static bool withinMemory(int group, unsigned long long bytes) {
     if (!group) return true;
     pid_t pids[1024];
-    int length = proc_listpids(PROC_PGRP_ONLY, group, pids, sizeof(pids));
-    if (length <= 0 || length >= sizeof(pids)) return false;
-    for (int i = 0; i < length / sizeof(pid_t); i++) {
+    // Citrus local workers call setsid(). Include their descendants too.
+    pids[0] = group;
+    int count = 1;
+    for (int i = 0; i < count; i++) {
+        int length = proc_listchildpids(pids[i], pids + count, (1024 - count) * sizeof(pid_t));
+        if (length < 0 || length >= (1024 - count)) return false;
+        count += length;
         struct proc_taskinfo task;
         if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) != sizeof(task)) {
             if (errno == ESRCH) continue;

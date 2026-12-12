@@ -12,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::{model::Work, pool};
 
+#[path = "borrowed_native.rs"]
+mod native;
+
 fn safe(path: &str) -> bool {
     !path.is_empty()
         && (matches!(
@@ -143,7 +146,7 @@ fn root() -> Result<std::path::PathBuf> {
         .to_owned())
 }
 
-// The menu process proves a fresh Wi-Fi association. The probe additionally
+// A fresh TLS registration is required. The probe additionally
 // checks AC, lid, thermal state, the LAN route and aggregate process-group RSS.
 fn probe(group: u32) -> Option<i32> {
     if STOP.load(Ordering::SeqCst) {
@@ -159,6 +162,30 @@ fn probe(group: u32) -> Option<i32> {
         .parse()
         .ok()?;
     (output.status.success() && matches!(cpus, 8 | 13)).then_some(cpus)
+}
+
+// Native local workers detach their session. Stop the tree before
+// terminating it so no worker can continue after the ticket is returned.
+#[cfg(target_os = "macos")]
+fn freeze_tree(pid: i32, pids: &mut Vec<i32>) {
+    unsafe extern "C" {
+        fn proc_listchildpids(pid: i32, buf: *mut i32, len: i32) -> i32;
+    }
+    if pids.len() >= 1024 || pids.contains(&pid) {
+        return;
+    }
+    // SAFETY: the root is the unreaped child. libproc writes at most len bytes.
+    unsafe {
+        if libc::kill(pid, libc::SIGSTOP) != 0 {
+            return;
+        }
+        pids.push(pid);
+        let mut children = [0i32; 1024];
+        let count = proc_listchildpids(pid, children.as_mut_ptr(), 4096).max(0) as usize;
+        for &c in children.iter().take(count).filter(|&&c| c > 1) {
+            freeze_tree(c, pids);
+        }
+    }
 }
 
 fn watch(
@@ -188,6 +215,17 @@ fn watch(
             return Ok(status.success());
         }
         std::thread::sleep(Duration::from_millis(750));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pids = Vec::new();
+        freeze_tree(child.id() as i32, &mut pids);
+        for pid in pids.into_iter().rev() {
+            // SAFETY: these are the frozen descendants of our own child.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
     // SAFETY: this is our unreaped child's private process group.
     unsafe {
@@ -231,6 +269,10 @@ fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool>
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
+    guarded(c, job, cpus, start, cmd)
+}
+
+fn guarded(c: &mut Client, job: &Job, cpus: i32, start: Instant, mut cmd: Command) -> Result<bool> {
     if probe(0).is_none_or(|n| n < cpus) || !report(c, job, "beat", start)? {
         return Ok(false);
     }
@@ -276,16 +318,21 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
         if let Some(cpus) = probe(0).map(|n| n.min(share)) {
             let mut c = pool::borrowed_connection(&url)?;
             if probe(0).map(|n| n.min(share)) == Some(cpus) {
-                let row = c.query_one(
-                    "select borrowed.take_job($1,$2,$3)",
-                    &[&cpus, &(cpus > 8), &pool::VERSION],
-                )?;
-                if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
-                    let job: Job = serde_json::from_value(value)?;
-                    let start = Instant::now();
-                    let ok = execute(&mut c, &job, cpus, start).unwrap_or(false);
-                    report(&mut c, &job, if ok { "pass" } else { "return" }, start)?;
-                    crate::worktree_cache::gc(35, 0)?;
+                let tools = root()?.join("native");
+                if tools.is_dir() {
+                    native::poll(&mut c, cpus, &tools)?;
+                } else {
+                    let row = c.query_one(
+                        "select borrowed.take_job($1,$2,$3)",
+                        &[&cpus, &(cpus > 8), &pool::VERSION],
+                    )?;
+                    if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
+                        let job: Job = serde_json::from_value(value)?;
+                        let start = Instant::now();
+                        let ok = execute(&mut c, &job, cpus, start).unwrap_or(false);
+                        report(&mut c, &job, if ok { "pass" } else { "return" }, start)?;
+                        crate::worktree_cache::gc(35, 0)?;
+                    }
                 }
             }
         }

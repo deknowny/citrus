@@ -27,7 +27,7 @@ create function borrowed.take_job(p_cpus int, p_full boolean, p_version text)
 returns jsonb language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
     a constant text := 'macbook';
-    tags text[] := '{mac,macos,builder,borrowed,rust}';
+    tags text[] := '{aarch64,mac,macos,builder,borrowed,rust}';
     job record;
     lease uuid := gen_random_uuid();
 begin

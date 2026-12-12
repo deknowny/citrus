@@ -1,0 +1,47 @@
+#!/bin/bash
+# Called with an empty environment under native.sb. No pool URL, overlays or SSH.
+set -euo pipefail
+umask 077
+tools=$1 input=$2 work=$3 head=$4 pin=$5 target=$6 profile=$7
+export PATH="$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export HOME="$work" TMPDIR="$work/tmp" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
+export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CARGO_NET_OFFLINE=true CI=true
+export CITRUS_BIN="$input/citrus" CITRUS_NO_PIN=1 CITRUS_AGENT=pool:macbook CITRUS_PROTOCOL=1 CITRUS_POOL=
+export CITRUS_POOL_CACHE="$work/shared" CITRUS_POOL_RUN="borrow-$$" RAYON_NUM_THREADS="$CARGO_BUILD_JOBS"
+mkdir -p "$TMPDIR" "$CITRUS_POOL_CACHE" "$work/tree"
+case "$target" in
+    docs.*|ci.*|citrus.plan-tests) ;;
+    *) tar -xf "$tools/cargo.tar" -C "$work" ;;
+esac
+cd "$work/tree"
+git init -q
+git index-pack --stdin < "$input/tree.pack" >/dev/null
+echo "$head" >.git/shallow
+git update-ref --no-deref HEAD "$head"
+git read-tree -mu HEAD
+test "$(git rev-parse HEAD)" = "$head"
+"$CITRUS_BIN" --version | grep -F "$pin" >/dev/null
+if [ -f vendor/teloxide-core.patch ] && [ -d "$CARGO_HOME" ]; then
+    tar -xzf "$tools/vendor.gz"
+    bash scripts/vendor-patches.sh
+fi
+if [ -d web ] && [[ "$target" == web.* || "$target" == *webapp-build ]]; then
+    (cd web; shasum -a 256 -c "$tools/web.sha256"; tar -xf "$tools/web.tar.gz")
+fi
+export PGHOST="$work/db" PGUSER=postgres PGDATABASE=postgres LC_ALL=C
+mkdir "$PGHOST"
+initdb -D "$work/pg" -A trust --no-sync --no-locale -E UTF8 -U postgres >"$work/init.log"
+postgres -D "$work/pg" -h '' -k "$PGHOST" -F >"$work/pg.log" 2>&1 &
+pg=$!
+trap 'kill -INT "$pg" 2>/dev/null || true; wait "$pg" || true' EXIT
+for i in {1..100}; do
+    [ ! -S "$PGHOST/.s.PGSQL.5432" ] || break
+    kill -0 "$pg" || { tail "$work/pg.log" >&2; exit 1; }
+    sleep .1
+done
+export CITRUS_STATE="host=$PGHOST user=postgres dbname=postgres sslmode=disable"
+export CITRUS_TEST_STATE="$CITRUS_STATE" GARVIS_TEST_DATABASE_URL="postgresql://postgres@localhost/postgres?host=$PGHOST"
+args=(run --local --force --text --jobs 1)
+[ -z "$profile" ] || args+=(--profile "$profile")
+"$CITRUS_BIN" "${args[@]}" "$target" | tee "$work/protocol"
+grep -Fq "CITRUS_TARGET target=$target status=PASS " "$work/protocol"
