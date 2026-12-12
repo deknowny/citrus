@@ -198,11 +198,12 @@ jobs:
           test ! -e bazel-out
           test ! -e build-input
       - name: Measure both versions on the same retained stage
+        working-directory: recipes/snapshot
         run: |
           graph="$RUNNER_TEMP/telenok-build-inputs"
           chmod +x "$graph/citrus-baseline"
           "$graph/citrus" lane run heavy --priority agent-check -- python3 \
-            ci/telenok/file-receipts-proof.py "$graph" "$RUNNER_TEMP/telenok-simulator"
+            "$GITHUB_WORKSPACE/ci/telenok/file-receipts-proof.py" "$graph" "$RUNNER_TEMP/telenok-simulator"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
