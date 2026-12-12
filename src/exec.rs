@@ -43,6 +43,8 @@ pub struct Request {
     pub force: bool,
     /// Checks run at once locally.
     pub jobs: usize,
+    /// Override the priority inherited by the detached worker.
+    pub priority: Option<i32>,
     /// Plan for exactly these changed paths instead of the diff with the base.
     pub paths: Option<Vec<String>>,
 }
@@ -517,7 +519,7 @@ impl Context {
         }
         let output = OpenOptions::new().create(true).append(true).open(&log)?;
         let pid = self
-            .spawn_detached(&["worker", &id], output)
+            .spawn_with_priority(&["worker", &id], output, request.priority)
             .context("start citrus worker")?;
         self.store.set_pid(&id, pid)?;
         run.pid = Some(pid);
@@ -526,7 +528,19 @@ impl Context {
 
     /// Start this binary with `args` in its own session: it survives the caller's terminal.
     pub fn spawn_detached(&self, args: &[&str], output: fs::File) -> Result<i64> {
+        self.spawn_with_priority(args, output, None)
+    }
+
+    fn spawn_with_priority(
+        &self,
+        args: &[&str],
+        output: fs::File,
+        priority: Option<i32>,
+    ) -> Result<i64> {
         let mut command = Command::new(std::env::current_exe()?);
+        if let Some(priority) = priority {
+            command.env("CITRUS_RUN_PRIORITY", priority.to_string());
+        }
         command
             .args(args)
             .env_remove("CITRUS_PREFER_POOL")

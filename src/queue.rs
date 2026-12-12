@@ -250,6 +250,10 @@ pub fn parse_releases(context: &mut Context, items: &[String]) -> Result<String>
     Ok(parsed.join(","))
 }
 
+fn run_priority() -> i32 {
+    crate::lanes::inherited_priority().max(crate::lanes::MERGE_QUEUE)
+}
+
 /// The quick checks this commit needs and has not proven, run here before it
 /// is queued: a check that took at most `QUICK_SECONDS` in its recent passes
 /// (formatting, documentation lint, budgets) fails in seconds here instead of
@@ -284,6 +288,7 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
         key: None,
         force: false,
         jobs: 1,
+        priority: Some(run_priority()),
         paths: None,
     })?;
     let run = loop {
@@ -775,13 +780,8 @@ fn check(
     let mut command = citrus_in(tree)?;
     command
         .args(["run", "--base", tip, "--detach", "--json"])
-        .env("CITRUS_PREFER_POOL", "1");
-    let priority = std::env::var("CITRUS_RUN_PRIORITY")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or_default()
-        .max(crate::lanes::MERGE_QUEUE);
-    command.env("CITRUS_RUN_PRIORITY", priority.to_string());
+        .env("CITRUS_PREFER_POOL", "1")
+        .env("CITRUS_RUN_PRIORITY", run_priority().to_string());
     let started = command.stderr(Stdio::inherit()).output()?;
     let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);
     let run = value["run"]["id"]
