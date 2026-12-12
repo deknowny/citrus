@@ -1,0 +1,74 @@
+name: Telenok optimized simulator Bazel reference
+on:
+  push:
+    branches: [codex-ios-release-sim-reference-hosted]
+
+permissions:
+  actions: read
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CITRUS_NO_PIN: '1'
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+  TELENOK_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
+
+jobs:
+  reference:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 78f78f05a5c1e4009e3039bdddf8e535ed894df0
+          path: recipes
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: deknowny/telenok-ios
+          ref: ${{ env.TELENOK_SNAPSHOT }}
+          path: recipes/snapshot
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: telenok-build-inputs
+          run-id: 48934458906
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/reference-inputs
+      - name: Verify the snapshot and build the optimized Bazel reference
+        working-directory: control
+        run: |
+          bash ci/check-snapshot.sh ../recipes/snapshot "$TELENOK_SNAPSHOT"
+          cd ../recipes/snapshot
+          git submodule update --init --recursive --depth 1
+          capture="$RUNNER_TEMP/reference-inputs"
+          citrus="$capture/citrus"
+          chmod +x "$citrus"
+          "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
+          export PYTHONPATH="$GITHUB_WORKSPACE/recipes/ci"
+          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/capture.py" \
+            --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
+            --sim-mode release --output "$RUNNER_TEMP/reference-setup"
+          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/build-reference.py" \
+            "$capture/capture.json" "$RUNNER_TEMP/reference"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: telenok-optimized-simulator-bazel-reference
+          path: |
+            ${{ runner.temp }}/reference/Telegram.ipa
+            ${{ runner.temp }}/reference/*.log
+            ${{ runner.temp }}/reference/timings.json
+          retention-days: 7
