@@ -121,6 +121,8 @@ pub struct Entry {
     /// agent tells a check waiting for the lane from one running in it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub check: String,
+    #[serde(default)]
+    pub class: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -149,7 +151,7 @@ fn home() -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
@@ -324,7 +326,7 @@ impl Queue {
         let reason = self.entries.iter().find_map(|entry| {
             if entry.started.is_none() && entry.priority >= OWNER_BUILD && entry.note.is_empty() {
                 Some(format!("owner build {} waits", entry.label))
-            } else if entry.started.is_some() && entry.note.starts_with(LEGACY_WAIT) {
+            } else if entry.note.starts_with(LEGACY_WAIT) {
                 Some(format!("{} waits for the legacy lock", entry.label))
             } else {
                 None
@@ -460,12 +462,24 @@ pub fn entries(lane: &str) -> Result<Vec<Entry>> {
     Ok(queue.entries.clone())
 }
 
-/// A release waiting for or using the Mac's heavy lane reserves the next
-/// admission across lanes. Running commands retain their existing leases.
-pub fn heavy_release_pending() -> Result<bool> {
-    Ok(entries("heavy")?
-        .iter()
-        .any(|entry| entry.priority >= RELEASE))
+const MAC_LANES: &[&str] = &["heavy", "mac-xcode", "mac-sim"];
+
+/// Consult peers before opening our queue. No nested queue locks.
+pub fn release_pending(except: &str) -> Result<bool> {
+    for lane in MAC_LANES {
+        if *lane != except && entries(lane)?.iter().any(|e| e.priority >= RELEASE) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keep this separate from the legacy lock. A child script may inherit
+/// responsibility for the latter and release it before the command exits.
+pub fn mac_lease() -> Option<File> {
+    let dir = root();
+    std::fs::create_dir_all(&dir).ok()?;
+    try_flock(dir.join("mac.admission").to_str()?)
 }
 
 /// A command in a lane, started from under some directory.
@@ -713,9 +727,7 @@ fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
             return Some("CPU headroom (needs two idle cores on the Mac)");
         }
     }
-    if !github_hosted && !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
-        return Some("RAM headroom (needs 3 GiB available)");
-    }
+
     let disk_gib = if github_hosted { 8 } else { 28 };
     if [cwd, home().as_path()]
         .into_iter()
@@ -744,7 +756,27 @@ pub fn run(request: &Request) -> Result<i32> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
-    if held.iter().any(|name| name == request.lane) {
+    let mac = cfg!(target_os = "macos") && MAC_LANES.contains(&request.lane);
+    let class = crate::admission::class(request.lane, &argv.join(" "));
+    if mac
+        && request.lane == "mac-sim"
+        && matches!(
+            crate::admission::class("heavy", &argv.join(" ")),
+            "swift" | "docker"
+        )
+    {
+        bail!("a build cannot use mac-sim");
+    }
+    if mac
+        && ((request.lane == "mac-sim" && held.iter().any(|l| l == "mac-xcode"))
+            || (request.lane == "mac-xcode" && held.iter().any(|l| l == "mac-sim")))
+    {
+        bail!("mac-sim and mac-xcode cannot nest");
+    }
+    if held
+        .iter()
+        .any(|name| name == request.lane || (mac && MAC_LANES.contains(&name.as_str())))
+    {
         // Already inside this lane: run in place.
         let error = Command::new(&argv[0]).args(&argv[1..]).exec();
         bail!("run {}: {error}", argv[0]);
@@ -786,7 +818,10 @@ pub fn run(request: &Request) -> Result<i32> {
     if !in_batch && let Some(why) = crate::slots::unheld(&here) {
         bail!("{why}");
     }
-    let policy = policy(request.lane);
+    let mut policy = policy(request.lane);
+    if mac && policy.legacy_lock.is_none() {
+        policy.legacy_lock = crate::lanes::policy("heavy").legacy_lock;
+    }
     // Inside an old script that holds the legacy lock the resource is already
     // held: run in place. Waiting for the lane here deadlocks (the lane's
     // holder waits for that same lock, 2026-11-16).
@@ -839,6 +874,7 @@ pub fn run(request: &Request) -> Result<i32> {
             beat: enqueued,
             note: String::new(),
             check: check.clone(),
+            class: class.into(),
         });
         queue.save()?;
     }
@@ -863,7 +899,7 @@ pub fn run(request: &Request) -> Result<i32> {
     let mut said = false;
     let mut legacy: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
-    let reserve_xcode_for_release = request.lane == "mac-xcode" && priority < RELEASE;
+    let _mac_guard;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
     let started = loop {
@@ -878,9 +914,11 @@ pub fn run(request: &Request) -> Result<i32> {
             };
             last_probe = Some(std::time::Instant::now());
         }
-        // Read the heavy queue before taking the mac-xcode queue lock. The
-        // heavy lane can inspect mac-xcode while trying to take the legacy lock.
-        let release_reserved = reserve_xcode_for_release && heavy_release_pending()?;
+        let release_reserved = mac && priority < RELEASE && release_pending(request.lane)?;
+        let owner_waiting = gate_heavy
+            && entries("mac-xcode")?
+                .iter()
+                .any(|e| e.priority > priority && e.started.is_none());
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -898,6 +936,7 @@ pub fn run(request: &Request) -> Result<i32> {
                 beat: now(),
                 note: String::new(),
                 check: check.clone(),
+                class: class.into(),
             });
         }
         let first = queue.may_start(&id, capacity);
@@ -906,20 +945,24 @@ pub fn run(request: &Request) -> Result<i32> {
         } else {
             backlog.as_deref()
         };
-        if first && gate_heavy {
-            blocked = heavy_headroom(&here, priority);
-            if blocked.is_none()
-                && let Some(path) = &policy.legacy_lock
-            {
-                let owner_waiting = entries("mac-xcode")?.iter().any(|entry| {
-                    entry.priority > request.priority
-                        && (entry.started.is_none() || entry.note.starts_with(LEGACY_WAIT))
-                });
-                if !owner_waiting {
+        let mut guard = None;
+        if first && mac && blocked.is_none() {
+            blocked = crate::admission::blocked(class);
+            if blocked.is_none() && gate_heavy {
+                blocked = heavy_headroom(&here, priority);
+            }
+            if blocked.is_none() && owner_waiting {
+                blocked = Some("higher-priority iOS waiter");
+            }
+            if blocked.is_none() {
+                guard = mac_lease();
+                if guard.is_none() {
+                    blocked = Some("Mac build or simulator active");
+                } else if let Some(path) = &policy.legacy_lock {
                     legacy = try_flock(path);
-                }
-                if legacy.is_none() {
-                    blocked = Some("iOS build lock or higher-priority iOS waiter");
+                    if legacy.is_none() {
+                        blocked = Some(LEGACY_WAIT);
+                    }
                 }
             }
         }
@@ -957,8 +1000,10 @@ pub fn run(request: &Request) -> Result<i32> {
         queue.save()?;
         drop(queue);
         if go {
+            _mac_guard = guard;
             break at;
         }
+        drop(guard);
         if !said && !request.quiet {
             eprintln!(
                 "citrus lane {}: waiting ({} {}): {}",
@@ -974,7 +1019,7 @@ pub fn run(request: &Request) -> Result<i32> {
         std::thread::sleep(POLL);
     };
     // Older scripts' lock: held beside the lane until they all use lanes.
-    if !gate_heavy && let Some(path) = &policy.legacy_lock {
+    if !mac && let Some(path) = &policy.legacy_lock {
         {
             let mut said = false;
             loop {
@@ -982,8 +1027,7 @@ pub fn run(request: &Request) -> Result<i32> {
                     leave("cancelled", None, None);
                     return Ok(130);
                 }
-                let release_reserved = reserve_xcode_for_release && heavy_release_pending()?;
-                if !release_reserved && let Some(file) = try_flock(path) {
+                if let Some(file) = try_flock(path) {
                     legacy = Some(file);
                     break;
                 }
@@ -1000,20 +1044,12 @@ pub fn run(request: &Request) -> Result<i32> {
                 if let Ok(mut queue) = Queue::open(request.lane) {
                     if let Some(entry) = queue.find(&id) {
                         entry.beat = now();
-                        entry.note = if release_reserved {
-                            format!("{LEGACY_WAIT} {path}; heavy lane reserved for release")
-                        } else {
-                            format!("{LEGACY_WAIT} {path}")
-                        };
+                        entry.note = format!("{LEGACY_WAIT} {path}");
                     }
                     let _ = queue.save();
                 }
                 // Short polls: a blocked lockf wakes at once when the lock frees.
                 for _ in 0..5 {
-                    if reserve_xcode_for_release && heavy_release_pending()? {
-                        std::thread::sleep(POLL);
-                        break;
-                    }
                     if let Some(file) = try_flock(path) {
                         legacy = Some(file);
                         break;
@@ -1112,6 +1148,7 @@ pub fn run(request: &Request) -> Result<i32> {
                         beat: now(),
                         note: String::new(),
                         check: check.clone(),
+                        class: class.into(),
                     });
                 }
                 let _ = queue.save();
@@ -2085,6 +2122,7 @@ mod tests {
             beat: now(),
             note: String::new(),
             check: String::new(),
+            class: String::new(),
         }
     }
 

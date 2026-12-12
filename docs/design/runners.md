@@ -263,8 +263,23 @@ project and shares one priority queue across worktrees. After 30 minutes,
 agent checks and integrations join owner builds in arrival order within
 `heavy`. Releases and merge batches stay ahead. The original priority still
 applies across lanes when acquiring the iOS lock. On macOS it holds the
-iOS build lock and starts with at least two idle CPUs by one-minute load,
-3 GiB of available RAM, and 28 GiB free on the working and home volumes.
+iOS build lock and needs 28 GiB free on the working and home volumes.
+Checks also need two idle CPUs by one-minute load. A release skips the CPU
+test and defers new checks in the pool and other Mac lanes. Running commands
+finish normally.
+
+On shared Macs, heavy, mac-xcode, mac-sim and pool Docker builds share
+an exclusive host lease. Before admission, Citrus samples vm_stat,
+memory_pressure -Q and vm.swapusage. It waits above 70% swap occupancy,
+for ten seconds after growth, below 15% pressure free, or on missing data.
+Samples are shared for two seconds. A cold start needs two readings.
+Minimum available GiB are 6 for Docker, 5 for Swift/Bazel/Xcode, 4 for
+Cargo and 3 for simulator and other heavy work. A persistent high swap
+ratio can keep releases waiting even after CPU load drops.
+
+Use `citrus pool status` for current memory and oldest waits by class.
+`citrus pool metrics` exports Prometheus gauges. An empty agent label
+denotes queued pool checks. Named agents report local lane waiters.
 `citrus lane status` shows the reason for a wait.
 
 On GitHub-hosted Actions VMs, the same lane keeps its lock and priority
