@@ -488,6 +488,19 @@ fn result_cache_key(inputs: &str, environment: CacheEnvironment<'_>) -> String {
     hex::encode(digest.finalize())
 }
 
+/// Artifact keys are host-specific. Keep portable pool receipts unchanged.
+pub fn artifact_key(inputs: &str) -> String {
+    result_cache_key(
+        inputs,
+        CacheEnvironment {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            citrus_commit: env!("CITRUS_COMMIT"),
+            rustc: env!("CITRUS_BUILD_RUSTC"),
+        },
+    )
+}
+
 /// `toolchain` lists files every receipt depends on in addition to declared inputs.
 pub fn fingerprint(
     root: &Path,
@@ -528,16 +541,7 @@ pub fn fingerprint(
         digest.update(format!("Cargo.lock#reach\0{slice}\0").as_bytes());
         covered.push(("Cargo.lock#reach".to_owned(), slice));
     }
-    let inputs = hex::encode(digest.finalize());
-    let value = result_cache_key(
-        &inputs,
-        CacheEnvironment {
-            os: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
-            citrus_commit: env!("CITRUS_COMMIT"),
-            rustc: env!("CITRUS_BUILD_RUSTC"),
-        },
-    );
+    let value = hex::encode(digest.finalize());
     Ok(Fingerprint {
         value,
         files: covered,
@@ -667,13 +671,7 @@ mod tests {
         assert_ne!(base, result_cache_key("input-b", mac));
         assert_ne!(
             base,
-            result_cache_key(
-                "input-a",
-                CacheEnvironment {
-                    os: "linux",
-                    ..mac
-                }
-            )
+            result_cache_key("input-a", CacheEnvironment { os: "linux", ..mac })
         );
         assert_ne!(
             base,

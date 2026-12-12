@@ -32,8 +32,6 @@ tokio-postgres-rustls = "0.14.0"
 # Reads Cargo manifests for `cargo.closure` (not configuration).
 toml = { version = "1.0", default-features = false, features = ["parse", "serde"] }
 webpki-roots = "1.0.9"
-
-[dev-dependencies]
 tempfile = "3"
 
 [lints.rust]

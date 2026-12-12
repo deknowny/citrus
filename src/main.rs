@@ -10,6 +10,7 @@ mod admission;
 mod apply;
 mod batch;
 mod budget;
+mod cas;
 mod config;
 mod depinfo;
 mod deploy;
@@ -595,6 +596,8 @@ enum ReleaseAction {
 
 #[derive(Subcommand, Debug)]
 enum CacheAction {
+    /// Reuse a deterministic check or a freshly generated directory by its complete inputs.
+    Step(cas::Step),
     /// Usage and repeated cache namespaces on the local machine.
     Status,
     /// Build in a bounded, reusable macOS pool checkout.
@@ -1571,6 +1574,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Cache { action }) => {
             return match action {
+                CacheAction::Step(step) => step.run(),
                 CacheAction::Run {
                     kind,
                     inputs,
