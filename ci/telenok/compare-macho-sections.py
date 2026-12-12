@@ -18,7 +18,7 @@ def macho(reader, path):
     magic, _, _, _, count, command_size, _, _ = struct.unpack_from("<8I", data)
     assert magic == 0xFEEDFACF and 32 + command_size <= len(data)
     cursor = 32
-    sections, commands, regions = {}, {}, {}
+    sections, commands, regions, locations = {}, {}, {}, {}
     signature = None
     for index in range(count):
         command, size = struct.unpack_from("<2I", data, cursor)
@@ -31,24 +31,61 @@ def macho(reader, path):
             for index in range(count_sections):
                 start = cursor + 72 + 80 * index
                 section = name(bytes(data[start:start + 16]))
-                length, offset = struct.unpack_from("<QI", data, start + 40)
+                address, length, offset = struct.unpack_from("<QQI", data, start + 32)
                 flags, = struct.unpack_from("<I", data, start + 64)
                 if flags & 0xFF in {1, 0xC, 0x12}:
                     continue
                 tag = f"{segment},{section}"
                 sections[tag] = (length, hashlib.sha256(data[offset:offset + length]).hexdigest())
                 regions[tag] = (offset, offset + length)
+                indirect_index, = struct.unpack_from("<I", data, start + 68)
+                locations[tag] = (address, length, offset, indirect_index)
         if command == 0x1D:
             start, length = struct.unpack_from("<2I", data, cursor + 8)
             signature = (start, start + length)
         cursor += size
     assert cursor == 32 + command_size
-    return data, sections, commands, regions, signature
+    return data, sections, commands, regions, signature, locations
+
+
+def stub_targets(binary, changed_words):
+    data, _, commands, regions, _, locations = binary
+    symbol_table, = [value for key, value in commands.items() if ":0x00000002:" in key]
+    _, _, symoff, _, stroff, _ = struct.unpack("<6I", symbol_table)
+    symbol_dynamic, = [value for key, value in commands.items() if ":0x0000000b:" in key]
+    indirect_off, indirect_count = struct.unpack_from("<2I", symbol_dynamic, 56)
+    result = {}
+    for section, words in changed_words.items():
+        vm, _, file_start, _ = locations[section]
+        bindings = set()
+        for relative, _, _ in words:
+            old, ldr = struct.unpack_from("<2I", data, file_start + relative - 4)
+            assert old & 0x9F00001F == 0x90000010 and ldr & 0xFFC003FF == 0xF9400210, (old, ldr)
+            pages = (((old >> 5) & 0x7FFFF) << 2) | ((old >> 29) & 3)
+            if pages >= 1 << 20:
+                pages -= 1 << 21
+            pointer = ((vm + relative - 4) & ~4095) + pages * 4096 + ((ldr >> 10) & 0xFFF) * 8
+            for key, (address, length, file_offset, indirect_index) in locations.items():
+                if address <= pointer < address + length:
+                    index = indirect_index + (pointer - address) // 8
+                    assert index < indirect_count
+                    symbol_index, = struct.unpack_from("<I", data, indirect_off + index * 4)
+                    assert symbol_index < 0x40000000
+                    str_index, _, _, ordinal = struct.unpack_from("<IBBH", data, symoff + symbol_index * 16)
+                    start = stroff + str_index
+                    symbol = name(bytes(data[start:start+256]))
+                    slot, = struct.unpack_from("<Q", data, file_offset + pointer - address)
+                    bindings.add((key, pointer, symbol, ordinal, slot))
+                    break
+            else:
+                raise ValueError(f"No section contains stub binding {pointer:#x}")
+        result[section] = sorted(bindings)
+    return result
 
 
 def binary_report(ref, result):
-    first, first_sections, first_commands, first_regions, first_sig = ref
-    second, second_sections, second_commands, second_regions, second_sig = result
+    first, first_sections, first_commands, first_regions, first_sig, _ = ref
+    second, second_sections, second_commands, second_regions, second_sig, _ = result
     common = min(len(first), len(second))
     first_difference = (None if first == second else
                         next((i for i in range(common) if first[i] != second[i]), common))
@@ -75,6 +112,9 @@ def binary_report(ref, result):
     equal_after_exclusions &= first[cursor:] == second[cursor:]
     return {
         "differing_words": differing_words,
+        "stub_targets": {builder: stub_targets(binary, {
+            section: values["first"] for section, values in differing_words.items()
+        }) for builder, binary in (("bazel", ref), ("citrus", result))} if differing_words else {},
         "remaining_bytes_equal": equal_after_exclusions,
         "sizes": {"bazel": len(first), "citrus": len(second)},
         "first_difference": first_difference,
