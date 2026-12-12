@@ -30,6 +30,11 @@ begin
         end if;
         if action='fail' and job.repo not like 'local:%' then
             delete from borrowed.admissions where repo=job.repo and check_name=job.check_name;
+            update citrus.jobs j set requires=p.original from borrowed.preference p
+                join citrus.runs r on r.id=p.run
+                where j.run=p.run and j.check_name=p.check_name and r.repo=job.repo
+                  and j.check_name=job.check_name and j.state='queued'
+                  and j.requires=array_append(p.original,'borrowed');
             update citrus.jobs set state='queued',agent=null,claimed=null,finished=null,
                 result=null,seconds=null,output=null,requires=array_remove(requires,'borrowed')
                 where run=job.run and check_name=job.check_name;
