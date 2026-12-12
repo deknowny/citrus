@@ -2,7 +2,7 @@
 //! a separate operation owned by the installed broker, under runtime.sb.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -310,6 +310,39 @@ impl Vm {
         }
         anyhow::bail!("Lima did not pass its startup check")
     }
+
+    fn log_start_failure(&self) {
+        let instance = self.work.path().join("i/citrus");
+        for name in ["ha.stderr.log", "ha.stdout.log"] {
+            let Ok(mut file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(instance.join(name))
+            else {
+                continue;
+            };
+            const LIMIT: u64 = 4096;
+            if let Ok(meta) = file.metadata()
+                && meta.is_file()
+                && file
+                    .seek(std::io::SeekFrom::Start(meta.len().saturating_sub(LIMIT)))
+                    .is_ok()
+            {
+                let mut tail = Vec::new();
+                if file.take(LIMIT).read_to_end(&mut tail).is_ok() {
+                    for line in String::from_utf8_lossy(&tail).lines() {
+                        let printable: String = line.chars().filter(|c| !c.is_control()).collect();
+                        log(&format!("limactl {name}: {printable}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_check(&mut self, eligible: impl Fn() -> bool) -> Result<()> {
+        self.healthy(eligible)
+            .inspect_err(|_| self.log_start_failure())
+    }
 }
 
 // Foreground Lima execs its host agent. Stop the tree, including any
@@ -391,7 +424,7 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
         .find(|f| f.name == "ubuntu.img")
         .context("missing Lima image")?;
     let mut vm = Vm::start(staged_dir.path().to_owned(), &vm_dir, &image.digest, cpus)?;
-    vm.healthy(&eligible)?;
+    vm.start_check(&eligible)?;
     drop(vm);
     ensure!(eligible(), "became ineligible during runtime activation");
     let old = store.join(current.to_string());
@@ -457,7 +490,7 @@ pub(super) fn run_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()>
     let eligible = || runtime_eligible(raw) && !native::draining();
     ensure!(eligible(), "became ineligible before VM start");
     let mut vm = Vm::start(runtime, &cache.join("v"), &image.digest, raw)?;
-    vm.healthy(eligible)?;
+    vm.start_check(eligible)?;
     // The database may have changed while the VM booted. Recheck admission
     // just before granting the Docker label and the exclusive lease.
     ensure!(eligible(), "became ineligible before VM claim");
