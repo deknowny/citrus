@@ -1,4 +1,5 @@
 #!/bin/bash
+# Signed channel rollout marker 12039. Keep runtime behaviour unchanged.
 # Called with an empty environment under native.sb. No pool URL, overlays or SSH.
 set -euo pipefail
 umask 077
