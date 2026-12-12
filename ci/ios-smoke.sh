@@ -17,13 +17,14 @@ bundle=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist"
 [[ $bundle == org.example.TelenokCI ]]
 codesign --verify --deep --strict "$app"
 
-runtime=$(xcrun simctl list runtimes --json | jq -er '
-    [.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")))]
-    | sort_by(.version | split(".") | map(tonumber)) | last.identifier
+selection=$(xcrun simctl list runtimes --json | jq -er '
+    [.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")))
+     | {identifier, version, phone: ([.supportedDeviceTypes[]? | select(.productFamily == "iPhone")] | first.identifier)}
+     | select(.phone)]
+    | sort_by(.version | split(".") | map(tonumber)) | last
+    | select(. != null) | [.identifier, .phone] | @tsv
 ')
-device_type=$(xcrun simctl list devicetypes --json | jq -er '
-    [.devicetypes[] | select(.productFamily == "iPhone")] | first.identifier
-')
+IFS=$'\t' read -r runtime device_type <<< "$selection"
 device=$(xcrun simctl create "Telenok Citrus CI" "$device_type" "$runtime")
 cleanup() {
     xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
