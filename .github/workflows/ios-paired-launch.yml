@@ -1,0 +1,70 @@
+name: Compare Bazel and Citrus simulator launches
+on:
+  push:
+    branches: [codex-ios-paired-simulator-launch]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CI_PAIR_RUN: '48939067521'
+  CI_GRAPH_RUN: '48929441380'
+  CITRUS_NO_PIN: '1'
+  DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+
+jobs:
+  artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Wait for the paired build and verify both public simulator artifacts exist
+        run: |
+          gh run watch "$CI_PAIR_RUN" --repo "$GITHUB_REPOSITORY" --interval 45
+          gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$CI_PAIR_RUN/artifacts" |
+            jq -e '[.artifacts[] | select(.expired | not) | .name] |
+              index("ios-debug-bazel-reference-ipa") != null and index("ios-debug-citrus-candidate-ipa") != null'
+  smoke:
+    needs: artifacts
+    runs-on: xcode-27
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - builder: bazel
+            artifact: ios-debug-bazel-reference-ipa
+          - builder: citrus
+            artifact: ios-debug-citrus-candidate-ipa
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IPA_ARTIFACT: ${{ matrix.artifact }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch and identify the public simulator IPA
+        run: |
+          output="$RUNNER_TEMP/launch"
+          gh run download "$CI_PAIR_RUN" --repo "$GITHUB_REPOSITORY" --name "$IPA_ARTIFACT" --dir "$output/stage/bazel-out"
+          gh run download "$CI_GRAPH_RUN" --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$RUNNER_TEMP/graph"
+          chmod +x "$RUNNER_TEMP/graph/citrus-candidate"
+          app=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
+          shasum -a 256 "$app" | tee "$output/ipa-sha256.txt"
+          xcodebuild -version
+      - name: Run the same isolated simulator launch check on this IPA
+        run: |
+          set -o pipefail
+          output="$RUNNER_TEMP/launch"
+          "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" | tee "$output/smoke.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: launch-${{ matrix.builder }}
+          path: |
+            ${{ runner.temp }}/launch/*.log
+            ${{ runner.temp }}/launch/ipa-sha256.txt
+            ${{ runner.temp }}/launch/crashes/*.ips
+          retention-days: 7
