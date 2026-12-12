@@ -421,10 +421,10 @@ enum Command {
         /// Disk the slots' host Cargo target directories may use together (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 200)]
         cache_gib: u64,
-        /// Post-run budget per Docker Desktop Cargo target volume (GiB)
+        /// Post-run budget for a repository's shared Docker Cargo targets (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
         cargo_target_gib: u64,
-        /// Host free space below which to evict idle Docker Desktop Cargo volumes (GiB, 0 disables)
+        /// Host free space below which to evict idle legacy Docker Desktop Cargo volumes (GiB, 0 disables)
         #[arg(long, value_name = "GIB", default_value_t = 32)]
         cargo_target_min_free_gib: u64,
         /// Write bandwidth the pool's checks may use on the cache disk (MiB/s);

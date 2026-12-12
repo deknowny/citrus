@@ -58,16 +58,17 @@ start.
   NAME… [--url KEY=NAME]…` moves the ports named in an env file to a free
   block picked from the run id (`NAME` gets block + its position, `NAME+` is
   added when missing, and `--url` follows the port inside another value).
-- **Checks run in slot trees.** Cargo trusts source modification times and
-  bakes absolute paths into what it builds (`env!("CARGO_MANIFEST_DIR")`). A tree
-  at a new path for every run would recompile the workspace every time, and one
-  shared build directory beside such trees would reuse artifacts that point into
-  trees long gone. So an agent keeps as many slots per repository as it has check
-  slots: each is a tree at a path that never changes, with its own Cargo target
-  directories (every `/citrus-cache/cargo-target*` an image's environment names).
-  A batch claims a free slot, `git checkout`s its commit there (unchanged files
-  keep their times, so Cargo rebuilds exactly what changed) and `git clean -fdx`es
-  what the previous run left. Slots idle for two weeks are deleted.
+- **Checks run in slot trees.** The agent checks out each batch at a stable
+  path and cleans files left by the preceding run. Native checks keep the
+  slot's Cargo target directory and source modification times. Docker checks
+  use `citrus-cargo-registry`, `citrus-cargo-git` and `citrus-build-target`.
+  The target volume has one set of target directories per repository, shared
+  by its slots. A repository lease covers the container and target cleanup.
+  The agent refreshes workspace source modification times before handing the
+  shared target to a batch so Cargo rebuilds workspace artifacts that may
+  reference another slot's absolute path. Dependency artifacts can be reused.
+  Other Docker check caches live in per-repository directories in `citrus-cache`.
+  Slots idle for two weeks are deleted.
 - **A slot is the batch's until its last check ends.** The claim is a `flock`
   on `<cache>/slots/<repo>/<index>.lock`, held from the checkout until the
   batch's executor (and its containers) are gone — waiting for a lane or for
@@ -142,8 +143,9 @@ incremental data; above the total, the least recently used slots' build director
 are emptied; Docker's build cache is kept to 30 GB and images unused for three days
 are dropped. Only caches: a check that needs one rebuilds it.
 
-Docker Desktop's per-slot Cargo volumes have a separate post-run budget,
-`--cargo-target-gib` (12 GiB per volume by default). Over budget, the agent drops
+Docker check targets have a separate post-run budget, `--cargo-target-gib`
+(12 GiB per repository by default, divided among its target directories).
+Over budget, the agent drops
 incremental caches first, then whole Cargo profiles in order of last use
 (the latest access or write to a file in the profile). Cargo rebuilds evicted
 profiles on demand. This is measured in allocated blocks, and files outside
@@ -151,8 +153,8 @@ Cargo profiles are left alone.
 
 On macOS, if the filesystem containing the agent user's home directory has less
 than `--cargo-target-min-free-gib` free (32 GiB by default, 0 to disable), each
-minute the agent tries to remove one Cargo target volume from an idle slot,
-oldest slot first. The slot stays locked during either operation. Docker Desktop
+minute the agent tries to remove one legacy Cargo target volume from an idle slot,
+oldest slot first. The slot stays locked during the operation. Docker Desktop
 may take time to reclaim those blocks on the host.
 
 ### Sharing a machine with production

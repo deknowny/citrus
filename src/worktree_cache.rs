@@ -377,7 +377,13 @@ pub fn status(json: bool) -> Result<i32> {
         if managed
             || legacy.is_some()
             || name.starts_with("citrus-cache-")
-            || matches!(name.as_str(), "citrus-cargo-registry" | "citrus-cargo-git")
+            || matches!(
+                name.as_str(),
+                "citrus-cache"
+                    | "citrus-build-target"
+                    | "citrus-cargo-registry"
+                    | "citrus-cargo-git"
+            )
         {
             add("docker", *bytes, managed);
         }
