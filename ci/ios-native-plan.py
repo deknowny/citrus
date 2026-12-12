@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -17,6 +18,7 @@ from bazel_action_graph import ActionGraph
 from ios_archive import archive_digest
 from ios_catalog import catalog_digest
 from ios_macho import object_digest
+from ios_rust import archive_command, archive_invocation, installed_tools
 
 
 PHASES = {
@@ -25,7 +27,7 @@ PHASES = {
     "resources": {"AssetCatalogCompile", "MetalCompile", "MetallibCompile", "XibCompile", "CopyPng",
                   "CompileInfoPlist", "CompileRootInfoPlist", "IntentGenerate", "Genrule",
                   "ProcessEntitlementsFiles", "ProcessSimulatorEntitlementsFile", "ProcessDEREntitlements"},
-    "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip"},
+    "link": {"CppArchive", "CppLink", "ObjcLink", "CcStrip", "Rustc"},
     "bundles": {"BundleApp", "ProcessAndSign"},
     "ipa": {"BundleApp", "ProcessAndSign", "SwiftStdlibCopy"},
 }
@@ -40,6 +42,13 @@ SWIFT_DRIVER_INPUT = Path(".citrus-host-tools/swiftc")
 SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
 SWIFT_DRIVER_WRAPPER_FLAGS = {
     "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
+}
+APPLE_RULES = Path("build-system/bazel-rules/rules_apple")
+APPLE_PYTHON_TOOL_IMPORTS = {
+    "bundletool": (),
+    "plisttool": (),
+    "swift_stdlib_tool": ("bitcode_strip", "wrapper_common"),
+    "xctoolrunner": ("wrapper_common",),
 }
 
 
@@ -75,11 +84,20 @@ def swift_driver_invocation(graph, action):
     return None
 
 
-def swift_worker_inputs(worker):
-    return {Path(worker), Path(worker + ".runfiles")}
+def tool_wrapper_inputs(tool):
+    return {Path(tool), Path(tool + ".runfiles")}
 
 
-def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False):
+def apple_python_tool(program):
+    name = Path(program).name
+    expected = ("rules_apple+", "tools", name, name)
+    if name in APPLE_PYTHON_TOOL_IMPORTS and Path(program).parts[-4:] == expected:
+        return name
+    return None
+
+
+def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False, native_apple_tools=False,
+                           native_rust=False):
     final = [
         index for index, action in enumerate(graph.actions)
         if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
@@ -98,7 +116,13 @@ def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_dr
         if native_swift_tl and swift_tl_generator(graph, action):
             continue
         driver = swift_driver_invocation(graph, action) if native_swift_driver else None
-        excluded = swift_worker_inputs(driver[0]) if driver else set()
+        excluded = tool_wrapper_inputs(driver[0]) if driver else set()
+        program, *_ = action.get("arguments") or ("",)
+        if native_apple_tools and apple_python_tool(program):
+            excluded.update(tool_wrapper_inputs(program))
+        rust = archive_invocation(graph, action) if native_rust else None
+        if rust:
+            excluded.update(rust[1])
         final.extend(producer for artifact in graph.input_ids(action)
                      if not excluded or graph.artifact(artifact) not in excluded
                      for producer in graph.producers.get(artifact, ()))
@@ -269,6 +293,21 @@ def swift_driver_command(swiftc, configured, stage, developer_dir, sdk, env):
     return argv
 
 
+def apple_tool_command(name, argv, inputs, checkout, env):
+    tool = APPLE_RULES / "tools" / name / f"{name}.py"
+    if not (checkout / tool).is_file():
+        raise ValueError(f"missing checked out Apple tool {tool}")
+    env["PYTHONPATH"] = str(APPLE_RULES)
+    captured_source = Path("external", *Path(argv[0]).parts[-4:]).with_suffix(".py")
+    inputs.difference_update(tool_wrapper_inputs(argv[0]) | {captured_source})
+    sources = {tool}
+    for package in APPLE_PYTHON_TOOL_IMPORTS[name]:
+        sources.update(path.relative_to(checkout) for path in
+                       (checkout / APPLE_RULES / "tools" / package).glob("*.py"))
+    inputs.update(sources)
+    return [sys.executable, "-B", str(tool), *argv[1:]], sources
+
+
 def stage_input(relative, reference, stage, replacements, materialize=False):
     source = reference / relative
     for parent in (relative, *relative.parents):
@@ -310,8 +349,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     inputs_to_stage = set()
     catalog_files = set()
     native_sources = set()
+    swift_tl_staged = False
     sdk_aliases = set()
     swiftc = None
+    rust_tools = None
+    rust_tool_inputs = {}
     checkout = Path.cwd()
     filelists = linker_filelists(graph, selected)
     for index in selected:
@@ -326,9 +368,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         outputs = sorted(map(str, graph.outputs(action)))
         if swift_tl_generator(graph, action):
             (compiler, generator), sources = swift_tl_actions(checkout, stage, outputs, tools_env)
-            if not native_sources:
+            if not swift_tl_staged:
                 actions.append(compiler)
-                native_sources = sources
+                native_sources.update(sources)
+                swift_tl_staged = True
             actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
@@ -344,22 +387,37 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 # actions. Generic Genrules configure their own SDK.
                 env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
             driver = swift_driver_invocation(graph, action)
-            if driver:
+            rust = archive_invocation(graph, action)
+            if rust:
+                configured, replaced = rust
+                if rust_tools is None:
+                    rust_tools = installed_tools(checkout, tools_env)
+                argv, tool_inputs = archive_command(configured, rust_tools, stage, env)
+                rust_tool_inputs.update(tool_inputs)
+                inputs.difference_update(replaced)
+                native_sources.update(path for path in inputs if path.parts[0] not in {"external", "bazel-out"})
+                inputs.update(tool_inputs)
+            elif driver:
                 if swiftc is None:
                     swiftc = subprocess.check_output(
                         ["/usr/bin/xcrun", "--find", "swiftc"], env=tools_env, text=True,
                     ).strip()
-                inputs.difference_update(swift_worker_inputs(driver[0]))
+                inputs.difference_update(tool_wrapper_inputs(driver[0]))
                 inputs.add(SWIFT_DRIVER_INPUT)
                 argv = swift_driver_command(swiftc, driver, stage, developer_dir, sdk, env)
                 version = env.get("XCODE_VERSION_OVERRIDE", "").replace(".", "_")
                 sdk_aliases.add(f"__bazel_developer_dir_{version}" if version else "__bazel_developer_dir")
             else:
                 argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
-                program = Path(argv[0])
-                if not program.is_absolute():
-                    inputs.add(program)
-                    argv[0] = str(stage / program)
+                apple_tool = apple_python_tool(argv[0])
+                if apple_tool:
+                    argv, sources = apple_tool_command(apple_tool, argv, inputs, checkout, env)
+                    native_sources.update(sources)
+                else:
+                    program = Path(argv[0])
+                    if not program.is_absolute():
+                        inputs.add(program)
+                        argv[0] = str(stage / program)
             execute_bits = {}
             for name in outputs:
                 original = reference / name
@@ -376,12 +434,15 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     stage.mkdir(mode=0o700)
     for artifact in sorted(native_sources):
         stage_input(artifact, checkout, stage, {})
-    for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT},
+    for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT} - rust_tool_inputs.keys(),
                            key=lambda path: (len(path.parts), path)):
         stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
     if swiftc is not None:
         (stage / SWIFT_DRIVER_INPUT.parent).mkdir(parents=True, exist_ok=True)
         (stage / SWIFT_DRIVER_INPUT).symlink_to(swiftc)
+    for relative, source in sorted(rust_tool_inputs.items()):
+        (stage / relative.parent).mkdir(parents=True, exist_ok=True)
+        (stage / relative).symlink_to(source)
     for name in sorted(sdk_aliases):
         (stage / name).symlink_to(developer_dir, target_is_directory=True)
     xcode = subprocess.check_output(
