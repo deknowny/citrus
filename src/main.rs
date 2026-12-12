@@ -1662,6 +1662,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 key,
                 force,
                 jobs,
+                priority: None,
                 paths,
             })?;
             if detach || run.finished() {
@@ -3090,6 +3091,7 @@ fn integrate_command(
                     .and_then(|value| value.parse().ok())
                     .unwrap_or_else(default_jobs)
                     .max(1),
+                priority: None,
                 paths: None,
             })?;
             let run = if run.finished() {
