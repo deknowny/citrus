@@ -99,3 +99,24 @@ begin
     assert not exists(select from citrus.jobs where run='prefer' and 'borrowed'=any(requires));
 end $$;
 rollback;
+
+begin;
+insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
+ ('shrink','test','abc','test','pin');
+insert into citrus.jobs(run,check_name,resource_class) values ('shrink','misc.clippy','cargo');
+insert into borrowed.offers(run,check_name,pack,exe) values ('shrink','misc.clippy','tree','pin');
+set local role citrus_borrowed;
+do $$
+declare a text; b text;
+begin
+    a:=borrowed.take_slot(8,2,1,false,'v')->>'ticket';
+    assert a is not null;
+    assert borrowed.report_slot(a,'return',1,4,1);
+    b:=borrowed.take_slot(8,2,1,false,'v')->>'ticket';
+    assert b is not null and a<>b;
+    assert not borrowed.report_slot(a,'pass',1,8,2);
+    assert borrowed.report_slot(b,'return',1,4,1);
+    assert borrowed.take_slot(4,1,0,false,'v') is null;
+end $$;
+reset role;
+rollback;

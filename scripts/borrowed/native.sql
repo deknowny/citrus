@@ -9,6 +9,7 @@ create table if not exists borrowed.offers (
     primary key(run,check_name),
     foreign key(run,check_name) references citrus.jobs on delete cascade
 );
+alter table borrowed.offers add column if not exists capacity_retry boolean not null default false;
 -- Home periodically offers at most the free slots to the laptop first.
 -- Remember original requirements and relinquish the preference on claim,
 -- expiry or loss of eligibility. Never reserve a release, a retry or a DB suite.
@@ -79,6 +80,21 @@ begin
     ok:=borrowed.report(token,action,elapsed);
     if action='beat' and ok then
         update borrowed.inputs set last_beat=now() where ticket=token::uuid;
+    end if;
+    -- A lost lane is not an executor failure. Allow one fresh ticket for
+    -- this snapshot after a 3 -> 2/1 or 2 -> 1 contraction. Never re-offer
+    -- on a pause, expiry, ordinary failure or invalid capacity report.
+    if ok and action='return' and (cpus_in,slots_in) in ((2,1),(4,1),(6,1),(8,1),(8,2),(13,1),(13,2)) then
+        with retry as (
+            update borrowed.offers o set capacity_retry=true
+            from borrowed.inputs i join citrus.jobs j using(run,check_name)
+            where i.ticket=token::uuid and i.worker_slot>=slots_in
+              and o.run=i.run and o.check_name=i.check_name and not o.capacity_retry
+              and j.state='queued' and j.agent is null and j.resource_class='cargo'
+            returning o.run,o.check_name
+        )
+        delete from borrowed.inputs i using retry r
+        where i.run=r.run and i.check_name=r.check_name and i.ticket=token::uuid;
     end if;
     -- A drop can leave all remaining slots busy, with no poll to publish capacity.
     if ok and (cpus_in,slots_in) in ((0,0),(2,1),(4,1),(6,1),(8,1),(8,2),(13,1),(13,2),(13,3)) then
