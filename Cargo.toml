@@ -21,7 +21,7 @@ anyhow = "1"
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 hex = "0.4"
 # Check bodies in the embedded VM with native Unix process groups.
-hrust = { git = "https://github.com/deknowny/hrust", rev = "4863ca064d081b51f2de7f69e46b9643df17b139", features = ["unix-process"] }
+hrust = { git = "https://github.com/deknowny/hrust", rev = "db7d88a28cf9b89c31e65fe4f623c381edeb613b", features = ["unix-process"] }
 libc = "0.2"
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
