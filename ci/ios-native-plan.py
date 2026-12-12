@@ -464,6 +464,30 @@ def fuse_simulator_bundle(actions, stage, target):
     actions.remove(bundle)
 
 
+def preserve_generated_resource_permissions(graph, selected, actions):
+    """Match the bundle modes of resources materialized by Bazel actions."""
+    resources = {
+        path for index in selected if graph.actions[index]["mnemonic"] in PHASES["resources"]
+        for path in graph.outputs(graph.actions[index])
+    }
+    writes = {name: action["write"] for action in actions if "write" in action for name in action["outputs"]}
+    for index in selected:
+        action = graph.actions[index]
+        if action["mnemonic"] != "BundleApp":
+            continue
+        _, control = action["arguments"]
+        generated = writes[control]
+        contents = json.loads(generated["content"])
+        changed = False
+        for file in contents.get("bundle_merge_files", []):
+            path = Path(file["src"])
+            if not file.get("executable", False) and any(parent in resources for parent in (path, *path.parents)):
+                file["executable"] = True
+                changed = True
+        if changed:
+            generated["content"] = json.dumps(contents, separators=(",", ":"))
+
+
 def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",), replacements=None,
                app_target=None, sdk_platform="iPhoneSimulator", build_number=None, app_version=None, reuse_capture=False,
                fuse_bundle=False):
@@ -647,6 +671,8 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                 inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
 
     stage.mkdir(mode=0o700)
+    if reference is None and sdk_platform == "iPhoneSimulator":
+        preserve_generated_resource_permissions(graph, selected, actions)
     if fuse_bundle:
         fuse_simulator_bundle(actions, stage, app_target)
         tool = stage / BUNDLE_DIRECTORY_TOOL
