@@ -407,23 +407,33 @@ impl Queue {
             .filter(|entry| entry.started.is_some())
             .count();
         let free = capacity.max(1).saturating_sub(running);
-        waiting_order(&self.entries)
+        waiting_order(&self.lane, &self.entries, now())
             .iter()
             .take(free)
             .any(|entry| entry.id == id)
     }
 }
 
-/// Waiters in the order they start.
-pub fn waiting_order(entries: &[Entry]) -> Vec<&Entry> {
+/// In the ad hoc queue, stop letting fresh builds overtake checks
+/// after half an hour. This rank never propagates to the iOS lock or
+/// the pool, and merge and release work still takes precedence.
+fn rank(lane: &str, entry: &Entry, at: f64) -> i32 {
+    if lane == "heavy" && entry.priority <= 10 && at - entry.enqueued >= 1800.0 {
+        OWNER_BUILD
+    } else {
+        entry.priority
+    }
+}
+
+/// Waiters in the order they start, with one timestamp for the whole sort.
+fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry> {
     let mut waiting: Vec<&Entry> = entries
         .iter()
         .filter(|entry| entry.started.is_none())
         .collect();
     waiting.sort_by(|left, right| {
-        right
-            .priority
-            .cmp(&left.priority)
+        rank(lane, right, at)
+            .cmp(&rank(lane, left, at))
             .then(left.enqueued.total_cmp(&right.enqueued))
             .then(left.id.cmp(&right.id))
     });
@@ -898,12 +908,12 @@ pub fn run(request: &Request) -> Result<i32> {
         let ahead: Vec<String> = queue
             .entries
             .iter()
-            .filter(|entry| entry.id != id)
-            .filter(|entry| {
-                entry.started.is_some()
-                    || entry.priority > request.priority
-                    || (entry.priority == request.priority && entry.enqueued < enqueued)
-            })
+            .filter(|entry| entry.started.is_some())
+            .chain(
+                waiting_order(request.lane, &queue.entries, at)
+                    .into_iter()
+                    .take_while(|entry| entry.id != id),
+            )
             .map(|entry| {
                 format!(
                     "{} ({}{})",
@@ -1144,7 +1154,10 @@ pub fn states() -> Vec<LaneState> {
                     .filter(|entry| entry.started.is_some())
                     .cloned()
                     .collect(),
-                waiting: waiting_order(&entries).into_iter().cloned().collect(),
+                waiting: waiting_order(&lane, &entries, now())
+                    .into_iter()
+                    .cloned()
+                    .collect(),
                 lane,
             })
         })
@@ -2046,11 +2059,36 @@ mod tests {
             entry("check-b", 0, 2.0, false),
             entry("release", 20, 4.0, false),
         ];
-        let order: Vec<&str> = waiting_order(&entries)
+        let order: Vec<&str> = waiting_order("mac-xcode", &entries, 5.0)
             .iter()
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(order, ["owner", "release", "check-a", "check-b"]);
+    }
+
+    #[test]
+    fn harness_heavy_aging_is_local_and_preserves_delivery_priority() {
+        let entries = vec![
+            entry("owner", OWNER_BUILD, 1799.0, false),
+            entry("old", 0, 0.0, false),
+            entry("new", 0, 1790.0, false),
+            entry("merge", MERGE_QUEUE, 1800.0, false),
+            entry("release", RELEASE, 1800.0, false),
+        ];
+        let order = |lane: &str, at| {
+            waiting_order(lane, &entries, at)
+                .into_iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        let normal = ["release", "merge", "owner", "old", "new"];
+        assert_eq!(order("heavy", 1799.0), normal);
+        assert_eq!(order("mac-xcode", 1800.0), normal);
+        assert_eq!(
+            order("heavy", 1800.0),
+            ["release", "merge", "old", "owner", "new"]
+        );
+        assert_eq!(entries[1].priority, 0);
     }
 
     #[test]
