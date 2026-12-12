@@ -6448,6 +6448,155 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn merge_train_checks_ahead_and_resumes_after_a_restart() {
+    use std::os::fd::AsRawFd;
+
+    let checks = ["a", "b", "c", "d"]
+        .map(|name| {
+            format!(
+                "#[paths(\"proof/{name}\")]\ncheck {name} {{ run!(\"sh proof.sh {name}\")?; }}\n"
+            )
+        })
+        .join("\n");
+    let project = Project::v2(&format!("#![citrus(2)]\n{checks}"));
+    project.write(
+        "proof.sh",
+        r#"echo "$1" >> "$TRAIN_DIR/executions"
+if test "$1" = b; then
+    for i in $(seq 1 800); do
+        test ! -f "$TRAIN_DIR/release" || exit 1
+        sleep 0.1
+    done
+    exit 2
+fi
+"#,
+    );
+    project.commit("checks for the merge train");
+    let origin = with_origin(&project);
+    let queue = tempfile::tempdir().unwrap();
+    let control = tempfile::tempdir().unwrap();
+    let branches = ["a", "b", "c", "d"].map(|name| {
+        branch_with(
+            &project,
+            &format!("train-{name}"),
+            &format!("proof/{name}"),
+            name,
+        )
+    });
+
+    // Queue all four branches before starting the process the test will restart.
+    let state = project.root().join(".git/citrus");
+    fs::create_dir_all(&state).unwrap();
+    let lock = fs::File::create(state.join("queue.lock")).unwrap();
+    // SAFETY: this test owns the descriptor and keeps it through all four adds.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let started = Instant::now();
+    let queued = branches.each_ref().map(|branch| {
+        let (entry, code) = citrus_at(branch, queue.path(), &["queue", "add"]);
+        assert_eq!(code, 0, "{entry}");
+        entry["queue"]["id"].as_str().unwrap().to_owned()
+    });
+    drop(lock);
+
+    let log_path = queue.path().join("queue.log");
+    let start_processor = || {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        citrus_command()
+            .current_dir(project.root())
+            .env("CITRUS_QUEUE_DIR", queue.path())
+            .env("CITRUS_QUEUE_BATCH_SIZE", "2")
+            .env("TRAIN_DIR", control.path())
+            .args(["queue", "work"])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap()
+    };
+    let mut processor = start_processor();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let (front, next) = loop {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        let runs = fs::read_to_string(control.path().join("executions")).unwrap_or_default();
+        if runs.lines().any(|entry| entry == "b")
+            && let Some(next) = log
+                .lines()
+                .find(|line| line.contains("checking ahead of the base"))
+                .and_then(|line| line.split_whitespace().last())
+        {
+            let (listed, _) = citrus_at(&branches[0], queue.path(), &["queue"]);
+            let front = listed["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == queued[0])
+                .unwrap();
+            assert_eq!(front["state"], "checking", "{listed}");
+            break (front["run"].as_str().unwrap().to_owned(), next.to_owned());
+        }
+        assert!(Instant::now() < deadline, "{log}\n{runs}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (checked, code) = citrus_at(&branches[2], queue.path(), &["wait", &next]);
+    assert_eq!(code, 0, "{checked}");
+    assert_eq!(checked["run"]["state"], "passed", "{checked}");
+    let (blocked, _) = citrus_at(&branches[0], queue.path(), &["show", &front]);
+    assert_eq!(blocked["run"]["state"], "running", "{blocked}");
+
+    processor.kill().unwrap();
+    processor.wait().unwrap();
+    let mut restarted = start_processor();
+    fs::write(control.path().join("release"), "").unwrap();
+    assert!(restarted.wait().unwrap().success());
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains(&format!("run {front} failed")), "{log}");
+    let proofs = fs::read_to_string(control.path().join("executions")).unwrap();
+    for green in ["a", "c", "d"] {
+        assert_eq!(
+            proofs.lines().filter(|line| *line == green).count(),
+            1,
+            "{proofs}\n{log}"
+        );
+    }
+    let (listed, _) = citrus_at(&branches[0], queue.path(), &["queue"]);
+    for (index, id) in queued.iter().enumerate() {
+        let row = listed["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == *id)
+            .unwrap();
+        assert_eq!(
+            row["state"],
+            if index == 1 { "failed" } else { "merged" },
+            "{listed}"
+        );
+    }
+    let landed = Command::new("git")
+        .current_dir(origin)
+        .args(["log", "--format=%s", "main"])
+        .output()
+        .unwrap();
+    let landed = String::from_utf8_lossy(&landed.stdout);
+    assert!(
+        landed.contains("train-d") && !landed.contains("train-b"),
+        "{landed}"
+    );
+    eprintln!(
+        "merge train: {:.2}s, {} check runs; {} red executions",
+        started.elapsed().as_secs_f64(),
+        log.lines()
+            .filter(|line| line.contains(": run r-") || line.contains("checking ahead of the base"))
+            .count(),
+        proofs.lines().filter(|line| *line == "b").count(),
+    );
+}
+
+#[test]
 fn the_queue_cancels_a_slow_combined_check_and_checks_both_halves() {
     let project = Project::new(
         r#"

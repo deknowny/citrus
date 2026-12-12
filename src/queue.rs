@@ -10,7 +10,8 @@
 //!
 //! The state lives in the store, one row per branch commit, and moves only
 //! through `Store::queue_move`: asking again after a lost terminal returns the
-//! same row, and a processor that stopped is replaced by the next caller.
+//! same row. The next batch can check in a second checkout against the
+//! current candidate. A replacement processor follows the saved checks.
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -20,6 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::exec::Context;
@@ -490,7 +492,7 @@ pub fn work(context: &Context) -> Result<()> {
             .filter(|entry| entry.base == base)
             .take(batch_size())
             .collect();
-        if let Err(error) = land(context, &base, batch.clone()) {
+        if let Err(error) = land(context, &base, batch.clone(), true) {
             log(&format!("batch failed outside its checks: {error:#}"));
             for entry in &batch {
                 context.store.queue_move(
@@ -518,8 +520,231 @@ struct Outcome {
     error: String,
 }
 
+// Each checkout keeps one exact merge commit and its check's idempotency key.
+// This also covers a restart after spawning the detached run, before its ID
+// makes it back to the processor.
+#[derive(Deserialize, Serialize)]
+struct SavedBatch {
+    id: String,
+    tip: String,
+    head: String,
+    entries: Vec<String>,
+}
+
+impl SavedBatch {
+    fn run_key(&self) -> String {
+        format!("queue-batch:{}", self.id)
+    }
+}
+
+type PreparedBatch = (PathBuf, SavedBatch, Vec<QueueEntry>);
+const QUEUE_SLOTS: [&str; 2] = ["queue", "queue-next"];
+
+fn batch_key(tree: &Path) -> String {
+    format!("queue-checkout:{}", tree.display())
+}
+
+fn read_batch(context: &Context, tree: &Path) -> Result<Option<SavedBatch>> {
+    context
+        .store
+        .fact(&batch_key(tree))?
+        .filter(|(value, _)| !value.is_empty())
+        .map(|(value, _)| serde_json::from_str(&value).map_err(Into::into))
+        .transpose()
+}
+
+fn clear_batch(context: &Context, tree: &Path) -> Result<()> {
+    context.store.set_fact(&batch_key(tree), "")
+}
+
+fn resume_batch(
+    context: &Context,
+    tip: &str,
+    entries: &[QueueEntry],
+) -> Result<Option<PreparedBatch>> {
+    for slot in QUEUE_SLOTS {
+        let tree = dir(context).join(slot);
+        let Some(batch) = read_batch(context, &tree)? else {
+            continue;
+        };
+        let len = batch.entries.len();
+        if len == 0
+            || batch.tip != tip
+            || len > entries.len()
+            || !batch
+                .entries
+                .iter()
+                .zip(entries)
+                .all(|(id, entry)| *id == entry.id)
+            || git_in(&tree, &["rev-parse", "HEAD"]).as_deref().ok() != Some(batch.head.as_str())
+        {
+            continue;
+        }
+        if let Some(run) = context.store.run_by_key(&batch.run_key())? {
+            let run = context.reconcile(run)?;
+            if run.finished() && !matches!(run.state.as_str(), "passed" | "failed") {
+                continue;
+            }
+        }
+        return Ok(Some((tree, batch, entries[..len].to_vec())));
+    }
+    Ok(None)
+}
+
+/// The second checkout is only planning ahead. It never interrupts the first
+/// or a check that might become the next one after the first batch lands.
+fn queue_slot(
+    context: &Context,
+    active: Option<&Path>,
+    foreground: bool,
+) -> Result<Option<&'static str>> {
+    let mut stale = None;
+    for slot in QUEUE_SLOTS {
+        let tree = dir(context).join(slot);
+        if active == Some(tree.as_path()) {
+            continue;
+        }
+        if let Some(batch) = read_batch(context, &tree)?
+            && let Some(run) = context.store.run_by_key(&batch.run_key())?
+        {
+            let run = context.reconcile(run)?;
+            if !run.finished() {
+                stale.get_or_insert((slot, run));
+                continue;
+            }
+        }
+        return Ok(Some(slot));
+    }
+    if let Some((slot, run)) = stale.filter(|_| foreground) {
+        context.cancel(&run)?;
+        return Ok(Some(slot));
+    }
+    Ok(None)
+}
+
+fn prepare_batch(
+    context: &Context,
+    base: &str,
+    branch: &str,
+    tip: &str,
+    entries: Vec<QueueEntry>,
+    slot: &str,
+    speculative: bool,
+) -> Result<Option<PreparedBatch>> {
+    let store = &context.store;
+    let tree = tree_at(context, slot, tip)?;
+    clear_batch(context, &tree)?;
+    let mut merged = Vec::new();
+    for entry in entries {
+        let Some(entry) = store.queue_entry(&entry.id)? else {
+            continue;
+        };
+        if !matches!(entry.state.as_str(), "queued" | "checking") {
+            continue;
+        }
+        if git_in(&tree, &["merge-base", "--is-ancestor", &entry.commit, tip]).is_ok() {
+            if speculative {
+                return Ok(None);
+            }
+            finish_landed(context, &entry, tip, "already on the base")?;
+            continue;
+        }
+        let message = format!(
+            "Merge {} into {branch} (citrus queue {})",
+            entry.branch, entry.id
+        );
+        let merge = crate::repo::git()
+            .arg("-C")
+            .arg(&tree)
+            .args([
+                "merge",
+                "--no-edit",
+                "--quiet",
+                "-m",
+                &message,
+                &entry.commit,
+            ])
+            .output()?;
+        if !merge.status.success() {
+            let files =
+                git_in(&tree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let _ = git_in(&tree, &["merge", "--abort"]);
+            if speculative {
+                return Ok(None);
+            }
+            let ahead = if merged.is_empty() {
+                String::new()
+            } else {
+                " (or a branch ahead of it in the queue)".to_owned()
+            };
+            store.queue_move(
+                &entry.id,
+                &["queued", "checking"],
+                "conflict",
+                &format!(
+                    "conflicts with {base}{ahead}: {}; run citrus integrate, resolve, queue again",
+                    files.lines().collect::<Vec<_>>().join(", ")
+                ),
+            )?;
+            log(&format!("{} conflicts", entry.id));
+            continue;
+        }
+        merged.push(entry);
+    }
+    if merged.is_empty() {
+        return Ok(None);
+    }
+    let batch = SavedBatch {
+        id: format!(
+            "b-{}-{:04x}",
+            crate::report::compact_utc(now()),
+            crate::exec::random16()
+        ),
+        tip: tip.to_owned(),
+        head: git_in(&tree, &["rev-parse", "HEAD"])?,
+        entries: merged.iter().map(|entry| entry.id.clone()).collect(),
+    };
+    store.set_fact(&batch_key(&tree), &serde_json::to_string(&batch)?)?;
+    Ok(Some((tree, batch, merged)))
+}
+
+fn check_next(context: &Context, base: &str, tip: &str, active: &Path) -> Result<bool> {
+    let next: Vec<_> = context
+        .store
+        .queue_in(&["queued"])?
+        .into_iter()
+        .filter(|entry| entry.base == base)
+        .take(batch_size())
+        .collect();
+    if next.is_empty() {
+        return Ok(false);
+    }
+    if let Some((tree, batch, _)) = resume_batch(context, tip, &next)? {
+        start_check(context, &tree, &batch)?;
+        return Ok(true);
+    }
+    let Some(slot) = queue_slot(context, Some(active), false)? else {
+        return Ok(false);
+    };
+    let (_, branch) = crate::integrate::split_base(context, base);
+    if let Some((tree, batch, _)) = prepare_batch(context, base, &branch, tip, next, slot, true)? {
+        let run = start_check(context, &tree, &batch)?;
+        log(&format!(
+            "{}: checking ahead of the base at {} in run {run}",
+            batch.id,
+            &tip[..12]
+        ));
+    }
+    Ok(true)
+}
+
 /// Merge `entries` onto the tip of `base`, check, push; halve a red batch.
-fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<()> {
+fn land(
+    context: &Context,
+    base: &str,
+    mut entries: Vec<QueueEntry>,
+    lookahead: bool,
+) -> Result<()> {
     let store = &context.store;
     let (remote, branch) = crate::integrate::split_base(context, base);
     let remote = remote.context("the queue lands on a remote base")?;
@@ -527,66 +752,29 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
     for attempt in 1..=PUSH_ATTEMPTS {
         git_in(&context.repo.root, &["fetch", "--quiet", &remote, &branch])?;
         let tip = git_in(&context.repo.root, &["rev-parse", base])?;
-        let tree = tree_at(context, "queue", &tip)?;
-        let mut merged = Vec::new();
-        for entry in entries {
-            let Some(entry) = store.queue_entry(&entry.id)? else {
-                continue;
-            };
-            if !matches!(entry.state.as_str(), "queued" | "checking") {
-                continue;
-            }
-            if git_in(&tree, &["merge-base", "--is-ancestor", &entry.commit, &tip]).is_ok() {
-                finish_landed(context, &entry, &tip, "already on the base")?;
-                continue;
-            }
-            let message = format!(
-                "Merge {} into {branch} (citrus queue {})",
-                entry.branch, entry.id
-            );
-            let merge = crate::repo::git()
-                .arg("-C")
-                .arg(&tree)
-                .args([
-                    "merge",
-                    "--no-edit",
-                    "--quiet",
-                    "-m",
-                    &message,
-                    &entry.commit,
-                ])
-                .output()?;
-            if !merge.status.success() {
-                let files =
-                    git_in(&tree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-                let _ = git_in(&tree, &["merge", "--abort"]);
-                let ahead = if merged.is_empty() {
-                    String::new()
-                } else {
-                    " (or a branch ahead of it in the queue)".to_owned()
-                };
-                store.queue_move(
-                    &entry.id,
-                    &["queued", "checking"],
-                    "conflict",
-                    &format!(
-                        "conflicts with {base}{ahead}: {}; run citrus integrate, resolve, queue again",
-                        files.lines().collect::<Vec<_>>().join(", ")
-                    ),
-                )?;
-                log(&format!("{} conflicts", entry.id));
-                continue;
-            }
-            merged.push(entry);
-        }
-        if merged.is_empty() {
+        let current: Vec<QueueEntry> = entries
+            .iter()
+            .map(|entry| store.queue_entry(&entry.id))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .filter(|entry| matches!(entry.state.as_str(), "queued" | "checking"))
+            .collect();
+        if current.is_empty() {
             return Ok(());
         }
-        let batch = format!(
-            "b-{}-{:04x}",
-            crate::report::compact_utc(now()),
-            crate::exec::random16()
-        );
+        let prepared = match resume_batch(context, &tip, &current)? {
+            Some(candidate) => Some(candidate),
+            None => {
+                let slot = queue_slot(context, None, true)?.context("no queue checkout")?;
+                prepare_batch(context, base, &branch, &tip, current, slot, false)?
+            }
+        };
+        let Some((tree, saved, mut merged)) = prepared else {
+            return Ok(());
+        };
+        let batch = &saved.id;
+        let head = &saved.head;
         let names: Vec<&str> = merged.iter().map(|entry| entry.branch.as_str()).collect();
         log(&format!(
             "{batch}: {} on {} ({})",
@@ -609,8 +797,7 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
                     &tip[..12]
                 ),
             )?;
-            store.queue_set(&entry.id, "batch", &batch)?;
-            store.queue_set(&entry.id, "run", "")?;
+            store.queue_set(&entry.id, "batch", batch)?;
         }
         if let Err(error) = crate::batch::observe(context, base, &merged) {
             log(&format!("batch alert: {error:#}"));
@@ -622,21 +809,32 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
                 units.push(unit);
             }
         }
-        let head = git_in(&tree, &["rev-parse", "HEAD"])?;
         let deadline = split_after(context).filter(|_| merged.len() > 1);
-        let outcome = check(context, &tree, &tip, &head, &units, &merged, deadline)?;
+        let outcome = check(
+            context,
+            lookahead.then_some(base),
+            &tree,
+            &saved,
+            &units,
+            &merged,
+            deadline,
+        )?;
         log(&format!("{batch}: run {} {}", outcome.run, outcome.state));
         if outcome.state == "passed" {
-            let pushed = push(&tree, &remote, &branch)?;
+            anyhow::ensure!(
+                git_in(&tree, &["rev-parse", "HEAD"])? == *head,
+                "batch checkout moved after checks"
+            );
+            let pushed = push(&tree, &remote, &branch, head)?;
             if pushed.status.success() {
                 log(&format!("{batch}: pushed {} to {base}", &head[..12]));
                 for entry in &merged {
-                    finish_landed(context, entry, &head, &format!("merged as {}", &head[..12]))?;
+                    finish_landed(context, entry, head, &format!("merged as {}", &head[..12]))?;
                 }
                 // Its prebuild goes on: the release of `head` waits for it.
                 return Ok(());
             }
-            prebuild_cancel(Some(&head));
+            prebuild_cancel(Some(head));
             let error = String::from_utf8_lossy(&pushed.stderr).into_owned();
             if !crate::integrate::base_moved(&error) {
                 bail!("git push failed: {}", error.trim());
@@ -649,9 +847,10 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
         }
         // Not landed: what its prebuild builds is never used (a later batch of the same
         // inputs finds it by key), so the builder is free for the next one.
-        prebuild_cancel(Some(&head));
+        prebuild_cancel(Some(head));
         if !matches!(outcome.state.as_str(), "failed" | "timed out") && !retried {
             // The run itself broke (lost worker, pool error): once more.
+            clear_batch(context, &tree)?;
             retried = true;
             entries = merged;
             continue;
@@ -692,9 +891,9 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
             merged.len(),
             rest.len()
         ));
-        land(context, base, merged)?;
+        land(context, base, merged, false)?;
         advance_releases(context)?;
-        return land(context, base, rest);
+        return land(context, base, rest, false);
     }
     for entry in &entries {
         store.queue_move(
@@ -720,19 +919,24 @@ fn finish_landed(context: &Context, entry: &QueueEntry, commit: &str, note: &str
     Ok(())
 }
 
-/// Check the merged batch in `tree` against `tip`, reusing what is proven; the images of
-/// `units` at `head` build beside the checks (`prebuild_poll`).
-fn check(
-    context: &Context,
-    tree: &Path,
-    tip: &str,
-    head: &str,
-    units: &[String],
-    entries: &[QueueEntry],
-    deadline: Option<Duration>,
-) -> Result<Outcome> {
+fn start_check(context: &Context, tree: &Path, batch: &SavedBatch) -> Result<String> {
+    let expected = git_in(tree, &["rev-parse", &format!("{}^{{tree}}", batch.head)])?;
+    let key = batch.run_key();
+    if let Some(run) = context.store.run_by_key(&key)? {
+        anyhow::ensure!(
+            run.snapshot == expected,
+            "saved check covered a different tree"
+        );
+        return Ok(run.id);
+    }
+    anyhow::ensure!(
+        crate::repo::Repo::discover_at(tree)?.snapshot()? == expected,
+        "batch checkout changed before its check"
+    );
     let mut command = citrus_in(tree)?;
-    command.args(["run", "--base", tip, "--detach", "--json"]);
+    command.args([
+        "run", "--base", &batch.tip, "--key", &key, "--detach", "--json",
+    ]);
     let priority = std::env::var("CITRUS_RUN_PRIORITY")
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
@@ -754,6 +958,24 @@ fn check(
             )
         })?
         .to_owned();
+    anyhow::ensure!(
+        value["run"]["snapshot"] == expected,
+        "batch check started on a different tree"
+    );
+    Ok(run)
+}
+
+/// Check the current batch and let the next check start against its exact head.
+fn check(
+    context: &Context,
+    next_base: Option<&str>,
+    tree: &Path,
+    batch: &SavedBatch,
+    units: &[String],
+    entries: &[QueueEntry],
+    deadline: Option<Duration>,
+) -> Result<Outcome> {
+    let run = start_check(context, tree, batch)?;
     for entry in entries {
         context.store.queue_set(&entry.id, "run", &run)?;
     }
@@ -769,8 +991,13 @@ fn check(
     });
     let started = Instant::now();
     let mut prebuild_started = units.is_empty() || !prebuild_enabled();
-    let checking_since = now() as i64;
+    let checking_since = context
+        .store
+        .run(&run)?
+        .context("batch run disappeared")?
+        .started;
     let mut timed_out = false;
+    let mut next_started = false;
     loop {
         if child.try_wait()?.is_some() {
             break;
@@ -786,13 +1013,25 @@ fn check(
             }
         }
         if !prebuild_started && !timed_out {
-            match prebuild_poll(context, tree, checking_since, head, units) {
+            match prebuild_poll(context, tree, checking_since, &batch.head, units) {
                 Ok(started) => prebuild_started = started,
                 Err(error) => {
                     log(&format!("prebuild of {}: {error:#}", units.join(", ")));
                     prebuild_started = true;
                 }
             }
+        }
+        if let Some(base) = next_base
+            && !next_started
+            && !timed_out
+        {
+            next_started = match check_next(context, base, &batch.head, tree) {
+                Ok(started) => started,
+                Err(error) => {
+                    log(&format!("next batch: {error:#}"));
+                    true
+                }
+            };
         }
         if let Err(error) = advance_releases(context) {
             log(&format!("releases: {error:#}"));
@@ -843,8 +1082,8 @@ fn check(
     Ok(Outcome { state, run, error })
 }
 
-/// `git push HEAD:<branch>` without force; remote failures are retried.
-fn push(tree: &Path, remote: &str, branch: &str) -> Result<std::process::Output> {
+/// Push the checked commit without force; remote failures are retried.
+fn push(tree: &Path, remote: &str, branch: &str, head: &str) -> Result<std::process::Output> {
     let mut delay = 2;
     loop {
         let output = crate::repo::git()
@@ -857,7 +1096,7 @@ fn push(tree: &Path, remote: &str, branch: &str) -> Result<std::process::Output>
                 "--no-follow-tags",
                 "--recurse-submodules=no",
                 remote,
-                &format!("HEAD:{branch}"),
+                &format!("{head}:{branch}"),
             ])
             .output()?;
         let error = String::from_utf8_lossy(&output.stderr);
