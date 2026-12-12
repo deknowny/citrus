@@ -1,0 +1,46 @@
+vmType: vz
+arch: aarch64
+cpus: @CPU@
+memory: "@MEM@GiB"
+disk: "28GiB"
+images:
+- location: "@SEED@/ubuntu.img"
+  arch: aarch64
+  digest: "sha256:@IMAGE@"
+mountType: virtiofs
+mounts:
+- location: "@SEED@"
+  mountPoint: "/mnt/citrus-seed"
+  writable: false
+containerd:
+  system: false
+  user: false
+ssh:
+  localPort: 59227
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  overVsock: true
+networkOpts:
+  hostLoopback: false
+hostResolver:
+  enabled: false
+propagateProxyEnv: false
+portForwards:
+- guestPortRange: [1,65535]
+  ignore: true
+provision:
+- mode: dependency
+  skipDefaultDependencyResolution: true
+  script: |
+    #!/bin/sh
+    exit 0
+- mode: system
+  script: |
+    #!/bin/bash
+    exec /bin/bash /mnt/citrus-seed/bootstrap-guest
+probes:
+- script: |
+    #!/bin/sh
+    sudo /usr/local/bin/docker info --format '{{.ServerVersion}}'
+  hint: "See the guest service citrus-docker."

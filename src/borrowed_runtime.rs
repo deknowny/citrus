@@ -1,0 +1,414 @@
+//! Download fixed runtime files on the borrowed TLS connection. Execution is
+//! a separate operation owned by the installed broker, under runtime.sb.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+const MIB: usize = 1 << 20;
+const FILES: [(&str, &str, usize, u32); 6] = [
+    ("limactl", "bin/limactl", 96 * MIB, 0o500),
+    (
+        "lima-guestagent",
+        "share/lima/lima-guestagent.Linux-aarch64.gz",
+        64 * MIB,
+        0o400,
+    ),
+    ("ubuntu.img", "seed/ubuntu.img", 1536 * MIB, 0o400),
+    (
+        "docker-engine.tgz",
+        "seed/docker-engine.tgz",
+        256 * MIB,
+        0o400,
+    ),
+    ("docker-compose", "seed/docker-compose", 96 * MIB, 0o400),
+    ("hello.tar", "seed/hello.tar", 4 * MIB, 0o400),
+];
+
+struct File {
+    name: &'static str,
+    path: &'static str,
+    size: usize,
+    digest: String,
+    mode: u32,
+}
+
+fn manifest(raw: &[u8], generation: i64) -> Result<Vec<File>> {
+    ensure!(
+        raw.len() <= 4096 && raw.ends_with(b"\n"),
+        "invalid runtime manifest"
+    );
+    let mut lines = std::str::from_utf8(raw)?.lines();
+    ensure!(
+        generation > 0 && lines.next() == Some(format!("CITRUS_RUNTIME_V1 {generation}").as_str()),
+        "invalid runtime generation"
+    );
+    let mut bundle = Vec::new();
+    for (name, path, max, mode) in FILES {
+        let line = lines.next().context("missing runtime file")?;
+        let mut fields = line.split(' ');
+        ensure!(fields.next() == Some(name), "unexpected runtime file");
+        let size = fields.next().context("missing size")?.parse::<usize>()?;
+        let digest = fields.next().context("missing digest")?;
+        ensure!(
+            size > 0
+                && size <= max
+                && fields.next().is_none()
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid runtime file metadata"
+        );
+        bundle.push(File {
+            name,
+            path,
+            size,
+            digest: digest.to_owned(),
+            mode,
+        });
+    }
+    ensure!(lines.next().is_none(), "extra runtime file");
+    Ok(bundle)
+}
+
+fn signature(dir: &Path, key: &Path) -> Result<()> {
+    ensure!(
+        Command::new("/usr/bin/openssl")
+            .args(["dgst", "-sha256", "-verify"])
+            .arg(key)
+            .args(["-signature", "signature", "manifest"])
+            .current_dir(dir)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success(),
+        "invalid runtime signature"
+    );
+    Ok(())
+}
+
+pub(super) fn fetch(
+    c: &mut Client,
+    parent: &Path,
+    key: &Path,
+    current: i64,
+    eligible: impl Fn() -> bool,
+) -> Result<Option<(i64, tempfile::TempDir)>> {
+    let Some(row) = c.query_opt("select * from borrowed.runtime_info()", &[])? else {
+        return Ok(None);
+    };
+    let generation: i64 = row.get(0);
+    if generation <= current {
+        return Ok(None);
+    }
+    let raw: Vec<u8> = row.get(1);
+    let signed: Vec<u8> = row.get(2);
+    ensure!(signed.len() <= 1024, "oversized runtime signature");
+    let files = manifest(&raw, generation)?;
+    let dir = tempfile::Builder::new()
+        .prefix(".runtime-")
+        .tempdir_in(parent)?;
+    fs::write(dir.path().join("manifest"), raw)?;
+    fs::write(dir.path().join("signature"), signed)?;
+    signature(dir.path(), key)?;
+
+    for file in files {
+        let path = dir.path().join(file.path);
+        let mut remaining = file.size;
+        let mut hash = Sha256::new();
+        fs::create_dir_all(path.parent().context("missing runtime directory")?)?;
+        let mut out = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(file.mode)
+            .open(path)?;
+        for part in 0..file.size.div_ceil(MIB) as i32 {
+            ensure!(eligible(), "runtime download interrupted");
+            let data: Vec<u8> = c
+                .query_one(
+                    "select borrowed.runtime_part($1,$2,$3)",
+                    &[&generation, &file.name, &part],
+                )?
+                .try_get(0)
+                .context("runtime changed during download")?;
+            ensure!(data.len() == remaining.min(MIB), "incorrect runtime length");
+            hash.update(&data);
+            out.write_all(&data)?;
+            remaining -= data.len();
+        }
+        ensure!(
+            hex::encode(hash.finalize()) == file.digest,
+            "incorrect runtime digest"
+        );
+        out.sync_all()?;
+    }
+    // Return a staged generation. The caller validates in its fixed sandbox
+    // and only then advances the current pointer.
+    Ok(Some((generation, dir)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_excludes_arbitrary_paths_and_oversized_files() {
+        let mut listing = "CITRUS_RUNTIME_V1 1\n".to_owned();
+        for (name, _, _, _) in FILES {
+            listing += &format!("{name} 42 {}\n", "a".repeat(64));
+        }
+        assert_eq!(manifest(listing.as_bytes(), 1).unwrap().len(), FILES.len());
+        assert!(manifest(listing.as_bytes(), 2).is_err());
+        assert!(manifest(listing.replace("limactl", "../limactl").as_bytes(), 1).is_err());
+        assert!(manifest(listing.replace(" 42 ", " 2147483648 ").as_bytes(), 1).is_err());
+        assert!(manifest(format!("{listing}extra\n").as_bytes(), 1).is_err());
+    }
+}
+
+fn staged(dir: &Path, key: &Path, generation: i64) -> Result<Vec<File>> {
+    signature(dir, key)?;
+    let listing = fs::read(dir.join("manifest"))?;
+    let files = manifest(&listing, generation)?;
+    for item in &files {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(item.path))?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() == item.size as u64,
+            "invalid local runtime file"
+        );
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        ensure!(
+            hex::encode(hash.finalize()) == item.digest,
+            "local runtime digest mismatch"
+        );
+    }
+    Ok(files)
+}
+
+struct Vm {
+    runtime: PathBuf,
+    work: tempfile::TempDir,
+    process: std::process::Child,
+}
+
+impl Vm {
+    fn command(runtime: &Path, work: &Path) -> Result<Command> {
+        let root = root()?;
+        let home = std::env::var("HOME")?;
+        let tool = runtime.join("bin/limactl");
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.current_dir(work)
+            .env_clear()
+            .env("USER", "citrus")
+            .env("HOME", work.join("home"))
+            .env("TMPDIR", work.join("tmp"))
+            .env("LIMA_HOME", work.join("instances"))
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                    runtime.join("bin").display()
+                ),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        for (k, v) in [
+            ("ROOT", root.as_path()),
+            ("DATA", Path::new(&home)),
+            ("VM", work),
+            ("RUNTIME", runtime),
+            ("SEED", &runtime.join("seed")),
+        ] {
+            cmd.arg("-D").arg(format!("{k}={}", v.display()));
+        }
+        cmd.args(["-p", include_str!("../scripts/borrowed/runtime.sb")])
+            .arg(tool);
+        Ok(cmd)
+    }
+
+    fn start(runtime: PathBuf, vm_dir: &Path, image: &str, cpus: i32) -> Result<Self> {
+        let (vm_cpus, memory) = match cpus {
+            4 | 6 | 8 => (4, 6),
+            13 => (8, 8),
+            _ => anyhow::bail!("VM has no CPU budget"),
+        };
+        let work = tempfile::Builder::new().prefix("vm-").tempdir_in(vm_dir)?;
+        for part in ["home", "tmp", "instances", "cache"] {
+            fs::create_dir(work.path().join(part))?;
+        }
+        // This guest script is installed with the broker. The channel cannot
+        // change privileges, networking, mounts or provisioning commands.
+        let seed = runtime.join("seed");
+        let seed_str = seed.to_str().context("runtime directory is not UTF-8")?;
+        ensure!(
+            seed_str
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+            "invalid runtime path"
+        );
+        let provision = include_bytes!("../scripts/borrowed/runtime-guest.sh");
+        let guest = seed.join("bootstrap-guest");
+        fs::write(&guest, provision)?;
+        let yaml = work.path().join("citrus.yaml");
+        fs::write(
+            &yaml,
+            include_str!("../scripts/borrowed/runtime.yaml")
+                .replace("@CPU@", &vm_cpus.to_string())
+                .replace("@MEM@", &memory.to_string())
+                .replace("@IMAGE@", image)
+                .replace("@SEED@", seed_str),
+        )?;
+        let process = Self::command(&runtime, work.path())?
+            .args(["start", "--tty=false", "--foreground", "--timeout=60s"])
+            .arg(yaml)
+            .spawn()?;
+        Ok(Self {
+            runtime,
+            work,
+            process,
+        })
+    }
+
+    fn healthy(&mut self, eligible: impl Fn() -> bool) -> Result<()> {
+        let start = Instant::now();
+        while eligible() && start.elapsed() < Duration::from_secs(60) {
+            ensure!(self.process.try_wait()?.is_none(), "Lima start failed");
+            let mut probe = Self::command(&self.runtime, self.work.path())?
+                .args([
+                    "shell",
+                    "--workdir=/",
+                    "citrus",
+                    "sudo",
+                    "/usr/local/bin/docker",
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--pull",
+                    "never",
+                    "citrus/hello-world:arm64",
+                ])
+                .spawn()?;
+            let launched = Instant::now();
+            while eligible()
+                && launched.elapsed() < Duration::from_secs(3)
+                && start.elapsed() < Duration::from_secs(60)
+            {
+                if let Some(status) = probe.try_wait()? {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            kill_vm(&mut probe);
+        }
+        anyhow::bail!("Lima did not pass its startup check")
+    }
+}
+
+// Foreground Lima execs its host agent. Stop the tree, including any
+// additional Lima processes, before giving the slot or disk back.
+#[cfg(target_os = "macos")]
+fn kill_vm(child: &mut std::process::Child) {
+    if child.try_wait().is_ok_and(|s| s.is_some()) {
+        return;
+    }
+    let mut pids = Vec::new();
+    freeze_tree(child.id() as i32, &mut pids);
+    for pid in pids.into_iter().rev() {
+        // SAFETY: the descendants are frozen and the root is an unreaped child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    // SAFETY: the child owns the private process group.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kill_vm(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        kill_vm(&mut self.process);
+    }
+}
+
+pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) -> Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
+    let cache = home.join("cache");
+    ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
+    let store = cache.join("runtimes");
+    let key = root()?.join("release.pem");
+    fs::create_dir_all(&store)?;
+    let current = fs::read_to_string(store.join("current"))
+        .ok()
+        .and_then(|n| n.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_default();
+    let mut c = pool::borrowed_connection(url)?;
+    let last = std::cell::Cell::new(None::<Instant>);
+    let download_eligible = || {
+        if last
+            .get()
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(750))
+        {
+            return true;
+        }
+        let ready = eligible();
+        if ready {
+            last.set(Some(Instant::now()));
+        }
+        ready
+    };
+    let Some((generation, candidate)) = fetch(&mut c, &store, &key, current, download_eligible)?
+    else {
+        return Ok(());
+    };
+    let staged_dir = candidate;
+    let files = staged(staged_dir.path(), &key, generation)?;
+    let image = files
+        .iter()
+        .find(|f| f.name == "ubuntu.img")
+        .context("missing Lima image")?;
+    let mut vm = Vm::start(staged_dir.path().to_owned(), &store, &image.digest, cpus)?;
+    vm.healthy(&eligible)?;
+    drop(vm);
+    ensure!(eligible(), "became ineligible during runtime activation");
+    let old = store.join(current.to_string());
+    let activated = store.join(generation.to_string());
+    fs::rename(staged_dir.path(), &activated)?;
+    let mut pointer = tempfile::NamedTempFile::new_in(&store)?;
+    writeln!(pointer, "{generation}")?;
+    pointer.as_file().sync_all()?;
+    if let Err(error) = pointer.persist(store.join("current")) {
+        let _ = fs::remove_dir_all(activated);
+        return Err(error.into());
+    }
+    // A failed candidate leaves the old pointer and old files intact.
+    if current > 0 {
+        let _ = fs::remove_dir_all(old);
+    }
+    log(&format!(
+        "runtime generation={generation} passed sandboxed Lima/Docker readiness"
+    ));
+    Ok(())
+}

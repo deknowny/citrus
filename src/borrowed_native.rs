@@ -70,6 +70,15 @@ fn setting(name: &str, maximum: i32) -> i32 {
 static DRAIN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
+    // A runtime deployment drains work before its VZ readiness check so
+    // the VM and native executor never compete for the same memory budget.
+    // The marker is installed by the root installer, never by the channel.
+    if root()?.join("runtime-enabled").is_file()
+        && let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
+        && let Err(error) = runtime::stage_and_test(url, raw, || probe(1) == Some(raw))
+    {
+        log(&format!("runtime staging aborted: {error:#}"));
+    }
     std::thread::scope(|scope| {
         for index in 0..limit {
             scope.spawn(move || {

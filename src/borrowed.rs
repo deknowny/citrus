@@ -16,6 +16,8 @@ use crate::{model::Work, pool};
 mod native;
 #[path = "borrowed_release.rs"]
 pub(crate) mod release;
+#[path = "borrowed_runtime.rs"]
+mod runtime;
 
 fn safe(path: &str) -> bool {
     !path.is_empty()
