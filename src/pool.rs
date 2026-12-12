@@ -1157,8 +1157,7 @@ pub(crate) fn available_memory_gib() -> Option<u64> {
     vm_stat_available_gib(std::str::from_utf8(&output.stdout).ok()?)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn vm_stat_available_gib(stats: &str) -> Option<u64> {
+pub(crate) fn vm_stat_available_gib(stats: &str) -> Option<u64> {
     let page_size = stats
         .lines()
         .next()?
@@ -1731,16 +1730,16 @@ fn serve(
         let release_reserved = crate::admission::managed() && crate::lanes::release_pending("")?;
         let mac = crate::admission::managed();
         let memory = crate::admission::sample();
-        if mac
-            && let Some(reason) = memory
-                .as_ref()
-                .map_or(Some("memory sample unavailable"), |m| m.blocked(3))
-        {
-            handoff.cancel_pending();
-            set_lock_status(client, machine, &mut lock_status, reason.into())?;
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        }
+        let pressure = if mac {
+            memory.as_ref().map_or(
+                Some("memory sample unavailable"),
+                crate::admission::Memory::blocked,
+            )
+        } else {
+            None
+        };
+        // Keep polling for release gates even when no ordinary work fits.
+        let release_reserved = release_reserved || pressure.is_some();
         if release_reserved {
             handoff.cancel_pending();
         }
@@ -1816,7 +1815,12 @@ fn serve(
             continue;
         }
         if lease.is_empty() {
-            set_lock_status(client, machine, &mut lock_status, String::new())?;
+            set_lock_status(
+                client,
+                machine,
+                &mut lock_status,
+                pressure.unwrap_or_default().into(),
+            )?;
         }
         let free_now = free.load(Ordering::SeqCst);
         // The governor lowers how many checks run at once beside production.
@@ -1838,23 +1842,29 @@ fn serve(
             &mut handoff_filter
         };
         filter.classes = None;
-        if let Some(m) = memory {
+        let mut release_only = release_reserved;
+        if mac {
             let classes: Vec<&str> = crate::admission::CLASSES
                 .iter()
-                .filter(|(class, weight)| {
-                    m.blocked(*weight).is_none() && (*class != "docker" || mac_guard.is_some())
-                })
+                .filter(|(class, _)| *class != "docker" || mac_guard.is_some())
                 .map(|(class, _)| *class)
                 .collect();
-            // Reserve enough for the largest job in this claim, including
-            // concurrent jobs that have not yet allocated their working set.
-            if let Some(max) = crate::admission::CLASSES
-                .iter()
-                .filter(|(name, _)| classes.contains(name))
-                .map(|(_, w)| *w)
-                .max()
+            // Class estimates size concurrency only. Always allow one
+            // job when current pressure is healthy, including on a small Mac.
+            if let Some(m) = memory
+                && let Some(max) = crate::admission::CLASSES
+                    .iter()
+                    .filter(|(name, _)| classes.contains(name))
+                    .map(|(_, w)| *w)
+                    .max()
             {
-                limit = limit.min(((m.available_gib / max) as usize).saturating_sub(in_use));
+                let capacity = (m.available_gib / max).max(1) as usize;
+                if capacity <= in_use && limit > 0 {
+                    limit = 1;
+                    release_only = true;
+                } else {
+                    limit = limit.min(capacity.saturating_sub(in_use));
+                }
             }
             filter.classes = Some(classes);
         }
@@ -1865,7 +1875,7 @@ fn serve(
                 client,
                 machine,
                 limit,
-                if release_reserved {
+                if release_only {
                     crate::lanes::RELEASE
                 } else if reserved {
                     10

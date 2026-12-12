@@ -270,12 +270,13 @@ finish normally.
 
 On shared Macs, heavy, mac-xcode, mac-sim and pool Docker builds share
 an exclusive host lease. Before admission, Citrus samples vm_stat,
-memory_pressure -Q and vm.swapusage. It waits above 70% swap occupancy,
-for ten seconds after growth, below 15% pressure free, or on missing data.
-Samples are shared for two seconds. A cold start needs two readings.
-Minimum available GiB are 6 for Docker, 5 for Swift/Bazel/Xcode, 4 for
-Cargo and 3 for simulator and other heavy work. A persistent high swap
-ratio can keep releases waiting even after CPU load drops.
+memory_pressure -Q and vm.swapusage. Ordinary work waits below 20% free,
+while pageouts or swapouts increase, or until a valid sample is available.
+Samples span 2–30 seconds. Swap occupancy and swapins are telemetry only.
+Releases bypass memory admission and still respect exclusive leases.
+Pool concurrency estimates use 6 GiB for Docker, 5 for Swift/Bazel/Xcode,
+4 for Cargo and 3 for simulator and other heavy work. Healthy pressure
+allows the first job even when the estimate exceeds available memory.
 
 Use `citrus pool status` for current memory and oldest waits by class.
 `citrus pool metrics` exports Prometheus gauges. An empty agent label

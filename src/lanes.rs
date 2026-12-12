@@ -954,7 +954,7 @@ pub fn run(request: &Request) -> Result<i32> {
         };
         let mut guard = None;
         if first && mac && blocked.is_none() {
-            blocked = crate::admission::blocked(class);
+            blocked = crate::admission::blocked(priority);
             if blocked.is_none() && gate_heavy {
                 blocked = heavy_headroom(&here, priority);
             }
