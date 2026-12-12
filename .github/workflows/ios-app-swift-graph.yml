@@ -135,7 +135,9 @@ jobs:
         timeout-minutes: 12
         working-directory: snapshot
         run: |
-          "$RUNNER_TEMP/app-graph/citrus" lane run heavy --priority agent-check -- +            bash -o pipefail -c 'bash ../ci/ios-smoke.sh "$1" 2>&1 | tee "$1/smoke.log"' +            bash "$RUNNER_TEMP/native-app"
+          set -o pipefail
+          output="$RUNNER_TEMP/native-app"
+          "$RUNNER_TEMP/app-graph/citrus" lane run heavy --priority agent-check -- bash ../ci/ios-smoke.sh "$output" 2>&1 | tee "$output/smoke.log"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
