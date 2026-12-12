@@ -161,7 +161,8 @@ jobs:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
           key: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-${{ env.TELENOK_SNAPSHOT }}-${{ hashFiles('src/ios_actions.rs', 'src/swiftbuild.rs') }}
           restore-keys: telenok-build-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ env.TELENOK_RECIPES }}-
-      - name: Compile, package and launch with Citrus
+      - name: Compile and package with Citrus
+        id: build
         working-directory: recipes/snapshot
         run: |
           graph="$RUNNER_TEMP/telenok-build-inputs"
@@ -181,15 +182,18 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
+          ipa=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
+          shasum -a 256 "$ipa" | tee "$output/ipa-sha256.txt"
           du -sk "$output/stage" "$CITRUS_WORKTREE_CACHE" | tee "$output/disk.log"
           test ! -e bazel-out
           test ! -e build-input
+      - name: Verify the simulator signature, install and launch
+        timeout-minutes: 12
+        working-directory: recipes/snapshot
+        run: |
+          citrus="$RUNNER_TEMP/telenok-build-inputs/citrus"
+          output="$RUNNER_TEMP/telenok-simulator"
           "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
-      - uses: actions/cache/save@v5
-        if: steps.artifacts.outputs.cache-hit != 'true'
-        with:
-          path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: ${{ steps.artifacts.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -197,4 +201,11 @@ jobs:
           path: |
             ${{ runner.temp }}/telenok-simulator/*.log
             ${{ runner.temp }}/telenok-simulator/build.json
+            ${{ runner.temp }}/telenok-simulator/ipa-sha256.txt
+            ${{ runner.temp }}/telenok-simulator/crashes/*.ips
           retention-days: 7
+      - uses: actions/cache/save@v5
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.artifacts.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ env.CITRUS_WORKTREE_CACHE }}
+          key: ${{ steps.artifacts.outputs.cache-primary-key }}
