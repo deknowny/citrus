@@ -1009,7 +1009,8 @@ pub fn overview() -> Result<Overview> {
             budget: row.get(11),
             throttle: row.get(12),
             lock_status: row.get(13),
- resources:row.get::<_,Option<serde_json::Value>>(14).and_then(|v|serde_json::from_value(v).ok()),
+            resources: row.get::<_, Option<serde_json::Value>>(14)
+                .and_then(|v| serde_json::from_value(v).ok()),
         })
         .collect();
     let queued: i64 = client

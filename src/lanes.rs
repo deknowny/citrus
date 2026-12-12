@@ -464,6 +464,13 @@ pub fn entries(lane: &str) -> Result<Vec<Entry>> {
 
 const MAC_LANES: &[&str] = &["heavy", "mac-xcode", "mac-sim"];
 
+pub fn mac_held() -> bool {
+    std::env::var("CITRUS_LANE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| MAC_LANES.contains(&name))
+}
+
 /// Consult peers before opening our queue. No nested queue locks.
 pub fn release_pending(except: &str) -> Result<bool> {
     for lane in MAC_LANES {
@@ -1929,9 +1936,16 @@ CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --
 
 const SHIM_XCRUN: &str = r#"#!/bin/sh
 # Citrus lane shim (citrus lane install): `xcrun xcodebuild` and `xcrun simctl
-# boot` take turns in the lane mac-xcode; everything else runs directly.
+# boot` use mutually exclusive build and simulator lanes.
 case ",$CITRUS_LANE," in *,mac-xcode,*) exec /usr/bin/xcrun "$@" ;; esac
-if [ "$1" = xcodebuild ] || { [ "$1" = simctl ] && [ "$2" = boot ]; }; then
+if [ "$1" = simctl ]; then
+  case ",$CITRUS_LANE," in *,mac-sim,*) exec /usr/bin/xcrun "$@" ;; esac
+  case "$2" in
+    boot|install|launch|io|spawn)
+      CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-sim --label "xcrun $*" -- /usr/bin/xcrun "$@" ;;
+  esac
+fi
+if [ "$1" = xcodebuild ]; then
   CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --label "xcrun $*" -- /usr/bin/xcrun "$@"
 fi
 exec /usr/bin/xcrun "$@"
@@ -2017,6 +2031,15 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_exclusion_lasts_until_the_owner_leaves() {
+        isolate();
+        let lease = mac_lease().unwrap();
+        assert!(mac_lease().is_none());
+        drop(lease);
+        assert!(mac_lease().is_some());
+    }
 
     #[test]
     fn releases_do_not_wait_for_idle_cpu_cores() {

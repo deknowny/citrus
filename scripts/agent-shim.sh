@@ -147,8 +147,10 @@ needs_lane() (
             case "$tool" in
                 swift|swiftc|swift-*|xcodebuild) needs_lane "$@" ;;
                 simctl)
-                    [ "${1:-}" = boot ] || return 1
-                    printf 'mac-xcode\n' ;;
+                    case "${1:-}" in
+                        boot|install|launch|io|spawn) printf 'mac-sim\n' ;;
+                        *) return 1 ;;
+                    esac ;;
                 *) return 1 ;;
             esac
             return ;;

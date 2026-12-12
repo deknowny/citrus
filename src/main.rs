@@ -1010,6 +1010,18 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
             jobs,
             dry_run,
         } => {
+            // The graph builder invokes the compiler via an absolute path.
+            if crate::admission::managed() && !*dry_run && !lanes::mac_held() {
+                let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
+                command.extend(std::env::args().skip(1));
+                return lanes::run(&lanes::Request {
+                    lane: "heavy",
+                    priority: 0,
+                    label: Some("swift build"),
+                    command: &command,
+                    quiet: json,
+                });
+            }
             let jobs = jobs.unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get().saturating_sub(2).max(1))
