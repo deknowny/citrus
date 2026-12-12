@@ -14,7 +14,9 @@ import subprocess
 import time
 
 from bazel_action_graph import ActionGraph
+from ios_debug_swiftmodule import debugger_paths_match
 from ios_package_inventory import application, extensions
+from ios_simulator_seal import catalog_seal_matches
 
 
 spec = importlib.util.spec_from_file_location("native_plan", Path(__file__).with_name("ios-native-plan.py"))
@@ -30,6 +32,18 @@ def timed(command, log):
     if result.returncode:
         raise RuntimeError(f"{command[0]} exited {result.returncode}; see {log.name}")
     return elapsed
+
+
+def ipa_matches(reference, candidate):
+    before = native_plan.artifact_contents(reference)
+    after = native_plan.artifact_contents(candidate)
+    if before == after:
+        return True
+    if before["execute_bits"] != after["execute_bits"]:
+        return False
+    old, new = before["entries"], after["entries"]
+    differences = sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
+    return catalog_seal_matches(reference, candidate, differences)
 
 
 def paired_body_edit(baseline, candidate, reference, stage, ipa, output):
@@ -60,7 +74,7 @@ def paired_body_edit(baseline, candidate, reference, stage, ipa, output):
             candidate_report = json.loads((output / f"body-{index}-citrus_app.log").read_text())["ios"]
             if candidate_report["built"] == 0:
                 raise ValueError("Citrus did not build any actions for the body edit")
-            if native_plan.artifact_contents(reference / ipa) != native_plan.artifact_contents(stage / ipa):
+            if not ipa_matches(reference / ipa, stage / ipa):
                 raise ValueError("simulator IPA differs after the body edit")
             sample["citrus_built"] = candidate_report["built"]
             sample["citrus_reused"] = candidate_report["reused"]
@@ -84,6 +98,7 @@ def main():
     scope.add_argument("--phase", action="append", choices=native_plan.PHASES)
     scope.add_argument("--combined", action="store_true", help="run all supported simulator IPA actions in one stage")
     parser.add_argument("--body-edit", action="store_true", help="measure the pilot Swift edit in the combined app")
+    parser.add_argument("--llvm-bcanalyzer", required=True, type=Path)
     args = parser.parse_args()
     if args.body_edit and not args.combined:
         parser.error("--body-edit requires --combined")
@@ -190,7 +205,18 @@ def main():
                         if not {bundle["bundle_id"] for bundle in inventory.values()} <= embedded:
                             raise ValueError(f"{ipa}: missing extension from {owner}")
                     result["ipa"] = candidate_app
-                exact = {name for name, match in comparisons.items() if match["artifact_equal"]}
+                    match = comparisons[ipa]
+                    if not match["artifact_equal"] and ipa_matches(reference / ipa, stage / ipa):
+                        match["simulator_catalog_seal_verified"] = True
+                for name, match in comparisons.items():
+                    if (not match["artifact_equal"] and Path(name).name == "_LocalDebugOptions.swiftmodule"
+                            and match["reference_execute_bits"] == match["citrus_execute_bits"]
+                            and debugger_paths_match(reference / name, stage / name, reference, stage,
+                                                     args.llvm_bcanalyzer.resolve(strict=True))):
+                        match["debugger_paths_verified"] = True
+                exact = {name for name, match in comparisons.items()
+                         if (match["artifact_equal"] or match.get("simulator_catalog_seal_verified")
+                             or match.get("debugger_paths_verified"))}
                 (output / f"parity-{phase}.json").write_text(json.dumps(comparisons, indent=2) + "\n")
                 result.update(
                     actions=len(plan["actions"]), first_citrus_s=prime, outputs=len(comparisons),
