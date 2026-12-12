@@ -7,7 +7,8 @@ declare
     a constant text := 'macbook';
     job record;
 begin
-    select j.run,j.check_name,r.state into job from citrus.jobs j
+    perform pg_advisory_xact_lock(74658);
+    select j.run,j.check_name,r.state,r.repo into job from citrus.jobs j
       join borrowed.inputs i using(run,check_name) join citrus.runs r on r.id=j.run
       where i.ticket=token::uuid and j.agent=a and j.state='claimed'
       for update of j;
@@ -22,11 +23,26 @@ begin
           where run=job.run and check_name=job.check_name;
     elsif action in ('pass','fail') and elapsed between 0 and 900 and exists
         (select from citrus.agents where name=a and seen>now()-interval '45 seconds') then
-        update citrus.jobs set state='done',result=case action when 'pass' then 'passed' else 'failed' end,
-            finished=now(),seconds=elapsed
-          where run=job.run and check_name=job.check_name;
-        insert into citrus.events(run,agent,line) values(job.run,a,
-          'CITRUS_TARGET target='||job.check_name||' status='||upper(action)||' seconds='||elapsed);
+        if action='fail' then
+            insert into borrowed.unreliable(run,check_name,ticket,agent,seconds,retry_on_home)
+                values(job.run,job.check_name,token::uuid,a,elapsed,job.repo not like 'local:%')
+                on conflict (run,check_name) do nothing;
+        end if;
+        if action='fail' and job.repo not like 'local:%' then
+            delete from borrowed.admissions where repo=job.repo and check_name=job.check_name;
+            update citrus.jobs set state='queued',agent=null,claimed=null,finished=null,
+                result=null,seconds=null,output=null,requires=array_remove(requires,'borrowed')
+                where run=job.run and check_name=job.check_name;
+            insert into citrus.events(run,agent,line) values(job.run,a,
+                'CITRUS_STAGE '||job.check_name||': unreliable MacBook result; retry on machome');
+            perform pg_notify('citrus_jobs',job.run);
+        else
+            update citrus.jobs set state='done',
+                result=case action when 'pass' then 'passed' else 'failed' end,
+                finished=now(),seconds=elapsed where run=job.run and check_name=job.check_name;
+            insert into citrus.events(run,agent,line) values(job.run,a,
+                'CITRUS_TARGET target='||job.check_name||' status='||upper(action)||' seconds='||elapsed);
+        end if;
     else
         -- Give Home the retry, including when a tool is missing on the laptop.
         update citrus.jobs set state='queued',claimed=null,agent=null
@@ -69,7 +85,9 @@ begin
     update citrus.jobs j set requires=p.original from borrowed.preference p
     where j.run=p.run and j.check_name=p.check_name
       and j.requires=array_append(p.original,'borrowed')
-      and (p.until_at<=now() or coalesce(available,0)=0 or j.state<>'queued');
+        and (p.until_at<=now() or coalesce(available,0)=0 or j.state<>'queued'
+             or not exists(select from citrus.runs r join borrowed.admissions x on x.repo=r.repo
+                           where r.id=j.run and x.check_name=j.check_name));
     available:=coalesce(available,0)-(select count(*) from borrowed.preference p
         join citrus.jobs j using(run,check_name)
         where j.state='queued' and j.requires=array_append(p.original,'borrowed'));
@@ -78,9 +96,12 @@ begin
         select j.run,j.check_name,j.requires from borrowed.offers o
         join citrus.jobs j using(run,check_name) join citrus.runs r on r.id=j.run
         join citrus.agents a on a.name='macbook'
+        join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name
         where o.vm_assets is null and r.state='open' and j.state='queued'
           and (j.resource_class='cargo' or (j.resource_class='heavy' and 'web'=any(j.requires)))
           and r.priority<50 and r.priority<>20 and j.outputs='{}' and j.requires <@ a.labels
+          and x.label=any(a.labels)
+          and not exists(select from borrowed.unreliable u where u.run=j.run and u.check_name=j.check_name)
           and not ('borrowed'=any(j.requires)) and j.check_name not like '%.db'
           and not exists(select from borrowed.inputs i where i.run=j.run and i.check_name=j.check_name)
           and not exists(select from borrowed.preference p where p.run=j.run and p.check_name=j.check_name)
@@ -159,8 +180,13 @@ begin
        or slots_in < (cpus_in>0)::int or slots_in > (case cpus_in
           when 13 then 3 when 8 then 2 when 0 then 0 else 1 end)
        or lane < -1 or (lane=-1 and slots_in>1) or lane >= greatest(1,slots_in) then return null; end if;
-    if web then tags:=tags || '{web,node,pnpm}'::text[]; end if;
-    if lane>=0 then tags:=array_append(tags,'postgres-native'); end if;
+    if web and exists(select from borrowed.admissions where label='web') then
+        tags:=tags || '{web,node,pnpm}'::text[];
+    end if;
+    if lane>=0 then
+        select tags || coalesce(array_agg(distinct label), '{}') into tags
+        from borrowed.admissions where label in ('godot','postgres-native');
+    end if;
     perform pg_advisory_xact_lock(74658);
     perform borrowed.expire_slots();
     select count(*) into busy from citrus.jobs where agent='macbook' and state='claimed';
@@ -180,8 +206,11 @@ begin
     select o.*,r.commit_sha,r.version,r.profile into job
       from borrowed.offers o join citrus.jobs j using(run,check_name)
       join citrus.runs r on r.id=j.run
+      join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name
       where o.vm_assets is null and j.state='queued' and r.state='open' and j.requires <@ tags
-        and (web or j.check_name !~ '^web')
+        and x.label=any(tags)
+        and r.priority<50 and r.priority<>20
+        and not exists(select from borrowed.unreliable u where u.run=j.run and u.check_name=j.check_name)
         and ((j.outputs='{}' and j.check_name<>'game.godot-render') or (render_outputs and lane>=0
             and r.repo='local:element-duel-demo' and j.check_name='game.godot-render'
             and j.outputs='{c-woodcut-cast.png,c-woodcut-impact.png,c-woodcut.mp4}'))

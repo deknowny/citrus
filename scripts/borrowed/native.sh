@@ -6,6 +6,7 @@ tools=$1 input=$2 work=$3 head=$4 pin=$5 target=$6 profile=$7
 export PATH="$input:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOME="$work" TMPDIR="$work/tmp" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
 export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CARGO_NET_OFFLINE=true CI=true
+export XCRUN_NOCACHE=1
 export CITRUS_BIN="$input/citrus" CITRUS_NO_PIN=1 CITRUS_AGENT=pool:macbook CITRUS_PROTOCOL=1 CITRUS_POOL=
 export CITRUS_POOL_CACHE="$work/shared" CITRUS_POOL_RUN="borrow-$$" RAYON_NUM_THREADS="$CARGO_BUILD_JOBS"
 export CITRUS_POOL_SHARE="$CARGO_BUILD_JOBS" RUST_TEST_THREADS="$CARGO_BUILD_JOBS"
@@ -103,7 +104,16 @@ case "$target" in
         chmod 500 "$work/bin/pnpm"
         export PATH="$work/bin:$PATH" PNPM_BINARY="$work/bin/pnpm"
         export pnpm_config_store_dir="$work/store" pnpm_config_offline=true pnpm_config_pm_on_fail=ignore
+        export npm_config_store_dir="$pnpm_config_store_dir" npm_config_offline=true
         (cd "$work"; test "$(pnpm --version)" = 12.8.1)
+        node - "$PNPM_BINARY" <<'JS'
+const { spawnSync } = require("node:child_process");
+const result = spawnSync(process.argv[2], ["--version"], { encoding: "utf8" });
+if (result.status !== 0 || result.stdout.trim() !== "12.8.1") {
+    console.error("The pinned pnpm executable failed the Node spawn check");
+    process.exit(1);
+}
+JS
         (
             cd web
             shasum -a 256 -c "$tools/web.sha256"

@@ -43,7 +43,7 @@ On battery, charge must exceed CITRUS_BATTERY_MIN_PERCENT (default 50).
 CITRUS_BATTERY_CORE_PERCENT selects 25 or 50 (default) percent of the
 eight active-use jobs. The battery budget stays at 14 GiB with one pool slot
 even at night. Install these variables in the agent launchd environment.
-Invalid settings block battery work. Apply native.sql before updating the worker.
+Invalid settings block battery work. Apply trust.sql and then native.sql before updating the worker.
 During active use two slots each get four jobs. At night or when idle the
 third gets five. Battery operation enables only the first slot. A reduction
 returns excess leases to Home. Sample the combined RSS of the agent tree.
@@ -85,7 +85,12 @@ resource ceilings. It cannot grant an extra slot or bypass the fixed probe.
 ## Availability and measurements
 
 Home calls `borrowed.prefer_native()` periodically before and after staging.
-Only already approved Cargo work can receive a first attempt. Limit reservation
+The pool administrator grants a capability label per exact repository and
+check in borrowed.admissions after a verified pass. Both claiming and reserving
+require an admission. An ordinary MacBook failure removes that admission,
+records the attempt in borrowed.unreliable and requeues the same check for
+machome. A diagnostic using a local-only snapshot keeps its own verdict.
+Limit reservation
 to free slots and restore the original requirements on claim. A subsequent
 sweep releases unused preferences once 25 seconds have elapsed or the laptop
 has become unavailable. Keep this sweep active while preferences exist.

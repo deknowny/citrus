@@ -9,6 +9,7 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     select exists (
         select from borrowed.offers o join citrus.jobs j using(run,check_name)
         join citrus.runs r on r.id=j.run
+        join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name and x.label='docker'
         where o.vm_assets is not null and j.state='queued' and r.state='open'
           and r.priority<50 and r.priority<>20 and j.outputs='{}' and 'docker'=any(j.requires)
           and j.requires <@ '{aarch64,builder,borrowed,docker}'::text[]
@@ -31,6 +32,7 @@ begin
     select o.*,r.commit_sha,r.version,r.profile into checked
       from borrowed.offers o join citrus.jobs j using(run,check_name)
       join citrus.runs r on r.id=j.run
+      join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name and x.label='docker'
       where o.vm_assets is not null and j.state='queued' and r.state='open'
         and r.priority<50 and r.priority<>20 and j.outputs='{}' and 'docker'=any(j.requires)
         and j.requires <@ '{aarch64,builder,borrowed,docker}'::text[]
