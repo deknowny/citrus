@@ -2,7 +2,7 @@
 //! Only the sandbox sees the pinned executor and an ephemeral local database.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 
 #[derive(serde::Deserialize)]
@@ -212,7 +212,13 @@ fn execute_native(
     let root = root()?;
     // The sandbox only writes its own transcript. Bound what we copy to
     // the local rotated agent log. Never send it over the pool connection.
-    let output = fs::File::create(work.path().join("executor.log"))?;
+    // Hold the original descriptor. The task can rename files in its
+    // workspace but cannot make the broker follow a link out of it.
+    let mut output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(work.path().join("executor.log"))?;
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -220,7 +226,7 @@ fn execute_native(
         .current_dir(work.path())
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
-        .stderr(output)
+        .stderr(output.try_clone()?)
         .process_group(0);
     for (name, path) in [
         ("ROOT", root.as_path()),
@@ -260,19 +266,28 @@ fn execute_native(
         _ => "return",
     };
     if action != "pass" {
-        use std::io::{Read, Seek};
-        let mut output = fs::File::open(work.path().join("executor.log"))?;
-        let size = output.metadata()?.len();
-        output.seek(std::io::SeekFrom::Start(size.saturating_sub(8192)))?;
-        let mut tail = Vec::new();
-        output.take(8192).read_to_end(&mut tail)?;
         log(&format!("slot {} {}: {action}", lane.index, n.target));
-        for line in String::from_utf8_lossy(&tail).lines() {
-            let printable: String = line.chars().filter(|c| !c.is_control()).collect();
-            log(&format!("executor: {printable}"));
+        if let Err(error) = log_tail(&mut output) {
+            log(&format!(
+                "executor transcript unavailable: {}",
+                error.kind()
+            ));
         }
     }
     Ok(action)
+}
+
+fn log_tail(output: &mut fs::File) -> std::io::Result<()> {
+    const LIMIT: u64 = 8192;
+    let size = output.metadata()?.len();
+    output.seek(std::io::SeekFrom::Start(size.saturating_sub(LIMIT)))?;
+    let mut tail = Vec::new();
+    output.take(LIMIT).read_to_end(&mut tail)?;
+    for line in String::from_utf8_lossy(&tail).lines() {
+        let printable: String = line.chars().filter(|c| !c.is_control()).collect();
+        log(&format!("executor: {printable}"));
+    }
+    Ok(())
 }
 
 fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {

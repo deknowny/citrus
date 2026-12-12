@@ -307,8 +307,6 @@ fn watch(
             "time limit"
         } else if live.elapsed() > Duration::from_secs(15) {
             "lease heartbeat delayed"
-        } else if sample(child.id()).is_none_or(|budget| budget < cpus) {
-            "eligibility or budget changed"
         } else {
             ""
         };
@@ -322,6 +320,14 @@ fn watch(
                 log(&format!("executor exited {status}"));
             }
             return Ok(Some(status));
+        }
+        if sample(child.id()).is_none_or(|budget| budget < cpus) {
+            // The child can exit while libproc is sampling its process group.
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            log("stopping executor: eligibility or budget changed");
+            break;
         }
         std::thread::sleep(Duration::from_millis(750));
     }

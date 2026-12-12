@@ -1,5 +1,4 @@
 #!/bin/bash
-# Signed channel rollout marker 12039. Keep runtime behaviour unchanged.
 # Called with an empty environment under native.sb. No pool URL, overlays or SSH.
 set -euo pipefail
 umask 077
@@ -11,14 +10,16 @@ export CITRUS_BIN="$input/citrus" CITRUS_NO_PIN=1 CITRUS_AGENT=pool:macbook CITR
 export CITRUS_POOL_CACHE="$work/shared" CITRUS_POOL_RUN="borrow-$$" RAYON_NUM_THREADS="$CARGO_BUILD_JOBS"
 export CITRUS_POOL_SHARE="$CARGO_BUILD_JOBS" RUST_TEST_THREADS="$CARGO_BUILD_JOBS"
 export GOMAXPROCS="$CARGO_BUILD_JOBS" UV_THREADPOOL_SIZE="$CARGO_BUILD_JOBS"
+echo "stage workspace for $target" >&2
 mkdir -p "$TMPDIR" "$CITRUS_POOL_CACHE" "$work/tree"
 case "$target" in
     docs.*|ci.*|citrus.plan-tests) ;;
-    *) tar -xf "$tools/cargo.tar" -C "$work" ;;
+    *) echo "stage offline Rust dependencies" >&2; tar -xf "$tools/cargo.tar" -C "$work" ;;
 esac
 mkdir -p "$HOME/.cache/garvis"
 cp -R "$tools/hrust" "$HOME/.cache/garvis/"
 cd "$work/tree"
+echo "stage source checkout" >&2
 git init -q
 git index-pack --stdin < "$input/tree.pack" >/dev/null
 echo "$head" >.git/shallow
@@ -48,6 +49,7 @@ case "$target" in
     webapp.unit|webapp.types|clyer.webapp-build|kycok.webapp-build)
         # The 12.8.1 build uses TMPDIR for its lock files. Its store and
         # cache live only in this workspace, with no install network access.
+        echo "stage offline pnpm dependencies" >&2
         mkdir -p "$work/bin"
         git cat-file blob c35ba30d346b7b8d6873372ef666defbc0ec721e >"$work/bin/pnpm"
         (cd "$work/bin"; echo 'a1867c69e8781e849a28708805db0d5e06c22513a71c94f2e8842e6962519afc  pnpm' | shasum -a 256 -c -)
@@ -65,6 +67,7 @@ case "$target" in
         ;;
 esac
 export PGHOST="$work/db" PGUSER=postgres PGDATABASE=postgres LC_ALL=C
+echo "stage native PostgreSQL" >&2
 mkdir "$PGHOST"
 initdb -D "$work/pg" -A trust --no-sync --no-locale -E UTF8 -U postgres >"$work/init.log"
 postgres -D "$work/pg" -h '' -k "$PGHOST" -F >"$work/pg.log" 2>&1 &
@@ -82,8 +85,11 @@ args=(run --local --force --text --jobs 1)
 
 # Exit 78 is reserved for a completed failed target. The trusted broker
 # handles a signal, missing tool or incomplete run as an interrupted lease.
+echo "stage run $target" >&2
 status=0
-"$CITRUS_BIN" "${args[@]}" "$target" >"$work/protocol" 2>&1 || status=$?
+"$CITRUS_BIN" "${args[@]}" "$target" 2>&1 |
+    tee "$work/protocol" |
+    awk '/^CITRUS_(BEGIN|STAGE|TARGET)( |$)/ { print; fflush() }' >&2 || status=${PIPESTATUS[0]}
 result=$(awk -v target="$target" '
     $1=="CITRUS_TARGET" && $2=="target=" target {
         if ($3=="status=PASS" || $3=="status=FAIL") result=$3
