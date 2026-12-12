@@ -23,24 +23,24 @@ create table borrowed.inputs (
     primary key(run, check_name),
     foreign key(run,check_name) references citrus.jobs on delete cascade
 );
-create function borrowed.take_job(p_cpus int, p_xcode boolean, p_version text)
+create function borrowed.take_job(p_cpus int, p_full boolean, p_version text)
 returns jsonb language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
-    a constant text := 'macbook-borrowed';
-    tags text[] := '{mac,macos,builder,borrowed}';
+    a constant text := 'macbook';
+    tags text[] := '{mac,macos,builder,borrowed,rust}';
     job record;
     lease uuid := gen_random_uuid();
 begin
     if p_cpus < 2 or p_cpus > 128 then return null; end if;
-    if p_xcode then tags := array_append(tags,'xcode'); end if;
+    if p_cpus > (case when p_full then 14 else 8 end) then return null; end if;
     perform pg_advisory_xact_lock(74658);
     -- A reconnect must never refresh an old lease. Let the normal stale reaper win.
     if exists (select from citrus.jobs where state='claimed' and agent=a)
         then return null; end if;
     insert into citrus.agents(name,labels,cpus,share,budget,slots,version)
-        values(a,tags,p_cpus,p_cpus/2,p_cpus/2,1,p_version)
+        values(a,tags,p_cpus,p_cpus,p_cpus,1,p_version)
         on conflict(name) do update set labels=excluded.labels, cpus=p_cpus,
-            share=p_cpus/2,budget=p_cpus/2,seen=now(),running=0,version=p_version;
+            share=p_cpus,budget=p_cpus,seen=now(),running=0,version=p_version;
     if not exists (select from citrus.agents where name=a and state='ready')
         then return null; end if;
     select j.run,j.check_name,i.files,p.argv into job
@@ -48,6 +48,7 @@ begin
       join borrowed.inputs i using(run,check_name)
       join borrowed.policy p on p.repo=r.repo and p.target=j.check_name and p.argv=i.argv
       where j.state='queued' and r.state='open' and j.requires <@ tags
+        and p.argv='{cargo,check,--locked,--bins}' and p.target='rust-check'
         and r.priority in (0,10,40) and r.prepare='{}' and r.build_locks='{}'
         and j.outputs='{}' and r.created < now()-interval '5 seconds'
         and i.ticket is null
@@ -64,7 +65,7 @@ end $$;
 create function borrowed.report(token text, action text, elapsed real)
 returns boolean language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
-    a constant text := 'macbook-borrowed';
+    a constant text := 'macbook';
     job record;
 begin
     select j.run,j.check_name,r.state into job from citrus.jobs j

@@ -1,0 +1,47 @@
+# A borrowed Mac
+
+A borrowed Mac pulls one approved Rust check from a Home pool. It never accepts
+connections. Install scripts/borrowed/pool.sql once as the administrator of an
+existing v12 pool, set a unique SCRAM password out of band and require TLS in
+pg_hba.conf. Keep the listener on loopback. On Home install an IPv4 pf redirect
+only for the reserved Wi-Fi address of the laptop and the Home LAN address.
+Test the role with `citrus pool borrowed --check` and the private CA in
+CITRUS_POOL_CA. The connection string belongs in the agent account's private
+.config/citrus/pool file. Keep all other pool credentials off the laptop.
+
+A requester using this revision offers only targets with explicit borrowed
+metadata, no resources, outputs, prepare commands or extra environment and one
+fixed command. Home must also authorize the repository and input paths. Example
+for a trusted repository whose branches may run build scripts
+
+```sql
+insert into borrowed.policy values
+('git@github.com:deknowny/citrus.git', 'rust-check',
+ '{cargo,check,--locked,--bins}',
+ '{Cargo.toml,Cargo.lock,build.rs,src,scripts/borrowed/check.sb,scripts/agent-shim.sh,scripts/agent-path.zsh}');
+```
+
+The check must also run on an ordinary agent. Only the borrowed slot uses the
+offline SDK and explicit snapshot. No Git transport or machine overlays. Pool
+release priorities, outputs, signing and arbitrary scripts are excluded.
+The laptop reads only the two RPCs and the selected CAS exports. A stopped
+or unsuccessful attempt hands the lease back once. A missing heartbeat uses
+the pool's ordinary 60-second timeout. Test the extension with test.sql on a
+clean v12 test database without active agents.
+
+Run `citrus pool borrowed` under a separate non-admin account, background QoS
+and nice 20. Install probe.m as a compiled sibling named probe, a Rust toolchain
+in sdk, a locked vendor tree in vendor, and mount a bounded APFS cache at
+$HOME/cache. The owner app refreshes the Wi-Fi flag only on the approved LAN.
+Missing or stale signals, battery, a closed lid, a pause file or serious thermal
+pressure stop work. Cargo gets eight jobs and a 14 GiB RSS budget during use,
+fourteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.
+A reduction returns the larger job to Home. These are parallelism and sampled
+memory budgets, not CPU affinity or a hard limit on instantaneous allocations.
+
+For a trusted deterministic step, run `citrus cache step --publish-pool` with
+its usual inputs and command on Home. Only the chosen result and its reachable
+blobs are published. Never publish credentials. A borrowed worker automatically
+uses `--from-pool` after a local miss and verifies the result before reuse.
+Toolchain, command, input paths and Citrus build must match. A stale dependency
+bundle or cache miss cannot turn a failed check into a successful one.

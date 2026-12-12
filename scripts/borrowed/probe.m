@@ -1,49 +1,78 @@
-// A successful sample prints performance-core count. Unknowns veto admission.
+// Polling supplies no sleep assertions. An unreadable signal vetoes admission.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
+#include <libproc.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 
-static int ready(long minutes) {
-    if (minutes < 1 || minutes > 1440) return 0;
+#define CONTROL "/Library/CitrusBorrowed/control/"
+
+static id property(const char *service, CFStringRef name) {
+    io_service_t device = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                      IOServiceMatching(service));
+    if (!device) return nil;
+    id result = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+        device, name, kCFAllocatorDefault, 0));
+    IOObjectRelease(device);
+    return result;
+}
+
+static bool withinMemory(int group, unsigned long long bytes) {
+    if (!group) return true;
+    pid_t pids[1024];
+    int length = proc_listpids(PROC_PGRP_ONLY, group, pids, sizeof(pids));
+    if (length <= 0 || length >= sizeof(pids)) return false;
+    for (int i = 0; i < length / sizeof(pid_t); i++) {
+        struct proc_taskinfo task;
+        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) != sizeof(task)) {
+            if (errno == ESRCH) continue;
+            return false;
+        }
+        if (task.pti_resident_size > bytes) return false;
+        bytes -= task.pti_resident_size;
+    }
+    return true;
+}
+
+static int ready(int group) {
+    struct stat flag;
+    if (lstat(CONTROL "paused", &flag) == 0 || errno != ENOENT) return 0;
+    if (lstat(CONTROL "ask4", &flag) || !S_ISREG(flag.st_mode)) return 0;
+    time_t now = time(NULL);
+    if (now < flag.st_mtime || now - flag.st_mtime > 5) return 0;
+    struct timeval wake = {0};
+    size_t size = sizeof(wake);
+    if (sysctlbyname("kern.waketime", &wake, &size, NULL, 0) ||
+        flag.st_mtime <= wake.tv_sec) return 0;
     NSProcessInfo *info = NSProcessInfo.processInfo;
-    if (info.thermalState != NSProcessInfoThermalStateNominal ||
-        info.lowPowerModeEnabled) return 0;
+    if (info.thermalState >= NSProcessInfoThermalStateSerious ||
+        info.activeProcessorCount < 14) return 0;
     CFTypeRef ps = IOPSCopyPowerSourcesInfo();
     if (!ps) return 0;
     CFStringRef power = IOPSGetProvidingPowerSourceType(ps);
     bool ac = power && CFEqual(power, CFSTR(kIOPSACPowerValue));
     CFRelease(ps);
     if (!ac) return 0;
-
-    struct timeval wake = {0};
-    size_t size = sizeof(wake);
-    if (sysctlbyname("kern.waketime", &wake, &size, NULL, 0) ||
-        time(NULL) - wake.tv_sec <= 60 * minutes ||
-        info.systemUptime <= 60 * minutes) return 0;
-    io_service_t hid = IOServiceGetMatchingService(kIOMainPortDefault,
-        IOServiceMatching("IOHIDSystem"));
-    if (!hid) return 0;
-    id idle = CFBridgingRelease(IORegistryEntryCreateCFProperty(hid,
-        CFSTR("HIDIdleTime"), kCFAllocatorDefault, 0));
-    IOObjectRelease(hid);
-    if (![idle isKindOfClass:NSNumber.class] ||
-        [idle longLongValue] <= minutes * 60000000000LL) return 0;
-    int cores = 0;
-    size = sizeof(cores);
+    NSNumber *closed = property("IOPMrootDomain", CFSTR("AppleClamshellState"));
+    if (![closed isKindOfClass:NSNumber.class] || closed.boolValue) return 0;
+    NSNumber *idle = property("IOHIDSystem", CFSTR("HIDIdleTime"));
+    if (![idle isKindOfClass:NSNumber.class]) return 0;
+    struct tm local;
+    if (!localtime_r(&now, &local)) return 0;
+    bool full = idle.longLongValue > 600000000000LL || local.tm_hour < 7;
+    int cores = full ? 14 : 8;
     double load = 0;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, NULL, 0) ||
-        cores < 2 || getloadavg(&load, 1) != 1 ||
-        load >= info.activeProcessorCount * 0.75) return 0;
-    return cores;
+    if (getloadavg(&load, 1) != 1 || load > 12 + (group ? cores : 0)) return 0;
+    if (!withinMemory(group, (full ? 18ULL : 14ULL) << 30)) return 0;
+    printf("%d\n", cores);
+    return 1;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        int n = argc == 2 ? ready(strtol(argv[1], NULL, 10)) : 0;
-        if (n) printf("%d\n", n);
-        return n ? 0 : 1;
+        return argc == 2 && ready(atoi(argv[1])) ? 0 : 1;
     }
 }

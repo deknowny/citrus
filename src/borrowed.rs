@@ -14,7 +14,16 @@ use crate::{model::Work, pool};
 
 fn safe(path: &str) -> bool {
     !path.is_empty()
-        && path.starts_with("scripts/")
+        && (matches!(
+            path,
+            "Cargo.lock"
+                | "Cargo.toml"
+                | "build.rs"
+                | "scripts/borrowed/check.sb"
+                | "scripts/agent-shim.sh"
+                | "scripts/agent-path.zsh"
+        ) || (path.starts_with("src/")
+            && (path.ends_with(".rs") || path == "src/trim-cargo-target.sh")))
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
@@ -71,13 +80,16 @@ pub fn offer(
         return Ok(());
     };
     let paths: Vec<String> = row.get(0);
-    if paths.is_empty() || !paths.contains(&argv[2]) {
-        return Ok(());
-    }
+    let listed = crate::repo::git()
+        .current_dir(&context.repo.root)
+        .args(["ls-tree", "-r", "--name-only", commit, "--"])
+        .args(&paths)
+        .output()?;
+    ensure!(listed.status.success(), "cannot list snapshot");
     let mut files = BTreeMap::new();
     let mut bytes = 0;
-    for path in paths {
-        ensure!(safe(&path), "invalid borrowed path");
+    for path in std::str::from_utf8(&listed.stdout)?.lines() {
+        ensure!(safe(path), "invalid borrowed path");
         let output = crate::repo::git()
             .current_dir(&context.repo.root)
             .args(["cat-file", "blob", &format!("{commit}:{path}")])
@@ -89,6 +101,10 @@ pub fn offer(
         );
         files.insert(path, String::from_utf8(output.stdout)?);
     }
+    ensure!(
+        files.contains_key("Cargo.lock") && files.contains_key("Cargo.toml"),
+        "missing manifest"
+    );
     tx.execute(
         "insert into borrowed.inputs(run,check_name,files,argv) values($1,$2,$3,$4)",
         &[&run, &check, &serde_json::to_value(files)?, argv],
@@ -97,7 +113,7 @@ pub fn offer(
 }
 
 fn supported(argv: &[String]) -> bool {
-    matches!(argv, [python, flag, script] if python=="python3" && flag=="-I" && safe(script) && script.ends_with(".py"))
+    argv == ["cargo", "check", "--locked", "--bins"]
 }
 
 #[derive(serde::Deserialize)]
@@ -120,12 +136,21 @@ fn report(c: &mut Client, job: &Job, action: &str, start: Instant) -> Result<boo
     .get(0))
 }
 
-fn probe(idle: u32) -> Option<i32> {
+fn root() -> Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?
+        .parent()
+        .context("missing installation")?
+        .to_owned())
+}
+
+// The menu process proves a fresh Wi-Fi association. The probe additionally
+// checks AC, lid, thermal state, the LAN route and aggregate process-group RSS.
+fn probe(group: u32) -> Option<i32> {
     if STOP.load(Ordering::SeqCst) {
         return None;
     }
-    let output = Command::new("/Library/CitrusBorrowed/probe")
-        .arg(idle.to_string())
+    let output = Command::new(root().ok()?.join("probe"))
+        .arg(group.to_string())
         .output()
         .ok()?;
     let cpus = std::str::from_utf8(&output.stdout)
@@ -133,15 +158,53 @@ fn probe(idle: u32) -> Option<i32> {
         .trim()
         .parse()
         .ok()?;
-    (output.status.success() && cpus >= 2).then_some(cpus)
+    (output.status.success() && matches!(cpus, 8 | 14)).then_some(cpus)
 }
 
-fn execute(c: &mut Client, job: &Job, idle: u32, cpus: i32, start: Instant) -> Result<bool> {
+fn watch(
+    mut child: std::process::Child,
+    cpus: i32,
+    beats: &std::sync::mpsc::Receiver<()>,
+    sample: impl Fn(u32) -> Option<i32>,
+) -> Result<bool> {
+    let mut last = SystemTime::now();
+    let mut live = Instant::now();
+    let start = Instant::now();
+    loop {
+        match beats.try_recv() {
+            Ok(()) => live = Instant::now(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            Err(_) => {}
+        }
+        if !last.elapsed().is_ok_and(|d| d <= Duration::from_secs(8))
+            || start.elapsed() > Duration::from_secs(900)
+            || live.elapsed() > Duration::from_secs(15)
+            || sample(child.id()).is_none_or(|budget| budget < cpus)
+        {
+            break;
+        }
+        last = SystemTime::now();
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        std::thread::sleep(Duration::from_millis(750));
+    }
+    // SAFETY: this is our unreaped child's private process group.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    child.wait()?;
+    Ok(false)
+}
+
+fn execute(c: &mut Client, job: &Job, cpus: i32, start: Instant) -> Result<bool> {
     ensure!(
-        supported(&job.argv) && job.files.contains_key(&job.argv[2]),
+        supported(&job.argv) && job.files.contains_key("Cargo.lock"),
         "unsupported check"
     );
-    let dir = tempfile::tempdir_in(std::env::var("HOME")?)?;
+    let cache = Path::new(&std::env::var("HOME")?).join("cache");
+    ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
+    let dir = tempfile::tempdir_in(&cache)?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.current_dir(dir.path())
         .args(["cache", "step", "--from-pool"]);
@@ -152,89 +215,77 @@ fn execute(c: &mut Client, job: &Job, idle: u32, cpus: i32, start: Instant) -> R
         fs::write(&path, data)?;
         cmd.args(["--input", name]);
     }
-    let python = Command::new("/usr/bin/python3").arg("-VV").output()?;
-    ensure!(python.status.success(), "Python unavailable");
+    let rust = Command::new(root()?.join("sdk/bin/rustc"))
+        .arg("-vV")
+        .output()?;
+    ensure!(rust.status.success(), "Rust unavailable");
     cmd.args([
         "--toolchain",
-        std::str::from_utf8(&python.stdout)?.trim(),
+        std::str::from_utf8(&rust.stdout)?.trim(),
         "--",
     ])
     .args(&job.argv)
     .env("CITRUS_BORROWED_WORKER", "1")
-    .env("CITRUS_POOL_SHARE", (cpus / 2).to_string())
+    .env("CITRUS_POOL_SHARE", cpus.to_string())
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
-    if probe(idle) != Some(cpus) || !report(c, job, "beat", start)? {
+    if probe(0) != Some(cpus) || !report(c, job, "beat", start)? {
         return Ok(false);
     }
-    let mut child = cmd.spawn()?;
-    let mut beat = Instant::now();
-    let mut last = SystemTime::now();
-    loop {
-        if !last.elapsed().is_ok_and(|d| d <= Duration::from_secs(8))
-            || start.elapsed() > Duration::from_secs(900)
-            || probe(idle) != Some(cpus)
-        {
-            break;
-        }
-        last = SystemTime::now();
-        if let Some(status) = child.try_wait()? {
-            return Ok(status.success());
-        }
-        if beat.elapsed() >= Duration::from_secs(5) {
-            if !matches!(report(c, job, "beat", start), Ok(true)) {
+    // Network stalls must never delay local pause or battery detection.
+    let (send, beats) = std::sync::mpsc::channel();
+    let ticket = job.ticket.clone();
+    let url = pool::url().context("missing borrowed credentials")?;
+    std::thread::spawn(move || -> Result<()> {
+        let mut db = pool::borrowed_connection(&url)?;
+        while send.send(()).is_ok() {
+            std::thread::sleep(Duration::from_secs(4));
+            if !db
+                .query_one("select borrowed.report($1,'beat',0)", &[&ticket])?
+                .get::<_, bool>(0)
+            {
                 break;
             }
-            beat = Instant::now();
         }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    // SAFETY: this is our unreaped child's private process group.
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    child.wait()?;
-    Ok(false)
+        Ok(())
+    });
+    watch(cmd.spawn()?, cpus, &beats, probe)
 }
 
-pub fn serve(idle: u32) -> Result<i32> {
-    ensure!(
-        cfg!(target_os = "macos") && idle > 0 && idle <= 1440,
-        "expected macOS and 1..1440 idle minutes"
-    );
+pub fn serve(check: bool) -> Result<i32> {
+    let url = pool::url().context("missing borrowed credentials")?;
+    if check {
+        let row=pool::borrowed_connection(&url)?.query_one(
+            "select current_user='citrus_borrowed' and borrowed.take_job(0,false,'probe') is null and not has_schema_privilege('citrus','usage')",&[])?;
+        ensure!(row.get::<_, bool>(0), "incorrect borrowed role");
+        return Ok(0);
+    }
+    ensure!(cfg!(target_os = "macos"), "expected macOS");
     // SAFETY: the handler only stores to a lock-free atomic.
     unsafe {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
     }
-    let xcode = Command::new("/usr/bin/xcrun")
-        .args(["--find", "xcodebuild"])
-        .output()
-        .is_ok_and(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout).contains(".app/Contents/Developer/")
-        });
-    let url = pool::url().context("missing borrowed credentials")?;
     while !STOP.load(Ordering::SeqCst) {
-        if let Some(cpus) = probe(idle) {
+        if let Some(cpus) = probe(0) {
             let mut c = pool::borrowed_connection(&url)?;
-            if probe(idle) == Some(cpus) {
+            if probe(0) == Some(cpus) {
                 let row = c.query_one(
                     "select borrowed.take_job($1,$2,$3)",
-                    &[&cpus, &xcode, &pool::VERSION],
+                    &[&cpus, &(cpus == 14), &pool::VERSION],
                 )?;
                 if let Some(value) = row.get::<_, Option<serde_json::Value>>(0) {
                     let job: Job = serde_json::from_value(value)?;
                     let start = Instant::now();
-                    let ok = execute(&mut c, &job, idle, cpus, start).unwrap_or(false);
+                    let ok = execute(&mut c, &job, cpus, start).unwrap_or(false);
                     report(&mut c, &job, if ok { "pass" } else { "return" }, start)?;
-                    crate::worktree_cache::gc(64, 0)?;
+                    crate::worktree_cache::gc(35, 0)?;
                 }
             }
         }
-        for _ in 0..10 {
+        for _ in 0..5 {
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
@@ -246,25 +297,32 @@ pub fn serve(idle: u32) -> Result<i32> {
 
 pub fn sandbox(argv: &[String]) -> Result<Command> {
     ensure!(supported(argv), "unsupported borrowed command");
-    let python = Command::new("/usr/bin/xcrun")
-        .args(["--find", "python3"])
-        .output()?;
-    ensure!(python.status.success(), "Python missing");
     let cwd = std::env::current_dir()?;
+    let root = root()?;
+    let sdk = root.join("sdk/bin");
+    let cache = cwd.parent().context("cache")?;
+    let jobs = std::env::var("CITRUS_POOL_SHARE")?;
+    ensure!(matches!(jobs.as_str(), "8" | "14"), "invalid budget");
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", sdk.display()),
+        )
         .env("HOME", &cwd)
         .env("TMPDIR", &cwd)
-        .env("OMP_NUM_THREADS", "1")
-        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("CARGO_HOME", cache.join("cargo"))
+        .env("CARGO_TARGET_DIR", cache.join("target"))
+        .env("CARGO_BUILD_JOBS", &jobs)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RAYON_NUM_THREADS", &jobs)
+        .env("CITRUS_BUILD_COMMIT", "borrowed")
         .arg("-D")
-        .arg(format!("WORK={}", cwd.display()))
-        .args([
-            "-p",
-            include_str!("../scripts/borrowed/check.sb"),
-            std::str::from_utf8(&python.stdout)?.trim(),
-        ])
+        .arg(format!("CACHE={}", cache.display()))
+        .arg("-D")
+        .arg(format!("ROOT={}", root.display()))
+        .args(["-p", include_str!("../scripts/borrowed/check.sb")])
+        .arg(sdk.join("cargo"))
         .args(&argv[1..]);
     Ok(cmd)
 }
@@ -272,46 +330,44 @@ pub fn sandbox(argv: &[String]) -> Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn accepts(words: &str) -> bool {
-        supported(
-            &words
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>(),
-        )
-    }
     #[test]
-    fn only_a_single_isolated_script() {
-        assert!(accepts("python3 -I scripts/test-cas-actions.py"));
-        for cmd in [
-            "codesign -s key",
-            "python3 -I /Users/owner/x.py",
-            "python3 -I scripts/../release.py",
-            "python3 scripts/test.py",
-            "python3 -I scripts/test.py --publish",
-            "sh -c scripts/test.py",
+    fn only_a_locked_rust_check() {
+        for file in ["Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs"] {
+            assert!(safe(file))
+        }
+        for file in [
+            "src/../sign.rs",
+            "/Users/owner/key",
+            "scripts/release.sh",
+            ".cargo/config.toml",
+            ".env",
         ] {
-            assert!(!accepts(cmd));
+            assert!(!safe(file))
+        }
+        for command in [
+            "cargo publish",
+            "cargo check --bins",
+            "codesign -s key",
+            "cargo check --locked --bins --release",
+        ] {
+            assert!(!supported(
+                &command
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            ));
         }
     }
-    #[cfg(target_os = "macos")]
     #[test]
-    fn sandbox_cannot_fork_or_read_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = sandbox(&["python3".into(), "-I".into(), "scripts/test.py".into()]).unwrap();
-        fs::create_dir(dir.path().join("scripts")).unwrap();
-        fs::write(
-            dir.path().join("scripts/test.py"),
-            r#"
-import os
-for operation in [lambda: open('/Users'), lambda: os.fork()]:
-    try: operation()
-    except PermissionError: continue
-    raise AssertionError('sandbox failed')
-"#,
-        )
-        .unwrap();
-        let status = cmd.current_dir(dir.path()).status().unwrap();
-        assert!(status.success());
+    fn pause_and_budget_drop_preempt_even_during_a_network_stall() {
+        for sample in [None, Some(8)] {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let child = Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            assert!(!watch(child, 14, &rx, |_| sample).unwrap());
+        }
     }
 }
