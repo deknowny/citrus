@@ -24,7 +24,7 @@ from ios_graph_snapshot import SWIFT_TL_SCHEMA, SWIFT_TL_SOURCE, SWIFT_TL_TARGET
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
 from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
-from ios_swift_sources import TLK_MODEL, captured_tlk_model_sources, current_tlk_model_sources, refresh_tlk_model_sources
+from ios_swift_sources import captured_swift_sources, current_swift_sources, refresh_swift_sources, swift_source_label
 
 
 PHASES = {
@@ -659,16 +659,20 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         record["inputs"] = sorted(map(str, inputs))
         actions.append(record)
 
-    if reuse_capture and any(action["label"] == TLK_MODEL for action in actions):
-        captured_sources = captured_tlk_model_sources(graph)
-        if captured_sources:
-            current_sources = current_tlk_model_sources(checkout)
-            if set(current_sources) != captured_sources.keys():
-                if reference is not None:
-                    raise ValueError(f"{TLK_MODEL}: stage without a reference execroot after changing the source list")
-                refresh_tlk_model_sources(actions, captured_sources, current_sources)
-                inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
-                inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
+    if reuse_capture:
+        planned_labels = {action["label"] for action in actions}
+        for module, captured_sources in captured_swift_sources(graph, checkout).items():
+            label = swift_source_label(module)
+            if label not in planned_labels:
+                continue
+            current_sources = current_swift_sources(checkout, module)
+            if set(current_sources) == captured_sources.keys():
+                continue
+            if reference is not None:
+                raise ValueError(f"{label}: stage without a reference execroot after changing the source list")
+            refresh_swift_sources(actions, module, captured_sources, current_sources)
+            inputs_to_stage.difference_update(map(Path, captured_sources.keys() - set(current_sources)))
+            inputs_to_stage.update(map(Path, set(current_sources) - captured_sources.keys()))
 
     stage.mkdir(mode=0o700)
     if reference is None and sdk_platform == "iPhoneSimulator":
