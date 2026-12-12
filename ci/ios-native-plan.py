@@ -36,6 +36,10 @@ SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
 SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
 SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
 SWIFT_TL_FILE_COUNT = 44
+SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
+SWIFT_DRIVER_WRAPPER_FLAGS = {
+    "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
+}
 
 
 def simulator_action(graph, action):
@@ -54,7 +58,27 @@ def swift_tl_generator(graph, action):
     return action["mnemonic"] == "Genrule" and graph.label(action) == SWIFT_TL_TARGET
 
 
-def app_dependency_actions(graph, target, native_swift_tl=False):
+def swift_driver_invocation(graph, action):
+    if action["mnemonic"] != "SwiftCompile":
+        return None
+    environment = action_environment(action)
+    if environment.get("APPLE_SDK_PLATFORM") != "iPhoneSimulator" or "TOOLCHAINS" in environment:
+        return None
+    argv = graph.swift_argv(action)
+    if argv[1:2] != ["swiftc"] or not argv[0].endswith("/tools/worker/worker"):
+        return None
+    wrapped = {arg.removeprefix(SWIFT_WRAPPER_PREFIX).split("=", 1)[0]
+               for arg in argv[2:] if arg.startswith(SWIFT_WRAPPER_PREFIX)}
+    if wrapped <= SWIFT_DRIVER_WRAPPER_FLAGS:
+        return argv
+    return None
+
+
+def swift_worker_inputs(worker):
+    return {Path(worker), Path(worker + ".runfiles")}
+
+
+def app_dependency_actions(graph, target, native_swift_tl=False, native_swift_driver=False):
     final = [
         index for index, action in enumerate(graph.actions)
         if graph.label(action) == target and action["mnemonic"] == "ProcessAndSign"
@@ -69,9 +93,13 @@ def app_dependency_actions(graph, target, native_swift_tl=False):
         if index in seen:
             continue
         seen.add(index)
-        if native_swift_tl and swift_tl_generator(graph, graph.actions[index]):
+        action = graph.actions[index]
+        if native_swift_tl and swift_tl_generator(graph, action):
             continue
-        final.extend(producer for artifact in graph.input_ids(graph.actions[index])
+        driver = swift_driver_invocation(graph, action) if native_swift_driver else None
+        excluded = swift_worker_inputs(driver[0]) if driver else set()
+        final.extend(producer for artifact in graph.input_ids(action)
+                     if not excluded or graph.artifact(artifact) not in excluded
                      for producer in graph.producers.get(artifact, ()))
     return seen
 
@@ -182,6 +210,8 @@ def swift_tl_actions(checkout, stage, outputs, tools_env):
                           if path.is_file())
     if SWIFT_TL_SOURCE / "main.swift" not in source_files:
         raise ValueError(f"missing SwiftTL sources in {checkout}")
+    if not (checkout / SWIFT_TL_SCHEMA).is_file():
+        raise ValueError(f"missing {SWIFT_TL_SCHEMA} in {checkout}")
     generated = next((Path(name).parent for name in outputs if Path(name).name == "Api0.swift"), None)
     if generated is None:
         raise ValueError(f"{SWIFT_TL_TARGET}: missing configured Api0.swift output")
@@ -212,6 +242,24 @@ def swift_tl_actions(checkout, stage, outputs, tools_env):
         "outputs": outputs,
     }
     return (compiler, generator), {*source_files, SWIFT_TL_SCHEMA}
+
+
+def swift_driver_command(swiftc, configured, stage, developer_dir, sdk, env):
+    argv = [swiftc]
+    toolchain = str(Path(swiftc).parents[2])
+    for arg in configured[2:]:
+        if arg == SWIFT_WRAPPER_PREFIX + "-file-prefix-pwd-is-dot":
+            argv.extend(("-file-prefix-map", f"{stage.resolve()}=."))
+        elif arg.startswith(SWIFT_WRAPPER_PREFIX + "-macro-expansion-dir="):
+            macro_dir = Path(arg.removeprefix(SWIFT_WRAPPER_PREFIX + "-macro-expansion-dir="))
+            if not macro_dir.parts or macro_dir.is_absolute() or ".." in macro_dir.parts:
+                raise ValueError(f"invalid Swift macro expansion path {macro_dir}")
+            env["TMPDIR"] = str(macro_dir)
+        elif not arg.startswith(SWIFT_WRAPPER_PREFIX):
+            argv.append(arg.replace("__BAZEL_XCODE_DEVELOPER_DIR__", str(developer_dir))
+                        .replace("__BAZEL_XCODE_SDKROOT__", sdk)
+                        .replace("__BAZEL_SWIFT_TOOLCHAIN_PATH__", toolchain))
+    return argv
 
 
 def stage_input(relative, reference, stage, replacements, materialize=False):
@@ -255,6 +303,9 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     inputs_to_stage = set()
     catalog_files = set()
     native_sources = set()
+    macro_dirs = set()
+    sdk_aliases = set()
+    swiftc = None
     checkout = Path.cwd()
     filelists = linker_filelists(graph, selected)
     for index in selected:
@@ -268,8 +319,11 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             ))
         outputs = sorted(map(str, graph.outputs(action)))
         if swift_tl_generator(graph, action):
-            records, native_sources = swift_tl_actions(checkout, stage, outputs, tools_env)
-            actions.extend(records)
+            (compiler, generator), sources = swift_tl_actions(checkout, stage, outputs, tools_env)
+            if not native_sources:
+                actions.append(compiler)
+                native_sources = sources
+            actions.append(generator)
             continue
         record = {"label": graph.label(action), "outputs": outputs}
         if action["mnemonic"] in GENERATORS:
@@ -278,16 +332,29 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
             target, = inputs
             record["link"] = str(target)
         else:
-            argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
-            program = Path(argv[0])
-            if not program.is_absolute():
-                inputs.add(program)
-                argv[0] = str(stage / program)
             env = action_environment(action)
             if env.get("APPLE_SDK_PLATFORM"):
                 # Bazel's Apple wrapper resolves these for Apple tool
                 # actions. Generic Genrules configure their own SDK.
                 env.update(DEVELOPER_DIR=str(developer_dir), SDKROOT=sdk)
+            driver = swift_driver_invocation(graph, action)
+            if driver:
+                if swiftc is None:
+                    swiftc = subprocess.check_output(
+                        ["/usr/bin/xcrun", "--find", "swiftc"], env=tools_env, text=True,
+                    ).strip()
+                inputs.difference_update(swift_worker_inputs(driver[0]))
+                argv = swift_driver_command(swiftc, driver, stage, developer_dir, sdk, env)
+                if "TMPDIR" in env:
+                    macro_dirs.add(Path(env["TMPDIR"]))
+                version = env.get("XCODE_VERSION_OVERRIDE", "").replace(".", "_")
+                sdk_aliases.add(f"__bazel_developer_dir_{version}" if version else "__bazel_developer_dir")
+            else:
+                argv = graph.swift_argv(action) if action["mnemonic"] in PHASES["swift"] else graph.argv(action)
+                program = Path(argv[0])
+                if not program.is_absolute():
+                    inputs.add(program)
+                    argv[0] = str(stage / program)
             execute_bits = {}
             for name in outputs:
                 original = reference / name
@@ -306,6 +373,10 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
         stage_input(artifact, checkout, stage, {})
     for artifact in sorted(inputs_to_stage - native_sources, key=lambda path: (len(path.parts), path)):
         stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
+    for name in sorted(sdk_aliases):
+        (stage / name).symlink_to(developer_dir, target_is_directory=True)
+    for directory in sorted(macro_dirs):
+        (stage / directory).mkdir(parents=True, exist_ok=True)
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
         env=tools_env,

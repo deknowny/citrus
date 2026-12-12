@@ -1,7 +1,7 @@
-name: Telenok native SwiftTL generator
+name: Telenok native Swift driver comparison
 on:
   push:
-    branches: [codex-ios-swift-tl-hosted]
+    branches: [codex-ios-swift-driver-hosted]
 permissions:
   contents: read
 jobs:
@@ -55,38 +55,24 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Generate the real schema with an empty Bazel execution root
-        working-directory: snapshot
-        run: |
-          mkdir "$RUNNER_TEMP/empty-reference"
-          citrus="$GITHUB_WORKSPACE/candidate/target/release/citrus"
-          "$citrus" lane run heavy --priority agent-check -- bash -o pipefail -e -c '
-            python3 ../ci/ios-native-plan.py --aquery "$RUNNER_TEMP/app-graph/aquery.json" \
-              --reference "$RUNNER_TEMP/empty-reference" --stage "$RUNNER_TEMP/standalone" \
-              --plan "$RUNNER_TEMP/native-plan.json" --phase resources --app-target "//Telegram:Telegram" \
-              --label "//submodules/TelegramApi:TelegramApiGenerated"
-            "$1" --json ios compile "$RUNNER_TEMP/native-plan.json" --root "$RUNNER_TEMP/standalone" --jobs 2 \
-              | tee "$RUNNER_TEMP/swift-tl-standalone.json"
-            jq -e ".ios.built == 2 and .ios.reused == 0" "$RUNNER_TEMP/swift-tl-standalone.json"
-          ' bash "$citrus"
-      - name: Compare all 47 generated files with the configured Bazel target
+      - name: Compare Swift driver outputs against the configured Bazel targets
         working-directory: snapshot
         run: |
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --phase resources --only-targets \
-            --target='//submodules/TelegramApi:TelegramApiGenerated' \
-            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/swift-tl"
-          jq -e '(.artifacts | length) == 47 and all(.artifacts[]; .artifact_equal)' "$RUNNER_TEMP/swift-tl/report.json"
-          jq -e '.ios.built == 0 and .ios.reused == 2' "$RUNNER_TEMP/swift-tl/warm-citrus-2.log"
+            --phase swift --only-targets \
+            --target='//submodules/CrashReporting:CrashReporting' --target='//submodules/TlkSqlite:TlkSqliteVFS' \
+            --ios-minimum-os 15.0 --output "$RUNNER_TEMP/swift-driver"
+          jq -e 'all(.actions[]|select(.argv != null); (.argv[0]|endswith("/swiftc")) and
+            all(.inputs[]; (contains("/tools/worker/worker")|not)))' "$RUNNER_TEMP/swift-driver/plan.json"
+          jq -e '(.artifacts | length) > 0 and all(.artifacts[]; .artifact_equal)' "$RUNNER_TEMP/swift-driver/report.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-swift-tl-evidence
+          name: ios-swift-driver-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/swift-tl-standalone.json
-            ${{ runner.temp }}/swift-tl/report.json
-            ${{ runner.temp }}/swift-tl/*.log
+            ${{ runner.temp }}/swift-driver/report.json
+            ${{ runner.temp }}/swift-driver/*.log
           if-no-files-found: warn
           retention-days: 7
