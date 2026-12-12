@@ -2,6 +2,7 @@ from collections import Counter
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import statistics
@@ -71,6 +72,7 @@ build('prime', trials['application'])
 
 samples = {name: [] for name in trials}
 archive_bytes = {}
+run = os.environ['GITHUB_RUN_ID']
 for index in range(3):
     order = list(trials)
     if index % 2:
@@ -81,7 +83,7 @@ for index in range(3):
         for row in recipes['actions']:
             if row['outputs'][0] in unsigned | signed:
                 packaging[row['label']] += 1
-                row['env']['CITRUS_PACKAGING_PROOF'] = f'{name}-{index}'
+                row['env']['CITRUS_PACKAGING_PROOF'] = f'{run}-{name}-{index}'
         measured = build(f'{name}-{index}', recipes)
         rebuilt = Counter(row['label'] for row in measured['actions'] if not row['hit'])
         assert packaging <= rebuilt <= packaging + scripts, (packaging, rebuilt)
