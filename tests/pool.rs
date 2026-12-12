@@ -857,12 +857,13 @@ fn delivery_checks_only_fall_back_for_agents_that_cannot_accept_work() {
         r#"#![citrus(2)]
 
 #[paths("src/**")]
+#[meta(requires = ["admission-fixture"])]
 check lint {{
     run!("citrus lane run admission-test -- true")?;
 }}
 
 #[paths("peer/**")]
-#[meta(requires = ["{peer}"])]
+#[meta(requires = ["{peer}", "admission-fixture"])]
 check peer {{
     run!("true")?;
 }}
@@ -889,7 +890,7 @@ check peer {{
     client
         .execute(
             "insert into citrus.agents (name, state, labels)
-             values ('admission-fixture', 'draining', array[$1::text])
+             values ('admission-fixture', 'draining', array[$1::text, 'admission-fixture'])
              on conflict (name) do update set
                  state = 'draining', labels = excluded.labels, running = 0, seen = now()",
             &[&peer],
@@ -901,15 +902,22 @@ check peer {{
             .output()
             .unwrap()
     };
-    let local = delivery(&["run", "--force", "--json"]);
+    let local = delivery(&["run", "--detach", "--force", "--json"]);
     let run = json(&local);
     assert!(local.status.success(), "{run}");
+    let local_id = run["run"]["id"].as_str().unwrap();
+    if run["run"]["mode"] != "local" {
+        let _ = command(&["cancel", local_id]).output();
+    }
     assert_eq!(run["run"]["mode"], "local", "{run}");
-    assert_eq!(result(&run, "lint")["result"], "passed", "{run}");
     assert!(
         String::from_utf8_lossy(&local.stderr).contains("are draining: running here"),
         "{local:?}"
     );
+    let result_output = command(&["wait", local_id, "--json"]).output().unwrap();
+    let run = json(&result_output);
+    assert!(result_output.status.success(), "{run}");
+    assert_eq!(result(&run, "lint")["result"], "passed", "{run}");
     assert!(
         fs::read_to_string(lanes.join("history.jsonl"))
             .unwrap()
