@@ -98,6 +98,18 @@ class Reclaim(unittest.TestCase):
         gc.git(self.tree, "add", "-f", "target/CACHEDIR.TAG")
         self.assertFalse(gc.safe_output(self.tree, target))
 
+    def test_default_cleanup_keeps_bazel_output_bases(self):
+        with patch.dict(os.environ, {"CITRUS_LANE": "space-reclaim"}):
+            with patch.object(gc.os, "getpriority", return_value=15):
+                with patch.object(gc, "sweep"), patch.object(gc, "check_space"):
+                    with patch.object(gc, "sweep_bazel") as bazel:
+                        with patch("sys.argv", ["space-reclaim", "--apply"]):
+                            gc.main()
+                        bazel.assert_not_called()
+                        with patch("sys.argv", ["space-reclaim", "--reclaim-bazel-orphans"]):
+                            gc.main()
+                        bazel.assert_called_once_with(False)
+
     def test_links_and_active_bazel_base(self):
         path = self.tree / "target"
         path.symlink_to(self.repo)
