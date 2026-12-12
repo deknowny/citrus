@@ -9,6 +9,7 @@
 mod admission;
 mod apply;
 mod batch;
+mod borrowed;
 mod budget;
 mod cas;
 mod config;
@@ -974,6 +975,11 @@ enum SelfAction {
 
 #[derive(Subcommand, Debug)]
 enum PoolAction {
+    /// Offer one preemptible, restricted macOS slot.
+    Borrowed {
+        #[arg(long, default_value_t = 10)]
+        idle_minutes: u32,
+    },
     /// Agent resources and queue waits (same as citrus pool).
     Status,
     /// Prometheus textfile format for node_exporter.
@@ -1237,6 +1243,7 @@ fn metrics(pool: &pool::Overview) {
 
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
+        Some(PoolAction::Borrowed { idle_minutes }) => return borrowed::serve(*idle_minutes),
         Some(PoolAction::Drain { name }) => {
             pool::set_agent_state(name, "draining")?;
             println!("agent {name} drains: it finishes its checks and takes no more");

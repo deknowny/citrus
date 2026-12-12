@@ -38,6 +38,12 @@ fn main() -> Result<(), String> {
     ci::command(lint, "cargo clippy --locked --all-targets -- -D warnings")?;
     ci::command(lint, "cargo run --quiet --locked -- fmt --check")?;
 
+    let policy = ci::check("cas-policy")?;
+    ci::describe(policy, "Verify CAS archive paths and producer trust.")?;
+    ci::paths(policy, vec!["scripts/cas-actions.py".to_string(), "scripts/test-cas-actions.py".to_string()])?;
+    ci::meta(policy, r#"{"borrowed":true}"#)?;
+    ci::command(policy, "python3 -I scripts/test-cas-actions.py")?;
+
     let docs = ci::check("docs")?;
     ci::describe(docs, "Relative links in Markdown point at existing files.")?;
     ci::paths(docs, vec!["*.md".to_string(), "docs/**".to_string(), "skills/**".to_string(), "examples/**".to_string()])?;

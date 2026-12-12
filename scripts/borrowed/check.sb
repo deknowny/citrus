@@ -1,0 +1,8 @@
+(version 1)
+(allow default)
+(deny network* process-fork file-write*)
+(deny file-read* (subpath "/Users") (subpath "/Volumes")
+    (subpath "/Library/CitrusBorrowed"))
+(allow file-read* file-write* (subpath (param "WORK")))
+(allow file-write* (literal "/dev/null"))
+(deny mach-lookup (global-name "com.apple.securityd"))
