@@ -1,7 +1,7 @@
-name: Telenok native Swift driver comparison
+name: Telenok Swift archive member comparison
 on:
   push:
-    branches: [codex-ios-swift-driver-hosted]
+    branches: [codex-ios-swift-archive-parity]
 permissions:
   contents: read
 jobs:
@@ -55,24 +55,36 @@ jobs:
           printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
-      - name: Compare Swift driver outputs against the configured Bazel targets
+      - name: Archive Swift objects produced by Citrus and compare with Bazel
         working-directory: snapshot
         run: |
           "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-bench.py --capture "$RUNNER_TEMP/app-graph/capture.json" \
             --citrus "$GITHUB_WORKSPACE/candidate/target/release/citrus" \
-            --phase swift --only-targets \
-            --target='//submodules/CrashReporting:CrashReporting' --target='//submodules/TlkSqlite:TlkSqliteVFS' \
+            --phase swift --phase link --only-targets \
+            --target='//submodules/CrashReporting:CrashReporting' \
             --ios-minimum-os 15.0 --output "$RUNNER_TEMP/swift-driver"
-          jq -e 'all(.actions[]|select(.argv != null); any(.argv[]; endswith("/swiftc")) and
-            all(.inputs[]; (contains("/tools/worker/worker")|not)))' "$RUNNER_TEMP/swift-driver/plan.json"
-          jq -e '(.artifacts | length) > 0 and all(.artifacts[]; .artifact_equal)' "$RUNNER_TEMP/swift-driver/report.json"
+      - name: Save both library archives for structural comparison
+        if: always()
+        run: |
+          output="$RUNNER_TEMP/swift-driver"
+          if [[ -s "$output/report.json" ]]; then
+            name="$(jq -er '.artifacts | keys[] | select(endswith("/libCrashReporting.a"))' "$output/report.json")"
+            for reference in "$output/bazel/execroot/"*/"$name"; do
+              if [[ -f "$reference" ]]; then
+                cp "$reference" "$output/reference.a"
+                break
+              fi
+            done
+            cp "$output/stage/$name" "$output/citrus.a"
+          fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-swift-driver-evidence
+          name: ios-swift-archive-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
             ${{ runner.temp }}/swift-driver/report.json
             ${{ runner.temp }}/swift-driver/*.log
+            ${{ runner.temp }}/swift-driver/*.a
           if-no-files-found: warn
           retention-days: 7

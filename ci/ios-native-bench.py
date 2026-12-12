@@ -33,11 +33,12 @@ def main():
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--citrus", type=Path, required=True)
     parser.add_argument("--target", action="append", required=True, help="configured Bazel target to compile")
-    parser.add_argument("--phase", choices=native_plan.PHASES, default="clang")
+    parser.add_argument("--phase", action="append", choices=native_plan.PHASES)
     parser.add_argument("--only-targets", action="store_true", help="replay actions owned by the given targets")
     parser.add_argument("--ios-minimum-os", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    phases = args.phase or ["clang"]
     if "heavy" not in os.environ.get("CITRUS_LANE", "").split(","):
         parser.error("run through citrus lane run heavy --priority agent-check")
     output = args.output.resolve()
@@ -69,8 +70,8 @@ def main():
     try:
         # Keep the Bazel output base and its worker state warm. The action
         # graph captures the same flags as the timed builds below.
-        mnemonics = set(native_plan.PHASES[args.phase])
-        if args.phase != "clang":
+        mnemonics = set().union(*(native_plan.PHASES[phase] for phase in phases))
+        if phases != ["clang"]:
             mnemonics.update(native_plan.GENERATORS)
         query = f"mnemonic('({'|'.join(sorted(mnemonics))})',{' union '.join(f'deps({target})' for target in args.target)})"
         with (output / "aquery.json").open("wb") as stream, (output / "aquery.log").open("wb") as log:
@@ -83,7 +84,7 @@ def main():
         reference = Path(subprocess.check_output([*startup, "info", "execution_root"], text=True).strip())
         graph = ActionGraph(json.loads((output / "aquery.json").read_text()))
         labels = set(args.target) if args.only_targets else set()
-        plan = native_plan.stage_plan(graph, reference, output / "stage", labels, Path(developer), [args.phase])
+        plan = native_plan.stage_plan(graph, reference, output / "stage", labels, Path(developer), phases)
         (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
         first_citrus = timed(candidate, output / "prime-citrus.log")
         warm = {"bazel": [], "citrus": []}
