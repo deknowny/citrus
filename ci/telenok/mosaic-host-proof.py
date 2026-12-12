@@ -15,7 +15,7 @@ manifest_text = manifest.read_text()
 target = '        .target(name: "MosaicLayout", path: "Sources"),\n'
 assert manifest_text.count(target) == 1
 manifest.write_text(manifest_text.replace(target, target
-                    + '        .testTarget(name: "MosaicLayoutTests", dependencies: ["MosaicLayout"]),\n'))
+                    + '        .testTarget(name: "MosaicLayoutTests", dependencies: ["MosaicLayout"], path: "Tests"),\n'))
 original = tests.read_text()
 assert original.count("import Mulolumof\n") == 1
 tests.write_text(original.replace("import Mulolumof\n", "#if SWIFT_PACKAGE\nimport MosaicLayout\n#else\nimport Mulolumof\n#endif\n"))
