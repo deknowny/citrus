@@ -161,6 +161,7 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
+          "$citrus" lane run heavy --priority agent-check -- python3 "$GITHUB_WORKSPACE/ci/telenok/optimized-warm.py" "$citrus" "$output"
           test ! -e bazel-out
           test ! -e build-input
           "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
@@ -176,6 +177,7 @@ jobs:
           path: |
             ${{ runner.temp }}/telenok-optimized-simulator/*.log
             ${{ runner.temp }}/telenok-optimized-simulator/build.json
+            ${{ runner.temp }}/telenok-optimized-simulator/warm.json
           retention-days: 7
       - uses: actions/upload-artifact@v7
         if: success()
