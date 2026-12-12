@@ -16,8 +16,15 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+CLANG_HEADERS = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"}
+CLANG_SOURCES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm"}
+
 EDITABLE_INPUT_TYPES = {
-    "SwiftCompile": {".swift"},
+    "SwiftCompile": {".swift"} | CLANG_HEADERS,
+    "CppCompile": CLANG_SOURCES | CLANG_HEADERS,
+    "ObjcCompile": CLANG_SOURCES | CLANG_HEADERS,
+    "SwiftPrecompileCModule": CLANG_HEADERS,
+    "MetalCompile": CLANG_HEADERS,
     "AssetCatalogCompile": {".png", ".jpg", ".jpeg"},
     "CopyPng": {".png"},
 }
