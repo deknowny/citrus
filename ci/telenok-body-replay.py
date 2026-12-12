@@ -4,11 +4,14 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
+from bazel_action_graph import ActionGraph
+from ios_graph_snapshot import load_simulator_capture
 from ios_package_inventory import application
 
 
@@ -25,7 +28,10 @@ def compile_app(citrus, output, name):
 
 
 def main():
-    citrus, output = map(Path, sys.argv[1:])
+    citrus, output, capture, configuration = map(Path, sys.argv[1:])
+    graph_path = capture / 'aquery.json'
+    graph = ActionGraph(json.loads(graph_path.read_text()))
+    developer_dir = Path(os.environ['DEVELOPER_DIR'])
     spec = importlib.util.spec_from_file_location('swift_pilot', Path(__file__).with_name('swift-pilot.py'))
     pilot = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pilot)
@@ -42,6 +48,7 @@ def main():
         raise RuntimeError('The unedited simulator graph was not warm')
     try:
         source.write_bytes(edit)
+        load_simulator_capture(capture, graph, graph_path, configuration, developer_dir)
         changed = compile_app(citrus, output, 'edited')
         if changed['built'] == 0:
             raise RuntimeError('The edited Swift input did not invalidate any actions')
