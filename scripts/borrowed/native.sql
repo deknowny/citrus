@@ -16,7 +16,7 @@ declare
     job record;
     lease uuid := gen_random_uuid();
 begin
-    if cpus_in is null or cpus_in not in (0,8,13) then return null; end if;
+    if cpus_in is null or cpus_in not in (0,2,4,6,8,13) then return null; end if;
     if web then tags:=array_append(tags,'web'); end if;
     perform pg_advisory_xact_lock(74658);
     if exists(select from citrus.jobs where agent='macbook' and state='claimed') then return null; end if;

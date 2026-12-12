@@ -59,17 +59,68 @@ static bool registered(void) {
     return true;
 }
 
+// Read AC state and capacity from a single IOKit snapshot, without sleep assertions.
+enum { AC = -1, POWER_UNKNOWN = -2 };
+
+static int chargePercent(NSDictionary *source) {
+    NSNumber *current = source[@kIOPSCurrentCapacityKey];
+    NSNumber *maximum = source[@kIOPSMaxCapacityKey];
+    if (![current isKindOfClass:NSNumber.class] || ![maximum isKindOfClass:NSNumber.class] ||
+        maximum.intValue <= 0 || current.intValue < 0 || current.intValue > maximum.intValue)
+        return POWER_UNKNOWN;
+    return (int)(100LL * current.intValue / maximum.intValue);
+}
+
+static int readSnapshot(CFTypeRef ps) {
+    CFStringRef power = IOPSGetProvidingPowerSourceType(ps);
+    if (!power) return POWER_UNKNOWN;
+    if (CFEqual(power, CFSTR(kIOPSACPowerValue))) return AC;
+    if (!CFEqual(power, CFSTR(kIOPSBatteryPowerValue))) return POWER_UNKNOWN;
+    NSArray *sources = CFBridgingRelease(IOPSCopyPowerSourcesList(ps));
+    for (id item in sources) {
+        NSDictionary *source = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(
+            ps, (__bridge CFTypeRef)item);
+        if ([source[@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType])
+            return chargePercent(source);
+    }
+    return POWER_UNKNOWN;
+}
+
+static int powerSource(void) {
+    CFTypeRef ps = IOPSCopyPowerSourcesInfo();
+    if (!ps) return POWER_UNKNOWN;
+    int value = readSnapshot(ps);
+    CFRelease(ps);
+    return value;
+}
+
+static int setting(const char *key) {
+    const char *s = getenv(key);
+    if (!s) return 50;
+    if (!*s || strlen(s) > 3 || strspn(s, "0123456789") != strlen(s)) return -1;
+    return atoi(s);
+}
+
+static int batteryBudget(int percent) {
+    static char detail[24];
+    int minimum = setting("CITRUS_BATTERY_MIN_PERCENT");
+    int share = setting("CITRUS_BATTERY_CORE_PERCENT");
+    if (minimum < 0 || minimum > 100 || (share != 25 && share != 50 && share != 75))
+        return blocked("battery-settings");
+    snprintf(detail, sizeof(detail), "battery=%d", percent);
+    reason = detail;
+    return percent > minimum ? 8 * share / 100 : 0;
+}
+
 static int ready(int group) {
     time_t now = time(NULL);
+    int power = powerSource();
+    if (power == POWER_UNKNOWN) return blocked("power-unavailable");
+    int battery = power == AC ? 0 : batteryBudget(power);
+    if (power != AC && !battery) return 0;
     NSProcessInfo *info = NSProcessInfo.processInfo;
     if (info.thermalState >= NSProcessInfoThermalStateSerious) return blocked("thermal");
     if (info.activeProcessorCount < 14) return blocked("active-cpus-below-14");
-    CFTypeRef ps = IOPSCopyPowerSourcesInfo();
-    if (!ps) return blocked("power-unavailable");
-    CFStringRef power = IOPSGetProvidingPowerSourceType(ps);
-    bool ac = power && CFEqual(power, CFSTR(kIOPSACPowerValue));
-    CFRelease(ps);
-    if (!ac) return blocked("battery");
     NSNumber *closed = property("IOPMrootDomain", CFSTR("AppleClamshellState"));
     if (![closed isKindOfClass:NSNumber.class]) return blocked("lid-unavailable");
     if (closed.boolValue) return blocked("lid-closed");
@@ -77,12 +128,13 @@ static int ready(int group) {
     if (![idle isKindOfClass:NSNumber.class]) return blocked("hid-unavailable");
     struct tm local;
     if (!localtime_r(&now, &local)) return blocked("time-unavailable");
-    bool full = idle.longLongValue > 600000000000LL || local.tm_hour < 7;
-    int cores = full ? 13 : 8;
+    bool full = !battery && (idle.longLongValue > 600000000000LL || local.tm_hour < 7);
+    int cores = battery ? battery : (full ? 13 : 8);
     double load = 0;
     if (getloadavg(&load, 1) != 1) return blocked("load-unavailable");
     if (load > 12 + (group ? cores : 0)) return blocked("high-load");
     if (!withinMemory(group, (full ? 18ULL : 14ULL) << 30)) return blocked("memory-limit-or-unreadable");
+    if (battery) fprintf(stderr, "%s\n", reason);
     printf("%d\n", cores);
     return 1;
 }

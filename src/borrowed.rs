@@ -147,7 +147,7 @@ fn root() -> Result<std::path::PathBuf> {
 }
 
 // A fresh TLS registration is required. The probe additionally
-// checks AC, lid, thermal state, the LAN route and aggregate process-group RSS.
+// checks power, lid, thermal state, the LAN registration and aggregate RSS.
 fn log(message: &str) {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -162,10 +162,30 @@ fn admission(code: Option<i32>, stdout: &[u8], group: u32) -> Option<i32> {
             .trim()
             .parse()
             .ok()
-            .filter(|n| matches!(n, 8 | 13)),
+            .filter(|n| matches!(n, 2 | 4 | 6 | 8 | 13)),
         Some(2) if group == 0 => Some(0),
         _ => None,
     }
+}
+
+fn probe_state(result: Option<i32>, reason: &str) -> Option<String> {
+    if let Some(charge) = reason.strip_prefix("battery=") {
+        let percent = charge.parse::<u8>().ok().filter(|n| *n <= 100)?;
+        return Some(match result {
+            Some(4) => format!("battery {percent}%: half cores (eligible cpus=4)"),
+            Some(n @ (2 | 6)) => format!("battery {percent}%: eligible cpus={n}"),
+            _ => format!("hold battery {percent}%"),
+        });
+    }
+    if let Some(n @ 1..) = result {
+        return Some(format!("eligible cpus={n}"));
+    }
+    (!reason.is_empty()
+        && reason.len() <= 48
+        && reason
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+    .then(|| format!("hold {reason}"))
 }
 
 fn probe(group: u32) -> Option<i32> {
@@ -180,18 +200,8 @@ fn probe(group: u32) -> Option<i32> {
         Ok(out) => {
             let result = admission(out.status.code(), &out.stdout, group);
             let reason = std::str::from_utf8(&out.stderr).unwrap_or("").trim();
-            let state = if let Some(n @ (8 | 13)) = result {
-                format!("eligible cpus={n}")
-            } else if !reason.is_empty()
-                && reason.len() <= 48
-                && reason
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            {
-                format!("hold {reason}")
-            } else {
-                format!("probe failed status={}", out.status)
-            };
+            let state = probe_state(result, reason)
+                .unwrap_or_else(|| format!("probe failed status={}", out.status));
             (result, state)
         }
         Err(e) => (None, format!("probe unavailable: {}", e.kind())),
@@ -411,7 +421,7 @@ pub fn sandbox(argv: &[String]) -> Result<Command> {
     let cache = cwd.parent().context("cache")?;
     let jobs = std::env::var("CITRUS_POOL_SHARE")?;
     ensure!(
-        jobs.parse::<i32>().is_ok_and(|n| (8..=13).contains(&n)),
+        matches!(jobs.parse::<i32>(), Ok(2 | 4 | 6 | 8..=13)),
         "invalid budget"
     );
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
@@ -451,6 +461,23 @@ mod tests {
     }
 
     #[test]
+    fn battery_budgets_and_log_messages() {
+        for n in [2, 4, 6] {
+            assert_eq!(admission(Some(0), n.to_string().as_bytes(), 0), Some(n));
+        }
+        let state = |code, group, detail| probe_state(admission(Some(code), b"4", group), detail);
+        assert!(
+            state(0, 0, "battery=72")
+                .unwrap()
+                .contains("battery 72%: half cores")
+        );
+        assert_eq!(state(2, 0, "battery=43").unwrap(), "hold battery 43%");
+        assert_eq!(state(2, 42, "battery=50").unwrap(), "hold battery 50%");
+        assert_eq!(state(2, 0, "battery=101"), None);
+        assert_eq!(state(2, 0, "battery=43\nprivate"), None);
+    }
+
+    #[test]
     fn only_a_locked_rust_check() {
         for file in ["Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs"] {
             assert!(safe(file))
@@ -480,14 +507,14 @@ mod tests {
     }
     #[test]
     fn pause_and_budget_drop_preempt_even_during_a_network_stall() {
-        for sample in [None, Some(8)] {
+        for (cpus, sample) in [(13, None), (13, Some(8)), (8, Some(4)), (4, None)] {
             let (_tx, rx) = std::sync::mpsc::channel();
             let child = Command::new("sleep")
                 .arg("60")
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            assert!(!watch(child, 13, &rx, |_| sample).unwrap());
+            assert!(!watch(child, cpus, &rx, |_| sample).unwrap());
         }
     }
 }

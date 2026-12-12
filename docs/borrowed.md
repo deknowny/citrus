@@ -36,9 +36,14 @@ $HOME/cache. A separate service registers with Home over TLS every 15 seconds.
 Only an authenticated response refreshes the registration timestamp. A failed
 request clears it. The probe rejects timestamps older than 25 seconds or
 from before the last wake. The menu controls pause independently.
-Missing or stale signals, battery, a closed lid, a pause file or serious thermal
-pressure stop work. Cargo gets eight jobs and a 14 GiB RSS budget during use,
+Missing or stale signals, a closed lid, a pause file or serious thermal
+pressure stop work. On AC, Cargo gets eight jobs and a 14 GiB RSS budget during use,
 thirteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.
+On battery, charge must exceed CITRUS_BATTERY_MIN_PERCENT (default 50).
+CITRUS_BATTERY_CORE_PERCENT selects 25, 50 (default) or 75 percent of the
+eight active-use jobs. The battery budget stays at 14 GiB with one pool slot
+even at night. Install these variables in the agent launchd environment.
+Invalid settings block battery work. Apply native.sql before updating the worker.
 A reduction returns the larger job to Home. These are parallelism and sampled
 memory budgets, not CPU affinity or a hard limit on instantaneous allocations.
 

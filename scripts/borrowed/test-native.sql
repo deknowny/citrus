@@ -13,7 +13,8 @@ declare j jsonb; t text;
 begin
     assert borrowed.take_native(0,true,'standby') is null;
     assert borrowed.take_native(9,true,'v') is null;
-    j:=borrowed.take_native(8,false,'v');
+    assert borrowed.take_native(3,true,'v') is null;
+    j:=borrowed.take_native(4,false,'v');
     assert j->>'target'='docs.links';
     t:=j->>'ticket';
     assert borrowed.part(t,'tree',0)='pack'::bytea;
@@ -26,5 +27,11 @@ begin
     j:=borrowed.take_native(13,true,'v');
     assert j->>'target'='web.unit';
     assert borrowed.report(j->>'ticket','pass',1);
+end $$;
+reset role;
+do $$
+begin
+    assert exists(select from citrus.jobs where run='test-native' and check_name='docs.links'
+                  and state='queued' and agent is null);
 end $$;
 rollback;
