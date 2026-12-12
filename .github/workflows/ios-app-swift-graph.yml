@@ -1,7 +1,7 @@
-name: Telenok combined native simulator comparison
+name: Telenok combined simulator comparison with full modes
 on:
   push:
-    branches: [codex-ios-combined-native-hosted]
+    branches: [codex-ios-combined-full-modes-hosted]
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     env:
       CITRUS_NO_PIN: '1'
       CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
-      CITRUS_IOS_CANDIDATE: d91040124d1f6e6b97e588cc2668eaec30894d6d
+      CITRUS_IOS_CANDIDATE: 9eedf39b4983bcc3fcb456305c7d8a6d326bb978
       TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
@@ -56,17 +56,13 @@ jobs:
         working-directory: snapshot
         run: |
           df -g .
-          cp ../ci/build-libvpx-bazel.sh third-party/libvpx/build-libvpx-bazel.sh
-          shasum -a 256 third-party/libvpx/build-libvpx-bazel.sh
-          pinned="$GITHUB_WORKSPACE/control/ci/mthell.json"
-          asset=$(jq -er .asset "$pinned")
-          url=$(jq -er .url "$pinned")
-          digest=$(jq -er .sha256 "$pinned")
-          archive=third-party/mthell-engine/prebuilt/aarch64-apple-ios-sim/libmthell_engine_ffi.a
-          mkdir -p "$(dirname "$archive")"
-          curl --fail --silent --show-error --location --retry 3 "$url/$asset" --output "$archive"
-          printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 --check
-          "$GITHUB_WORKSPACE/candidate/target/release/citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
+          citrus="$GITHUB_WORKSPACE/candidate/target/release/citrus"
+          "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
+          version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
+          test -n "$version"
+          "$citrus" lane run heavy --priority agent-check -- \
+            rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py --configuration ../control/ci/configuration.json \
             --output "$RUNNER_TEMP/app-graph"
       - name: Compare one combined Citrus graph and its simulator IPA
         working-directory: snapshot

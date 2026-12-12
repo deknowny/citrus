@@ -114,7 +114,7 @@ def main():
         filelists = native_plan.linker_filelists(graph, selected)
         for index in selected:
             action = graph.actions[index]
-            if action["mnemonic"] in native_plan.GENERATORS:
+            if action["mnemonic"] in native_plan.GENERATORS and not native_plan.has_module_map(graph, action):
                 native_plan.written_content(action, list(map(str, graph.outputs(action))), filelists)
     results, replacements, candidates = {}, {}, []
     try:
@@ -134,11 +134,16 @@ def main():
                 if args.combined:
                     original = native_plan.app_dependency_actions(graph, inputs["target"])
                     native_tl = native_plan.app_dependency_actions(graph, inputs["target"], native_swift_tl=True)
-                    native = native_plan.app_dependency_actions(
+                    native_swift = native_plan.app_dependency_actions(
                         graph, inputs["target"], native_swift_tl=True, native_swift_driver=True,
                     )
+                    native = native_plan.app_dependency_actions(
+                        graph, inputs["target"], native_swift_tl=True, native_swift_driver=True,
+                        native_rust=True, native_apple_tools=True,
+                    )
                     result["native_swift_tl_removed_actions"] = len(original - native_tl)
-                    result["native_swift_driver_removed_actions"] = len(native_tl - native)
+                    result["native_swift_driver_removed_actions"] = len(native_tl - native_swift)
+                    result["other_removed_bootstrap_actions"] = len(native_swift - native)
                     remaining = native - set(selected)
                     result["bazel_bootstrap_actions"] = dict(sorted(Counter(
                         graph.actions[index]["mnemonic"] for index in remaining
