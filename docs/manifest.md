@@ -46,7 +46,7 @@ that process (`["run", program, args…]`); any other body is
 
 ## Input fingerprint
 
-The receipt key of a check is SHA-256 over:
+The input fingerprint is SHA-256 over:
 
 1. its `declaration` as JSON text with keys sorted, `", "` and `": "`
    separators and non-ASCII escaped as `\uXXXX` (Python's
@@ -61,7 +61,20 @@ The receipt key of a check is SHA-256 over:
    - `<path>\0x\0` or `<path>\0-\0` (executable for the current user or not)
      followed by the 32-byte SHA-256 of the file content.
 
-The hex digest is the fingerprint.
+The input fingerprint is then wrapped in the versioned result key
+`citrus-check-result/1`, another SHA-256 over length-prefixed fields:
+
+1. the input fingerprint;
+2. the host operating system and architecture;
+3. the exact Citrus source commit;
+4. the Rust compiler release, commit, host and LLVM version used to build
+   Citrus.
+
+The resulting lowercase hex digest is the receipt fingerprint. This keeps
+keys portable across checkouts with identical inputs and compatible execution
+environments, while changing the key when inputs or the recorded environment
+change. A remote cache consumer must still enforce which workflows may publish
+trusted PASS results.
 
 ## Receipts
 
