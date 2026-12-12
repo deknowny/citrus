@@ -1,7 +1,7 @@
-name: Telenok Swift archive member comparison
+name: Telenok Swift archive with full object permissions
 on:
   push:
-    branches: [codex-ios-swift-archive-parity]
+    branches: [codex-ios-swift-archive-modes]
 permissions:
   contents: read
 jobs:
@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: b5ce98b590cfd2a08fbca675d07f67bb910ca04a
+          ref: 0ba2629c7c6649940869cbbc737004ddfa2e47f0
           path: candidate
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-swift-archive-evidence
+          name: ios-swift-archive-modes-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
             ${{ runner.temp }}/swift-driver/report.json
