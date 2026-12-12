@@ -12,6 +12,8 @@ def linked_image_layout(image):
     count, size = struct.unpack_from("<II", image, 16)
     cursor = 32
     end = cursor + size
+    if end > len(image) or count > size // 8:
+        raise ValueError("invalid load command table")
     stubs, got, segment_index = [], None, 0
     uuid = signature = symbols = indirect = fixups = None
     for _ in range(count):
@@ -36,7 +38,7 @@ def linked_image_layout(image):
             uuid = cursor + 8
         elif command == 0x1D and length == 16:
             signature, size = struct.unpack_from("<II", image, cursor + 8)
-            if signature + size != len(image):
+            if signature < end or size == 0 or signature + size != len(image):
                 raise ValueError("the code signature does not end at EOF")
         elif command == 0x2 and length == 24:
             symbols = struct.unpack_from("<4I", image, cursor + 8)
@@ -49,7 +51,10 @@ def linked_image_layout(image):
         raise ValueError("missing linker stub information")
     addr, length, offset, index, segment = got
     start, size = fixups
-    starts = start + struct.unpack_from("<I", image, start + 4)[0]
+    version, start_offset = struct.unpack_from("<II", image, start)
+    starts = start + start_offset
+    if version != 0 or not start < starts < start + size <= len(image):
+        raise ValueError("invalid chained fixup table")
     segment_count, = struct.unpack_from("<I", image, starts)
     if segment >= segment_count:
         raise ValueError("missing GOT segment in chained fixups")
@@ -57,8 +62,10 @@ def linked_image_layout(image):
     pointer_format, = struct.unpack_from("<H", image, segment_info + 6)
     if not starts < segment_info < start + size or pointer_format not in {2, 6}:
         raise ValueError("expected unauthenticated 64-bit chained GOT pointers")
-    if offset + length > len(image) or any(off + n > len(image) for off, n, *_ in stubs):
-        raise ValueError("a linker section extends past EOF")
+    limit = signature if signature is not None else len(image)
+    if offset + length > limit or any(off + n > limit or n % stride
+                                      for off, n, _, stride, _ in stubs):
+        raise ValueError("invalid linker section boundaries")
     return uuid, signature, stubs, (addr, length, offset, index), symbols, indirect
 
 
