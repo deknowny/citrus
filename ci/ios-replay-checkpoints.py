@@ -107,7 +107,9 @@ def paired_body_edit(baseline, candidate, reference, stage, ipa, output):
     original = original_bytes.decode()
     if original.count(expected) != 1 or not source.samefile(stage / source):
         raise ValueError(f"the configured app does not directly consume the pilot edit in {source}")
-    commands = {"bazel_app": baseline, "citrus_app": candidate}
+    # Keep the verified stage warm while preventing an earlier workflow from
+    # supplying the exact three edits we are timing.
+    commands = {"bazel_app": baseline, "citrus_app": [*candidate, "--cache", str(output / "body-artifacts")]}
     rows = []
     for index, replacement in enumerate(replacements):
         order = list(commands) if index % 2 == 0 else list(reversed(commands))
@@ -134,7 +136,7 @@ def paired_body_edit(baseline, candidate, reference, stage, ipa, output):
             source.write_bytes(original_bytes)
         for builder in order:
             timed(commands[builder], output / f"reset-{index}-{builder}.log")
-    return {"source": name, "samples": rows, "median": {
+    return {"source": name, "samples": rows, "preparation": "retained stage, fresh cache for edited outputs", "median": {
         builder: statistics.median(row[builder] for row in rows) for builder in commands
     }}
 
