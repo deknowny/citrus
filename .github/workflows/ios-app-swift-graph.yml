@@ -1,4 +1,4 @@
-name: Telenok simulator without a Bazel execution root
+name: Telenok Swift edit replay using a saved iOS graph
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -7,63 +7,12 @@ permissions:
   contents: read
 env:
   CITRUS_NO_PIN: '1'
-  CITRUS_IOS_CANDIDATE: d91040124d1f6e6b97e588cc2668eaec30894d6d
   TELENOK_PUBLIC_SNAPSHOT: 4f624ab0f1fc59bdcd80828249ca3055f4a56bda
   DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
 jobs:
-  configure:
+  replay:
     runs-on: xcode-27
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.CITRUS_IOS_CANDIDATE }}
-          path: candidate
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: candidate
-      - name: Build Citrus
-        working-directory: candidate
-        run: cargo build --release --locked
-      - uses: actions/checkout@v7
-        with:
-          repository: deknowny/telenok-ios
-          ref: cddfc670c6115d71ae0dd91901b29f205b19724c
-          path: control
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: deknowny/telenok-ios
-          ref: ${{ env.TELENOK_PUBLIC_SNAPSHOT }}
-          path: snapshot
-          submodules: recursive
-          persist-credentials: false
-      - name: Export the configured graph without executing the app build
-        working-directory: snapshot
-        run: |
-          citrus="$GITHUB_WORKSPACE/candidate/target/release/citrus"
-          "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/swift-app-capture.py \
-            --configuration ../control/ci/configuration.json --output "$RUNNER_TEMP/app-graph"
-          cp "$citrus" "$RUNNER_TEMP/app-graph/citrus"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ios-standalone-inputs
-          path: |
-            ${{ runner.temp }}/app-graph/aquery.json
-            ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/app-graph/citrus
-          retention-days: 7
-
-  compile:
-    needs: configure
-    runs-on: xcode-27
-    timeout-minutes: 145
+    timeout-minutes: 75
     env:
       CITRUS_WORKTREE_CACHE: ${{ github.workspace }}/.telenok-citrus-artifacts
     steps:
@@ -84,87 +33,52 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Restore managed simulator artifacts
-        id: ios-artifacts
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.CITRUS_WORKTREE_CACHE }}
           key: telenok-standalone-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-${{ hashFiles('ci/ios-*.py', 'ci/ios_*.py', 'ci/*.BUILD') }}
           restore-keys: |
             telenok-standalone-${{ runner.os }}-${{ runner.arch }}-xcode27.1-${{ env.TELENOK_PUBLIC_SNAPSHOT }}-
-      - name: Restore the exported graph and Citrus
+      - name: Restore the previously verified portable graph and Citrus
+        working-directory: snapshot
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "$GITHUB_RUN_ID" --name ios-standalone-inputs --dir "$RUNNER_TEMP/app-graph"
-          chmod +x "$RUNNER_TEMP/app-graph/citrus"
+          graph="$RUNNER_TEMP/app-graph"
+          gh run download 48921990472 --name ios-standalone-inputs --dir "$graph"
+          chmod +x "$graph/citrus-candidate"
+          test "$(jq -er .commit "$graph/capture.json")" = "$(git rev-parse HEAD)"
+          test ! -e bazel-out
+          test ! -d build-input
       - uses: dtolnay/rust-toolchain@stable
-      - name: Prepare the simulator toolchains and sources
+      - name: Prepare simulator toolchains and sources
         working-directory: snapshot
         run: |
-          citrus="$RUNNER_TEMP/app-graph/citrus"
+          citrus="$RUNNER_TEMP/app-graph/citrus-candidate"
           "$citrus" lane run heavy --priority agent-check -- bash ../ci/ios-standalone-inputs.sh
           version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
           test -n "$version"
-          "$citrus" lane run heavy --priority agent-check -- \
-            rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Compile the exported iOS graph using checkout inputs
+          "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
+      - name: Rebuild the app after the Swift body edit
         working-directory: snapshot
         run: |
+          output="$RUNNER_TEMP/native-app"
+          graph="$RUNNER_TEMP/app-graph"
+          citrus="$graph/citrus-candidate"
+          mkdir "$output"
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py --aquery "$graph/aquery.json" --stage "$output/stage" --plan "$output/plan.json" --app-target '//Telegram:Telegram' --phase resources --phase swift --phase clang --phase link --phase bundles --phase ipa
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-body-replay.py "$citrus" "$output"
           test ! -e bazel-out
           test ! -d build-input
-          mkdir "$RUNNER_TEMP/native-app"
-          citrus="$RUNNER_TEMP/app-graph/citrus"
-          "$citrus" lane run heavy --priority agent-check -- bash -euo pipefail -c '
-            output="$RUNNER_TEMP/native-app"
-            python3 ../ci/ios-native-plan.py --aquery "$RUNNER_TEMP/app-graph/aquery.json" \
-              --stage "$output/stage" --plan "$output/plan.json" --app-target "//Telegram:Telegram" \
-              --phase resources --phase swift --phase clang --phase link --phase bundles --phase ipa
-            "$1" --json ios compile "$output/plan.json" --root "$output/stage" --jobs 2 > "$output/citrus-build.json"
-            jq ".ios | {built,reused,seconds,cache_bytes,evicted}" "$output/citrus-build.json"
-            ipa=$(find "$output/stage/bazel-out" -name Telegram.ipa -type f)
-            PYTHONPATH=../ci python3 -c "
-          import json, sys
-          from pathlib import Path
-          from ios_package_inventory import application
-          print(json.dumps(application(Path(sys.argv[1])), indent=2))
-          " "$ipa" > "$output/inventory.json"
-            jq -e ".extensions | length == 2" "$output/inventory.json"
-            shasum -a 256 "$ipa" > "$output/ipa-sha256.txt"
-          ' bash "$citrus"
-      - name: Install and launch the Citrus simulator IPA
-        id: smoke
-        timeout-minutes: 12
-        working-directory: snapshot
-        run: |
-          set -o pipefail
-          output="$RUNNER_TEMP/native-app"
-          "$RUNNER_TEMP/app-graph/citrus" lane run heavy --priority agent-check -- bash ../ci/ios-smoke.sh "$output" 2>&1 | tee "$output/smoke.log"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-standalone-evidence
+          name: ios-saved-graph-replay-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
-            ${{ runner.temp }}/native-app/citrus-build.json
-            ${{ runner.temp }}/native-app/inventory.json
-            ${{ runner.temp }}/native-app/ipa-sha256.txt
-            ${{ runner.temp }}/native-app/smoke.log
-            ${{ runner.temp }}/native-app/app-stdout.log
-            ${{ runner.temp }}/native-app/app-stderr.log
-            ${{ runner.temp }}/native-app/launch-services.log
-            ${{ runner.temp }}/native-app/crashes/*.ips
+            ${{ runner.temp }}/native-app/replay.json
+            ${{ runner.temp }}/native-app/prime.json
+            ${{ runner.temp }}/native-app/warm.json
+            ${{ runner.temp }}/native-app/edited.json
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/upload-artifact@v7
-        if: ${{ failure() && steps.smoke.conclusion == 'failure' }}
-        with:
-          name: ios-public-simulator-launch-reproducer
-          path: ${{ runner.temp }}/native-app/stage/bazel-out/**/Telegram.ipa
-          if-no-files-found: error
-          retention-days: 7
-      - name: Save managed simulator artifacts
-        if: ${{ !cancelled() && steps.ios-artifacts.outputs.cache-primary-key != '' && steps.ios-artifacts.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.CITRUS_WORKTREE_CACHE }}
-          key: ${{ steps.ios-artifacts.outputs.cache-primary-key }}
