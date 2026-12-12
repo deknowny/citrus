@@ -1,4 +1,4 @@
-name: Telenok Citrus simulator
+name: Profile repeated iOS artifact receipt checks
 on:
   workflow_dispatch:
     inputs:
@@ -100,8 +100,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/telenok-graph
           key: ${{ steps.graph.outputs.cache-primary-key }}
-      - name: Add the Citrus binary to this run's build inputs
-        run: cp target/release/citrus "$RUNNER_TEMP/telenok-graph/citrus"
+      - uses: actions/checkout@v7
+        with:
+          ref: ae5293bc74ed22e3cbf5d8ffebfd8d28a4601e9f
+          path: baseline
+          persist-credentials: false
+      - name: Build and attach the comparison binaries
+        run: |
+          graph="$RUNNER_TEMP/telenok-graph"
+          cp target/release/citrus "$graph/citrus"
+          "$graph/citrus" lane run heavy --priority agent-check -- cargo build --locked --release \
+            --manifest-path baseline/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target" --bin citrus
+          cp target/release/citrus "$graph/citrus-baseline"
       - uses: actions/upload-artifact@v7
         with:
           name: telenok-build-inputs
@@ -187,19 +197,19 @@ jobs:
           du -sk "$output/stage" "$CITRUS_WORKTREE_CACHE" | tee "$output/disk.log"
           test ! -e bazel-out
           test ! -e build-input
-      - name: Verify the simulator signature, install and launch
-        timeout-minutes: 12
-        working-directory: recipes/snapshot
+      - name: Measure both versions on the same retained stage
         run: |
-          citrus="$RUNNER_TEMP/telenok-build-inputs/citrus"
-          output="$RUNNER_TEMP/telenok-simulator"
-          "$citrus" lane run heavy --priority agent-check -- bash "$GITHUB_WORKSPACE/ci/telenok/simulator-smoke.sh" "$output" | tee "$output/smoke.log"
+          graph="$RUNNER_TEMP/telenok-build-inputs"
+          chmod +x "$graph/citrus-baseline"
+          "$graph/citrus" lane run heavy --priority agent-check -- python3 \
+            ci/telenok/file-receipts-proof.py "$graph" "$RUNNER_TEMP/telenok-simulator"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: telenok-simulator-report
           path: |
             ${{ runner.temp }}/telenok-simulator/*.log
+            ${{ runner.temp }}/telenok-simulator/file-receipts-proof.json
             ${{ runner.temp }}/telenok-simulator/build.json
             ${{ runner.temp }}/telenok-simulator/ipa-sha256.txt
             ${{ runner.temp }}/telenok-simulator/crashes/*.ips

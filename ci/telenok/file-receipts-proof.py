@@ -1,0 +1,52 @@
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+
+tools, output = map(Path, sys.argv[1:])
+stage = output / 'stage'
+plan = output / 'plan.json'
+receipts = stage / '.citrus-ios-state' / 'receipts-v2.json'
+versions = {'baseline': tools / 'citrus-baseline', 'candidate': tools / 'citrus'}
+ipa, = stage.glob('bazel-out/**/bin/Telegram/Telegram.ipa')
+
+
+def ipa_digest():
+    with ipa.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check(builder):
+    started = time.monotonic()
+    raw = subprocess.check_output([versions[builder], '--json', 'ios', 'compile', plan, '--root', stage, '--jobs', '2'])
+    elapsed = time.monotonic() - started
+    report = json.loads(raw)['ios']
+    assert report['built'] == 0 and all(row['kept_outputs'] for row in report['actions']), (builder, report['built'])
+    return {'wall_seconds': elapsed, 'engine_seconds': report['seconds'], 'actions': report['reused'],
+            'cache_bytes': report['cache_bytes']}
+
+
+before = ipa_digest()
+for builder in versions:
+    check(builder)
+    shutil.copyfile(receipts, output / f'receipts-{builder}.json')
+samples = {builder: [] for builder in versions}
+for index in range(5):
+    order = list(versions)
+    if index % 2:
+        order.reverse()
+    for builder in order:
+        saved = output / f'receipts-{builder}.json'
+        shutil.copyfile(saved, receipts)
+        samples[builder].append(check(builder))
+        shutil.copyfile(receipts, saved)
+assert before == ipa_digest()
+result = {'samples': samples, 'median_wall_seconds': {builder: statistics.median(row['wall_seconds'] for row in runs)
+                                                      for builder, runs in samples.items()}, 'ipa_sha256': before}
+(output / 'file-receipts-proof.json').write_text(json.dumps(result, indent=2) + '\n')
+print(json.dumps(result, indent=2))
