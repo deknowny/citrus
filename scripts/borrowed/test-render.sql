@@ -22,7 +22,7 @@ begin
     assert ticket is not null;
     assert not borrowed.finish_render(ticket,1,null,png,mp4);
     assert not borrowed.finish_render(ticket,1,png,png,'bad'::bytea);
-    assert not borrowed.finish_render(ticket,1,png,png,decode(repeat('00',50331649),'hex'));
+    assert not borrowed.finish_render(ticket,1,decode(repeat('00',8388609),'hex'),png,mp4);
     assert borrowed.finish_render(ticket,1,png,png,mp4);
     assert not borrowed.finish_render(ticket,1,png,png,mp4);
     assert borrowed.take_slot(4,1,0,false,'fixture',true) is null;
