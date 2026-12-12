@@ -36,6 +36,7 @@ SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
 SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
 SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
 SWIFT_TL_FILE_COUNT = 44
+SWIFT_DRIVER_INPUT = Path(".citrus-host-tools/swiftc")
 SWIFT_WRAPPER_PREFIX = "-Xwrapped-swift="
 SWIFT_DRIVER_WRAPPER_FLAGS = {
     "-bazel-target-label", "-file-prefix-pwd-is-dot", "-macro-expansion-dir",
@@ -240,6 +241,8 @@ def swift_tl_actions(checkout, stage, outputs, tools_env):
                  f"--fixtures-output={fixtures}"],
         "inputs": [SWIFT_TL_BINARY, str(SWIFT_TL_SCHEMA)],
         "outputs": outputs,
+        # Match the configured Genrule's output modes without reading Bazel's execroot.
+        "execute_bits": dict.fromkeys(outputs, 0o111),
     }
     return (compiler, generator), {*source_files, SWIFT_TL_SCHEMA}
 
@@ -259,6 +262,10 @@ def swift_driver_command(swiftc, configured, stage, developer_dir, sdk, env):
             argv.append(arg.replace("__BAZEL_XCODE_DEVELOPER_DIR__", str(developer_dir))
                         .replace("__BAZEL_XCODE_SDKROOT__", sdk)
                         .replace("__BAZEL_SWIFT_TOOLCHAIN_PATH__", toolchain))
+    if "TMPDIR" in env:
+        # Citrus removes stale outputs before invoking the tool. Create the
+        # macro expansion output directory at the same point as the worker.
+        return ["/bin/sh", "-ec", 'mkdir -p "$TMPDIR"; exec "$@"', "swiftc", *argv]
     return argv
 
 
@@ -303,7 +310,6 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     inputs_to_stage = set()
     catalog_files = set()
     native_sources = set()
-    macro_dirs = set()
     sdk_aliases = set()
     swiftc = None
     checkout = Path.cwd()
@@ -344,9 +350,8 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
                         ["/usr/bin/xcrun", "--find", "swiftc"], env=tools_env, text=True,
                     ).strip()
                 inputs.difference_update(swift_worker_inputs(driver[0]))
+                inputs.add(SWIFT_DRIVER_INPUT)
                 argv = swift_driver_command(swiftc, driver, stage, developer_dir, sdk, env)
-                if "TMPDIR" in env:
-                    macro_dirs.add(Path(env["TMPDIR"]))
                 version = env.get("XCODE_VERSION_OVERRIDE", "").replace(".", "_")
                 sdk_aliases.add(f"__bazel_developer_dir_{version}" if version else "__bazel_developer_dir")
             else:
@@ -371,12 +376,14 @@ def stage_plan(graph, reference, stage, labels, developer_dir, phases=("clang",)
     stage.mkdir(mode=0o700)
     for artifact in sorted(native_sources):
         stage_input(artifact, checkout, stage, {})
-    for artifact in sorted(inputs_to_stage - native_sources, key=lambda path: (len(path.parts), path)):
+    for artifact in sorted(inputs_to_stage - native_sources - {SWIFT_DRIVER_INPUT},
+                           key=lambda path: (len(path.parts), path)):
         stage_input(artifact, reference, stage, replacements or {}, materialize=artifact in catalog_files)
+    if swiftc is not None:
+        (stage / SWIFT_DRIVER_INPUT.parent).mkdir(parents=True, exist_ok=True)
+        (stage / SWIFT_DRIVER_INPUT).symlink_to(swiftc)
     for name in sorted(sdk_aliases):
         (stage / name).symlink_to(developer_dir, target_is_directory=True)
-    for directory in sorted(macro_dirs):
-        (stage / directory).mkdir(parents=True, exist_ok=True)
     xcode = subprocess.check_output(
         ["/usr/bin/xcodebuild", "-version"],
         env=tools_env,

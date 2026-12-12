@@ -63,7 +63,7 @@ jobs:
             --phase swift --only-targets \
             --target='//submodules/CrashReporting:CrashReporting' --target='//submodules/TlkSqlite:TlkSqliteVFS' \
             --ios-minimum-os 15.0 --output "$RUNNER_TEMP/swift-driver"
-          jq -e 'all(.actions[]|select(.argv != null); (.argv[0]|endswith("/swiftc")) and
+          jq -e 'all(.actions[]|select(.argv != null); any(.argv[]; endswith("/swiftc")) and
             all(.inputs[]; (contains("/tools/worker/worker")|not)))' "$RUNNER_TEMP/swift-driver/plan.json"
           jq -e '(.artifacts | length) > 0 and all(.artifacts[]; .artifact_equal)' "$RUNNER_TEMP/swift-driver/report.json"
       - uses: actions/upload-artifact@v7
