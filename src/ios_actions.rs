@@ -58,10 +58,15 @@ struct Action {
 #[derive(Serialize)]
 pub struct ActionReport {
     pub label: String,
+    pub primary_output: PathBuf,
     pub hit: bool,
     pub seconds: f64,
     pub key_seconds: f64,
     pub kept_outputs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_transfer_seconds: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -540,10 +545,13 @@ impl Build<'_> {
             self.remember_outputs(key, &outputs, current);
             return Ok(ActionReport {
                 label: action.label.clone(),
+                primary_output: action.outputs[0].clone(),
                 hit: true,
                 seconds: started.elapsed().as_secs_f64(),
                 key_seconds,
                 kept_outputs: true,
+                execution_seconds: None,
+                artifact_transfer_seconds: None,
             });
         }
         for path in &outputs {
@@ -554,13 +562,16 @@ impl Build<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if cached {
+        let (execution_seconds, artifact_transfer_seconds) = if cached {
+            let transfer = Instant::now();
             let entry = self.cache.entry(&key);
             for (i, path) in outputs.iter().enumerate() {
                 copy_artifact(&entry.join(i.to_string()), path)?;
             }
             self.cache.touch(&key)?;
+            (None, transfer.elapsed().as_secs_f64())
         } else {
+            let execution = Instant::now();
             if let Some(file) = &action.write {
                 write_artifact(&outputs[0], file)?;
             } else if let Some(target) = &action.link {
@@ -587,6 +598,8 @@ impl Build<'_> {
                     set_output_permissions(&self.output_path(relative)?, bits, mask)?;
                 }
             }
+            let execution = execution.elapsed().as_secs_f64();
+            let transfer = Instant::now();
             let scratch = self.cache.scratch(&key)?;
             for (i, path) in outputs.iter().enumerate() {
                 copy_artifact(path, &scratch.join(i.to_string()))
@@ -594,16 +607,20 @@ impl Build<'_> {
             }
             self.cache.commit(&key, &scratch)?;
             self.stored_outputs.store(true, Ordering::Relaxed);
-        }
+            (Some(execution), transfer.elapsed().as_secs_f64())
+        };
         if let Ok(digests) = self.receipts.output_digests(&outputs) {
             self.remember_outputs(key, &outputs, digests);
         }
         Ok(ActionReport {
             label: action.label.clone(),
+            primary_output: action.outputs[0].clone(),
             hit: cached,
             seconds: started.elapsed().as_secs_f64(),
             key_seconds,
             kept_outputs: false,
+            execution_seconds,
+            artifact_transfer_seconds: Some(artifact_transfer_seconds),
         })
     }
 
