@@ -4,7 +4,7 @@ cpus: @CPU@
 memory: "@MEM@GiB"
 disk: "28GiB"
 images:
-- location: "@SEED@/ubuntu.img"
+- location: "@ROOT@/ubuntu.img"
   arch: aarch64
   digest: "sha256:@IMAGE@"
 mountType: virtiofs

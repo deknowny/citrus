@@ -49,6 +49,7 @@ create table if not exists borrowed.offers (
     foreign key(run,check_name) references citrus.jobs on delete cascade
 );
 alter table borrowed.offers add column if not exists capacity_retry boolean not null default false;
+alter table borrowed.offers add column if not exists vm_assets text check (vm_assets ~ '^[0-9a-f]{64}$');
 -- Home periodically offers at most the free slots to the laptop first.
 -- Remember original requirements and relinquish the preference on claim,
 -- expiry or loss of eligibility. Never reserve a release, a retry or a DB suite.
@@ -77,7 +78,7 @@ begin
         select j.run,j.check_name,j.requires from borrowed.offers o
         join citrus.jobs j using(run,check_name) join citrus.runs r on r.id=j.run
         join citrus.agents a on a.name='macbook'
-        where r.state='open' and j.state='queued'
+        where o.vm_assets is null and r.state='open' and j.state='queued'
           and (j.resource_class='cargo' or (j.resource_class='heavy' and 'web'=any(j.requires)))
           and r.priority<50 and r.priority<>20 and j.outputs='{}' and j.requires <@ a.labels
           and not ('borrowed'=any(j.requires)) and j.check_name not like '%.db'
@@ -178,7 +179,7 @@ begin
     select o.*,r.commit_sha,r.version,r.profile into job
       from borrowed.offers o join citrus.jobs j using(run,check_name)
       join citrus.runs r on r.id=j.run
-      where j.state='queued' and r.state='open' and j.requires <@ tags
+      where o.vm_assets is null and j.state='queued' and r.state='open' and j.requires <@ tags
         and (web or j.check_name !~ '^web')
         and j.outputs='{}' and not exists(select from borrowed.inputs i
             where i.run=j.run and i.check_name=j.check_name)

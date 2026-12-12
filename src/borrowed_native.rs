@@ -20,9 +20,9 @@ struct Native {
 // Only the last lane receives the remainder. No running task can gain threads.
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
-    index: i32,
-    limit: i32,
-    share: i32,
+    pub(super) index: i32,
+    pub(super) limit: i32,
+    pub(super) share: i32,
 }
 
 impl Slot {
@@ -54,7 +54,7 @@ impl Slot {
         // Distribute the remainder starting with the last slot.
         total / slots + i32::from(self.index >= slots - total % slots)
     }
-    fn sample(self, group: u32) -> Option<i32> {
+    pub(super) fn sample(self, group: u32) -> Option<i32> {
         probe(group).map(|p| self.budget(p))
     }
 }
@@ -69,17 +69,44 @@ fn setting(name: &str, maximum: i32) -> i32 {
 
 static DRAIN: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn draining() -> bool {
+    DRAIN.load(Ordering::SeqCst)
+}
+
 pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
-    // A runtime deployment drains work before its VZ readiness check so
-    // the VM and native executor never compete for the same memory budget.
-    // The marker is installed by the root installer, never by the channel.
-    if root()?.join("runtime-enabled").is_file()
-        && let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
-        && let Err(error) = runtime::stage_and_test(url, raw, || probe(1) == Some(raw))
-    {
-        log(&format!("runtime staging aborted: {error:#}"));
-    }
+    let runtime_enabled = root()?.join("runtime-enabled").is_file();
+    // A VM has the parent's full admission budget and is never run with a
+    // native check. The guard extends through claiming and returning a lease.
+    let admission = std::sync::RwLock::new(());
     std::thread::scope(|scope| {
+        if runtime_enabled {
+            scope.spawn(|| {
+                let mut next_stage = Instant::now();
+                let mut next_job = Instant::now();
+                while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
+                    if let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
+                        && let Ok(_exclusive) = admission.try_write()
+                    {
+                        if Instant::now() >= next_stage {
+                            if let Err(error) =
+                                runtime::stage_and_test(url, raw, || runtime::runtime_eligible(raw))
+                            {
+                                log(&format!("runtime staging aborted: {error:#}"));
+                            }
+                            next_stage = Instant::now() + Duration::from_secs(120);
+                        }
+                        if Instant::now() >= next_job {
+                            if let Err(error) = runtime::run_job(url, raw, share, limit) {
+                                log(&format!("runtime job aborted: {error:#}"));
+                            }
+                            next_job = Instant::now() + Duration::from_secs(20);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+        }
+        let admission = &admission;
         for index in 0..limit {
             scope.spawn(move || {
                 let slot = Slot {
@@ -88,7 +115,8 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                     share,
                 };
                 while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
-                    if let Some(raw) = probe(0)
+                    if let Ok(_shared) = admission.try_read()
+                        && let Some(raw) = probe(0)
                         && (index == 0 || slot.budget(raw) > 0)
                         && poll(url, raw, tools, slot).is_err()
                     {
@@ -110,7 +138,7 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
     Ok(0)
 }
 
-fn blob(
+pub(super) fn blob(
     c: &mut Client,
     job: &Job,
     digest: &str,
@@ -125,15 +153,14 @@ fn blob(
     );
     // Keep only the last snapshot and executor. The sandbox cannot change
     // either. Verify each reuse before linking it into the new ticket.
-    let slot =
-        dest.parent()
-            .and_then(Path::parent)
-            .context("cache")?
-            .join(if dest.ends_with("citrus") {
-                "last-pin"
-            } else {
-                "last-pack"
-            });
+    let slot = dest.parent().and_then(Path::parent).context("cache")?.join(
+        match dest.file_name().and_then(std::ffi::OsStr::to_str) {
+            Some("citrus") => "last-pin",
+            Some("tree.pack") => "last-pack",
+            Some("assets.tar") => "last-assets",
+            _ => anyhow::bail!("unexpected borrowed input"),
+        },
+    );
     // A different slot can be downloading another commit. Keep its verified
     // inode separate from ours until all hard links in that workspace are gone.
     let slot = slot.with_extension(lane.index.to_string());
@@ -286,7 +313,7 @@ fn execute_native(
     Ok(action)
 }
 
-fn log_tail(output: &mut fs::File) -> std::io::Result<()> {
+pub(super) fn log_tail(output: &mut fs::File) -> std::io::Result<()> {
     const LIMIT: u64 = 8192;
     let size = output.metadata()?.len();
     output.seek(std::io::SeekFrom::Start(size.saturating_sub(LIMIT)))?;

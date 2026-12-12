@@ -6,7 +6,7 @@ insert into citrus.jobs(run,check_name,requires) values
  ('test-native','docker','{docker}'),('test-native','web.unit','{web}'),
  ('test-native','docs.links','{}');
 insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable'),('foreign',0,'private');
-insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run='test-native';
+insert into borrowed.offers(run,check_name,pack,exe) select run,check_name,'tree','pin' from citrus.jobs where run='test-native';
 set local role citrus_borrowed;
 do $$
 declare j jsonb; t text;
@@ -40,7 +40,7 @@ begin;
 insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
  ('parallel','test','abc','test','pin');
 insert into citrus.jobs(run,check_name) select 'parallel','docs.'||n from generate_series(1,8) n;
-insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run='parallel';
+insert into borrowed.offers(run,check_name,pack,exe) select run,check_name,'tree','pin' from citrus.jobs where run='parallel';
 set local role citrus_borrowed;
 do $$
 declare a text; b text; c text;
@@ -92,7 +92,7 @@ do $$
 declare j jsonb;
 begin
     perform borrowed.take_slot(8,2,0,false,'v');
-    insert into borrowed.offers select run,check_name,'tree','pin' from citrus.jobs where run like 'prefer%';
+    insert into borrowed.offers(run,check_name,pack,exe) select run,check_name,'tree','pin' from citrus.jobs where run like 'prefer%';
     perform borrowed.prefer_native();
     assert (select count(*) from citrus.jobs where run='prefer' and 'borrowed'=any(requires))=2;
     assert not exists(select from citrus.jobs where run like 'prefer-%' and 'borrowed'=any(requires));

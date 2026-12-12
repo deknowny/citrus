@@ -15,7 +15,7 @@ const FILES: [(&str, &str, usize, u32); 6] = [
         64 * MIB,
         0o400,
     ),
-    ("ubuntu.img", "seed/ubuntu.img", 1536 * MIB, 0o400),
+    ("ubuntu.img", "ubuntu.img", 1536 * MIB, 0o400),
     (
         "docker-engine.tgz",
         "seed/docker-engine.tgz",
@@ -256,6 +256,10 @@ impl Vm {
                 .replace("@CPU@", &vm_cpus.to_string())
                 .replace("@MEM@", &memory.to_string())
                 .replace("@IMAGE@", image)
+                .replace(
+                    "@ROOT@",
+                    runtime.to_str().context("runtime directory is not UTF-8")?,
+                )
                 .replace("@SEED@", seed_str),
         )?;
         let process = Self::command(&runtime, work.path())?
@@ -342,6 +346,10 @@ impl Drop for Vm {
     }
 }
 
+pub(super) fn runtime_eligible(raw: i32) -> bool {
+    probe(1).is_some_and(|budget| budget >= raw)
+}
+
 pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
     let cache = home.join("cache");
@@ -404,6 +412,189 @@ pub(super) fn stage_and_test(url: &str, cpus: i32, eligible: impl Fn() -> bool) 
         "runtime generation={generation} passed sandboxed Lima/Docker readiness"
     ));
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct Lease {
+    ticket: String,
+    pack: String,
+    exe: String,
+    assets: String,
+    head: String,
+    pin: String,
+    profile: String,
+    target: String,
+}
+
+fn version() -> String {
+    std::env::var("CITRUS_WORKER_VERSION").unwrap_or_else(|_| pool::VERSION.to_owned())
+}
+
+pub(super) fn run_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
+    let cache = home.join("cache");
+    let store = cache.join("runtimes");
+    let Some(current) = fs::read_to_string(store.join("current"))
+        .ok()
+        .and_then(|n| n.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+    else {
+        return Ok(());
+    };
+    let mut c = pool::borrowed_connection(url)?;
+    if !c
+        .query_one("select borrowed.vm_available()", &[])?
+        .get::<_, bool>(0)
+    {
+        return Ok(());
+    }
+    let runtime = store.join(current.to_string());
+    let files = staged(&runtime, &root()?.join("release.pem"), current)?;
+    let image = files
+        .iter()
+        .find(|f| f.name == "ubuntu.img")
+        .context("missing Lima image")?;
+    let eligible = || runtime_eligible(raw) && !native::draining();
+    ensure!(eligible(), "became ineligible before VM start");
+    let mut vm = Vm::start(runtime, &cache.join("v"), &image.digest, raw)?;
+    vm.healthy(eligible)?;
+    // The database may have changed while the VM booted. Recheck admission
+    // just before granting the Docker label and the exclusive lease.
+    ensure!(eligible(), "became ineligible before VM claim");
+    let Some(value) = c
+        .query_one("select borrowed.take_vm($1,$2)", &[&raw, &version()])?
+        .get::<_, Option<serde_json::Value>>(0)
+    else {
+        return Ok(());
+    };
+    let lease: Lease = serde_json::from_value(value)?;
+    let slot = native::Slot {
+        index: 0,
+        limit,
+        share,
+    };
+    let job = Job {
+        native: Some(slot),
+        ticket: lease.ticket.clone(),
+        files: BTreeMap::new(),
+        argv: Vec::new(),
+    };
+    let start = Instant::now();
+    let action =
+        execute_job(&mut c, &job, &lease, &vm, &cache, raw, slot, start).unwrap_or_else(|error| {
+            log(&format!("runtime lease returned: {error:#}"));
+            "return"
+        });
+    // The VM dies with its private disks and socket before another job can
+    // run. No guest log is written to the pool.
+    drop(vm);
+    let verdict = report(&mut c, &job, action, start);
+    c.query_one("select borrowed.vm_offline()", &[])?;
+    verdict?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_job(
+    c: &mut Client,
+    job: &Job,
+    lease: &Lease,
+    vm: &Vm,
+    cache: &Path,
+    raw: i32,
+    slot: native::Slot,
+    start: Instant,
+) -> Result<&'static str> {
+    for id in [&lease.head, &lease.pin] {
+        ensure!(
+            id.len() == 40 && id.bytes().all(|n| n.is_ascii_hexdigit()),
+            "invalid VM git id"
+        );
+    }
+    for value in [&lease.target, &lease.profile] {
+        ensure!(
+            !value.starts_with('-')
+                && value
+                    .bytes()
+                    .all(|n| n.is_ascii_alphanumeric() || b"._-".contains(&n)),
+            "invalid VM target or profile"
+        );
+    }
+    let work = tempfile::tempdir_in(cache)?;
+    ensure!(runtime_eligible(raw), "VM preempted before download");
+    let cpus = slot
+        .sample(1)
+        .filter(|n| *n > 0)
+        .context("VM preempted before download")?;
+    for (name, digest) in [
+        ("tree.pack", &lease.pack),
+        ("citrus", &lease.exe),
+        ("assets.tar", &lease.assets),
+    ] {
+        native::blob(c, job, digest, &work.path().join(name), cpus, start, slot)?;
+    }
+    ensure!(runtime_eligible(raw), "VM eligibility changed");
+    let archive_path = work.path().join("input.tar");
+    let mut pack = Command::new("/usr/bin/tar");
+    pack.args(["-cf"])
+        .arg(&archive_path)
+        .args(["tree.pack", "citrus", "assets.tar"])
+        .env_clear()
+        .env("COPYFILE_DISABLE", "1")
+        .current_dir(work.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    ensure!(
+        guarded(c, job, cpus, start, pack, |group| {
+            (runtime_eligible(raw))
+                .then(|| slot.sample(group))
+                .flatten()
+        })?
+        .is_some_and(|status| status.success()),
+        "VM input archive interrupted"
+    );
+    let mut output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(work.path().join("executor.log"))?;
+    let mut command = Vm::command(&vm.runtime, vm.work.path())?;
+    command
+        .args([
+            "shell",
+            "--preserve-env=false",
+            "--workdir=/",
+            "citrus",
+            "sudo",
+            "/bin/bash",
+            "-c",
+            include_str!("../scripts/borrowed/runtime-job.sh"),
+            "citrus-vm",
+            &lease.head,
+            &lease.pin,
+            &lease.target,
+            &lease.profile,
+        ])
+        .arg(if raw == 13 { "8" } else { "4" })
+        .stdin(fs::File::open(archive_path)?)
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?);
+    let status = guarded(c, job, cpus, start, command, |group| {
+        if runtime_eligible(raw) && !native::draining() {
+            slot.sample(group)
+        } else {
+            None
+        }
+    })?;
+    match status.and_then(|status| status.code()) {
+        Some(0) => Ok("pass"),
+        code => {
+            let _ = native::log_tail(&mut output);
+            Ok(if code == Some(78) { "fail" } else { "return" })
+        }
+    }
 }
 
 #[cfg(test)]
