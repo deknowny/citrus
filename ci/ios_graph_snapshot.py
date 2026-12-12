@@ -19,6 +19,17 @@ EDITABLE_INPUT_TYPES = {
     "AssetCatalogCompile": {".png", ".jpg", ".jpeg"},
     "CopyPng": {".png"},
 }
+SWIFT_TL_TARGET = "//submodules/TelegramApi:TelegramApiGenerated"
+SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
+SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
+
+
+def captures_swift_tl(graph):
+    return any(action["mnemonic"] == "Genrule" and graph.label(action) == SWIFT_TL_TARGET for action in graph.actions)
+
+
+def swift_tl_source(path):
+    return path.suffix == ".swift" and path.is_relative_to(SWIFT_TL_SOURCE)
 
 
 def editable_inputs(graph):
@@ -31,6 +42,7 @@ def editable_inputs(graph):
 
 def checkout_changes(graph):
     editable = editable_inputs(graph)
+    native_swift_tl = captures_swift_tl(graph)
     status = subprocess.check_output(
         ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"],
     )
@@ -46,7 +58,9 @@ def checkout_changes(graph):
         if stat.S_ISLNK(mode):
             payload = os.readlink(path)
         elif stat.S_ISREG(mode):
-            if str(path) in editable and set(entry[:2].strip()) == {ord("M")} and same_tracked_mode(path, mode):
+            native_input = native_swift_tl and (swift_tl_source(path) or path == SWIFT_TL_SCHEMA)
+            if ((str(path) in editable or native_input) and set(entry[:2].strip()) == {ord("M")}
+                    and same_tracked_mode(path, mode)):
                 # The captured action reads this existing regular file. Its
                 # contents belong to the action key, not the configured graph.
                 continue
@@ -79,9 +93,17 @@ def same_configured_sources(captured_commit, current_commit, graph):
         return False
     entries = diff.stdout.rstrip(b"\0").split(b"\0") if diff.stdout else []
     editable = editable_inputs(graph)
+    native_swift_tl = captures_swift_tl(graph)
     for metadata, path in zip(entries[::2], entries[1::2], strict=True):
         before, after, _, _, status = metadata.removeprefix(b":").split()
-        if status != b"M" or before != after or before not in {b"100644", b"100755"} or os.fsdecode(path) not in editable:
+        name = os.fsdecode(path)
+        source = Path(name)
+        native_source = native_swift_tl and swift_tl_source(source)
+        # The native SwiftTL recipe enumerates its own source directory.
+        if native_source and (status, before, after) in {(b"A", b"000000", b"100644"), (b"D", b"100644", b"000000")}:
+            continue
+        content_edit = name in editable or native_source or (native_swift_tl and source == SWIFT_TL_SCHEMA)
+        if status != b"M" or before != after or before not in {b"100644", b"100755"} or not content_edit:
             return False
     return True
 

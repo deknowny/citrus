@@ -1,4 +1,4 @@
-name: Telenok simulator asset edit from a saved graph
+name: Telenok SwiftTL source membership from a saved graph
 on:
   push:
     branches: [codex-ios-no-bazel-execroot-hosted]
@@ -59,19 +59,19 @@ jobs:
           version=$(sed -nE 's/^ *versions = \["([0-9.]+)"\],$/\1/p' MODULE.bazel)
           test -n "$version"
           "$citrus" lane run heavy --priority agent-check -- rustup toolchain install "$version" --profile minimal --target aarch64-apple-ios-sim
-      - name: Repackage the simulator after a committed asset edit
+      - name: Regenerate the API after a committed SwiftTL source addition
         working-directory: snapshot
         run: |
           output="$RUNNER_TEMP/native-app"
           graph="$RUNNER_TEMP/app-graph"
           citrus="$graph/citrus-candidate"
-          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-asset-replay.py "$graph" ../control/ci/configuration.json "$output"
+          "$citrus" lane run heavy --priority agent-check -- python3 ../ci/telenok-swift-tl-replay.py "$graph" ../control/ci/configuration.json "$output"
           test ! -e bazel-out
           test ! -d build-input
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-simulator-asset-edit-evidence
+          name: ios-swift-tl-input-replay-evidence
           path: |
             ${{ runner.temp }}/app-graph/capture.json
             ${{ runner.temp }}/native-app/proof.json

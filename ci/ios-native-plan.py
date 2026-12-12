@@ -20,7 +20,7 @@ from bazel_action_graph import ActionGraph
 from ios_archive import archive_digest
 from ios_catalog import catalog_digest
 from ios_clang_modules import has_module_map, module_map
-from ios_graph_snapshot import load_simulator_capture
+from ios_graph_snapshot import SWIFT_TL_SCHEMA, SWIFT_TL_SOURCE, SWIFT_TL_TARGET, load_simulator_capture
 from ios_host_tools import download_action, genrule_command, host_download_name, host_tool_action
 from ios_macho import object_digest
 from ios_rust import CPP_TOOLCHAIN_SCRIPTS, archive_command, archive_invocation, installed_tools
@@ -41,9 +41,6 @@ LINK_ALIASES = {"Symlink", "SolibSymlink"}
 BUILD_NUMBER_PLIST = "//Telegram:BuildNumberInfoPlist"
 APP_VERSION_PLIST = "//Telegram:VersionInfoPlist"
 APP_VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+){1,2}")
-SWIFT_TL_TARGET = "//submodules/TelegramApi:TelegramApiGenerated"
-SWIFT_TL_SOURCE = Path("build-system/SwiftTL/Sources/SwiftTL")
-SWIFT_TL_SCHEMA = Path("submodules/TelegramApi/swift_scheme.tl")
 SWIFT_TL_BINARY = ".citrus-host-tools/SwiftTL"
 SWIFT_TL_FILE_COUNT = 44
 SWIFT_DRIVER_INPUT = Path(".citrus-host-tools/swiftc")
