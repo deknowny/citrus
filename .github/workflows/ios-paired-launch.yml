@@ -1,4 +1,4 @@
-name: Inspect the database startup failure on both public debug IPAs
+name: Launch the latest matched public debug IPAs in both orders
 on:
   push:
     branches: [codex-ios-debug-database-diagnostics]
@@ -9,22 +9,29 @@ permissions:
 
 env:
   CI_GRAPH_RUN: '48929441380'
+  PAIRED_IPA_RUN: '48958046127'
   CITRUS_NO_PIN: '1'
 
 jobs:
   smoke:
     runs-on: macos-26
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        first: [bazel, citrus]
     env:
       GH_TOKEN: ${{ github.token }}
+      FIRST_BUILDER: ${{ matrix.first }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Fetch and identify the public simulator IPAs
         run: |
-          gh run download 48944486985 --repo "$GITHUB_REPOSITORY" --name ios-debug-bazel-reference-ipa --dir "$RUNNER_TEMP/launch-bazel/stage/bazel-out"
-          gh run download 48944486985 --repo "$GITHUB_REPOSITORY" --name ios-debug-citrus-candidate-ipa --dir "$RUNNER_TEMP/launch-citrus/stage/bazel-out"
+          gh run download "$PAIRED_IPA_RUN" --repo "$GITHUB_REPOSITORY" --name ios-debug-bazel-reference-ipa --dir "$RUNNER_TEMP/launch-bazel/stage/bazel-out"
+          gh run download "$PAIRED_IPA_RUN" --repo "$GITHUB_REPOSITORY" --name ios-debug-citrus-candidate-ipa --dir "$RUNNER_TEMP/launch-citrus/stage/bazel-out"
           gh run download "$CI_GRAPH_RUN" --repo "$GITHUB_REPOSITORY" --name ios-reusable-graph --dir "$RUNNER_TEMP/graph"
           chmod +x "$RUNNER_TEMP/graph/citrus-candidate"
           for builder in bazel citrus; do
@@ -39,7 +46,11 @@ jobs:
         run: |
           set -o pipefail
           failures=0
-          for builder in bazel citrus; do
+          second=citrus
+          if [[ "$FIRST_BUILDER" == citrus ]]; then
+            second=bazel
+          fi
+          for builder in "$FIRST_BUILDER" "$second"; do
             output="$RUNNER_TEMP/launch-$builder"
             if "$RUNNER_TEMP/graph/citrus-candidate" lane run heavy --priority agent-check -- bash ci/telenok/simulator-smoke.sh "$output" "${device:-}" | tee "$output/smoke.log"; then
               echo "$builder passed"
@@ -47,7 +58,7 @@ jobs:
               echo "$builder failed"
               failures=$((failures + 1))
             fi
-            if [[ "$builder" == bazel ]]; then
+            if [[ "$builder" == "$FIRST_BUILDER" ]]; then
               device=''
               if [[ -s "$output/booted-device.txt" ]]; then
                 device=$(cat "$output/booted-device.txt")
@@ -61,7 +72,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: debug-database-paired-launch
+          name: debug-database-paired-launch-${{ matrix.first }}-first
           path: |
             ${{ runner.temp }}/launch-*/*.log
             ${{ runner.temp }}/launch-*/ipa-sha256.txt
