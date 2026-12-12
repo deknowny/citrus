@@ -155,7 +155,8 @@ jobs:
           "$citrus" lane run heavy --priority agent-check -- python3 ../ci/ios-native-plan.py \
             --capture "$graph" --configuration "$GITHUB_WORKSPACE/control/ci/configuration.json" \
             --stage "$output/stage" --plan "$output/plan.json"
-          jq -e 'any(.actions[]; .label == "//submodules/TlkModel:TlkModel" and ((.argv // []) | index("-O")))' "$output/plan.json"
+          jq -e 'any(.actions[]; .label == "//submodules/TlkModel:TlkModel" and
+            ((.argv // []) | index("-Osize") != null and index("-whole-module-optimization") != null))' "$output/plan.json"
           "$citrus" lane run heavy --priority agent-check -- "$citrus" --json ios compile "$output/plan.json" \
             --root "$output/stage" --jobs 2 > "$output/build.json"
           jq '.ios | {built,reused,seconds,cache_bytes,evicted}' "$output/build.json"
