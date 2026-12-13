@@ -624,7 +624,6 @@ pub(super) fn run_desktop_job(url: &str, raw: i32, share: i32, limit: i32) -> Re
             log(&format!("docker lease returned: {error:#}"));
             "return"
         });
-    remove_containers(&lease.ticket);
     diagnostics::job(&mut c, &job, "executor", action);
     let verdict = report(&mut c, &job, action, start);
     c.query_one("select borrowed.vm_offline()", &[])?;
@@ -632,48 +631,71 @@ pub(super) fn run_desktop_job(url: &str, raw: i32, share: i32, limit: i32) -> Re
     Ok(())
 }
 
-fn docker() -> Command {
+/// Docker CLI through the relay, authenticated as the job (`config.json`).
+fn docker(config: &Path) -> Command {
     let mut cmd = Command::new("/Applications/Docker.app/Contents/Resources/bin/docker");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", config)
         .env("DOCKER_HOST", format!("unix://{}", relay::SOCKET))
-        .env(
-            "DOCKER_CONFIG",
-            std::env::temp_dir().join("citrus-docker-config"),
-        )
+        .env("DOCKER_CONFIG", config)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd
 }
 
-/// A preempted job is killed with its Docker client; its containers are not.
-fn remove_containers(ticket: &str) {
-    let Ok(listing) = docker()
-        .args(["ps", "-aq", "--filter"])
-        .arg(format!("label=citrus.borrowed.ticket={ticket}"))
-        .stdout(Stdio::piped())
-        .output()
-    else {
-        return;
-    };
-    let ids: Vec<String> = String::from_utf8_lossy(&listing.stdout)
-        .split_whitespace()
-        .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_owned)
-        .collect();
-    if !ids.is_empty() {
-        let _ = docker().args(["rm", "-f"]).args(ids).status();
+/// A preempted job is killed with its Docker client; its containers and
+/// network are not.
+fn remove_leftovers(config: &Path, ticket: &str) {
+    let filter = format!("label=citrus.borrowed.ticket={ticket}");
+    for (list, remove) in [
+        (&["ps", "-aq"][..], &["rm", "-f"][..]),
+        (&["network", "ls", "-q"][..], &["network", "rm"][..]),
+    ] {
+        let Ok(listing) = docker(config)
+            .args(list)
+            .args(["--filter", &filter])
+            .stdout(Stdio::piped())
+            .output()
+        else {
+            continue;
+        };
+        let ids: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+            .split_whitespace()
+            .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .collect();
+        if !ids.is_empty() {
+            let _ = docker(config).args(remove).args(ids).status();
+        }
     }
 }
 
 /// The work directory must be shared by Docker Desktop (/private is by
 /// default; /Users is not after the owner removes it) and readable by its
 /// file server, which runs as the owner. Files it creates stay removable.
-fn desktop_work(owner: &str) -> Result<tempfile::TempDir> {
+/// It also holds the job's relay token and the Docker client configuration
+/// that presents it; returns the header value.
+fn desktop_work(owner: &str) -> Result<(tempfile::TempDir, String)> {
     let work = tempfile::Builder::new()
         .prefix("citrus-docker.")
+        .rand_bytes(12)
         .tempdir_in("/private/tmp")?;
+    let name = work
+        .path()
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("work directory name")?
+        .to_owned();
+    ensure!(
+        work.path()
+            .starts_with(relay::WORK_PREFIX.trim_end_matches(|c| c != '/'))
+            && name
+                .strip_prefix("citrus-docker.")
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric())),
+        "unexpected Docker work directory"
+    );
     let rights = "read,write,append,execute,delete,delete_child,readattr,writeattr,\
                   readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
     for user in [owner, "citrus"] {
@@ -686,8 +708,18 @@ fn desktop_work(owner: &str) -> Result<tempfile::TempDir> {
             "cannot share the Docker work directory"
         );
     }
-    fs::create_dir(work.path().join("home"))?;
-    Ok(work)
+    let mut token = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let token = hex::encode(token);
+    fs::write(work.path().join(relay::TOKEN_FILE), &token)?;
+    let header = format!("{name}.{token}");
+    let config = serde_json::json!({ "HttpHeaders": { relay::HEADER: header } }).to_string();
+    for dir in ["home", "home/.docker", "docker-config"] {
+        fs::create_dir(work.path().join(dir))?;
+    }
+    fs::write(work.path().join("home/.docker/config.json"), &config)?;
+    fs::write(work.path().join("docker-config/config.json"), &config)?;
+    Ok((work, header))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -728,7 +760,7 @@ fn execute_desktop(
     ] {
         native::blob(c, job, digest, &input.path().join(name), cpus, start, slot)?;
     }
-    let work = desktop_work(owner)?;
+    let (work, header) = desktop_work(owner)?;
     let exe = work.path().join("citrus");
     fs::copy(input.path().join("citrus"), &exe)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o555))?;
@@ -750,7 +782,12 @@ fn execute_desktop(
             "/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         )
         .env("DOCKER_HOST", format!("unix://{}", relay::SOCKET))
-        .env("DOCKER_CONFIG", work.path().join("home/.docker"));
+        .env("DOCKER_CONFIG", work.path().join("home/.docker"))
+        .env("CITRUS_DOCKER_JOB", &header)
+        .env(
+            "CITRUS_DOCKER_TCP",
+            format!("tcp://host.docker.internal:{}", relay::PORT),
+        );
     for (k, v) in [
         ("ROOT", root()?),
         ("DATA", PathBuf::from(data)),
@@ -785,8 +822,9 @@ fn execute_desktop(
         } else {
             None
         }
-    })?;
-    match status.and_then(|status| status.code()) {
+    });
+    remove_leftovers(&work.path().join("home/.docker"), &lease.ticket);
+    match status?.and_then(|status| status.code()) {
         Some(0) => Ok("pass"),
         code => {
             let _ = native::log_tail(&mut output);
