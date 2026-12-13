@@ -513,6 +513,26 @@ pub fn mac_lease() -> Option<File> {
     try_flock(dir.join("mac.admission").to_str()?)
 }
 
+/// The pool's turn file of the Mac lease, held exclusively: pool agents (which
+/// try it shared first) take no new lease while a high-priority waiter holds it.
+fn take_lease_turn() -> Option<File> {
+    let turn = open_pool_turn(&root().join("mac.admission")).ok()?;
+    // SAFETY: flock on a descriptor this function owns.
+    (unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(turn)
+}
+
+/// The Mac lease for the holder of its turn (it skips the shared turn check).
+fn mac_lease_in_turn() -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root().join("mac.admission"))
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+}
+
 /// A command in a lane, started from under some directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Use {
@@ -984,6 +1004,12 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     // Wait for the turn.
     let mut said = false;
     let mut legacy: Option<File> = None;
+    // An owner build, the merge queue or a release first in its lane holds the
+    // pool's turn on the Mac lease: the pool agent takes no new lease (its next
+    // Docker batch waits) and the lease comes here when the current holder
+    // ends (13.12: back-to-back pool Docker batches held a merge-queue run in
+    // heavy for 35 minutes).
+    let mut lease_turn: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
     let _mac_guard;
     let mut backlog = None;
@@ -1041,7 +1067,14 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 blocked = Some("higher-priority iOS waiter");
             }
             if blocked.is_none() {
-                guard = mac_lease();
+                if priority >= OWNER_BUILD && lease_turn.is_none() {
+                    lease_turn = take_lease_turn();
+                }
+                guard = if lease_turn.is_some() {
+                    mac_lease_in_turn()
+                } else {
+                    mac_lease()
+                };
                 if guard.is_none() {
                     blocked = Some("Mac build or simulator active");
                 } else if let Some(path) = policy
@@ -1091,7 +1124,11 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         drop(queue);
         if go {
             _mac_guard = guard;
+            drop(lease_turn.take());
             break at;
+        }
+        if !first {
+            drop(lease_turn.take());
         }
         drop(guard);
         if !said && !request.quiet {
@@ -2141,6 +2178,21 @@ mod tests {
         assert!(xcode_lock_class(class("mac-xcode", "anything")));
         assert!(!xcode_lock_class(class("heavy", "telenok/emulator-session.sh telenok36 12")));
         assert!(xcode_lock_class(class("heavy", "xcrun simctl install booted App.app")));
+    }
+
+    #[test]
+    fn a_turn_holder_keeps_the_pool_off_the_mac_lease() {
+        let _dir = isolate();
+        let turn = take_lease_turn().expect("turn");
+        // The pool agent's way in (shared turn, then the lease) is closed.
+        assert!(mac_lease().is_none());
+        // The turn holder takes the lease.
+        let lease = mac_lease_in_turn().expect("lease");
+        drop(turn);
+        // The lease is held: nobody else takes it.
+        assert!(mac_lease().is_none());
+        drop(lease);
+        assert!(mac_lease().is_some());
     }
 
     #[test]
