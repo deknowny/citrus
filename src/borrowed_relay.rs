@@ -163,9 +163,10 @@ fn relay<C: Duplex>(client: C, upstream: &Path, policy: Policy) -> std::io::Resu
     let server = UnixStream::connect(upstream)?;
     let mut to_client = client.split()?;
     let mut from_server = server.try_clone()?;
+    // Responses flow back untouched. The client's write side is closed here,
+    // after a refusal is written, never by this thread.
     let back = std::thread::spawn(move || {
         let _ = std::io::copy(&mut from_server, &mut to_client);
-        to_client.close(Shutdown::Write);
     });
     let mut reader = BufReader::new(client.split()?);
     let mut to_server = server.try_clone()?;
@@ -180,8 +181,7 @@ fn relay<C: Duplex>(client: C, upstream: &Path, policy: Policy) -> std::io::Resu
             let _ = server.shutdown(Shutdown::Write);
         }
         Err(Denied(message)) => {
-            let _ = server.shutdown(Shutdown::Both);
-            let _ = back.join();
+            // The refused request never reached Docker; earlier responses are complete.
             let body = serde_json::json!({ "message": message }).to_string();
             let mut out = client.split()?;
             let _ = write!(
@@ -189,11 +189,15 @@ fn relay<C: Duplex>(client: C, upstream: &Path, policy: Policy) -> std::io::Resu
                 "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            let _ = out.flush();
+            let _ = server.shutdown(Shutdown::Both);
+            let _ = back.join();
             client.close(Shutdown::Both);
             return Ok(());
         }
     }
     let _ = back.join();
+    client.close(Shutdown::Write);
     Ok(())
 }
 
@@ -699,6 +703,23 @@ mod tests {
                 .0
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("up.sock");
+        let _server = UnixListener::bind(&upstream).unwrap();
+        let (mut client, relayed) = UnixStream::pair().unwrap();
+        let up = upstream.clone();
+        let worker = std::thread::spawn(move || relay(relayed, &up, me()));
+        client
+            .write_all(b"GET /containers/json HTTP/1.0\r\nHost: d\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
