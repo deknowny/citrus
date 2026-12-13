@@ -928,7 +928,10 @@ mod tests {
         let slot = claim(dir.path(), 2, "a").unwrap();
         // Another open of the same lock file, as a cache trim does it.
         assert!(hold(&dir.path().join("0")).unwrap().is_none());
-        assert!(hold(&dir.path().join("1")).unwrap().is_some());
+        let free = hold(&dir.path().join("1")).unwrap().unwrap();
+        free.unlock().unwrap();
+        // A concurrent test can fork while these descriptors are open.
+        slot.lock.unlock().unwrap();
         drop(slot);
         let trim = hold(&dir.path().join("0")).unwrap();
         assert!(trim.is_some());
