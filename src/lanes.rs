@@ -2156,8 +2156,12 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
+    /// Tests that take the Mac lease share one lanes directory: one at a time.
+    static MAC_LEASE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn mac_exclusion_lasts_until_the_owner_leaves() {
+        let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         isolate();
         let lease = mac_lease().unwrap();
         assert!(mac_lease().is_none());
@@ -2182,6 +2186,7 @@ mod tests {
 
     #[test]
     fn a_turn_holder_keeps_the_pool_off_the_mac_lease() {
+        let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         let _dir = isolate();
         let turn = take_lease_turn().expect("turn");
         // The pool agent's way in (shared turn, then the lease) is closed.
