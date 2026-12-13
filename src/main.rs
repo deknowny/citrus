@@ -687,6 +687,9 @@ enum LaneAction {
         /// No messages while waiting.
         #[arg(long)]
         quiet: bool,
+        /// Keep this command on the current host even if a pool agent can run it.
+        #[arg(long)]
+        local: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1058,6 +1061,67 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
     }
 }
 
+fn lane_pool_check(command: &[String], json: bool) -> Result<Option<i32>> {
+    let Some(tool) = pool::native_check_tool(command) else {
+        return Ok(None);
+    };
+    if [
+        "CITRUS_LANE",
+        "CITRUS_POOL_RUN",
+        "CITRUS_LOCAL_CHECK",
+        "CITRUS_RELEASE_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        || std::env::var("CITRUS_RUN_PRIORITY").is_ok_and(|value| value != "0")
+    {
+        return Ok(None);
+    }
+    let Ok(mut context) = Context::open(None) else {
+        return Ok(None);
+    };
+    if !context.uses_pool() || std::env::current_dir()? != context.repo.root {
+        return Ok(None);
+    }
+    let check = std::env::var("CITRUS_CHECK").ok();
+    let mut matching = context.manifest.targets.values().filter(|target| {
+        check.as_ref().is_none_or(|name| name == &target.name)
+            && target.outputs.is_empty()
+            && matches!(target.steps.as_slice(), [step]
+                if matches!(&step.work, model::Work::Process { argv, portable: true, .. } if argv == command))
+    });
+    let Some(target) = matching.next().filter(|_| matching.next().is_none()) else {
+        return Ok(None);
+    };
+    let services = context
+        .project
+        .as_ref()
+        .map_or(&[][..], |p| p.services.as_slice());
+    let mut needs = pool::requirements(target, services);
+    if needs
+        .iter()
+        .any(|label| matches!(label.as_str(), "docker" | "macos" | "xcode"))
+    {
+        return Ok(None);
+    }
+    needs.push(tool.to_owned());
+    if !pool::has_free_native_slot(&needs) {
+        return Ok(None);
+    }
+    let run = context.start(&Request {
+        targets: vec![target.name.clone()],
+        base: None,
+        mode: Mode::Pool,
+        key: None,
+        force: true,
+        jobs: 1,
+        priority: None,
+        paths: None,
+    })?;
+    eprintln!("citrus: {} submitted to the pool", run.id);
+    await_state(&context, WaitKind::Run, &run.id, json).map(Some)
+}
+
 fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
     match action {
         LaneAction::Run {
@@ -1065,14 +1129,25 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             priority,
             label,
             quiet,
+            local,
             command,
-        } => lanes::run(&lanes::Request {
-            lane,
-            priority: lanes::priority_value(priority)?,
-            label: label.as_deref(),
-            command,
-            quiet: *quiet,
-        }),
+        } => {
+            let priority = lanes::priority_value(priority)?;
+            if lane == "heavy"
+                && priority == 0
+                && !local
+                && let Some(code) = lane_pool_check(command, json)?
+            {
+                return Ok(code);
+            }
+            lanes::run(&lanes::Request {
+                lane,
+                priority,
+                label: label.as_deref(),
+                command,
+                quiet: *quiet,
+            })
+        }
         LaneAction::Status { days } => {
             let states = lanes::states();
             let times = lanes::times(manifest::now() as f64 - days * 86400.0);

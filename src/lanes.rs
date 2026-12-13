@@ -490,14 +490,19 @@ pub fn mac_held() -> bool {
         .any(|name| MAC_LANES.contains(&name))
 }
 
-/// Consult peers before opening our queue. No nested queue locks.
-pub fn release_pending(except: &str) -> Result<bool> {
+/// A release reserves the next Mac lease once it joins a lane. A running
+/// release already holds the lease. Consult peers without nested queue locks.
+pub fn release_waiting(except: &str) -> Result<bool> {
     for lane in MAC_LANES {
-        if *lane != except && entries(lane)?.iter().any(|e| e.priority >= RELEASE) {
+        if *lane != except && entries(lane)?.iter().any(waiting_release) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn waiting_release(entry: &Entry) -> bool {
+    entry.priority >= RELEASE && entry.started.is_none()
 }
 
 /// Keep this separate from the legacy lock. A child script may inherit
@@ -939,7 +944,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             };
             last_probe = Some(std::time::Instant::now());
         }
-        let release_reserved = mac && priority < RELEASE && release_pending(request.lane)?;
+        let release_reserved = mac && priority < RELEASE && release_waiting(request.lane)?;
         let owner_waiting = gate_heavy
             && entries("mac-xcode")?
                 .iter()
@@ -966,7 +971,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         }
         let first = queue.may_start(&id, capacity);
         let mut blocked = if release_reserved {
-            Some("heavy lane reserved for release")
+            Some("Mac lease reserved for a waiting release")
         } else {
             backlog.as_deref()
         };
@@ -2065,6 +2070,13 @@ mod tests {
         assert!(needs_cpu_headroom(false, MERGE_QUEUE));
         assert!(needs_cpu_headroom(false, 0));
         assert!(!needs_cpu_headroom(true, 0));
+    }
+
+    #[test]
+    fn a_release_waiter_reserves_the_next_lease() {
+        assert!(waiting_release(&entry("release", RELEASE, 1.0, false)));
+        assert!(!waiting_release(&entry("release", RELEASE, 1.0, true)));
+        assert!(!waiting_release(&entry("merge", MERGE_QUEUE, 1.0, false)));
     }
 
     #[test]

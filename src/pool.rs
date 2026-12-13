@@ -107,6 +107,43 @@ pub fn agent_fits(needs: &[String], labels: &[String], container: &[String]) -> 
     within(labels) || (!container.is_empty() && within(container))
 }
 
+/// A recent, idle native slot can run this check without an image.
+pub fn has_free_native_slot(needs: &[String]) -> bool {
+    let Some(url) = url() else { return false };
+    let Ok(mut client) = connect(&url) else {
+        return false;
+    };
+    client
+        .query_one(
+            "select exists (select 1 from citrus.agents
+             where state = 'ready' and seen > now() - make_interval(secs => 60)
+             and running < slots and labels @> $1::text[])",
+            &[&needs],
+        )
+        .is_ok_and(|row| row.get::<_, bool>(0))
+}
+
+pub fn native_check_tool(command: &[String]) -> Option<&'static str> {
+    match command {
+        [tool, sub, ..] if tool == "cargo" && matches!(sub.as_str(), "test" | "clippy") => {
+            Some("rust")
+        }
+        [tool, sub, ..] if tool == "node" && sub == "--test" => Some("node"),
+        [tool, sub, ..] if tool == "pnpm" && sub == "test" => Some("pnpm"),
+        [tool, sub, script, ..]
+            if tool == "pnpm"
+                && sub == "run"
+                && matches!(
+                    script.split(':').next(),
+                    Some("test" | "lint" | "check" | "typecheck" | "build")
+                ) =>
+        {
+            Some("pnpm")
+        }
+        _ => None,
+    }
+}
+
 /// The checks (name, requirements) no agent in `agents` can take: a pool run of them would wait
 /// for an agent that is not there (a `macos` check of a fork while the pool has only Linux).
 pub fn unservable<'a>(
@@ -630,12 +667,14 @@ pub fn run(
         redact(&url)
     ))?;
     let (repo, commit, refname) = snapshot(&context.repo, id)?;
+    let native_lane = context.store.fact(&format!("native-lane:{id}"))?.is_some();
     let image = context
         .repo
         .config
         .run
         .image
         .as_ref()
+        .filter(|_| !native_lane)
         .map(serde_json::to_value)
         .transpose()?;
     let profile = context.repo.config.plan.profile.clone().unwrap_or_default();
@@ -679,12 +718,20 @@ pub fn run(
             &[&id, &repo, &commit, &refname, &VERSION, &profile, &image, &crate::exec::agent(), &prepare, &priority, &build_locks],
         )?;
         for check in checks {
-            let needs = context
+            let mut needs = context
                 .manifest
                 .targets
                 .get(check)
                 .map(|target| requirements(target, services))
                 .unwrap_or_default();
+            if native_lane
+                && let Some(target) = context.manifest.targets.get(check)
+                && let [step] = target.steps.as_slice()
+                && let crate::model::Work::Process { argv, .. } = &step.work
+                && let Some(tool) = native_check_tool(argv)
+            {
+                needs.push(tool.to_owned());
+            }
             let outputs = context
                 .manifest
                 .targets
@@ -1716,7 +1763,7 @@ fn serve(
             eprintln!("citrus agent {}: disk has room again", machine.name);
             disk_waiting = false;
         }
-        let release_reserved = crate::admission::managed() && crate::lanes::release_pending("")?;
+        let release_reserved = crate::admission::managed() && crate::lanes::release_waiting("")?;
         let mac = crate::admission::managed();
         let memory = crate::admission::sample();
         let pressure = if mac {
@@ -4345,6 +4392,28 @@ Pages purgeable:                                 848.
 
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn lane_routing_only_recognizes_native_check_commands() {
+        assert_eq!(
+            native_check_tool(&words(&["cargo", "test", "--lib"])),
+            Some("rust")
+        );
+        assert_eq!(
+            native_check_tool(&words(&["cargo", "clippy"])),
+            Some("rust")
+        );
+        assert_eq!(
+            native_check_tool(&words(&["node", "--test", "check.mjs"])),
+            Some("node")
+        );
+        assert_eq!(
+            native_check_tool(&words(&["pnpm", "run", "test:unit"])),
+            Some("pnpm")
+        );
+        assert_eq!(native_check_tool(&words(&["pnpm", "run", "deploy"])), None);
+        assert_eq!(native_check_tool(&words(&["xcodebuild", "test"])), None);
     }
 
     /// A check goes to the pool only when some live agent can take it, natively or in the run's
