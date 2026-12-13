@@ -6802,7 +6802,15 @@ check lint {
         ),
     );
     project.git(&["add", "-A"]);
-    project.git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "lint"]);
+    project.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "lint",
+    ]);
     with_origin(&project);
     let queue_dir = tempfile::tempdir().unwrap();
     let seed = branch_with(&project, "lseed", "lint/seed", "fine\n");
@@ -6821,19 +6829,33 @@ check lint {
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !started.exists() {
-        assert!(std::time::Instant::now() < deadline, "the quick check never started");
-        assert!(child.try_wait().unwrap().is_none(), "queue add ended before its check");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the quick check never started"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "queue add ended before its check"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     // While the check runs, another submitter can take the lock.
     let lock = project.root().join(".git/citrus/queue-add.lock");
     let file = fs::OpenOptions::new().write(true).open(&lock).unwrap();
-    assert!(file.try_lock().is_ok(), "queue add holds {} through its checks", lock.display());
+    assert!(
+        file.try_lock().is_ok(),
+        "queue add holds {} through its checks",
+        lock.display()
+    );
     drop(file);
     fs::write(&go, "").unwrap();
     assert!(child.wait().unwrap().success());
     let (listed, _) = citrus_at(&slow, queue_dir.path(), &["queue", "list"]);
-    assert_eq!(listed["queue"].as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(
+        listed["queue"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
 }
 
 #[test]

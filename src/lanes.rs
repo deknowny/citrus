@@ -888,7 +888,9 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         // heavy command that is not an Xcode build, `xcode_lock_class`).
         if mac
             && matches!(request.lane, "mac-xcode" | "mac-sim")
-            && std::env::var("CITRUS_XCODE_LOCK_HELD").unwrap_or_default().is_empty()
+            && std::env::var("CITRUS_XCODE_LOCK_HELD")
+                .unwrap_or_default()
+                .is_empty()
         {
             let path = policies()
                 .get("mac-xcode")
@@ -2187,16 +2189,31 @@ mod tests {
     #[test]
     fn only_xcode_work_in_heavy_takes_the_xcode_lock() {
         use crate::admission::class;
-        assert!(!xcode_lock_class(class("heavy", "telenok/build-mac.sh android")));
+        assert!(!xcode_lock_class(class(
+            "heavy",
+            "telenok/build-mac.sh android"
+        )));
         assert!(!xcode_lock_class(class("heavy", "cargo test -p x")));
         assert!(!xcode_lock_class(class("heavy", "docker buildx build .")));
         assert!(!xcode_lock_class(class("heavy", "./gradlew assembleDebug")));
-        assert!(xcode_lock_class(class("heavy", "xcodebuild -scheme Telenok build")));
-        assert!(xcode_lock_class(class("heavy", "bazel build //Telegram:Telegram")));
+        assert!(xcode_lock_class(class(
+            "heavy",
+            "xcodebuild -scheme Telenok build"
+        )));
+        assert!(xcode_lock_class(class(
+            "heavy",
+            "bazel build //Telegram:Telegram"
+        )));
         assert!(xcode_lock_class(class("heavy", "xcrun simctl boot X")));
         assert!(xcode_lock_class(class("mac-xcode", "anything")));
-        assert!(!xcode_lock_class(class("heavy", "telenok/emulator-session.sh telenok36 12")));
-        assert!(xcode_lock_class(class("heavy", "xcrun simctl install booted App.app")));
+        assert!(!xcode_lock_class(class(
+            "heavy",
+            "telenok/emulator-session.sh telenok36 12"
+        )));
+        assert!(xcode_lock_class(class(
+            "heavy",
+            "xcrun simctl install booted App.app"
+        )));
     }
 
     #[test]

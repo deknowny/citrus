@@ -147,10 +147,7 @@ pub fn native_check_tool(command: &[String]) -> Option<&'static str> {
 
 /// The checks (name, requirements) no agent in `agents` can take: a pool run of them would wait
 /// for an agent that is not there (a `macos` check of a fork while the pool has only Linux).
-pub fn unservable<'a>(
-    checks: &'a [(String, Vec<String>)],
-    agents: &[AgentLabels],
-) -> Vec<&'a str> {
+pub fn unservable<'a>(checks: &'a [(String, Vec<String>)], agents: &[AgentLabels]) -> Vec<&'a str> {
     checks
         .iter()
         .filter(|(name, needs)| {
@@ -4611,9 +4608,19 @@ Pages purgeable:                                 848.
             Vec::new(),
             words(&["%android%", "%linux%", "build-linux"]),
         );
-        let linux_build = vec![("build-linux".to_owned(), Vec::new()), ("lint".to_owned(), Vec::new())];
-        assert_eq!(unservable(&linux_build, std::slice::from_ref(&declining)), vec!["build-linux"]);
-        assert!(like_match("%linux%", "build_linux") && like_match("a_c", "abc") && !like_match("a_c", "ac"));
+        let linux_build = vec![
+            ("build-linux".to_owned(), Vec::new()),
+            ("lint".to_owned(), Vec::new()),
+        ];
+        assert_eq!(
+            unservable(&linux_build, std::slice::from_ref(&declining)),
+            vec!["build-linux"]
+        );
+        assert!(
+            like_match("%linux%", "build_linux")
+                && like_match("a_c", "abc")
+                && !like_match("a_c", "ac")
+        );
         // No live agent: nothing can be taken.
         assert_eq!(unservable(&checks, &[]), vec!["lint", "web", "ios", "both"]);
         // Container labels count only for an agent that runs images.
