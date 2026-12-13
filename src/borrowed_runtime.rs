@@ -722,6 +722,21 @@ fn desktop_work(owner: &str) -> Result<(tempfile::TempDir, String)> {
     Ok((work, header))
 }
 
+/// /usr/bin/git is an xcrun shim that writes a cache outside the sandbox;
+/// the job calls the selected developer directory's git directly.
+fn developer_dir() -> PathBuf {
+    Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|dir| PathBuf::from(dir.trim()))
+        .filter(|dir| dir.join("usr/bin/git").is_file())
+        .unwrap_or_else(|| PathBuf::from("/Library/Developer/CommandLineTools"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_desktop(
     c: &mut Client,
@@ -779,7 +794,10 @@ fn execute_desktop(
         .env("TMPDIR", work.path())
         .env(
             "PATH",
-            "/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            format!(
+                "/Applications/Docker.app/Contents/Resources/bin:{}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                developer_dir().display()
+            ),
         )
         .env("DOCKER_HOST", format!("unix://{}", relay::SOCKET))
         .env("DOCKER_CONFIG", work.path().join("home/.docker"))
