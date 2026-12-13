@@ -1165,11 +1165,52 @@ pub struct LockedHeadroom {
 }
 
 impl LockedHeadroom {
+    /// One extra check may start beside a held lock only when every batch
+    /// this agent already runs is a check of the locked lane itself (the build
+    /// that holds the lock), so headroom never stacks a second extra check.
+    fn admits_beside(self, running_lock_lane: impl IntoIterator<Item = bool>) -> bool {
+        running_lock_lane.into_iter().all(|lock_lane| lock_lane)
+    }
+
     fn allows(self, cpus: usize, load: Option<f64>, free_gib: Option<u64>) -> bool {
         load.is_some_and(|load| {
             load.is_finite() && load >= 0.0 && cpus as f64 - load >= f64::from(self.idle_cpus)
         }) && free_gib.is_some_and(|free| free >= self.free_gib)
     }
+}
+
+/// SQL `LIKE` with `%` and `_`, as the claim query applies `--lock-handoff-decline`.
+fn like_match(pattern: &str, text: &str) -> bool {
+    let (pattern, text): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), text.chars().collect());
+    let (mut p, mut t, mut star, mut mark) = (0, 0, None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '_' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '%' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '%')
+}
+
+/// A batch of the lane the lock protects (the build itself, run by this agent).
+fn lock_lane_batch(checks: &[String], lock_handoff_decline: &[String]) -> bool {
+    !lock_handoff_decline.is_empty()
+        && checks.iter().any(|check| {
+            lock_handoff_decline
+                .iter()
+                .any(|pattern| like_match(pattern, check))
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -1642,7 +1683,8 @@ fn serve(
     client.batch_execute("listen citrus_jobs")?;
     let free = Arc::new(AtomicUsize::new(machine.slots));
     let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // Each batch remembers whether it is the locked lane's own build.
+    let mut workers: Vec<(std::thread::JoinHandle<()>, bool)> = Vec::new();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
@@ -1682,7 +1724,7 @@ fn serve(
     ));
     let mut batches = 0usize;
     let result = loop {
-        workers.retain(|worker| !worker.is_finished());
+        workers.retain(|(worker, _)| !worker.is_finished());
         running.store(
             machine.slots - free.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -1837,7 +1879,7 @@ fn serve(
         }
         if let Some(path) = locked
             && !options.locked_headroom.is_some_and(|headroom| {
-                workers.is_empty()
+                headroom.admits_beside(workers.iter().map(|(_, lock_lane)| *lock_lane))
                     && headroom.allows(machine.cpus, load_average(), available_memory_gib())
             })
         {
@@ -1958,18 +2000,22 @@ fn serve(
                 .insert(batch.clone());
             let (url, machine) = (url.to_owned(), machine.clone());
             let (free, fatal) = (free.clone(), fatal.clone());
-            workers.push(std::thread::spawn(move || {
-                let result = work(&url, &machine, &run, &checks, &batch, &free);
-                drop(lease);
-                drop(mac_guard);
-                ACTIVE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&batch);
-                if let Err(error) = result {
-                    *fatal.lock().unwrap() = Some(format!("{error:#}"));
-                }
-            }));
+            let lock_lane = lock_lane_batch(&checks, &options.lock_handoff_decline);
+            workers.push((
+                std::thread::spawn(move || {
+                    let result = work(&url, &machine, &run, &checks, &batch, &free);
+                    drop(lease);
+                    drop(mac_guard);
+                    ACTIVE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&batch);
+                    if let Err(error) = result {
+                        *fatal.lock().unwrap() = Some(format!("{error:#}"));
+                    }
+                }),
+                lock_lane,
+            ));
             idle_since = Instant::now();
             continue;
         }
@@ -1991,7 +2037,7 @@ fn serve(
         while client.notifications().iter().next()?.is_some() {}
     };
     // STOP kills the executors; their checks go back to the queue.
-    for worker in workers {
+    for (worker, _) in workers {
         let _ = worker.join();
     }
     running.store(0, Ordering::SeqCst);
@@ -4519,6 +4565,35 @@ Pages purgeable:                                 848.
         assert!(!headroom.allows(11, Some(4.0), Some(2)));
         assert!(!headroom.allows(11, None, Some(4)));
         assert!(!headroom.allows(11, Some(4.0), None));
+    }
+
+    #[test]
+    fn a_held_lock_admits_one_check_beside_the_agents_own_build() {
+        let headroom = LockedHeadroom {
+            idle_cpus: 6,
+            free_gib: 3,
+        };
+        // Idle agent (the lock is held by another process): one check.
+        assert!(headroom.admits_beside([]));
+        // The agent runs the build that holds the lock: one more check.
+        assert!(headroom.admits_beside([true]));
+        // An extra check already runs beside the build: no second one.
+        assert!(!headroom.admits_beside([true, false]));
+        assert!(!headroom.admits_beside([false]));
+        let decline = words(&["build-ios%", "test-host"]);
+        assert!(lock_lane_batch(&words(&["build-ios"]), &decline));
+        assert!(lock_lane_batch(
+            &words(&["rust.fmt", "build-ios-sim"]),
+            &decline
+        ));
+        assert!(lock_lane_batch(&words(&["test-host"]), &decline));
+        assert!(!lock_lane_batch(&words(&["test-hosts"]), &decline));
+        assert!(!lock_lane_batch(&words(&["rust.fmt"]), &decline));
+        assert!(!lock_lane_batch(&words(&["build-ios"]), &[]));
+        assert!(like_match("%android%", "telenok.android-unit"));
+        assert!(like_match("a_c", "abc"));
+        assert!(!like_match("a_c", "ac"));
+        assert!(like_match("%", ""));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
