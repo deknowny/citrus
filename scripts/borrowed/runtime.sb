@@ -8,6 +8,8 @@
 (allow file-read* file-write* (subpath (param "VM")))
 (allow file-write* (literal "/dev/null"))
 (allow file-read-metadata (literal (param "ROOT")) (literal (param "DATA")))
+; Lima resolves symlinks in LIMA_HOME and the image path: lstat every ancestor.
+(allow file-read-metadata (path-ancestors (param "VM")) (path-ancestors (param "RUNTIME")) (path-ancestors (param "SEED")))
 (allow network* (local unix-socket (subpath (param "VM"))) (remote unix-socket (subpath (param "VM"))))
 (allow network-bind (local ip "localhost:59227"))
 (allow network-inbound (local ip "localhost:59227"))

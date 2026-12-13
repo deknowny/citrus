@@ -185,6 +185,10 @@ fn staged(dir: &Path, key: &Path, generation: i64) -> Result<Vec<File>> {
     Ok(files)
 }
 
+/// A fresh guest boots, runs cloud-init and installs Docker from the seed
+/// before its probe answers: about two minutes on a loaded 2-CPU host.
+const VM_READY: Duration = Duration::from_secs(300);
+
 struct Vm {
     runtime: PathBuf,
     work: tempfile::TempDir,
@@ -266,7 +270,8 @@ impl Vm {
                 .replace("@SEED@", seed_str),
         )?;
         let process = Self::command(&runtime, work.path())?
-            .args(["start", "--tty=false", "--foreground", "--timeout=60s"])
+            .args(["start", "--tty=false", "--foreground"])
+            .arg(format!("--timeout={}s", VM_READY.as_secs()))
             .arg(yaml)
             .stderr(fs::File::create_new(work.path().join("launcher.log"))?)
             .spawn()?;
@@ -279,7 +284,7 @@ impl Vm {
 
     fn healthy(&mut self, eligible: impl Fn() -> bool) -> Result<()> {
         let start = Instant::now();
-        while eligible() && start.elapsed() < Duration::from_secs(60) {
+        while eligible() && start.elapsed() < VM_READY {
             ensure!(self.process.try_wait()?.is_none(), "Lima start failed");
             let mut probe = Self::command(&self.runtime, self.work.path())?
                 .args([
@@ -300,7 +305,7 @@ impl Vm {
             let launched = Instant::now();
             while eligible()
                 && launched.elapsed() < Duration::from_secs(3)
-                && start.elapsed() < Duration::from_secs(60)
+                && start.elapsed() < VM_READY
             {
                 if let Some(status) = probe.try_wait()? {
                     if status.success() {
@@ -688,5 +693,47 @@ mod tests {
         assert!(manifest(listing.replace("limactl", "../limactl").as_bytes(), 1).is_err());
         assert!(manifest(listing.replace(" 42 ", " 2147483648 ").as_bytes(), 1).is_err());
         assert!(manifest(format!("{listing}extra\n").as_bytes(), 1).is_err());
+    }
+
+    /// Lima lstat()s every ancestor of LIMA_HOME (`lstat /Users: operation
+    /// not permitted` on the MacBook); the rest of the account stays closed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_profile_lets_lima_resolve_ancestors_only() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path().canonicalize().unwrap();
+        let vm = data.join("cache/v/v1");
+        let runtime = data.join("cache/runtimes/7");
+        let seed = runtime.join("seed");
+        for dir in [&vm, &seed, &data.join("private")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let sandboxed = |path: &Path| {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args(["-D", &format!("ROOT={}", data.join("private").display())])
+                .args(["-D", &format!("DATA={}", data.display())])
+                .args(["-D", &format!("VM={}", vm.display())])
+                .args(["-D", &format!("RUNTIME={}", runtime.display())])
+                .args(["-D", &format!("SEED={}", seed.display())])
+                .args(["-p", include_str!("../scripts/borrowed/runtime.sb")])
+                .args(["/bin/ls", "-ld"])
+                .arg(path)
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let (_, stderr) = sandboxed(Path::new("/"));
+        if stderr.contains("sandbox_apply") {
+            // Nested sandboxes (some agent sessions) cannot apply a profile.
+            return;
+        }
+        for ancestor in vm.ancestors().chain(runtime.ancestors()) {
+            assert!(sandboxed(ancestor).0, "{}", ancestor.display());
+        }
+        fs::write(data.join("secret"), "x").unwrap();
+        assert!(!sandboxed(&data.join("secret")).0);
     }
 }
