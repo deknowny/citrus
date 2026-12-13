@@ -90,11 +90,24 @@ pub fn inherited_priority() -> i32 {
     }
 }
 
+/// The lane priority of a request. Release priority comes from a release
+/// (`CITRUS_RELEASE_ID`) or a release-priority caller; asked for by anyone
+/// else it is an owner build: ahead of agent checks, but it does not reserve
+/// the Mac lease or stop the pool (13.12: game renders queued at release 46
+/// times in 6 hours and held the pool each time).
 fn lane_priority(requested: i32, inherited: i32, release: bool) -> i32 {
-    match (inherited, release) {
-        (_, true) => requested.max(RELEASE),
-        (value, false) if value >= OWNER_BUILD => requested.max(value),
-        _ => requested,
+    if release {
+        return requested.max(RELEASE);
+    }
+    let requested = if requested >= RELEASE && inherited < RELEASE {
+        OWNER_BUILD
+    } else {
+        requested
+    };
+    if inherited >= OWNER_BUILD {
+        requested.max(inherited)
+    } else {
+        requested
     }
 }
 
@@ -2493,7 +2506,12 @@ mod tests {
             "owner gate"
         );
         assert_eq!(lane_priority(0, RELEASE, false), RELEASE);
-        assert_eq!(lane_priority(RELEASE, OWNER_BUILD, false), RELEASE);
+        // Release only from a release or a release-priority caller.
+        assert_eq!(lane_priority(RELEASE, OWNER_BUILD, false), OWNER_BUILD);
+        assert_eq!(lane_priority(RELEASE, 0, false), OWNER_BUILD);
+        assert_eq!(lane_priority(RELEASE, MERGE_QUEUE, false), MERGE_QUEUE);
+        assert_eq!(lane_priority(RELEASE, RELEASE, false), RELEASE);
+        assert_eq!(lane_priority(0, 0, true), RELEASE);
     }
 
     #[test]
