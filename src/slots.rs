@@ -870,6 +870,11 @@ mod tests {
         let a = claim(dir.path(), 3, "backend").unwrap();
         let b = claim(dir.path(), 3, "platform").unwrap();
         assert_eq!((a.index, b.index), (0, 1));
+        // Other tests can fork while these files are open. End the leases
+        // before closing the descriptors so a child between fork and exec
+        // cannot turn the affinity assertion into a test of lock contention.
+        a.lock.unlock().unwrap();
+        b.lock.unlock().unwrap();
         drop(a);
         drop(b);
         // Slot 0 is free and lower, but slot 1 ran "platform" last.
@@ -879,6 +884,9 @@ mod tests {
         assert_eq!(other.index, 0);
         let new = claim(dir.path(), 3, "docs").unwrap();
         assert_eq!(new.index, 2, "unknown work takes the lowest free slot");
+        again.lock.unlock().unwrap();
+        other.lock.unlock().unwrap();
+        new.lock.unlock().unwrap();
         drop((again, other, new));
         // One shared check is enough to count.
         let partial = claim(dir.path(), 3, "platform,docs").unwrap();
