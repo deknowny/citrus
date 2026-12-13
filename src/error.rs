@@ -271,7 +271,10 @@ mod tests {
         );
         assert!(error.downcast_ref::<Low>().is_some());
         let one = Error::from(Low).wrap("only");
-        assert_eq!(format!("{one:?}"), "only\n\nCaused by:\n    low\n    second line");
+        assert_eq!(
+            format!("{one:?}"),
+            "only\n\nCaused by:\n    low\n    second line"
+        );
         assert_eq!(format!("{:?}", anyhow!("plain {}", 1)), "plain 1");
     }
 
@@ -290,12 +293,21 @@ mod tests {
         }
         assert_eq!(early(1).unwrap(), 1);
         assert_eq!(early(-1).unwrap_err().to_string(), "not positive: -1");
-        assert_eq!(early(11).unwrap_err().to_string(), "Condition failed: `n < 10`");
+        assert_eq!(
+            early(11).unwrap_err().to_string(),
+            "Condition failed: `n < 10`"
+        );
         assert_eq!(early(5).unwrap_err().to_string(), "five");
         assert_eq!(early(6).unwrap_err().to_string(), "six");
         let missing: Option<u8> = None;
-        assert_eq!(missing.context("none here").unwrap_err().to_string(), "none here");
+        assert_eq!(
+            missing.context("none here").unwrap_err().to_string(),
+            "none here"
+        );
         let io: std::result::Result<(), std::io::Error> = Err(std::io::Error::other("disk"));
-        assert_eq!(format!("{:#}", io.with_context(|| "reading").unwrap_err()), "reading: disk");
+        assert_eq!(
+            format!("{:#}", io.with_context(|| "reading").unwrap_err()),
+            "reading: disk"
+        );
     }
 }

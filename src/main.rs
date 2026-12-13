@@ -4246,7 +4246,10 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     let value: f64 = text
                         .parse()
                         .with_context(|| format!("an estimate is a percent or auto: {text}"))?;
-                    crate::error::ensure!((0.0..=100.0).contains(&value), "an estimate is a percent");
+                    crate::error::ensure!(
+                        (0.0..=100.0).contains(&value),
+                        "an estimate is a percent"
+                    );
                     Some(Some(value))
                 }
             };
@@ -5408,7 +5411,8 @@ fn emit_release(context: &Context, item: &crate::state::Release, json: bool) -> 
 fn test_command(context: &Context, filter: Option<&str>, json: bool) -> Result<i32> {
     let started = std::time::Instant::now();
     let outcomes = if context.project.is_some() {
-        lang::hrust_config::run_tests(&context.repo.root, filter).map_err(crate::error::Error::msg)?
+        lang::hrust_config::run_tests(&context.repo.root, filter)
+            .map_err(crate::error::Error::msg)?
     } else {
         Vec::new()
     };

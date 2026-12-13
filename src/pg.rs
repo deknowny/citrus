@@ -28,7 +28,6 @@ pub struct SqlState(Cow<'static, str>);
 impl SqlState {
     pub const T_R_DEADLOCK_DETECTED: SqlState = SqlState(Cow::Borrowed("40P01"));
     pub const T_R_SERIALIZATION_FAILURE: SqlState = SqlState(Cow::Borrowed("40001"));
-
 }
 
 /// An ErrorResponse from the server.
@@ -275,7 +274,11 @@ impl Config {
         if let Some(path) = path.filter(|p| !p.is_empty()) {
             self.dbname = Some(decoded(path)?);
         }
-        for pair in query.into_iter().flat_map(|q| q.split('&')).filter(|p| !p.is_empty()) {
+        for pair in query
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .filter(|p| !p.is_empty())
+        {
             let (key, value) = pair
                 .split_once('=')
                 .ok_or_else(|| Error::config(format!("invalid parameter `{pair}`")))?;
@@ -294,7 +297,8 @@ impl Config {
             if chars.peek().is_none() {
                 return Ok(());
             }
-            let key: String = std::iter::from_fn(|| chars.next_if(|c| *c != '=' && !c.is_whitespace())).collect();
+            let key: String =
+                std::iter::from_fn(|| chars.next_if(|c| *c != '=' && !c.is_whitespace())).collect();
             while chars.peek().is_some_and(|c| c.is_whitespace()) {
                 chars.next();
             }
@@ -341,7 +345,8 @@ impl Config {
                     self.ports.push(if port.is_empty() {
                         5432
                     } else {
-                        port.parse().map_err(|_| Error::config(format!("invalid port `{port}`")))?
+                        port.parse()
+                            .map_err(|_| Error::config(format!("invalid port `{port}`")))?
                     });
                 }
             }
@@ -350,7 +355,11 @@ impl Config {
                     "disable" => SslMode::Disable,
                     "prefer" => SslMode::Prefer,
                     "require" => SslMode::Require,
-                    _ => return Err(Error::config(format!("invalid value for option `sslmode`: `{value}`"))),
+                    _ => {
+                        return Err(Error::config(format!(
+                            "invalid value for option `sslmode`: `{value}`"
+                        )));
+                    }
                 }
             }
             "connect_timeout" => {
@@ -360,8 +369,16 @@ impl Config {
                 self.connect_timeout = (seconds > 0).then(|| Duration::from_secs(seconds as u64));
             }
             // Accepted and not needed by a short-lived client.
-            "keepalives" | "keepalives_idle" | "keepalives_interval" | "keepalives_retries" | "target_session_attrs"
-            | "channel_binding" | "load_balance_hosts" | "tcp_user_timeout" | "sslnegotiation" | "sslrootcert"
+            "keepalives"
+            | "keepalives_idle"
+            | "keepalives_interval"
+            | "keepalives_retries"
+            | "target_session_attrs"
+            | "channel_binding"
+            | "load_balance_hosts"
+            | "tcp_user_timeout"
+            | "sslnegotiation"
+            | "sslrootcert"
             | "hostaddr" => {}
             _ => return Err(Error::config(format!("unknown option `{key}`"))),
         }
@@ -467,10 +484,14 @@ impl<'a> Fields<'a> {
         Ok(head)
     }
     fn i16(&mut self) -> Result<i16, Error> {
-        Ok(i16::from_be_bytes(self.take(2)?.try_into().expect("2 bytes")))
+        Ok(i16::from_be_bytes(
+            self.take(2)?.try_into().expect("2 bytes"),
+        ))
     }
     fn i32(&mut self) -> Result<i32, Error> {
-        Ok(i32::from_be_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(i32::from_be_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
     }
     fn cstr(&mut self) -> Result<&'a str, Error> {
         let end = self
@@ -478,7 +499,8 @@ impl<'a> Fields<'a> {
             .iter()
             .position(|&b| b == 0)
             .ok_or_else(|| Error::protocol("unterminated string"))?;
-        let text = std::str::from_utf8(&self.0[..end]).map_err(|_| Error::protocol("invalid UTF-8"))?;
+        let text =
+            std::str::from_utf8(&self.0[..end]).map_err(|_| Error::protocol("invalid UTF-8"))?;
         self.0 = &self.0[end + 1..];
         Ok(text)
     }
@@ -563,11 +585,18 @@ impl Client {
             config.hosts.clone()
         };
         if config.ports.len() > 1 && config.ports.len() != hosts.len() {
-            return Err(Error::config("the number of ports differs from the number of hosts"));
+            return Err(Error::config(
+                "the number of ports differs from the number of hosts",
+            ));
         }
         let mut last = None;
         for (i, host) in hosts.iter().enumerate() {
-            let port = config.ports.get(i).or(config.ports.first()).copied().unwrap_or(5432);
+            let port = config
+                .ports
+                .get(i)
+                .or(config.ports.first())
+                .copied()
+                .unwrap_or(5432);
             match Client::connect_one(&config, host, port, &tls) {
                 Ok(client) => return Ok(client),
                 Err(error) => last = Some(error),
@@ -586,7 +615,8 @@ impl Client {
             let path = format!("{}/.s.PGSQL.{port}", host.trim_end_matches('/'));
             Stream::Unix(UnixStream::connect(path).map_err(|e| Error::new(Kind::Connect(e)))?)
         } else {
-            let mut socket = tcp(host, port, config.connect_timeout).map_err(|e| Error::new(Kind::Connect(e)))?;
+            let mut socket = tcp(host, port, config.connect_timeout)
+                .map_err(|e| Error::new(Kind::Connect(e)))?;
             if config.ssl == SslMode::Disable || (config.ssl == SslMode::Prefer && tls.is_none()) {
                 Stream::Plain(socket)
             } else {
@@ -596,9 +626,11 @@ impl Client {
                 socket.read_exact(&mut answer)?;
                 match answer[0] {
                     b'S' => {
-                        let tls = tls
-                            .clone()
-                            .ok_or_else(|| Error::new(Kind::Tls("sslmode=require without a TLS configuration".into())))?;
+                        let tls = tls.clone().ok_or_else(|| {
+                            Error::new(Kind::Tls(
+                                "sslmode=require without a TLS configuration".into(),
+                            ))
+                        })?;
                         let name = rustls::pki_types::ServerName::try_from(host.to_owned())
                             .map_err(|e| Error::new(Kind::Tls(e.to_string())))?;
                         let connection = rustls::ClientConnection::new(tls, name)
@@ -612,8 +644,14 @@ impl Client {
                         Stream::Tls(Box::new(tls))
                     }
                     b'N' if config.ssl == SslMode::Prefer => Stream::Plain(socket),
-                    b'N' => return Err(Error::new(Kind::Tls("server does not support TLS".into()))),
-                    other => return Err(Error::protocol(format!("SSLRequest answered with {other:#x}"))),
+                    b'N' => {
+                        return Err(Error::new(Kind::Tls("server does not support TLS".into())));
+                    }
+                    other => {
+                        return Err(Error::protocol(format!(
+                            "SSLRequest answered with {other:#x}"
+                        )));
+                    }
                 }
             }
         };
@@ -677,7 +715,8 @@ impl Client {
                         }
                         5 => {
                             let salt = fields.take(4)?;
-                            let inner = md5_hex(&[password()?.as_slice(), user.as_bytes()].concat());
+                            let inner =
+                                md5_hex(&[password()?.as_slice(), user.as_bytes()].concat());
                             let outer = md5_hex(&[inner.as_bytes(), salt].concat());
                             let mut out = Out::default();
                             let at = out.begin(b'p');
@@ -737,13 +776,21 @@ impl Client {
                 b'K' => {}
                 b'Z' => return Ok(()),
                 b'E' => return Err(Error::new(Kind::Db(DbError::parse(&message.body)))),
-                other => return Err(Error::protocol(format!("{:?} during startup", other as char))),
+                other => {
+                    return Err(Error::protocol(format!(
+                        "{:?} during startup",
+                        other as char
+                    )));
+                }
             }
         }
     }
 
     fn send(&mut self, out: &Out) -> Result<(), Error> {
-        let sent = self.stream.write_all(&out.0).and_then(|()| self.stream.flush());
+        let sent = self
+            .stream
+            .write_all(&out.0)
+            .and_then(|()| self.stream.flush());
         if sent.is_err() {
             self.broken = true;
         }
@@ -769,7 +816,10 @@ impl Client {
         let mut chunk = [0u8; 16384];
         let n = self.stream.read(&mut chunk)?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
         }
         self.input.extend_from_slice(&chunk[..n]);
         Ok(())
@@ -812,7 +862,10 @@ impl Client {
     }
 
     /// Messages until ReadyForQuery; the first error is returned after it.
-    fn until_ready(&mut self, mut each: impl FnMut(Message) -> Result<(), Error>) -> Result<(), Error> {
+    fn until_ready(
+        &mut self,
+        mut each: impl FnMut(Message) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut failure = None;
         loop {
             let message = self.message()?;
@@ -868,11 +921,17 @@ impl Client {
     }
 
     /// Runs a statement; rows and the command tag's count.
-    fn run(&mut self, statement: &dyn ToStatement, params: &[&(dyn ToSql + Sync)]) -> Result<(Vec<Row>, u64), Error> {
+    fn run(
+        &mut self,
+        statement: &dyn ToStatement,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<(Vec<Row>, u64), Error> {
         self.check()?;
         let mut out = Out::default();
         let (name, mut columns) = match statement.as_statement() {
-            Either::Prepared(statement) => (statement.0.name.as_str(), Some(statement.0.columns.clone())),
+            Either::Prepared(statement) => {
+                (statement.0.name.as_str(), Some(statement.0.columns.clone()))
+            }
             Either::Text(query) => {
                 parse_describe(&mut out, "", query);
                 ("", None)
@@ -881,7 +940,8 @@ impl Client {
         let at = out.begin(b'B');
         out.cstr("");
         out.cstr(name);
-        let encoded: Vec<(Format, Option<Vec<u8>>)> = params.iter().map(|param| param.to_sql()).collect();
+        let encoded: Vec<(Format, Option<Vec<u8>>)> =
+            params.iter().map(|param| param.to_sql()).collect();
         out.i16(encoded.len() as i16);
         for (format, _) in &encoded {
             out.i16(*format as i16);
@@ -925,7 +985,11 @@ impl Client {
                 b'C' => {
                     let mut fields = Fields(&message.body);
                     let tag = fields.cstr()?;
-                    affected = tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    affected = tag
+                        .rsplit(' ')
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
                 }
                 b'1' | b'2' | b'I' | b's' | b'3' => {}
                 other => return Err(Error::protocol(format!("{:?} in a query", other as char))),
@@ -993,7 +1057,10 @@ impl Client {
 
     /// The next notification within `timeout` (None: only what is already
     /// buffered or readable without waiting).
-    fn wait_notification(&mut self, timeout: Option<Duration>) -> Result<Option<Notification>, Error> {
+    fn wait_notification(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Notification>, Error> {
         self.check()?;
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
@@ -1003,7 +1070,10 @@ impl Client {
             if let Some(message) = self.buffered() {
                 if let Some(message) = self.sort(message)? {
                     self.broken = true;
-                    return Err(Error::protocol(format!("{:?} outside a query", message.kind as char)));
+                    return Err(Error::protocol(format!(
+                        "{:?} outside a query",
+                        message.kind as char
+                    )));
                 }
                 continue;
             }
@@ -1027,7 +1097,12 @@ impl Client {
             };
             match read {
                 Ok(()) => {}
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
                     if deadline.is_none() {
                         return Ok(None);
                     }
@@ -1067,7 +1142,12 @@ fn describe(message: Message, columns: &mut Vec<Column>) -> Result<(), Error> {
             }
         }
         b'1' | b't' | b'n' => {}
-        other => return Err(Error::protocol(format!("{:?} describing a statement", other as char))),
+        other => {
+            return Err(Error::protocol(format!(
+                "{:?} describing a statement",
+                other as char
+            )));
+        }
     }
     Ok(())
 }
@@ -1229,7 +1309,11 @@ impl Row {
                 at += len as usize;
             }
         }
-        Ok(Row { columns, body, ranges })
+        Ok(Row {
+            columns,
+            body,
+            ranges,
+        })
     }
 
     pub fn try_get<'a, I, T>(&'a self, index: I) -> Result<T, Error>
@@ -1242,7 +1326,10 @@ impl Row {
             .ok_or_else(|| Error::new(Kind::Column(index.to_string())))?;
         let raw = self.ranges[at].clone().map(|range| &self.body[range]);
         T::from_sql(raw).map_err(|error| {
-            let name = self.columns.get(at).map_or_else(|| at.to_string(), |c| c.name.clone());
+            let name = self
+                .columns
+                .get(at)
+                .map_or_else(|| at.to_string(), |c| c.name.clone());
             Error::new(Kind::Decode(format!("column `{name}`: {error}")))
         })
     }
@@ -1272,10 +1359,11 @@ impl RowIndex for usize {
 
 impl RowIndex for str {
     fn index(&self, columns: &[Column], _: usize) -> Option<usize> {
-        columns
-            .iter()
-            .position(|c| c.name == self)
-            .or_else(|| columns.iter().position(|c| c.name.eq_ignore_ascii_case(self)))
+        columns.iter().position(|c| c.name == self).or_else(|| {
+            columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(self))
+        })
     }
 }
 
@@ -1348,7 +1436,9 @@ impl<'a> FromSql<'a> for Vec<u8> {
             b'A'..=b'F' => Ok(b - b'A' + 10),
             _ => Err(DecodeError::from("invalid bytea hex")),
         };
-        hex.chunks(2).map(|pair| Ok(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+        hex.chunks(2)
+            .map(|pair| Ok(digit(pair[0])? << 4 | digit(pair[1])?))
+            .collect()
     }
 }
 
@@ -1488,7 +1578,11 @@ fn float(value: f64, shown: String) -> String {
     if value.is_nan() {
         "NaN".into()
     } else if value.is_infinite() {
-        if value > 0.0 { "Infinity".into() } else { "-Infinity".into() }
+        if value > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        }
     } else {
         shown
     }
@@ -1496,7 +1590,10 @@ fn float(value: f64, shown: String) -> String {
 
 impl ToSql for bool {
     fn to_sql(&self) -> (Format, Option<Vec<u8>>) {
-        (Format::Text, Some(if *self { b"t".to_vec() } else { b"f".to_vec() }))
+        (
+            Format::Text,
+            Some(if *self { b"t".to_vec() } else { b"f".to_vec() }),
+        )
     }
 }
 
@@ -1611,14 +1708,17 @@ impl Scram {
 
     fn client_final(&mut self, server_first: &[u8]) -> Result<String, Error> {
         let auth_error = |m: &str| Error::new(Kind::Auth(format!("SCRAM: {m}")));
-        let server_first = std::str::from_utf8(server_first).map_err(|_| auth_error("invalid UTF-8"))?;
+        let server_first =
+            std::str::from_utf8(server_first).map_err(|_| auth_error("invalid UTF-8"))?;
         let mut nonce = None;
         let mut salt = None;
         let mut iterations = None;
         for part in server_first.split(',') {
             match part.split_at_checked(2) {
                 Some(("r=", value)) => nonce = Some(value),
-                Some(("s=", value)) => salt = Some(unbase64(value).ok_or_else(|| auth_error("invalid salt"))?),
+                Some(("s=", value)) => {
+                    salt = Some(unbase64(value).ok_or_else(|| auth_error("invalid salt"))?)
+                }
                 Some(("i=", value)) => iterations = value.parse::<u32>().ok(),
                 _ => {}
             }
@@ -1635,7 +1735,11 @@ impl Scram {
         let without_proof = format!("c=biws,r={nonce}");
         self.auth = format!("n=,r={},{server_first},{without_proof}", self.nonce);
         let signature = hmac(&stored_key, self.auth.as_bytes());
-        let proof: Vec<u8> = client_key.iter().zip(signature).map(|(a, b)| a ^ b).collect();
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(signature)
+            .map(|(a, b)| a ^ b)
+            .collect();
         Ok(format!("{without_proof},p={}", base64(&proof)))
     }
 
@@ -1650,7 +1754,9 @@ impl Scram {
             .ok_or_else(|| Error::new(Kind::Auth("SCRAM: invalid server final".into())))?;
         let server_key = hmac(&self.salted, b"Server Key");
         if signature != hmac(&server_key, self.auth.as_bytes()) {
-            return Err(Error::new(Kind::Auth("SCRAM: server signature mismatch".into())));
+            return Err(Error::new(Kind::Auth(
+                "SCRAM: server signature mismatch".into(),
+            )));
         }
         Ok(())
     }
@@ -1723,9 +1829,9 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
 /// MD5 (RFC 1321), for the `md5` password method only.
 fn md5_hex(data: &[u8]) -> String {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
-        14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15,
-        21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     let k: Vec<u32> = (0..64)
         .map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32)
@@ -1750,7 +1856,11 @@ fn md5_hex(data: &[u8]) -> String {
                 2 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            let rotated = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(m[g]).rotate_left(S[i]);
+            let rotated = a
+                .wrapping_add(f)
+                .wrapping_add(k[i])
+                .wrapping_add(m[g])
+                .rotate_left(S[i]);
             (a, d, c) = (d, c, b);
             b = b.wrapping_add(rotated);
         }
@@ -1771,8 +1881,10 @@ mod tests {
 
     #[test]
     fn urls() {
-        let config = Config::parse("postgres://ci%40x:p%3Ass@db.example:6432/state?sslmode=require&connect_timeout=5")
-            .unwrap();
+        let config = Config::parse(
+            "postgres://ci%40x:p%3Ass@db.example:6432/state?sslmode=require&connect_timeout=5",
+        )
+        .unwrap();
         assert_eq!(config.user.as_deref(), Some("ci@x"));
         assert_eq!(config.password.as_deref(), Some(&b"p:ss"[..]));
         assert_eq!(config.hosts, ["db.example"]);
@@ -1781,8 +1893,12 @@ mod tests {
         assert_eq!(config.ssl, SslMode::Require);
         assert_eq!(config.connect_timeout, Some(Duration::from_secs(5)));
         let config = Config::parse("postgresql://[::1]/x").unwrap();
-        assert_eq!((config.hosts, config.ssl), (vec!["::1".to_owned()], SslMode::Prefer));
-        let config = Config::parse("host=/tmp user=me password='a b' dbname=d sslmode=disable").unwrap();
+        assert_eq!(
+            (config.hosts, config.ssl),
+            (vec!["::1".to_owned()], SslMode::Prefer)
+        );
+        let config =
+            Config::parse("host=/tmp user=me password='a b' dbname=d sslmode=disable").unwrap();
         assert_eq!(config.hosts, ["/tmp"]);
         assert_eq!(config.password.as_deref(), Some(&b"a b"[..]));
         assert_eq!(config.ssl, SslMode::Disable);
@@ -1878,24 +1994,48 @@ mod tests {
         assert!(row.try_get::<_, i64>(0).is_err());
         assert!(row.try_get::<_, i64>("missing").is_err());
         assert_eq!(client.query("select 1 where false", &[]).unwrap().len(), 0);
-        assert!(client.query_opt("select 1 where false", &[]).unwrap().is_none());
+        assert!(
+            client
+                .query_opt("select 1 where false", &[])
+                .unwrap()
+                .is_none()
+        );
 
-        let error = client.execute("select * from no_such_table", &[]).unwrap_err();
+        let error = client
+            .execute("select * from no_such_table", &[])
+            .unwrap_err();
         assert_eq!(error.code().map(|c| &*c.0), Some("42P01"));
-        assert!(error.to_string().starts_with("db error: ERROR: "), "{error}");
+        assert!(
+            error.to_string().starts_with("db error: ERROR: "),
+            "{error}"
+        );
         // The connection is usable after an error.
-        assert_eq!(client.query_one("select 2::int", &[]).unwrap().get::<_, i32>(0), 2);
+        assert_eq!(
+            client
+                .query_one("select 2::int", &[])
+                .unwrap()
+                .get::<_, i32>(0),
+            2
+        );
 
         {
             let mut transaction = client.transaction().unwrap();
             transaction.execute("delete from pg_probe", &[]).unwrap();
         }
-        let count: i64 = client.query_one("select count(*) from pg_probe", &[]).unwrap().get(0);
+        let count: i64 = client
+            .query_one("select count(*) from pg_probe", &[])
+            .unwrap()
+            .get(0);
         assert_eq!(count, 2, "an uncommitted transaction rolls back");
         let mut transaction = client.transaction().unwrap();
-        transaction.execute("delete from pg_probe where n is null", &[]).unwrap();
+        transaction
+            .execute("delete from pg_probe where n is null", &[])
+            .unwrap();
         transaction.commit().unwrap();
-        let count: i64 = client.query_one("select count(*) from pg_probe", &[]).unwrap().get(0);
+        let count: i64 = client
+            .query_one("select count(*) from pg_probe", &[])
+            .unwrap()
+            .get(0);
         assert_eq!(count, 1);
 
         client.batch_execute("listen pg_probe_channel").unwrap();
@@ -1911,15 +2051,22 @@ mod tests {
         );
         assert!(started.elapsed() >= Duration::from_millis(200));
         let mut other = Client::connect(&url, None).unwrap();
-        other.execute("select pg_notify($1, $2)", &[&"pg_probe_channel", &"hi"]).unwrap();
+        other
+            .execute("select pg_notify($1, $2)", &[&"pg_probe_channel", &"hi"])
+            .unwrap();
         let note = client
             .notifications()
             .timeout_iter(Duration::from_secs(5))
             .next()
             .unwrap()
             .expect("a notification");
-        assert_eq!((note.channel.as_str(), note.payload.as_str()), ("pg_probe_channel", "hi"));
-        other.execute("select pg_notify('pg_probe_channel', 'again')", &[]).unwrap();
+        assert_eq!(
+            (note.channel.as_str(), note.payload.as_str()),
+            ("pg_probe_channel", "hi")
+        );
+        other
+            .execute("select pg_notify('pg_probe_channel', 'again')", &[])
+            .unwrap();
         // Arrives while a query runs: kept for later.
         std::thread::sleep(Duration::from_millis(100));
         client.query_one("select 1", &[]).unwrap();
@@ -1930,11 +2077,18 @@ mod tests {
     #[test]
     fn text_values() {
         assert!(<Vec<String>>::from_sql(Some(b"{a,NULL}")).is_err());
-        assert_eq!(<Vec<String>>::from_sql(Some(br#"{a,"b c","q\"x","NULL"}"#)).unwrap(), [
-            "a", "b c", "q\"x", "NULL"
-        ]);
-        assert_eq!(<Vec<Option<String>>>::from_sql(Some(b"{a,NULL}")).unwrap(), [Some("a".into()), None]);
-        assert_eq!(<Vec<i64>>::from_sql(Some(b"{}")).unwrap(), Vec::<i64>::new());
+        assert_eq!(
+            <Vec<String>>::from_sql(Some(br#"{a,"b c","q\"x","NULL"}"#)).unwrap(),
+            ["a", "b c", "q\"x", "NULL"]
+        );
+        assert_eq!(
+            <Vec<Option<String>>>::from_sql(Some(b"{a,NULL}")).unwrap(),
+            [Some("a".into()), None]
+        );
+        assert_eq!(
+            <Vec<i64>>::from_sql(Some(b"{}")).unwrap(),
+            Vec::<i64>::new()
+        );
         assert_eq!(<Vec<u8>>::from_sql(Some(b"\\x00ff")).unwrap(), [0, 255]);
         assert!(bool::from_sql(Some(b"t")).unwrap());
         assert_eq!(<Option<i32>>::from_sql(None).unwrap(), None);

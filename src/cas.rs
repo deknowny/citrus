@@ -8,9 +8,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::error::{Context, Result, ensure};
+use crate::tempfile::{NamedTempFile, tempdir_in};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use crate::tempfile::{NamedTempFile, tempdir_in};
 
 use crate::worktree_cache;
 
@@ -420,9 +420,9 @@ impl Step {
             &self.output,
             &self.command,
         ))?;
-        Ok(crate::manifest::artifact_key(&crate::hex::encode(Sha256::digest(
-            data,
-        ))))
+        Ok(crate::manifest::artifact_key(&crate::hex::encode(
+            Sha256::digest(data),
+        )))
     }
 
     fn lookup(&self, dir: &Path, key: &str, pin: Option<&str>) -> Result<ResultTree> {

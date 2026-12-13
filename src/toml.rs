@@ -71,7 +71,11 @@ pub struct Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TOML parse error at line {}: {}", self.line, self.message)
+        write!(
+            f,
+            "TOML parse error at line {}: {}",
+            self.line, self.message
+        )
     }
 }
 
@@ -224,7 +228,10 @@ impl<'a> Parser<'a> {
                     Value::Array(items) if fresh || made.get(&path) == Some(&Made::Header) => {
                         items.push(Value::Table(Table::new()));
                     }
-                    _ => return self.error(format!("`{}` is not an array of tables", path.join("."))),
+                    _ => {
+                        return self
+                            .error(format!("`{}` is not an array of tables", path.join(".")));
+                    }
                 }
                 // Tables under an earlier element are not this one's.
                 made.retain(|key, _| !(key.len() > path.len() && key.starts_with(&path)));
@@ -271,7 +278,10 @@ impl<'a> Parser<'a> {
                 Value::Table(Table::new())
             });
             if made.get(&path[..=i]) == Some(&Made::Inline) {
-                return self.error(format!("inline table `{}` cannot be extended", path[..=i].join(".")));
+                return self.error(format!(
+                    "inline table `{}` cannot be extended",
+                    path[..=i].join(".")
+                ));
             }
             table = match value {
                 Value::Table(inner) => inner,
@@ -345,7 +355,10 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     let start = self.pos;
-                    while matches!(self.peek(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')) {
+                    while matches!(
+                        self.peek(),
+                        Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')
+                    ) {
                         self.pos += 1;
                     }
                     if start == self.pos {
@@ -432,7 +445,10 @@ impl<'a> Parser<'a> {
                 && self.src[start..self.pos].len() == 10
                 && self.src.as_bytes()[start + 4] == b'-'
                 && matches!(self.text.get(self.pos + 1), Some(b'0'..=b'9'));
-            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_' | b'.' | b':') || date_space {
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'+' | b'-' | b'_' | b'.' | b':')
+                || date_space
+            {
                 self.pos += 1;
             } else {
                 break;
@@ -590,7 +606,9 @@ impl<'a> Parser<'a> {
                 let digits = self.src.get(self.pos + 1..self.pos + 1 + len).unwrap_or("");
                 let Some(c) = u32::from_str_radix(digits, 16)
                     .ok()
-                    .filter(|_| digits.len() == len && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .filter(|_| {
+                        digits.len() == len && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
                     .and_then(char::from_u32)
                 else {
                     return self.error("invalid unicode escape");
@@ -668,7 +686,9 @@ fn underscored(text: &str) -> Option<String> {
     }
     let bytes = text.as_bytes();
     for (i, b) in bytes.iter().enumerate() {
-        if *b == b'_' && !(bytes[i - 1].is_ascii_alphanumeric() && bytes[i + 1].is_ascii_alphanumeric()) {
+        if *b == b'_'
+            && !(bytes[i - 1].is_ascii_alphanumeric() && bytes[i + 1].is_ascii_alphanumeric())
+        {
             return None;
         }
     }
@@ -754,14 +774,20 @@ x = [
         assert_eq!(package["description"], s("two lines"));
         let deps = table["dependencies"].as_table().unwrap();
         assert_eq!(deps["lib"].get("path"), Some(&s("../lib")));
-        assert_eq!(deps["shared"].get("workspace").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            deps["shared"].get("workspace").and_then(Value::as_bool),
+            Some(true)
+        );
         assert_eq!(deps["quoted.name"], s("1"));
         assert_eq!(
             deps["serde"].get("features"),
             Some(&Value::Array(vec![s("derive")]))
         );
         let target = table["target"].get("cfg(unix)").unwrap();
-        assert_eq!(target.get("dependencies").unwrap().get("libc"), Some(&s("0.2")));
+        assert_eq!(
+            target.get("dependencies").unwrap().get("libc"),
+            Some(&s("0.2"))
+        );
         let bins = table["bin"].as_array().unwrap();
         assert_eq!(bins.len(), 2);
         assert_eq!(bins[0].get("path"), Some(&s("src/a.rs")));

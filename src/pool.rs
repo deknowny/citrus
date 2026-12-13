@@ -234,12 +234,11 @@ pub fn connect(url: &str) -> Result<Client> {
             roots.add(cert?)?;
         }
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls_rustcrypto::provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let mut client = Client::connect(url, Some(Arc::new(config)))
         .with_context(|| format!("connect to the pool {}", redact(url)))?;
     migrate(&mut client)?;

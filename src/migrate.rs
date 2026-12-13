@@ -823,7 +823,8 @@ fn parity(
     paths: &[String],
     evidence: &[BodyPair],
 ) -> Result<(Vec<String>, Vec<BodyPair>)> {
-    let (hrs, hrs_sources) = hrust_config::load(&repo.root, None).map_err(crate::error::Error::msg)?;
+    let (hrs, hrs_sources) =
+        hrust_config::load(&repo.root, None).map_err(crate::error::Error::msg)?;
     let mut differences = Vec::new();
     let mut ci_model = comparison(ci)?;
     let mut hrs_model = comparison(&hrs)?;
