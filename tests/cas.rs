@@ -3,6 +3,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+#[allow(dead_code)]
+#[path = "../src/hex.rs"]
+mod hex;
 use sha2::{Digest, Sha256};
 
 fn step(dir: &Path, cache: &Path, toolchain: &str) -> Command {

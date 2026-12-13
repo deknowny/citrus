@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[allow(dead_code)]
+#[path = "../src/hex.rs"]
+mod hex;
+
 mod support;
 
 /// The citrus under test, without the environment of a Citrus that runs these

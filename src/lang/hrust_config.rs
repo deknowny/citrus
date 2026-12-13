@@ -845,7 +845,7 @@ fn lower_body(
                     Expr::HrustBody {
                         script,
                         timeout,
-                        digest: hex::encode(digest.finalize()),
+                        digest: crate::hex::encode(digest.finalize()),
                         span,
                     }
                 }

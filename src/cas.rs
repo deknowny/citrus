@@ -50,7 +50,7 @@ pub(crate) fn trim(dir: &Path, excess: u64) -> Result<u64> {
 }
 
 fn hash(path: &Path) -> Result<String> {
-    Ok(hex::encode(crate::manifest::content_digest(path)?))
+    Ok(crate::hex::encode(crate::manifest::content_digest(path)?))
 }
 
 fn clone_file(from: &Path, to: &Path) -> Result<()> {
@@ -72,7 +72,7 @@ pub(crate) struct Cas {
 impl Cas {
     pub(crate) fn open() -> Result<Self> {
         let root = worktree_cache::root()?;
-        let dir = root.join(hex::encode(Sha256::digest(b"citrus-cas-v1")));
+        let dir = root.join(crate::hex::encode(Sha256::digest(b"citrus-cas-v1")));
         let lease = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -420,7 +420,7 @@ impl Step {
             &self.output,
             &self.command,
         ))?;
-        Ok(crate::manifest::artifact_key(&hex::encode(Sha256::digest(
+        Ok(crate::manifest::artifact_key(&crate::hex::encode(Sha256::digest(
             data,
         ))))
     }
@@ -429,7 +429,7 @@ impl Step {
         let bytes = fs::read(dir.join("results").join(key))?;
         if let Some(pin) = pin {
             ensure!(
-                hex::encode(Sha256::digest(&bytes)) == pin,
+                crate::hex::encode(Sha256::digest(&bytes)) == pin,
                 "untrusted result"
             );
         }

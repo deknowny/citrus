@@ -488,7 +488,7 @@ impl Build<'_> {
                     .with_context(|| format!("reading {}", path.display()))?;
             }
         }
-        Ok(hex::encode(key.finalize()))
+        Ok(crate::hex::encode(key.finalize()))
     }
 
     fn output_path(&self, output: &Path) -> Result<PathBuf> {

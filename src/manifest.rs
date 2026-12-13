@@ -298,7 +298,7 @@ impl Manifest {
         crate::repo::private_dir(&dir)?;
         let path = dir.join(format!(
             "checks-{}.json",
-            &hex::encode(Sha256::digest(&text))[..16]
+            &crate::hex::encode(Sha256::digest(&text))[..16]
         ));
         if !path.exists() {
             let partial = path.with_extension(format!("{}.part", crate::exec::unique()));
@@ -485,7 +485,7 @@ fn result_cache_key(inputs: &str, environment: CacheEnvironment<'_>) -> String {
         digest.update((field.len() as u64).to_be_bytes());
         digest.update(field.as_bytes());
     }
-    hex::encode(digest.finalize())
+    crate::hex::encode(digest.finalize())
 }
 
 /// Artifact keys are host-specific. Keep portable pool receipts unchanged.
@@ -547,7 +547,7 @@ pub fn fingerprint(
         digest.update(content);
         covered.push((
             path.to_owned(),
-            format!("{executable}{}", hex::encode(content)),
+            format!("{executable}{}", crate::hex::encode(content)),
         ));
     }
     // Of the lock file only the packages this check's crates reach.
@@ -559,7 +559,7 @@ pub fn fingerprint(
         digest.update(format!("Cargo.lock#reach\0{slice}\0").as_bytes());
         covered.push(("Cargo.lock#reach".to_owned(), slice));
     }
-    let value = hex::encode(digest.finalize());
+    let value = crate::hex::encode(digest.finalize());
     Ok(Fingerprint {
         value,
         files: covered,

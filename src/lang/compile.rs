@@ -269,7 +269,7 @@ impl<'a> Compiler<'a> {
         args: Vec<(String, String)>,
         env: Vec<(String, String)>,
     ) -> Step {
-        let digest = hex::encode(Sha256::digest(format!(
+        let digest = crate::hex::encode(Sha256::digest(format!(
             "{}\n{}",
             slice(self.sources, body),
             self.shared

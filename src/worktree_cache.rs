@@ -88,7 +88,7 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
         field(input.as_os_str().as_encoded_bytes());
         field(&fs::read(input).with_context(|| format!("read {}", input.display()))?);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(crate::hex::encode(hash.finalize()))
 }
 
 const GIB: u64 = 1 << 30;
@@ -512,7 +512,7 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
                 flags.update(arg.as_encoded_bytes());
                 flags.update([0]);
             }
-            data.join(hex::encode(flags.finalize()))
+            data.join(crate::hex::encode(flags.finalize()))
         } else {
             data.to_owned()
         };
@@ -673,7 +673,7 @@ pub fn share(directory: &Path) -> Result<i32> {
         bail!("could not read tracked files");
     }
     let root = root()?;
-    let key = hex::encode(Sha256::digest(b"citrus-apfs-git-blobs-v1"));
+    let key = crate::hex::encode(Sha256::digest(b"citrus-apfs-git-blobs-v1"));
     let entry = root.join(key);
     let _lease = lock(&entry.with_extension("lock"), false)?;
     let objects = entry.join("data");
@@ -718,7 +718,7 @@ pub fn share(directory: &Path) -> Result<i32> {
         let object = objects.join(format!(
             "{:o}-{}",
             meta.mode(),
-            hex::encode(digest.finalize())
+            crate::hex::encode(digest.finalize())
         ));
         if object.exists() {
             fs::remove_file(&replacement)?;

@@ -19,6 +19,7 @@ mod dockerfile;
 mod doctor;
 mod exec;
 mod governor;
+mod hex;
 mod hygiene;
 mod integrate;
 mod ios_actions;

@@ -1356,7 +1356,7 @@ fn batch_schema(batch: &str) -> String {
 
 fn short_hash(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(text.as_bytes())[..8])
+    crate::hex::encode(&Sha256::digest(text.as_bytes())[..8])
 }
 
 /// Join the pool and take checks until stopped (or idle for `idle_exit`).
@@ -3174,7 +3174,7 @@ fn executor(
 fn store_binary(client: &mut Client, commit: &str, platform: &str, file: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let data = std::fs::read(file)?;
-    let sha = hex::encode(Sha256::digest(&data));
+    let sha = crate::hex::encode(Sha256::digest(&data));
     client.execute(
         "insert into citrus.binaries (commit_sha, platform, sha256, data) values ($1, $2, $3, $4)
          on conflict (commit_sha, platform) do nothing",
@@ -3195,7 +3195,7 @@ fn fetch_binary(client: &mut Client, commit: &str, platform: &str, to: &Path) ->
         return Ok(false);
     };
     let (expected, data): (String, Vec<u8>) = (row.get(0), row.get(1));
-    if hex::encode(Sha256::digest(&data)) != expected {
+    if crate::hex::encode(Sha256::digest(&data)) != expected {
         bail!("the pool's Citrus {commit} for {platform} fails its checksum");
     }
     // Stored under the wrong key (a build that reported another commit):

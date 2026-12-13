@@ -130,7 +130,7 @@ pub fn slice_digest(lock: &str, reach: &BTreeSet<String>) -> String {
         }
         None => digest.update(lock.as_bytes()),
     }
-    hex::encode(digest.finalize())
+    crate::hex::encode(digest.finalize())
 }
 
 /// What a build from closures reaching `reach` takes from `lock`: the entries
@@ -140,14 +140,14 @@ pub fn slice_digest(lock: &str, reach: &BTreeSet<String>) -> String {
 pub fn build_slice_digest(lock: &str, reach: &BTreeSet<String>) -> String {
     use sha2::{Digest, Sha256};
     let Ok(mut table) = lock.parse::<toml::Table>() else {
-        return hex::encode(Sha256::digest(lock.as_bytes()));
+        return crate::hex::encode(Sha256::digest(lock.as_bytes()));
     };
     table.remove("package");
     let mut digest = Sha256::new();
     digest.update(format!("{table:?}").as_bytes());
     digest.update([0]);
     digest.update(slice_digest(lock, reach).as_bytes());
-    hex::encode(digest.finalize())
+    crate::hex::encode(digest.finalize())
 }
 
 /// The packages the plan being made sees changed; None: unknown, all of them.

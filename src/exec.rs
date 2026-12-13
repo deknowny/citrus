@@ -77,7 +77,7 @@ struct BoardConfig {
 impl BoardConfig {
     fn digest(bytes: impl AsRef<[u8]>) -> String {
         use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(bytes))
+        crate::hex::encode(Sha256::digest(bytes))
     }
 
     fn current(&self, root: &std::path::Path) -> bool {

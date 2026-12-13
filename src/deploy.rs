@@ -397,7 +397,7 @@ pub(crate) fn key_in_repo(
                 let text = repo.git(&["show", &format!("{commit}:{path}")])?;
                 let scoped = crate::dockerfile::scope(&text, &scope.target)
                     .with_context(|| format!("artifact {name}: {path}"))?;
-                *identity = format!("stages {}", hex::encode(Sha256::digest(scoped)));
+                *identity = format!("stages {}", crate::hex::encode(Sha256::digest(scoped)));
             }
         }
     }
@@ -406,7 +406,7 @@ pub(crate) fn key_in_repo(
     for (path, identity) in &files {
         digest.update(format!("{path}\0{identity}\0").as_bytes());
     }
-    Ok((hex::encode(digest.finalize()), files))
+    Ok((crate::hex::encode(digest.finalize()), files))
 }
 
 #[derive(Debug, Serialize)]
@@ -786,7 +786,7 @@ pub fn diff(context: &Context, name: &str) -> Result<Diff> {
             ));
         }
     }
-    let plan_hash = hex::encode(Sha256::digest(
+    let plan_hash = crate::hex::encode(Sha256::digest(
         serde_json::to_string(&(name, &head, &actions, &running_commit))?.as_bytes(),
     ));
     Ok(Diff {

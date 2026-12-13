@@ -240,7 +240,7 @@ pub fn closure(graph: &Graph, targets: &[String]) -> Result<Vec<usize>> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::hex::encode(Sha256::digest(bytes))
 }
 
 /// Feeds a length-prefixed field, so that no two field lists hash alike.
@@ -805,16 +805,16 @@ impl Build<'_> {
                 field(&mut workspace, b"workspace");
                 field(&mut workspace, self.root.as_os_str().as_encoded_bytes());
                 field(&mut workspace, self.out.as_os_str().as_encoded_bytes());
-                let workspace = hex::encode(workspace.finalize());
+                let workspace = crate::hex::encode(workspace.finalize());
                 let previous = previous_sources(&self.store.entry(&workspace).join("sources.json"));
                 let sources = read_sources(&self.root, module, previous.as_ref())?;
                 for src in &module.srcs {
                     field(&mut context, sources[src.as_str()].digest.as_bytes());
                 }
                 batch = Some((workspace, sources, previous));
-                hex::encode(context.finalize())
+                crate::hex::encode(context.finalize())
             } else {
-                let key = hex::encode(context.finalize());
+                let key = crate::hex::encode(context.finalize());
                 self.keys
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1098,7 +1098,7 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         let mut key = Sha256::new();
         field(&mut key, b"citrus/SDK-module-cache/1");
         field(&mut key, identity.as_bytes());
-        Some(store.workspace(&hex::encode(key.finalize()))?)
+        Some(store.workspace(&crate::hex::encode(key.finalize()))?)
     } else {
         None
     };

@@ -575,7 +575,7 @@ fn schema_for(dir: &Path) -> String {
 /// The schema of the repositories whose origin (or Git directory) is `identity`.
 pub fn schema_of(identity: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    let digest = crate::hex::encode(Sha256::digest(identity.as_bytes()));
     format!("citrus_{}", &digest[..16])
 }
 
