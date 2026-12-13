@@ -163,10 +163,11 @@ fn relay<C: Duplex>(client: C, upstream: &Path, policy: Policy) -> std::io::Resu
     let server = UnixStream::connect(upstream)?;
     let mut to_client = client.split()?;
     let mut from_server = server.try_clone()?;
-    // Responses flow back untouched. The client's write side is closed here,
-    // after a refusal is written, never by this thread.
+    // Responses flow back untouched; when Docker closes, so does the client's
+    // read side. A refusal is written before Docker's side is closed.
     let back = std::thread::spawn(move || {
         let _ = std::io::copy(&mut from_server, &mut to_client);
+        to_client.close(Shutdown::Write);
     });
     let mut reader = BufReader::new(client.split()?);
     let mut to_server = server.try_clone()?;
@@ -197,7 +198,6 @@ fn relay<C: Duplex>(client: C, upstream: &Path, policy: Policy) -> std::io::Resu
         }
     }
     let _ = back.join();
-    client.close(Shutdown::Write);
     Ok(())
 }
 
@@ -707,6 +707,31 @@ mod tests {
                 .0
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_reply_ends_when_docker_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("up.sock");
+        let server = UnixListener::bind(&upstream).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = [0u8; 256];
+            let _ = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.0 200 OK\r\n\r\nOK").unwrap();
+        });
+        let (mut client, relayed) = UnixStream::pair().unwrap();
+        let up = upstream.clone();
+        std::thread::spawn(move || relay(relayed, &up, me()));
+        client
+            .write_all(b"GET /_ping HTTP/1.0\r\nHost: d\r\n\r\n")
+            .unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.ends_with("OK"), "{reply}");
     }
 
     #[test]
