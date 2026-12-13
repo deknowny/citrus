@@ -90,7 +90,7 @@ fn packages(files: &dyn Files) -> Vec<String> {
         .iter()
         .filter(|path| path.ends_with("Cargo.toml"))
         .filter_map(|path| files.read(path))
-        .filter_map(|text| text.parse::<toml::Table>().ok())
+        .filter_map(|text| crate::toml::parse(&text).ok())
         .filter_map(|manifest| {
             manifest
                 .get("package")?
@@ -103,10 +103,10 @@ fn packages(files: &dyn Files) -> Vec<String> {
 
 /// Repository-relative globs; an error names what could not be resolved.
 pub fn closure(files: &dyn Files, package: &str) -> Result<Vec<String>, String> {
-    let root: toml::Table = files
+    let root = files
         .read("Cargo.toml")
-        .ok_or("no Cargo.toml at the repository root")?
-        .parse()
+        .ok_or("no Cargo.toml at the repository root")
+        .map(|text| crate::toml::parse(&text))?
         .map_err(|error| format!("Cargo.toml: {error}"))?;
     let workspace = root.get("workspace").and_then(|value| value.as_table());
     // Workspace dependencies declared with a path: name → crate directory.
@@ -133,7 +133,7 @@ pub fn closure(files: &dyn Files, package: &str) -> Result<Vec<String>, String> 
         let dir = dir.trim_end_matches('/');
         if let Some(name) = files
             .read(path)
-            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|text| crate::toml::parse(&text).ok())
             .and_then(|manifest| {
                 manifest
                     .get("package")?
@@ -158,7 +158,7 @@ pub fn closure(files: &dyn Files, package: &str) -> Result<Vec<String>, String> 
         let manifest_path = join(&dir, "Cargo.toml");
         let Some(manifest) = files
             .read(&manifest_path)
-            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|text| crate::toml::parse(&text).ok())
         else {
             return Err(format!("cannot read {manifest_path}"));
         };
@@ -213,8 +213,8 @@ pub fn closure(files: &dyn Files, package: &str) -> Result<Vec<String>, String> 
             }
             for target in ["lib", "bin", "test", "bench", "example"] {
                 let entries = match root.get(target) {
-                    Some(toml::Value::Table(table)) => vec![table.clone()],
-                    Some(toml::Value::Array(items)) => items
+                    Some(crate::toml::Value::Table(table)) => vec![table.clone()],
+                    Some(crate::toml::Value::Array(items)) => items
                         .iter()
                         .filter_map(|item| item.as_table().cloned())
                         .collect(),
@@ -331,8 +331,8 @@ fn normalize(base: &str, path: &str) -> String {
 }
 
 /// Every dependency table of a manifest: (name, spec).
-fn dependencies(manifest: &toml::Table) -> Vec<(String, toml::Value)> {
-    let mut tables: Vec<&toml::Table> = Vec::new();
+fn dependencies(manifest: &crate::toml::Table) -> Vec<(String, crate::toml::Value)> {
+    let mut tables: Vec<&crate::toml::Table> = Vec::new();
     for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(table) = manifest.get(key).and_then(|value| value.as_table()) {
             tables.push(table);

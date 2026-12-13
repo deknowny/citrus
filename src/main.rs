@@ -46,6 +46,7 @@ mod state;
 mod swiftbuild;
 mod tasks;
 mod tempfile;
+mod toml;
 mod tz;
 mod versions;
 mod work;

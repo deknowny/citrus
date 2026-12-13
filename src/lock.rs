@@ -21,7 +21,7 @@ pub const MARKER: &str = "cargo-lock:";
 type Entries = BTreeMap<String, Vec<String>>;
 
 fn parse(text: &str) -> Option<Entries> {
-    let table: toml::Table = text.parse().ok()?;
+    let table = crate::toml::parse(text).ok()?;
     let packages = table.get("package")?.as_array()?;
     let mut entries: Entries = BTreeMap::new();
     for package in packages {
@@ -53,7 +53,7 @@ fn graph(lock: &str) -> Option<std::sync::Arc<Graph>> {
     {
         return found.clone();
     }
-    let built = lock.parse::<toml::Table>().ok().and_then(|table| {
+    let built = crate::toml::parse(lock).ok().and_then(|table| {
         let mut graph: Graph = BTreeMap::new();
         for package in table.get("package")?.as_array()? {
             let package = package.as_table()?;
@@ -139,7 +139,7 @@ pub fn slice_digest(lock: &str, reach: &BTreeSet<String>) -> String {
 /// read counts whole.
 pub fn build_slice_digest(lock: &str, reach: &BTreeSet<String>) -> String {
     use sha2::{Digest, Sha256};
-    let Ok(mut table) = lock.parse::<toml::Table>() else {
+    let Ok(mut table) = crate::toml::parse(lock) else {
         return crate::hex::encode(Sha256::digest(lock.as_bytes()));
     };
     table.remove("package");

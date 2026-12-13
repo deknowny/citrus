@@ -153,8 +153,7 @@ fn build_scripts(root: &Path, target: &Path) -> Result<Vec<(String, Vec<String>)
         let Ok(text) = std::fs::read_to_string(root.join(manifest)) else {
             continue;
         };
-        let name = text
-            .parse::<toml::Table>()
+        let name = crate::toml::parse(&text)
             .ok()
             .and_then(|table| Some(table.get("package")?.get("name")?.as_str()?.to_owned()));
         if let Some(name) = name {
