@@ -1100,6 +1100,14 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 }
             }
         }
+        // Hold the pool's turn only while nothing but the lease (or the legacy
+        // lock) stops this waiter: a waiting release must not wait for it.
+        if !matches!(
+            blocked,
+            Some("Mac build or simulator active") | Some(LEGACY_WAIT)
+        ) {
+            drop(lease_turn.take());
+        }
         let go = first && blocked.is_none();
         let at = now();
         let ahead: Vec<String> = queue
