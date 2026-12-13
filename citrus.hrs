@@ -56,10 +56,14 @@ fn main() -> Result<(), String> {
     ci::inputs_command(build, "cargo build --quiet --locked --profile fast")?;
     ci::body(build, "ci/hrust/build.hrs", 1800)?;
 
-    let linux = ci::check("build_linux")?;
+    // A task, not a gate: no pool agent runs Linux builds now (newprod is gone
+    // and machome declines `%linux%`), so a required check waited forever and
+    // every Rust branch with it (13.12: 7 h+). Pinned binaries for Linux are
+    // built on first use (`pin::prepare`); publish one with `citrus do build-linux`.
+    let linux = ci::task("build-linux")?;
     ci::describe(linux, "Build and publish a static Linux binary from a non-Linux checkout.")?;
-    ci::paths(linux, rust_inputs())?;
-    ci::body(linux, "ci/hrust/build_linux.hrs", 1800)?;
+    ci::command(linux, "cargo zigbuild --quiet --locked --profile fast --target x86_64-unknown-linux-musl --target-dir target/cross")?;
+    ci::command(linux, "citrus pool publish --platform linux-x86_64 target/cross/x86_64-unknown-linux-musl/fast/citrus")?;
 
     let fmt = ci::task("fmt")?;
     ci::describe(fmt, "Format the code.")?;
