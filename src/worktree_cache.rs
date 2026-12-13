@@ -101,11 +101,13 @@ const KINDS: &[(&str, u64)] = &[
     ("bazel", 10),
     ("docker", 12),
     ("ios", 16),
-    ("ios_artifacts", 6),
+    // Holds the simulator (~4.6 GB) and device (~5.9 GB) Telenok graphs together;
+    // at 6 GiB each build evicted the other (2 536 entries) and rebuilt cold.
+    ("ios_artifacts", 12),
     ("other", 12),
 ];
 
-fn category_limit(category: &str) -> u64 {
+pub(crate) fn category_limit(category: &str) -> u64 {
     let name = format!("CITRUS_CACHE_{}_GIB", category.to_ascii_uppercase());
     std::env::var(name)
         .ok()
