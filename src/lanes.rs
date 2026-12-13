@@ -501,6 +501,47 @@ pub fn release_waiting(except: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// A merge-queue or release waiter in another Mac lane that waits for the Mac
+/// lease itself (not for disk or memory): a new agent-check session does not
+/// take the lease before it (13.12: Android emulator sessions in mac-sim
+/// back to back held a release and two merge-queue runs).
+pub fn delivery_waiting(except: &str) -> Result<bool> {
+    for lane in MAC_LANES {
+        if *lane != except
+            && entries(lane)?.iter().any(|entry| {
+                entry.priority >= MERGE_QUEUE
+                    && entry.started.is_none()
+                    && (entry.note.is_empty()
+                        || entry.note == MAC_BUSY
+                        || entry.note.starts_with(LEGACY_WAIT)
+                        || entry.note.starts_with("Mac lease reserved"))
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The note of a waiter the Mac lease stops.
+const MAC_BUSY: &str = "Mac build or simulator active";
+
+/// An agent check in mac-sim holds the lane at most this long (an emulator
+/// gate takes 8–12 minutes); other priorities keep the lane's own limit.
+const SIM_AGENT_TTL: u64 = 900;
+
+fn effective_ttl(lane: &str, priority: i32, ttl: u64) -> u64 {
+    if lane == "mac-sim" && priority < OWNER_BUILD {
+        if ttl == 0 {
+            SIM_AGENT_TTL
+        } else {
+            ttl.min(SIM_AGENT_TTL)
+        }
+    } else {
+        ttl
+    }
+}
+
 fn waiting_release(entry: &Entry) -> bool {
     entry.priority >= RELEASE && entry.started.is_none()
 }
@@ -1028,7 +1069,9 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             };
             last_probe = Some(std::time::Instant::now());
         }
-        let release_reserved = mac && priority < RELEASE && release_waiting(request.lane)?;
+        let release_reserved = mac
+            && ((priority < RELEASE && release_waiting(request.lane)?)
+                || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
         let owner_waiting = gate_heavy
             && entries("mac-xcode")?
                 .iter()
@@ -1266,10 +1309,11 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             unsafe { libc::kill(-(child_pid as libc::pid_t), signal) };
             forwarded = signal;
         }
-        if policy.ttl > 0 && now() - started > policy.ttl as f64 {
+        let ttl = effective_ttl(request.lane, request.priority, policy.ttl);
+        if ttl > 0 && now() - started > ttl as f64 {
             eprintln!(
                 "citrus lane {}: {label} held the lane longer than its {} s; stopped",
-                request.lane, policy.ttl
+                request.lane, ttl
             );
             stop_group(child_pid);
             let _ = child.wait();
@@ -2244,6 +2288,14 @@ mod tests {
         assert!(mac_lease().is_none());
         drop(lease);
         assert!(lease_soon().is_some());
+    }
+
+    #[test]
+    fn agent_check_sim_sessions_end_at_fifteen_minutes() {
+        assert_eq!(effective_ttl("mac-sim", 0, 1800), 900);
+        assert_eq!(effective_ttl("mac-sim", 0, 600), 600);
+        assert_eq!(effective_ttl("mac-sim", OWNER_BUILD, 1800), 1800);
+        assert_eq!(effective_ttl("heavy", 0, 3600), 3600);
     }
 
     #[test]
