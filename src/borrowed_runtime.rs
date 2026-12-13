@@ -497,6 +497,41 @@ struct Lease {
     pin: String,
     profile: String,
     target: String,
+    /// `{"dockerfile","target","context"}` of a run with an image.
+    #[serde(default)]
+    image: Option<serde_json::Value>,
+    /// Short repository name for the runner's cache volume.
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// The image recipe of a leased run, as safe relative snapshot paths.
+fn image_recipe(lease: &Lease) -> Result<Option<[String; 4]>> {
+    let Some(image) = &lease.image else {
+        return Ok(None);
+    };
+    let field = |name: &str| {
+        image
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (file, target, context) = (field("dockerfile"), field("target"), field("context"));
+    let repo = lease.repo.clone().unwrap_or_default();
+    let safe = |value: &str, path: bool| {
+        !value.is_empty()
+            && !value.starts_with(['/', '-'])
+            && !value.split('/').any(|part| part == ".." || part.is_empty())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || (path && b == b'/'))
+    };
+    ensure!(
+        safe(&file, true) && safe(&target, false) && safe(&context, true) && safe(&repo, false),
+        "invalid image recipe"
+    );
+    Ok(Some([file, target, context, repo]))
 }
 
 fn version() -> String {
@@ -713,7 +748,11 @@ fn desktop_work(owner: &str) -> Result<(tempfile::TempDir, String)> {
     let token = hex::encode(token);
     fs::write(work.path().join(relay::TOKEN_FILE), &token)?;
     let header = format!("{name}.{token}");
-    let config = serde_json::json!({ "HttpHeaders": { relay::HEADER: header } }).to_string();
+    let config = serde_json::json!({
+        "HttpHeaders": { relay::HEADER: header },
+        "cliPluginsExtraDirs": ["/Applications/Docker.app/Contents/Resources/cli-plugins"],
+    })
+    .to_string();
     for dir in ["home", "home/.docker", "docker-config"] {
         fs::create_dir(work.path().join(dir))?;
     }
@@ -806,6 +845,13 @@ fn execute_desktop(
             "CITRUS_DOCKER_TCP",
             format!("tcp://host.docker.internal:{}", relay::PORT),
         );
+    if let Some([file, target, context, repo]) = image_recipe(lease)? {
+        command
+            .env("CITRUS_IMAGE_FILE", file)
+            .env("CITRUS_IMAGE_TARGET", target)
+            .env("CITRUS_IMAGE_CONTEXT", context)
+            .env("CITRUS_IMAGE_REPO", repo);
+    }
     for (k, v) in [
         ("ROOT", root()?),
         ("DATA", PathBuf::from(data)),

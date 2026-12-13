@@ -80,7 +80,22 @@ pub(crate) fn serve() -> Result<i32> {
         "cannot grant the agent user the relay socket"
     );
     let tcp = TcpListener::bind(("127.0.0.1", PORT))?;
-    let policy = Policy { agent };
+    listen(unix, tcp, upstream, Policy { agent })
+}
+
+/// Verification on Mac Home: the same relay on given paths, for the current
+/// user, in front of this machine's Docker Desktop.
+pub(crate) fn serve_at(socket: &Path, port: u16, upstream: &Path) -> Result<i32> {
+    let _ = fs::remove_file(socket);
+    let unix = UnixListener::bind(socket)?;
+    let tcp = TcpListener::bind(("127.0.0.1", port))?;
+    // SAFETY: getuid cannot fail.
+    let agent = unsafe { libc::getuid() };
+    listen(unix, tcp, upstream.to_owned(), Policy { agent })
+}
+
+fn listen(unix: UnixListener, tcp: TcpListener, upstream: PathBuf, policy: Policy) -> Result<i32> {
+    let agent = policy.agent;
     let up = upstream.clone();
     std::thread::spawn(move || {
         for stream in tcp.incoming() {
@@ -285,8 +300,6 @@ fn forward(
             "/secrets",
             "/configs",
             "/nodes",
-            "/session",
-            "/grpc",
             "/tasks",
         ] {
             if path == prefix || path.starts_with(&format!("{prefix}/")) {
@@ -480,8 +493,9 @@ fn check_create(value: &Value, work: &Path) -> Result<(), Denied> {
     if host.get("Privileged").and_then(Value::as_bool) == Some(true) {
         return deny("privileged containers are not allowed");
     }
+    // NetworkMode=host is Docker Desktop's VM network, not the Mac's (lead, 13.12);
+    // Citrus runs image checks with it.
     for key in [
-        "NetworkMode",
         "PidMode",
         "IpcMode",
         "UTSMode",
@@ -602,16 +616,18 @@ mod tests {
         std::os::unix::fs::symlink("/etc", inside.join("escape")).unwrap();
         let ok = json!({"HostConfig": {"Binds": [format!("{}:/w", inside.display()), "cache:/c"],
             "Mounts": [{"Type": "bind", "Source": inside.display().to_string(), "Target": "/x"},
-                       {"Type": "tmpfs", "Target": "/t"}], "NetworkMode": "citrus-x"}});
+                       {"Type": "tmpfs", "Target": "/t"}], "NetworkMode": "host"}});
         assert!(check_create(&ok, &work).is_ok());
         for bad in [
             json!({"HostConfig": {"Binds": ["/private/var:/v"]}}),
+            json!({"HostConfig": {"Binds": ["/private/tmp:/v"]}}),
+            json!({"HostConfig": {"Binds": ["/tmp:/v"]}}),
+            json!({"HostConfig": {"Binds": ["/private:/v"]}}),
             json!({"HostConfig": {"Binds": [format!("{}/../..:/v", work.display())]}}),
             json!({"HostConfig": {"Binds": [format!("{}:/v", inside.join("escape").display())]}}),
             json!({"HostConfig": {"Mounts": [{"Type": "bind", "Source": "/Volumes", "Target": "/v"}]}}),
             json!({"HostConfig": {"Mounts": [{"Type": "npipe", "Source": "x", "Target": "/v"}]}}),
             json!({"HostConfig": {"Privileged": true}}),
-            json!({"HostConfig": {"NetworkMode": "host"}}),
             json!({"HostConfig": {"PidMode": "host"}}),
             json!({"HostConfig": {"Devices": [{"PathOnHost": "/dev/kvm"}]}}),
             json!({"HostConfig": {"CapAdd": ["SYS_ADMIN"]}}),

@@ -982,7 +982,15 @@ enum PoolAction {
     },
     /// Relay the owner's Docker Desktop socket to the borrowed agent user.
     #[command(hide = true)]
-    BorrowedRelay,
+    BorrowedRelay {
+        /// Verification only: listen here for the current user instead.
+        #[arg(long, requires_all = ["port", "upstream"])]
+        listen: Option<std::path::PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        upstream: Option<std::path::PathBuf>,
+    },
     /// Offer preemptible, restricted macOS slots.
     Borrowed {
         /// Maximum Cargo jobs. The active-user limit is always at most eight.
@@ -1262,7 +1270,18 @@ fn metrics(pool: &pool::Overview) {
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
         Some(PoolAction::BorrowedTask { args }) => return borrowed::release::task(args),
-        Some(PoolAction::BorrowedRelay) => return borrowed::relay::serve(),
+        Some(PoolAction::BorrowedRelay {
+            listen,
+            port,
+            upstream,
+        }) => {
+            return match (listen, port, upstream) {
+                (Some(listen), Some(port), Some(upstream)) => {
+                    borrowed::relay::serve_at(listen, *port, upstream)
+                }
+                _ => borrowed::relay::serve(),
+            };
+        }
         Some(PoolAction::Borrowed {
             check,
             share,

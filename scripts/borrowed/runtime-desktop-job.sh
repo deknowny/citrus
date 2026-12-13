@@ -3,14 +3,14 @@
 # runtime-docker.sb with DOCKER_HOST at the relay, in a work directory under
 # /private/tmp that Docker Desktop shares and that the owner's file server may read.
 # Every Docker call carries the job token (DOCKER_CONFIG) and passes the relay's
-# filter: binds only inside this directory, no host network or privileges.
+# filter: binds only inside this directory, no privileges or host namespaces
+# other than the network (Docker Desktop's VM).
 # The runner reaches Docker only through the relay's loopback port.
 set -euo pipefail
 umask 022
 head=$1 pin=$2 target=$3 profile=$4 jobs=$5 ticket=$6 input=$7
 work=$PWD
 label=(--label "citrus.borrowed.ticket=$ticket")
-net="citrus-$ticket"
 mkdir "$work/tree"
 cd "$work/tree"
 git init -q
@@ -19,22 +19,37 @@ printf '%s\n' "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
-# assets.tar is staged by Mac Home for this job and contains a runner image
-# and test service images with their recipe tags.
+# assets.tar is staged by Mac Home for this job: the test Postgres and, for
+# a probe, a small runner image. A run with an image (`ci::image`) builds it
+# here from the snapshot, cached by the recipe's tree, like a pool agent.
 docker load -i "$input/assets.tar" >/dev/null
+runner=citrus/borrowed-runner:arm64
+cache=()
+if [ -n "${CITRUS_IMAGE_FILE:-}" ]; then
+    recipe=$(git rev-parse "HEAD:$CITRUS_IMAGE_CONTEXT")
+    file=$(git rev-parse "HEAD:$CITRUS_IMAGE_FILE")
+    runner="citrus-run-image:${recipe:0:12}-${file:0:12}-$CITRUS_IMAGE_TARGET"
+    if ! docker image inspect "$runner" >/dev/null 2>&1; then
+        docker build --quiet "${label[@]}" --target "$CITRUS_IMAGE_TARGET" \
+            -f "$work/tree/$CITRUS_IMAGE_FILE" -t "$runner" "$work/tree/$CITRUS_IMAGE_CONTEXT" >/dev/null
+    fi
+    # The agent's cache for this repository, kept between runs inside Docker Desktop.
+    cache=(--mount "type=volume,src=citrus-borrowed-cache-$CITRUS_IMAGE_REPO,dst=/citrus-cache")
+fi
 docker run --rm "${label[@]}" --network none --pull never \
     --mount "type=bind,src=$work/citrus,dst=/usr/local/bin/citrus,ro" \
-    citrus/borrowed-runner:arm64 /usr/local/bin/citrus --version | grep -F "$pin" >/dev/null
-docker network create "${label[@]}" "$net" >/dev/null
-state=$(docker run --rm --detach "${label[@]}" --network "$net" --network-alias citrus-state --pull never \
-    -e POSTGRES_PASSWORD=citrus-test citrus/borrowed-postgres:arm64 -c port=55439)
-trap 'docker rm -f "$state" >/dev/null 2>&1 || true; docker network rm "$net" >/dev/null 2>&1 || true' EXIT
+    "$runner" /usr/local/bin/citrus --version | grep -F "$pin" >/dev/null
+# Citrus runs image checks on the host network, here Docker Desktop's VM.
+state=$(docker run --rm --detach "${label[@]}" --network host --pull never \
+    -e POSTGRES_PASSWORD=citrus-test citrus/borrowed-postgres:arm64 \
+    -c listen_addresses=127.0.0.1 -c port=55439)
+trap 'docker rm -f "$state" >/dev/null 2>&1 || true' EXIT
 for attempt in {1..60}; do
     if docker exec "$state" pg_isready -h 127.0.0.1 -p 55439 -q; then break; fi
     [ "$attempt" -lt 60 ] || { docker logs "$state"; exit 1; }
     sleep 1
 done
-export CITRUS_STATE=postgresql://postgres:citrus-test@citrus-state:55439/postgres?sslmode=disable
+export CITRUS_STATE=postgresql://postgres:citrus-test@127.0.0.1:55439/postgres?sslmode=disable
 export CITRUS_TEST_STATE="$CITRUS_STATE"
 export CITRUS_BIN=/usr/local/bin/citrus CITRUS_NO_PIN=1 CITRUS_AGENT=pool:macbook CITRUS_PROTOCOL=1
 export CITRUS_POOL= CITRUS_AGENT_POOL= CITRUS_POOL_SHARE="$jobs"
@@ -43,14 +58,15 @@ export CITRUS_POOL_RUN="borrowed-docker-$$"
 args=(run --local --force --text --jobs 1)
 [ -z "$profile" ] || args+=(--profile "$profile")
 status=0
-docker run --rm --init "${label[@]}" --cpus "$jobs" --network "$net" --pull never \
+docker run --rm --init "${label[@]}" --cpus "$jobs" --network host --pull never \
     --add-host host.docker.internal:host-gateway \
     --mount "type=bind,src=$work/tree,dst=$work/tree" \
     --mount "type=bind,src=$work/citrus,dst=/usr/local/bin/citrus,ro" \
     --mount "type=bind,src=$work/docker-config,dst=/citrus-docker-config,ro" \
+    ${cache[@]+"${cache[@]}"} \
     -e "DOCKER_HOST=$CITRUS_DOCKER_TCP" -e DOCKER_CONFIG=/citrus-docker-config -e CITRUS_STATE -e CITRUS_TEST_STATE -e CITRUS_BIN -e CITRUS_PROTOCOL -e CITRUS_NO_PIN -e CITRUS_AGENT -e CITRUS_POOL \
     -e CITRUS_POOL_SHARE -e CITRUS_POOL_RUN -e RAYON_NUM_THREADS -e RUST_TEST_THREADS -e CARGO_BUILD_JOBS \
-    --workdir "$work/tree" citrus/borrowed-runner:arm64 \
+    --workdir "$work/tree" "$runner" \
     /usr/local/bin/citrus "${args[@]}" "$target" >"$work/protocol" 2>&1 || status=$?
 tail -40 "$work/protocol"
 if [ "$status" = 0 ] && grep -Fq "CITRUS_TARGET target=$target status=PASS " "$work/protocol"; then exit 0; fi

@@ -11,7 +11,8 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
         join citrus.runs r on r.id=j.run
         join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name and x.label='docker'
         where o.vm_assets is not null and j.state='queued' and r.state='open'
-          and r.priority<50 and r.priority<>20 and j.outputs='{}' and 'docker'=any(j.requires)
+          and r.priority<50 and r.priority<>20 and j.outputs='{}'
+          and ('docker'=any(j.requires) or r.image is not null)
           and j.requires <@ '{aarch64,builder,borrowed,docker}'::text[]
           and not exists(select from borrowed.inputs i where i.run=j.run and i.check_name=j.check_name)
     )
@@ -29,12 +30,14 @@ begin
     perform borrowed.expire_slots();
     if exists(select from citrus.jobs where agent='macbook' and state='claimed') then return null; end if;
     if not exists(select from citrus.agents where name='macbook' and state='ready') then return null; end if;
-    select o.*,r.commit_sha,r.version,r.profile into checked
+    select o.*,r.commit_sha,r.version,r.profile,r.image,
+           regexp_replace(regexp_replace(r.repo,'^.*/',''),'[.]git$','') as repo_key into checked
       from borrowed.offers o join citrus.jobs j using(run,check_name)
       join citrus.runs r on r.id=j.run
       join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name and x.label='docker'
       where o.vm_assets is not null and j.state='queued' and r.state='open'
-        and r.priority<50 and r.priority<>20 and j.outputs='{}' and 'docker'=any(j.requires)
+        and r.priority<50 and r.priority<>20 and j.outputs='{}'
+          and ('docker'=any(j.requires) or r.image is not null)
         and j.requires <@ '{aarch64,builder,borrowed,docker}'::text[]
         and not exists(select from borrowed.inputs i where i.run=j.run and i.check_name=j.check_name)
       order by r.priority desc,r.created,j.check_name limit 1 for update of j skip locked;
@@ -46,10 +49,11 @@ begin
     update citrus.agents set labels=tags,share=cpus_in,budget=cpus_in,slots=1,running=1,
         seen=now(),version=ver where name='macbook';
     insert into citrus.events(run,agent,line) values(checked.run,'macbook','CITRUS_RUNNING'),
-      (checked.run,'macbook','CITRUS_STAGE macbook runs '||checked.check_name||' in Lima');
+      (checked.run,'macbook','CITRUS_STAGE macbook runs '||checked.check_name||' on Docker Desktop');
     return jsonb_build_object('ticket',lease,'pack',checked.pack,'exe',checked.exe,
         'assets',checked.vm_assets,'head',checked.commit_sha,'pin',checked.version,
-        'profile',checked.profile,'target',checked.check_name);
+        'profile',checked.profile,'target',checked.check_name,
+        'image',checked.image,'repo',checked.repo_key);
 end $$;
 
 create or replace function borrowed.vm_offline() returns void
