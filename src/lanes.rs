@@ -79,6 +79,15 @@ pub fn priority_name(value: i32) -> &'static str {
         .map_or("agent-check", |(name, _)| name)
 }
 
+fn lane_priority(requested: i32, inherited: i32, release: bool) -> i32 {
+    match inherited {
+        _ if release => requested.max(RELEASE),
+        20 => requested.max(RELEASE), // release gates from older requesters
+        value if value >= OWNER_BUILD => requested.max(value),
+        _ => requested,
+    }
+}
+
 /// A lane as the project declares it: `#![lane("mac-xcode", capacity = 1)]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Policy {
@@ -793,12 +802,11 @@ pub fn run(request: &Request) -> Result<i32> {
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or_default();
-    let priority = match inherited {
-        _ if std::env::var_os("CITRUS_RELEASE_ID").is_some() => request.priority.max(RELEASE),
-        20 => request.priority.max(RELEASE), // release gates from older requesters
-        value if value >= MERGE_QUEUE => request.priority.max(value),
-        _ => request.priority,
-    };
+    let priority = lane_priority(
+        request.priority,
+        inherited,
+        std::env::var_os("CITRUS_RELEASE_ID").is_some(),
+    );
     let request = &Request {
         priority,
         ..*request
@@ -2215,6 +2223,21 @@ mod tests {
         assert_eq!(priority_name(10), "integrate");
         assert_eq!(priority_name(0), "agent-check");
         assert_eq!(priority_name(-5), "agent-check");
+    }
+
+    #[test]
+    fn owner_build_keeps_its_place_when_a_check_enters_mac_xcode() {
+        let priority = lane_priority(0, OWNER_BUILD, false);
+        let entries = [
+            entry("ordinary", 0, 1.0, false),
+            entry("owner gate", priority, 2.0, false),
+        ];
+        assert_eq!(
+            waiting_order("mac-xcode", &entries, 3.0)[0].id,
+            "owner gate"
+        );
+        assert_eq!(lane_priority(0, 20, false), RELEASE);
+        assert_eq!(lane_priority(RELEASE, OWNER_BUILD, false), RELEASE);
     }
 
     #[test]
