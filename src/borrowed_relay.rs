@@ -305,6 +305,8 @@ fn forward(
             "/configs",
             "/nodes",
             "/tasks",
+            "/session",
+            "/grpc",
         ] {
             if path == prefix || path.starts_with(&format!("{prefix}/")) {
                 return deny(format!("{prefix} is not available to borrowed jobs"));

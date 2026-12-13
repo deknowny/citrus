@@ -30,7 +30,10 @@ if [ -n "${CITRUS_IMAGE_FILE:-}" ]; then
     file=$(git rev-parse "HEAD:$CITRUS_IMAGE_FILE")
     runner="citrus-run-image:${recipe:0:12}-${file:0:12}-$CITRUS_IMAGE_TARGET"
     if ! docker image inspect "$runner" >/dev/null 2>&1; then
-        docker build --quiet "${label[@]}" --target "$CITRUS_IMAGE_TARGET" \
+        # The classic builder: every request carries the job token through the
+        # relay (BuildKit's session channel would not). BuildKit sets TARGETARCH itself.
+        DOCKER_BUILDKIT=0 docker build --quiet "${label[@]}" --build-arg TARGETARCH=arm64 \
+            --target "$CITRUS_IMAGE_TARGET" \
             -f "$work/tree/$CITRUS_IMAGE_FILE" -t "$runner" "$work/tree/$CITRUS_IMAGE_CONTEXT" >/dev/null
     fi
     # The agent's cache for this repository, kept between runs inside Docker Desktop.
