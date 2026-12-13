@@ -4405,6 +4405,106 @@ check test_tool {
 }
 
 #[test]
+fn cargo_dependency_plans_cover_direct_transitive_shared_and_unknown() {
+    let project = Project::new(
+        r#"#[paths(std::paths::cargo("app"))]
+check test_app {
+    run!("make ok")?;
+}
+
+#[paths(std::paths::cargo("tool"))]
+check test_tool {
+    run!("make ok")?;
+}
+
+#[paths(std::paths::cargo("other"))]
+check test_other {
+    run!("make ok")?;
+}
+
+"#,
+    );
+    project.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    project.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\n[dependencies]\ndirect = \"1\"\nshared = \"1\"\n",
+    );
+    project.write(
+        "crates/tool/Cargo.toml",
+        "[package]\nname = \"tool\"\n[dependencies]\nshared = \"1\"\n",
+    );
+    project.write(
+        "crates/other/Cargo.toml",
+        "[package]\nname = \"other\"\n[dependencies]\nunused = \"1\"\n",
+    );
+    project.write(
+        "crates/direct/Cargo.toml",
+        "[package]\nname = \"direct\"\n[dependencies]\ntransitive = \"1\"\n",
+    );
+    for name in ["shared", "transitive", "unused"] {
+        project.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\n"),
+        );
+    }
+    let lock = |direct: &str, transitive: &str, shared: &str, unused: &str| {
+        format!(
+            "version = 4\n\n\
+             [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"direct 1.0.0\", \"shared 1.0.0\"]\n\n\
+             [[package]]\nname = \"tool\"\nversion = \"0.1.0\"\ndependencies = [\"shared 1.0.0\"]\n\n\
+             [[package]]\nname = \"other\"\nversion = \"0.1.0\"\ndependencies = [\"unused 1.0.0\"]\n\n\
+             [[package]]\nname = \"direct\"\nversion = \"{direct}\"\ndependencies = [\"transitive 1.0.0\"]\n\n\
+             [[package]]\nname = \"transitive\"\nversion = \"{transitive}\"\n\n\
+             [[package]]\nname = \"shared\"\nversion = \"{shared}\"\n\n\
+             [[package]]\nname = \"unused\"\nversion = \"{unused}\"\n"
+        )
+    };
+    project.write("Cargo.lock", &lock("1.0.0", "1.0.0", "1.0.0", "1.0.0"));
+    project.commit("dependency fixture");
+
+    let plan_for = |lock_text: &str, expected: &[&str], message: &str| {
+        project.write("Cargo.lock", lock_text);
+        project.commit(message);
+        let (plan, code) = project.json(&["plan", "--base", "HEAD~1"]);
+        assert_eq!(code, 0, "{plan}");
+        assert_eq!(
+            plan["plan"]["targets"],
+            serde_json::json!(expected),
+            "{plan}"
+        );
+    };
+
+    plan_for(
+        &lock("1.0.1", "1.0.0", "1.0.0", "1.0.0"),
+        &["test-app"],
+        "direct dependency changed",
+    );
+    plan_for(
+        &lock("1.0.1", "1.0.1", "1.0.0", "1.0.0"),
+        &["test-app"],
+        "transitive dependency changed",
+    );
+    plan_for(
+        &lock("1.0.1", "1.0.1", "1.0.1", "1.0.0"),
+        &["test-app", "test-tool"],
+        "shared dependency changed",
+    );
+    plan_for(
+        "not a Cargo.lock file\n",
+        &["test-app", "test-tool", "test-other"],
+        "unknown dependency graph falls back conservatively",
+    );
+    plan_for(
+        &lock("1.0.0", "1.0.0", "1.0.0", "1.0.0").replace(
+            "direct 1.0.0\", \"shared 1.0.0",
+            "direct 1.0.0\", \"shared 1.0.0\", \"missing 1.0.0",
+        ),
+        &["test-app", "test-tool", "test-other"],
+        "incomplete dependency graph falls back conservatively",
+    );
+}
+
+#[test]
 fn checks_that_passed_quickly_run_locally_others_in_the_pool() {
     let project = Project::new(
         r#"#![runner(cmd!("sh remote.sh"))]

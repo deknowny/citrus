@@ -89,9 +89,11 @@ pub fn reach(lock: &str, members: &[String]) -> Option<BTreeSet<String>> {
         if !seen.insert(name.to_owned()) {
             continue;
         }
-        if let Some(next) = graph.get(name) {
-            pending.extend(next.iter().map(String::as_str));
-        }
+        // Cargo.lock must contain every package entry named by the graph. If
+        // one is absent, its outgoing edges are unknown: callers must retain
+        // the broad Cargo.lock input instead of narrowing on a partial graph.
+        let next = graph.get(name)?;
+        pending.extend(next.iter().map(String::as_str));
     }
     Some(seen)
 }
@@ -224,6 +226,15 @@ version = "0.2.0"
         );
         let clyer = reach(LOCK, &["clyer".to_owned()]).unwrap();
         assert!(clyer.contains("ton_core") && !clyer.contains("tokio"));
+    }
+
+    #[test]
+    fn a_missing_package_entry_makes_the_lock_graph_unknown() {
+        let incomplete = LOCK.replace(
+            "dependencies = [\"serde\", \"ton_core 0.2.0\"]",
+            "dependencies = [\"serde\", \"missing 1.0.0\"]",
+        );
+        assert!(reach(&incomplete, &["clyer".to_owned()]).is_none());
     }
 
     #[test]
