@@ -25,6 +25,8 @@ struct Ref {
 
 #[derive(Deserialize)]
 struct Pull {
+    #[serde(default)]
+    body: Option<String>,
     head: Ref,
     base: Ref,
     state: String,
@@ -145,22 +147,41 @@ fn api<T: serde::de::DeserializeOwned>(endpoint: &str, args: &[&str]) -> Result<
     serde_json::from_slice(&output.stdout).context("decode GitHub response")
 }
 
-pub(super) fn admission(
-    context: &Context,
-    number: u64,
-) -> Result<(String, String, String, String)> {
+/// An open, ready PR as the queue takes it.
+pub(super) struct Admitted {
+    pub url: String,
+    pub base: String,
+    pub branch: String,
+    pub commit: String,
+    /// The issues its body closes, `owner/repo#N`.
+    pub closes: Vec<String>,
+}
+
+pub(super) fn admission(context: &Context, number: u64) -> Result<Admitted> {
     let github = GitHub::new(context, number)?;
     let pull = github.pull()?;
     ensure!(
         pull.state == "open" && !pull.draft,
         "PR must be open and ready for review"
     );
-    Ok((
-        github.url(),
-        format!("{BASE_PREFIX}{}", pull.base.name),
-        pull.head.name,
-        pull.head.sha,
-    ))
+    Ok(Admitted {
+        url: github.url(),
+        base: format!("{BASE_PREFIX}{}", pull.base.name),
+        branch: pull.head.name,
+        commit: pull.head.sha,
+        closes: crate::work::closing_issues(pull.body.as_deref().unwrap_or(""), &github.repo),
+    })
+}
+
+/// The merged commit is local before the queue releases from it.
+fn fetch_base(context: &Context, base: &str) {
+    let base_ref = format!("refs/heads/{base}");
+    if let Err(error) = git_in(
+        &context.repo.root,
+        &["fetch", "--quiet", "--", "origin", &base_ref],
+    ) {
+        log(&format!("fetch {base} after the PR merge: {error:#}"));
+    }
 }
 
 fn for_entry(context: &Context, entry: &QueueEntry) -> Result<GitHub> {
@@ -235,6 +256,7 @@ pub(super) fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
         let sha = pull
             .merge_commit_sha
             .context("merged PR has no merge commit")?;
+        fetch_base(context, base);
         return finish_landed(context, entry, &sha, "GitHub reports the PR merged");
     }
     still_matches(&pull, entry, base)?;
@@ -276,7 +298,15 @@ pub(super) fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             "pending",
             "Citrus проверяет результат слияния",
         )?;
-        let outcome = match check(context, &tree, tip, &head, &[]) {
+        let outcome = match check(
+            context,
+            &tree,
+            tip,
+            &head,
+            &[],
+            std::slice::from_ref(entry),
+            None,
+        ) {
             Ok(outcome) => outcome,
             Err(error) => {
                 let _ = github.status(
@@ -363,6 +393,7 @@ pub(super) fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             }
             note.to_owned()
         };
+        fetch_base(context, base);
         return finish_landed(context, entry, &sha, &note);
     }
     bail!("GitHub PR base kept moving; retry the queue entry")

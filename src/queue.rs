@@ -381,9 +381,25 @@ pub fn add(
     )
 }
 
-pub fn add_pr(context: &Context, number: u64, retry: bool) -> Result<(QueueEntry, bool)> {
-    let (url, base, branch, commit) = github::admission(context, number)?;
-    enqueue(context, url, branch, commit, base, "", retry)
+/// Queue an open PR of the GitHub origin: the entry, whether it is new, and
+/// the issues its body closes (`owner/repo#N`).
+pub fn add_pr(
+    context: &Context,
+    number: u64,
+    releases: &str,
+    retry: bool,
+) -> Result<(QueueEntry, bool, Vec<String>)> {
+    let admitted = github::admission(context, number)?;
+    let (entry, inserted) = enqueue(
+        context,
+        admitted.url,
+        admitted.branch,
+        admitted.commit,
+        admitted.base,
+        releases,
+        retry,
+    )?;
+    Ok((entry, inserted, admitted.closes))
 }
 
 fn enqueue(

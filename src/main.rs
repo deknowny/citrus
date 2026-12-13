@@ -718,8 +718,9 @@ enum LaneAction {
 enum QueueAction {
     /// Queue a committed worktree or an open GitHub PR to land on its base.
     Add {
-        /// PR number on the GitHub origin; land through GitHub's PR merge API.
-        #[arg(long, conflicts_with_all = ["base", "release", "wait_release", "task"])]
+        /// PR number on the GitHub origin; land through GitHub's PR merge API. It
+        /// moves `--task`, else the open tasks linked to the issues its body closes.
+        #[arg(long, conflicts_with_all = ["base"])]
         pr: Option<u64>,
         /// Release this unit after landing (`unit[:minor|major]`), repeatable.
         #[arg(long = "release", value_name = "UNIT")]
@@ -770,6 +771,9 @@ enum WorkAction {
         /// The owner-hub card it answers (`Q-123`).
         #[arg(long)]
         card: Option<String>,
+        /// The GitHub issue it is tracked by (`owner/repo#12`).
+        #[arg(long)]
+        issue: Option<String>,
         /// owner, lead, lead2, agent or citrus.
         #[arg(long, default_value = "lead")]
         turn: String,
@@ -852,6 +856,9 @@ enum WorkAction {
         units: Vec<String>,
         #[arg(long)]
         card: Option<String>,
+        /// The GitHub issue it is tracked by (`owner/repo#12`).
+        #[arg(long)]
+        issue: Option<String>,
     },
     /// Record that the released result was checked (when no verify or
     /// postcheck step of its release proved it).
@@ -3407,9 +3414,38 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             task,
         } => {
             if let Some(pr) = pr {
-                let (entry, _) = queue::add_pr(context, pr, retry)?;
-                if wait {
-                    return await_state(context, WaitKind::Queue, &entry.id, json);
+                let releases = queue::parse_releases(context, &release)?;
+                let tracked = task
+                    .map(|task| context.board()?.work_resolve(&task))
+                    .transpose()?;
+                if let Some(tracked) = &tracked {
+                    ensure_open(tracked)?;
+                }
+                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry)?;
+                // The task named, else the open tasks of the issues the PR closes.
+                let mut linked = Vec::new();
+                match tracked {
+                    Some(tracked) => linked.push(tracked),
+                    None => {
+                        for issue in &closes {
+                            linked.extend(context.board()?.work_linked("issue", issue)?);
+                        }
+                    }
+                }
+                for tracked in &linked {
+                    link_queue_entry(context, &tracked.id, &entry)?;
+                }
+                if !json && !linked.is_empty() {
+                    let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
+                    println!("tasks: {}", ids.join(", "));
+                }
+                if wait || wait_release {
+                    let kind = if wait_release {
+                        WaitKind::QueueRelease
+                    } else {
+                        WaitKind::Queue
+                    };
+                    return await_state(context, kind, &entry.id, json);
                 }
                 emit_queue(
                     &entry,
@@ -3648,9 +3684,18 @@ fn works_command(
         .filter(|(task, _)| turn.is_none_or(|turn| task.turn == turn && task.closed.is_none()))
         .collect();
     if json {
+        let mut issues: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (task, issue) in context.board()?.work_link_values("issue")? {
+            issues.insert(task, issue);
+        }
         let works: Vec<Value> = works
             .iter()
-            .map(|(task, hold)| held_json(task, hold.as_ref(), &open))
+            .map(|(task, hold)| {
+                let mut value = held_json(task, hold.as_ref(), &open)?;
+                value["issue"] = json!(issues.get(&task.id));
+                Ok(value)
+            })
             .collect::<Result<_>>()?;
         println!(
             "{}",
@@ -3691,7 +3736,8 @@ fn works_command(
 }
 
 /// A task as `works --json` gives it: as stored, with `hold` (deferred,
-/// waiting or null) and `waiting_for` (the tasks it still waits for).
+/// waiting or null), `waiting_for` (the tasks it still waits for) and
+/// `issue` (its newest linked GitHub issue or null).
 fn held_json(
     task: &state::WorkTask,
     hold: Option<&work::Hold>,
@@ -3872,6 +3918,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             title,
             id,
             card,
+            issue,
             turn,
             units,
             about,
@@ -3897,6 +3944,9 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             work::check_turn(&turn)?;
             if let Some(card) = &card {
                 work::check_name("a card", card)?;
+            }
+            if let Some(issue) = &issue {
+                work::check_issue(issue)?;
             }
             if let Some(about) = &about {
                 work::check_text(about)?;
@@ -3939,8 +3989,14 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     task.id,
                     existing.title
                 );
+                if let Some(issue) = &issue {
+                    context.board()?.work_link(&existing.id, "issue", issue)?;
+                }
                 // Asking again (a lost terminal) returns the same task.
                 return show_work(context, existing, json);
+            }
+            if let Some(issue) = &issue {
+                context.board()?.work_link(&task.id, "issue", issue)?;
             }
             task
         }
@@ -4012,6 +4068,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             release,
             units,
             card,
+            issue,
         } => {
             let found = context.board()?.work_resolve(&task)?;
             ensure_open(&found)?;
@@ -4022,6 +4079,9 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             }
             if let Some(card) = &card {
                 work::check_name("a card", card)?;
+            }
+            if let Some(issue) = &issue {
+                work::check_issue(issue)?;
             }
             let entries = queue
                 .iter()
@@ -4042,14 +4102,18 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     && entries.is_empty()
                     && releases.is_empty()
                     && units.is_empty()
-                    && card.is_none()),
-                "link what: --branch, --queue, --release, --unit or --card"
+                    && card.is_none()
+                    && issue.is_none()),
+                "link what: --branch, --queue, --release, --unit, --card or --issue"
             );
             for entry in &entries {
                 link_queue_entry(context, &id, entry)?;
             }
             for name in &branch {
                 context.board()?.work_link(&id, "branch", name)?;
+            }
+            if let Some(issue) = &issue {
+                context.board()?.work_link(&id, "issue", issue)?;
             }
             for found in &releases {
                 context
@@ -4058,6 +4122,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             }
             let mut linked: Vec<String> =
                 branch.iter().map(|name| format!("branch {name}")).collect();
+            linked.extend(issue.iter().map(|issue| format!("issue {issue}")));
             linked.extend(entries.iter().map(|entry| format!("queue {}", entry.id)));
             linked.extend(releases.iter().map(|found| format!("release {}", found.id)));
             context.board()?.work_modify(&id, &agent, |task| {
