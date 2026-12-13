@@ -941,7 +941,7 @@ fn output_tail(output: &mut fs::File) -> String {
         .seek(std::io::SeekFrom::Start(size.saturating_sub(LIMIT)))
         .is_ok()
     {
-        let _ = output.by_ref().take(LIMIT).read_to_end(&mut bytes);
+        let _ = Read::take(&mut *output, LIMIT).read_to_end(&mut bytes);
     }
     String::from_utf8_lossy(&bytes)
         .chars()
