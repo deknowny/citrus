@@ -329,9 +329,12 @@ mod tests {
         file(&a.join("debug/deps/liba.rlib"), 200_000);
         file(&b.join("debug/deps/libb.rlib"), 200_000);
         age(&a, 3600);
+        let incremental = size(&a.join("debug/incremental"));
+        let single_target = (size(&a) - incremental).max(size(&b));
+        assert!(incremental > 0 && size(&a) > single_target);
         let limits = Limits {
-            per_target: 300_000,
-            total: 250_000,
+            per_target: single_target,
+            total: single_target,
         };
         prune_until_removed(dir.path(), limits, &a.join("debug/deps/liba.rlib"));
         assert!(!a.join("debug/incremental").exists(), "over its own cap");
