@@ -7832,3 +7832,59 @@ fn large_hrust_project_stays_under_200_mb_peak_rss() {
         );
     }
 }
+
+/// `citrus postgres -- COMMAND`: COMMAND reaches a throwaway server through
+/// the PG* variables and the URL, gets its own exit code back, and the
+/// server's directory is gone afterwards. Skipped where no server is
+/// installed or as root (Postgres refuses root; the pool's Linux image).
+#[test]
+fn postgres_runs_a_command_beside_a_throwaway_server() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let script = "psql -XAtc \"select current_user, current_database(), current_setting('work_mem'), \
+                  (select datcollate from pg_database where datname = current_database())\" \
+                  && echo \"url=$CITRUS_POSTGRES_URL\" && exit 7";
+    let output = citrus_command()
+        .env("TMPDIR", tmp.path())
+        .args([
+            "postgres",
+            "--user",
+            "garvis",
+            "--database",
+            "garvis_test",
+            "--set",
+            "work_mem=8MB",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("no PostgreSQL") {
+        eprintln!("skipped: {stderr}");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(7), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("garvis|garvis_test|8MB|C"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("url=postgres://garvis@127.0.0.1:")
+            && stdout.contains("/garvis_test?sslmode=disable"),
+        "{stdout}"
+    );
+    let left: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}

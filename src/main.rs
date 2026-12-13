@@ -34,6 +34,7 @@ mod pin;
 mod plan;
 mod pool;
 mod ports;
+mod postgres;
 mod queue;
 mod release;
 mod repo;
@@ -476,6 +477,28 @@ enum Command {
         /// A variable whose value mentions a port follows it: KEY=NAME
         #[arg(long = "url")]
         urls: Vec<String>,
+    },
+    /// Runs COMMAND beside a throwaway PostgreSQL: initdb in a temporary
+    /// directory, a free port on 127.0.0.1, removed when COMMAND exits
+    /// (COMMAND gets PGHOST, PGPORT, PGUSER, PGDATABASE, CITRUS_POSTGRES_URL)
+    Postgres {
+        /// Server major version (default: the newest installed)
+        #[arg(long)]
+        version: Option<u32>,
+        /// The superuser COMMAND connects as
+        #[arg(long, default_value = "postgres")]
+        user: String,
+        /// Databases to create; the first is PGDATABASE and the URL's
+        #[arg(long = "database")]
+        databases: Vec<String>,
+        /// initdb locale (C sorts the same on macOS and Linux)
+        #[arg(long, default_value = "C")]
+        locale: String,
+        /// A server setting: NAME=VALUE
+        #[arg(long = "set")]
+        settings: Vec<String>,
+        #[arg(required = true, last = true)]
+        command: Vec<String>,
     },
     #[command(hide = true)]
     Worker { run: String },
@@ -1541,6 +1564,24 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     if let Some(Command::Ports { file, names, urls }) = &command {
         return ports::run(&ports::Request { file, names, urls });
     }
+    if let Some(Command::Postgres {
+        version,
+        user,
+        databases,
+        locale,
+        settings,
+        command,
+    }) = &command
+    {
+        return postgres::run(&postgres::Request {
+            version: *version,
+            user,
+            databases,
+            locale,
+            settings,
+            command,
+        });
+    }
     if matches!(
         command,
         Some(Command::Release { .. } | Command::ReleaseWorker { .. })
@@ -2164,7 +2205,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         | Command::Myself { .. } => {
             unreachable!("handled before the configuration")
         }
-        Command::AwaitState { .. } | Command::Ports { .. } => {
+        Command::AwaitState { .. } | Command::Ports { .. } | Command::Postgres { .. } => {
             unreachable!("handled before the configuration is read")
         }
         Command::Worker { run } => {
