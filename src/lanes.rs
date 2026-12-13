@@ -773,6 +773,43 @@ fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
     None
 }
 
+/// Whether a heavy or mac-sim command takes the Xcode lock: only Xcode builds
+/// and the iOS simulator do (by the command, `admission::class` as in heavy).
+/// Gradle, the Android emulator, Cargo, Docker and scripts of unknown class do
+/// not stop the pool's Docker checks (13.12: an Android build in heavy and an
+/// Android emulator session in mac-sim each held the lock and the pool paused
+/// 61 checks); an Xcode tool they start goes through the xcodebuild/xcrun
+/// shims and takes the lock itself.
+pub fn xcode_lock_class(class: &str) -> bool {
+    matches!(class, "swift" | "sim")
+}
+
+/// A nested Xcode or simulator command inside a lane that did not take the
+/// Xcode lock: wait for the lock, run the command holding it.
+fn run_with_xcode_lock(path: &str, argv: &[String], quiet: bool) -> Result<i32> {
+    let mut said = false;
+    let lock = loop {
+        if let Some(file) = try_flock(path) {
+            break file;
+        }
+        if !said && !quiet {
+            eprintln!("citrus lane: waiting for {path} (Xcode build or pool turn)");
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let status = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("CITRUS_XCODE_LOCK_HELD", "1")
+        .status()
+        .with_context(|| format!("run {}", argv[0]))?;
+    drop(lock);
+    Ok(status.code().unwrap_or_else(|| {
+        use std::os::unix::process::ExitStatusExt;
+        128 + status.signal().unwrap_or(0)
+    }))
+}
+
 /// Wait for the lane, run the command, return its exit code.
 pub fn run(request: &Request) -> Result<i32> {
     let priority = lane_priority(
@@ -802,6 +839,11 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         .collect();
     let mac = cfg!(target_os = "macos") && MAC_LANES.contains(&request.lane);
     let class = crate::admission::class(request.lane, &argv.join(" "));
+    // heavy and mac-sim take the Xcode lock only for Xcode and simulator
+    // commands: an Android emulator session in mac-sim or a Gradle build in
+    // heavy does not stop the pool (13.12: 30 minutes, 61 checks).
+    let command_class = crate::admission::class("heavy", &argv.join(" "));
+    let takes_lock_by_class = matches!(request.lane, "heavy" | "mac-sim");
     if mac
         && request.lane == "mac-sim"
         && matches!(
@@ -821,7 +863,21 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         .iter()
         .any(|name| name == request.lane || (mac && MAC_LANES.contains(&name.as_str())))
     {
-        // Already inside this lane: run in place.
+        // Already inside this lane: run in place. Xcode and the simulator
+        // still need the Xcode lock when the outer lane did not take it (a
+        // heavy command that is not an Xcode build, `xcode_lock_class`).
+        if mac
+            && matches!(request.lane, "mac-xcode" | "mac-sim")
+            && std::env::var("CITRUS_XCODE_LOCK_HELD").unwrap_or_default().is_empty()
+        {
+            let path = policies()
+                .get("mac-xcode")
+                .and_then(|lane| lane.legacy_lock.clone())
+                .unwrap_or_else(|| IOS_BUILD_LOCK.into());
+            if !ancestor_takes(&processes(), &path) {
+                return run_with_xcode_lock(&path, &argv, request.quiet);
+            }
+        }
         let error = Command::new(&argv[0]).args(&argv[1..]).exec();
         bail!("run {}: {error}", argv[0]);
     }
@@ -988,7 +1044,11 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 guard = mac_lease();
                 if guard.is_none() {
                     blocked = Some("Mac build or simulator active");
-                } else if let Some(path) = &policy.legacy_lock {
+                } else if let Some(path) = policy
+                    .legacy_lock
+                    .as_ref()
+                    .filter(|_| !takes_lock_by_class || xcode_lock_class(command_class))
+                {
                     legacy = try_flock(path);
                     if legacy.is_none() {
                         blocked = Some(LEGACY_WAIT);
@@ -1123,6 +1183,10 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         .args(&argv[1..])
         .env("CITRUS_LANE", lanes.join(","))
         .env("CITRUS_LANE_ID", &id)
+        .env(
+            "CITRUS_XCODE_LOCK_HELD",
+            if legacy.is_some() { "1" } else { "" },
+        )
         .process_group(0)
         .spawn()
     {
@@ -2062,6 +2126,21 @@ mod tests {
         assert!(mac_lease().is_none());
         drop(lease);
         assert!(mac_lease().is_some());
+    }
+
+    #[test]
+    fn only_xcode_work_in_heavy_takes_the_xcode_lock() {
+        use crate::admission::class;
+        assert!(!xcode_lock_class(class("heavy", "telenok/build-mac.sh android")));
+        assert!(!xcode_lock_class(class("heavy", "cargo test -p x")));
+        assert!(!xcode_lock_class(class("heavy", "docker buildx build .")));
+        assert!(!xcode_lock_class(class("heavy", "./gradlew assembleDebug")));
+        assert!(xcode_lock_class(class("heavy", "xcodebuild -scheme Telenok build")));
+        assert!(xcode_lock_class(class("heavy", "bazel build //Telegram:Telegram")));
+        assert!(xcode_lock_class(class("heavy", "xcrun simctl boot X")));
+        assert!(xcode_lock_class(class("mac-xcode", "anything")));
+        assert!(!xcode_lock_class(class("heavy", "telenok/emulator-session.sh telenok36 12")));
+        assert!(xcode_lock_class(class("heavy", "xcrun simctl install booted App.app")));
     }
 
     #[test]
