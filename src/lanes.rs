@@ -2162,14 +2162,26 @@ mod tests {
     /// Tests that take the Mac lease share one lanes directory: one at a time.
     static MAC_LEASE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// A child forked by another test holds a copy of a just-dropped lock
+    /// until it execs: give the lease a moment to come free.
+    fn lease_soon() -> Option<File> {
+        for _ in 0..50 {
+            if let Some(lease) = mac_lease() {
+                return Some(lease);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
     #[test]
     fn mac_exclusion_lasts_until_the_owner_leaves() {
         let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         isolate();
-        let lease = mac_lease().unwrap();
+        let lease = lease_soon().unwrap();
         assert!(mac_lease().is_none());
         drop(lease);
-        assert!(mac_lease().is_some());
+        assert!(lease_soon().is_some());
     }
 
     #[test]
@@ -2200,7 +2212,7 @@ mod tests {
         // The lease is held: nobody else takes it.
         assert!(mac_lease().is_none());
         drop(lease);
-        assert!(mac_lease().is_some());
+        assert!(lease_soon().is_some());
     }
 
     #[test]
