@@ -71,7 +71,8 @@ pub fn url() -> Option<String> {
         .map(str::to_owned)
 }
 
-type AgentLabels = (Vec<String>, Vec<String>);
+/// An agent as admission sees it: labels, container labels, declined check patterns.
+type AgentLabels = (Vec<String>, Vec<String>, Vec<String>);
 
 #[derive(Default)]
 pub struct Admission {
@@ -84,13 +85,13 @@ pub struct Admission {
 pub fn admission() -> Result<Admission> {
     let mut client = connect(&url().context("no pool configured")?)?;
     let rows = client.query(
-        "select labels, container, state from citrus.agents
+        "select labels, container, state, decline from citrus.agents
          where state in ('ready', 'draining') and seen > now() - make_interval(secs => 90)",
         &[],
     )?;
     let mut admission = Admission::default();
     for row in rows {
-        let labels = (row.get(0), row.get(1));
+        let labels = (row.get(0), row.get(1), row.get(3));
         if row.get::<_, &str>(2) == "draining" {
             admission.draining.push(labels);
         } else {
@@ -148,17 +149,41 @@ pub fn native_check_tool(command: &[String]) -> Option<&'static str> {
 /// for an agent that is not there (a `macos` check of a fork while the pool has only Linux).
 pub fn unservable<'a>(
     checks: &'a [(String, Vec<String>)],
-    agents: &[(Vec<String>, Vec<String>)],
+    agents: &[AgentLabels],
 ) -> Vec<&'a str> {
     checks
         .iter()
-        .filter(|(_, needs)| {
-            !agents
-                .iter()
-                .any(|(labels, container)| agent_fits(needs, labels, container))
+        .filter(|(name, needs)| {
+            !agents.iter().any(|(labels, container, decline)| {
+                agent_fits(needs, labels, container)
+                    && !decline.iter().any(|pattern| like_match(pattern, name))
+            })
         })
         .map(|(name, _)| name.as_str())
         .collect()
+}
+
+/// SQL `LIKE` (`%`, `_`), as the claim query applies `--decline`.
+pub fn like_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '_' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '%' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(at) = star {
+            i = at + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '%')
 }
 
 /// Checks of open runs at `min_priority` or above still waiting for a slot; 0 without a pool.
@@ -228,7 +253,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -348,6 +373,9 @@ fn migrate(client: &mut Client) -> Result<()> {
                   where j.result = 'passed' and j.seconds is not null
                   group by 1, 2) m
             where d.repo = m.repo and d.check_name = m.check_name and d.longest_at is null;
+        -- Checks an agent never takes (`--decline`, SQL like patterns): a
+        -- requester treats a check every live agent declines as unservable.
+        alter table citrus.agents add column if not exists decline text[] not null default '{}';
         create table if not exists citrus.meta (version integer not null);
         delete from citrus.meta;
         insert into citrus.meta (version) values (SCHEMA_VERSION);
@@ -1384,10 +1412,11 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
     }
     let mut client = connect(&url)?;
     client.execute(
-        "insert into citrus.agents (name, labels, container, cpus, share, slots, version, state, running, seen, started)
-         values ($1, $2, $3, $4, $5, $6, $7, 'ready', 0, now(), now())
+        "insert into citrus.agents (name, labels, container, cpus, share, slots, version, state, running, seen, started, decline)
+         values ($1, $2, $3, $4, $5, $6, $7, 'ready', 0, now(), now(), $8)
          on conflict (name) do update set labels = $2, container = $3, cpus = $4, share = $5,
-             slots = $6, version = $7, running = 0, seen = now(), started = now(), lock_status = ''",
+             slots = $6, version = $7, running = 0, seen = now(), started = now(), lock_status = '',
+             decline = $8",
         &[
             &machine.name,
             &machine.labels,
@@ -1396,6 +1425,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             &(share as i32),
             &(slots as i32),
             &VERSION,
+            &machine.decline,
         ],
     )?;
     eprintln!(
@@ -4560,6 +4590,7 @@ Pages purgeable:                                 848.
         let linux = (
             words(&["builder", "docker", "linux", "web", "x86_64"]),
             words(&["linux", "x86_64"]),
+            Vec::new(),
         );
         let checks = vec![
             ("lint".to_owned(), Vec::new()),
@@ -4571,8 +4602,18 @@ Pages purgeable:                                 848.
             unservable(&checks, std::slice::from_ref(&linux)),
             vec!["ios", "both"]
         );
-        let mac = (words(&["aarch64", "mac", "macos"]), Vec::new());
+        let mac = (words(&["aarch64", "mac", "macos"]), Vec::new(), Vec::new());
         assert_eq!(unservable(&checks, &[linux.clone(), mac]), vec!["both"]);
+        // A check every agent declines has no executor (13.12: build-linux
+        // waited 7 h behind machome's `%linux%`): it is named, not queued.
+        let declining = (
+            words(&["aarch64", "docker", "mac", "macos", "web"]),
+            Vec::new(),
+            words(&["%android%", "%linux%", "build-linux"]),
+        );
+        let linux_build = vec![("build-linux".to_owned(), Vec::new()), ("lint".to_owned(), Vec::new())];
+        assert_eq!(unservable(&linux_build, std::slice::from_ref(&declining)), vec!["build-linux"]);
+        assert!(like_match("%linux%", "build_linux") && like_match("a_c", "abc") && !like_match("a_c", "ac"));
         // No live agent: nothing can be taken.
         assert_eq!(unservable(&checks, &[]), vec!["lint", "web", "ios", "both"]);
         // Container labels count only for an agent that runs images.
