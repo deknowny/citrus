@@ -399,6 +399,7 @@ pub fn add(
     source: SubmissionSource,
     releases: &str,
     retry: bool,
+    solo: bool,
 ) -> Result<(QueueEntry, bool)> {
     let SubmissionSource {
         branch,
@@ -417,6 +418,7 @@ pub fn add(
         commit,
         base,
         releases: releases.to_owned(),
+        solo,
         state: "queued".into(),
         note: String::new(),
         batch: String::new(),
@@ -445,6 +447,13 @@ pub fn add(
         }
     }
     let (stored, inserted) = context.store.queue_add(&entry, retry)?;
+    if solo && !stored.solo {
+        bail!(
+            "{} already exists as a regular entry ({}); cancel it if queued, then use queue add --retry --solo",
+            stored.id,
+            stored.state
+        );
+    }
     if !stored.settled() {
         ensure_processor(context)?;
     }
@@ -581,12 +590,17 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
-        let base = first.base.clone();
-        let batch: Vec<QueueEntry> = queued
-            .into_iter()
-            .filter(|entry| entry.base == base)
-            .take(batch_size())
-            .collect();
+        let (base, batch) = if let Some(solo) = queued.iter().find(|entry| entry.solo) {
+            (solo.base.clone(), vec![solo.clone()])
+        } else {
+            let base = first.base.clone();
+            let batch = queued
+                .into_iter()
+                .filter(|entry| entry.base == base)
+                .take(batch_size())
+                .collect();
+            (base, batch)
+        };
         if let Err(error) = land(context, &base, batch.clone()) {
             log(&format!("batch failed outside its checks: {error:#}"));
             for entry in &batch {
@@ -1325,11 +1339,12 @@ pub fn describe(entry: &QueueEntry) -> String {
     };
     let took = entry.ended.unwrap_or(now() as i64) - entry.added;
     format!(
-        "{} {:<14} {} {}{} · {}{}",
+        "{} {:<14} {} {}{}{} · {}{}",
         entry.id,
         entry.state,
         entry.branch,
         &entry.commit[..10.min(entry.commit.len())],
+        if entry.solo { " [solo]" } else { "" },
         releases,
         crate::report::age(took),
         if entry.note.is_empty() {

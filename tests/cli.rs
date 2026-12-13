@@ -6548,6 +6548,47 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn urgent_entry_lands_alone_before_waiting_regular_entries() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let a = branch_with(&project, "qa", "src/qa.txt", "a\n");
+    let b = branch_with(&project, "qb", "src/qb.txt", "b\n");
+    let urgent = branch_with(&project, "urgent", "src/urgent.txt", "urgent\n");
+    for dir in [&a, &b] {
+        let (added, code) = citrus_at(dir, queue_dir.path(), &["queue", "add"]);
+        assert_eq!(code, 0, "{added}");
+        assert_eq!(added["queue"]["solo"], false);
+    }
+    let (added, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "add", "--solo"]);
+    assert_eq!(code, 0, "{added}");
+    assert_eq!(added["queue"]["solo"], true);
+    drop(lock);
+
+    let (urgent, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{urgent}");
+    let (a, code) = citrus_at(&a, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{a}");
+    let (b, code) = citrus_at(&b, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{b}");
+    assert_eq!(a["queue"]["batch"], b["queue"]["batch"]);
+    assert_ne!(urgent["queue"]["batch"], a["queue"]["batch"]);
+    let merged = urgent["queue"]["merged"].as_str().unwrap();
+    let commit = a["queue"]["commit"].as_str().unwrap();
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", commit, merged])
+        .current_dir(project.root())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "regular entry landed before urgent");
+}
+
+#[test]
 fn the_queue_cancels_a_slow_combined_check_and_checks_both_halves() {
     let project = Project::new(
         r#"

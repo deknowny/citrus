@@ -591,10 +591,15 @@ impl Store {
         let mut client = crate::pool::connect(url)?;
         let current: bool = client
             .query_one(
-                // The newest object of SCHEMA: a schema without it is set up
+                // The latest schema addition: a schema without it is set up
                 // again (every statement there is idempotent).
-                "select exists (select 1 from pg_indexes
-                 where schemaname = $1 and indexname = 'work_tasks_held')",
+                "select exists (
+                     select 1 from pg_attribute a
+                     join pg_class c on c.oid = a.attrelid
+                     join pg_namespace n on n.oid = c.relnamespace
+                     where n.nspname = $1 and c.relname = 'queue'
+                       and a.attname = 'solo' and not a.attisdropped
+                 )",
                 &[&schema],
             )?
             .get(0);
@@ -630,6 +635,7 @@ impl Store {
              alter table work_tasks add column if not exists deferred_until bigint;
              alter table work_tasks add column if not exists after text not null default '';
              create index if not exists work_tasks_held on work_tasks (closed, deferred);
+             alter table queue add column if not exists solo boolean not null default false;
              commit;"
         ));
         client.execute("select pg_advisory_unlock(hashtext($1))", &[&schema])?;
@@ -1476,6 +1482,7 @@ pub struct QueueEntry {
     pub base: String,
     /// Units released after the merge, `unit[:bump]` separated by commas.
     pub releases: String,
+    pub solo: bool,
     pub state: String,
     pub note: String,
     pub batch: String,
@@ -1529,7 +1536,7 @@ impl QueueEntry {
     }
 }
 
-const QUEUE_SELECT: &str = "SELECT id, worktree, branch, agent, commit_sha, base, releases, state, note, batch, run, merged, started_releases, added, updated, ended FROM queue";
+const QUEUE_SELECT: &str = "SELECT id, worktree, branch, agent, commit_sha, base, releases, state, note, batch, run, merged, started_releases, added, updated, ended, solo FROM queue";
 
 fn queue_row(row: &Row) -> Result<QueueEntry> {
     Ok(QueueEntry {
@@ -1549,6 +1556,7 @@ fn queue_row(row: &Row) -> Result<QueueEntry> {
         added: row.get(13)?,
         updated: row.get(14)?,
         ended: row.get(15)?,
+        solo: row.get(16)?,
     })
 }
 
@@ -1559,17 +1567,17 @@ impl Store {
     /// conflicting or cancelled entry of the same commit back in the queue.
     pub fn queue_add(&self, entry: &QueueEntry, retry: bool) -> Result<(QueueEntry, bool)> {
         let inserted = self.conn.execute(
-            "INSERT INTO queue (id, worktree, branch, agent, commit_sha, base, releases, state, note, added, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', '', ?8, ?8)
+            "INSERT INTO queue (id, worktree, branch, agent, commit_sha, base, releases, state, note, added, updated, solo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', '', ?8, ?8, ?9)
              ON CONFLICT (worktree, commit_sha, base) DO NOTHING",
-            params![entry.id, entry.worktree, entry.branch, entry.agent, entry.commit, entry.base, entry.releases, entry.added],
+            params![entry.id, entry.worktree, entry.branch, entry.agent, entry.commit, entry.base, entry.releases, entry.added, entry.solo],
         )? == 1;
         if !inserted && retry {
             self.conn.execute(
                 "UPDATE queue SET state = 'queued', note = 'queued again', batch = '', run = '', releases = ?4,
-                     updated = ?5, ended = NULL
+                     updated = ?5, ended = NULL, solo = solo OR ?6
                  WHERE worktree = ?1 AND commit_sha = ?2 AND base = ?3 AND state IN ('failed', 'conflict', 'cancelled')",
-                params![entry.worktree, entry.commit, entry.base, entry.releases, now() as i64],
+                params![entry.worktree, entry.commit, entry.base, entry.releases, now() as i64, entry.solo],
             )?;
         }
         let stored = self

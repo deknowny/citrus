@@ -731,6 +731,9 @@ enum QueueAction {
         /// Queue a failed, conflicting or cancelled commit again.
         #[arg(long)]
         retry: bool,
+        /// Check this urgent entry alone in the next batch; let the active batch finish.
+        #[arg(long)]
+        solo: bool,
         /// The tracked work this lands (`citrus work new`): it follows the entry
         /// (and a later entry of this worktree).
         #[arg(long)]
@@ -3323,7 +3326,7 @@ fn integrate_through_queue(
     }
     let mut submission = Some(queue::lock_submission(&context.repo.state_dir())?);
     let source = queue::prepare_add(context, base, &mut submission)?;
-    let (entry, _) = queue::add(context, source, &releases, false)?;
+    let (entry, _) = queue::add(context, source, &releases, false, false)?;
     drop(submission);
     if !json {
         println!("queued {}", queue::describe(&entry));
@@ -3407,6 +3410,7 @@ fn queue_command(
             wait,
             wait_release,
             retry,
+            solo,
             task,
         } => {
             let releases = queue::parse_releases(context, &release)?;
@@ -3423,7 +3427,7 @@ fn queue_command(
                 ensure_open(&context.board()?.work_resolve(&tracked.id)?)?;
             }
             let previous = context.store.queue_of(&here)?;
-            let (entry, inserted) = queue::add(context, source, &releases, retry)?;
+            let (entry, inserted) = queue::add(context, source, &releases, retry, solo)?;
             match tracked {
                 Some(tracked) => link_queue_entry(context, &tracked.id, &entry)?,
                 // A new entry carries on for the task of this worktree's
@@ -3458,7 +3462,8 @@ fn queue_command(
             if !inserted && !json {
                 println!("already queued (the same commit):");
             }
-            if !entry.settled()
+            if !entry.solo
+                && !entry.settled()
                 && let Err(error) = batch::queue_hint(context, &entry)
             {
                 eprintln!("citrus: batch hint unavailable: {error:#}");
