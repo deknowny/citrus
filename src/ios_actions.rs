@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::swiftbuild::{CACHE_LIMIT_BYTES, FileStamp, Store, field};
+use crate::swiftbuild::{FileStamp, Store, field};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -703,7 +703,9 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     };
     let _lease = cache.lock()?;
     cache.clear_scratch()?;
-    let (mut cache_bytes, mut evicted) = cache.prune(CACHE_LIMIT_BYTES)?;
+    // Same budget as the ios_artifacts cache category (CITRUS_CACHE_IOS_ARTIFACTS_GIB).
+    let limit = crate::worktree_cache::category_limit("ios_artifacts");
+    let (mut cache_bytes, mut evicted) = cache.prune(limit)?;
     let build = Build {
         root: &root,
         plan: &plan,
@@ -718,7 +720,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     });
     cache.clear_scratch()?;
     if build.stored_outputs.load(Ordering::Relaxed) {
-        let (bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
+        let (bytes, removed) = cache.prune(limit)?;
         cache_bytes = bytes;
         evicted += removed;
     }
