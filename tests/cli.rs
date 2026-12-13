@@ -6724,7 +6724,8 @@ fi
     wait_for_lane("blocker", "running");
 
     let waiter = |label: &str, priority: &str| {
-        command()
+        let mut waiter = command();
+        waiter
             .args([
                 "lane",
                 "run",
@@ -6740,9 +6741,13 @@ fi
                 "sh",
                 label,
             ])
-            .arg(&order)
-            .spawn()
-            .unwrap()
+            .arg(&order);
+        // Release priority comes from a release (a self-declared one is an
+        // owner build).
+        if priority == "release" {
+            waiter.env("CITRUS_RELEASE_ID", "rel-test");
+        }
+        waiter.spawn().unwrap()
     };
     let mut agent = waiter("agent", "agent-check");
     wait_for_lane("agent", "waiting");
