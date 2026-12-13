@@ -17,7 +17,6 @@ name = "citrus"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 # Check bodies in the embedded VM with native Unix process groups.
 hrust = { git = "https://github.com/deknowny/hrust", rev = "909baeaab2a40a988b1313cf2d38a6fdfaf3c52b", features = ["unix-process"] }

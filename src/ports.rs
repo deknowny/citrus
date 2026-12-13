@@ -6,7 +6,7 @@
 //! that mention an old port (`--url KEY=NAME`) follow it. A name ending in `+`
 //! is appended when the file does not have it.
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::net::TcpListener;
 use std::path::Path;

@@ -435,7 +435,7 @@ pub fn dead_globs(project: &Project, root: &Path) -> Vec<Error> {
 
 /// Execute one step in `root`; the process inherits stdout/stderr.
 /// `stdout_to_stderr` keeps a JSON answer on stdout clean while steps print.
-pub fn execute(step: &Step, root: &Path, stdout_to_stderr: bool) -> anyhow::Result<i32> {
+pub fn execute(step: &Step, root: &Path, stdout_to_stderr: bool) -> crate::error::Result<i32> {
     execute_env(step, root, stdout_to_stderr, &[])
 }
 
@@ -506,13 +506,13 @@ pub fn execute_env(
     root: &Path,
     stdout_to_stderr: bool,
     extra: &[(String, String)],
-) -> anyhow::Result<i32> {
+) -> crate::error::Result<i32> {
     let deadline = |seconds: u64| Instant::now() + Duration::from_secs(seconds);
     match &step.work {
         Work::Process { argv, env, .. } => {
             let (program, args) = argv
                 .split_first()
-                .ok_or_else(|| anyhow::anyhow!("empty command"))?;
+                .ok_or_else(|| crate::error::anyhow!("empty command"))?;
             let mut command = std::process::Command::new(program);
             command
                 .args(args)
@@ -615,7 +615,7 @@ pub fn execute_env(
             )
         }
         Work::Script { item, .. } => {
-            anyhow::bail!(
+            crate::error::bail!(
                 "Cannot execute legacy Citrus script {item}; migrate the project to citrus.hrs and rerun the check"
             );
         }

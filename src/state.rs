@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::manifest::now;
@@ -724,7 +724,7 @@ impl Store {
         self.conn.transaction(|tx| {
             // One lock taker at a time for this environment.
             tx_execute(tx, "SELECT pg_advisory_xact_lock(hashtext(?1))", params![environment])
-                .or_else(|_| Ok::<usize, anyhow::Error>(0))?;
+                .or_else(|_| Ok::<usize, crate::error::Error>(0))?;
             let holder: Option<(String, String)> = tx
                 .query_opt(
                     &sql("SELECT l.release, COALESCE(r.state, 'gone') FROM environment_locks l LEFT JOIN releases r ON r.id = l.release
@@ -914,7 +914,7 @@ impl Store {
             (&mut info.evidence, &change.evidence),
         ] {
             if let Some(value) = value {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     value.chars().count() <= 1000
                         && !value
                             .chars()
@@ -928,7 +928,7 @@ impl Store {
             info.blocked.clear();
             info.needs.clear();
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             info.blocked.is_empty() == info.needs.is_empty(),
             "a blocker names both the blocked action (--blocked) and what it needs (--needs)"
         );
@@ -980,7 +980,7 @@ impl Store {
         revision: i64,
         owner: &str,
     ) -> Result<Agreement> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !key.is_empty()
                 && key.len() <= 64
                 && key
@@ -990,7 +990,7 @@ impl Store {
             "an agreement key is a short lowercase slug"
         );
         let [terms, reopen, evidence] = content;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !terms.trim().is_empty() && !reopen.trim().is_empty() && !evidence.trim().is_empty(),
             "an agreement keeps its terms, when to reopen it and the evidence of the decision"
         );
@@ -1006,7 +1006,7 @@ impl Store {
             return Ok(previous.clone());
         }
         let current = previous.as_ref().map_or(0, |previous| previous.revision);
-        anyhow::ensure!(
+        crate::error::ensure!(
             revision == current,
             "agreement {key} is at revision {current}: read it (citrus tasks) and pass --revision {current}"
         );
@@ -1036,7 +1036,7 @@ impl Store {
                 current
             ],
         )?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             changed == 1,
             "agreement {key} changed meanwhile: read it again"
         );
@@ -1636,7 +1636,7 @@ impl Store {
     }
 
     pub fn queue_set(&self, id: &str, field: &str, value: &str) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(field, "batch" | "run" | "merged" | "started_releases"),
             "not a queue field: {field}"
         );
@@ -1868,7 +1868,7 @@ impl Store {
     /// task), a linked GitHub issue (`owner/repo#12`) or a unique prefix.
     pub fn work_resolve(&self, reference: &str) -> Result<WorkTask> {
         let reference = reference.trim();
-        anyhow::ensure!(
+        crate::error::ensure!(
             !reference.is_empty(),
             "name a task: its id, card or a prefix"
         );

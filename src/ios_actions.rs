@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use crate::error::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -714,7 +714,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     };
     let result = waves.iter().try_fold(Vec::new(), |mut reports, wave| {
         reports.extend(build.run_wave(wave, jobs.max(1))?);
-        Ok::<_, anyhow::Error>(reports)
+        Ok::<_, crate::error::Error>(reports)
     });
     cache.clear_scratch()?;
     if build.stored_outputs.load(Ordering::Relaxed) {

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
 
-use anyhow::{Result, bail};
+use crate::error::{Result, bail};
 use serde::Serialize;
 
 use crate::exec::Context;

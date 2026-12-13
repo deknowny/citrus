@@ -4,7 +4,7 @@
 //! repository's own remote, queues one row per check, and follows the lines
 //! the agents' executors print (the runner protocol).
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use crate::pg::Client;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
@@ -1713,7 +1713,7 @@ fn serve(
             Ordering::SeqCst,
         );
         if let Some(error) = fatal.lock().unwrap().take() {
-            break Err(anyhow::anyhow!(error));
+            break Err(crate::error::anyhow!(error));
         }
         if !workers.is_empty() {
             idle_since = Instant::now();
@@ -3278,7 +3278,7 @@ fn check_binary(bytes: &[u8], commit: &str, platform: &str) -> Result<()> {
     // A build holds its version text more than once (clap's and its own):
     // every one names the same commit.
     let versions = embedded_versions(bytes);
-    anyhow::ensure!(!versions.is_empty(), "the file carries no Citrus version");
+    crate::error::ensure!(!versions.is_empty(), "the file carries no Citrus version");
     if let Some(other) = versions
         .iter()
         .find(|version| !version.ends_with(&format!("({commit})")))
@@ -3286,7 +3286,7 @@ fn check_binary(bytes: &[u8], commit: &str, platform: &str) -> Result<()> {
         bail!("the build is {other}, not {commit}");
     }
     if let Some(found) = binary_platform(bytes) {
-        anyhow::ensure!(
+        crate::error::ensure!(
             found == platform,
             "the build is for {found}, not {platform}"
         );

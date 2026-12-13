@@ -2,7 +2,7 @@
 //! build in the Git common directory's cache or the pool, and builds it
 //! once on cache miss. `citrus self pin` changes the pinned commit.
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

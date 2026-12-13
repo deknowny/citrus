@@ -41,7 +41,7 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Instant, SystemTime};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use crate::error::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -322,7 +322,7 @@ impl FileStamp {
         } else {
             path.symlink_metadata()?
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             metadata.is_file(),
             "not a regular artifact: {}",
             path.display()

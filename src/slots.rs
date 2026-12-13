@@ -9,7 +9,7 @@
 //! stay and Cargo rebuilds exactly what changed, and what Cargo baked into the
 //! artifacts is always the tree it is looking at.
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};

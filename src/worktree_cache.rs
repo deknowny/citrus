@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -72,7 +72,7 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
     }
     if matches!(kind, Kind::Xcode) {
         let version = Command::new("xcodebuild").arg("-version").output()?;
-        anyhow::ensure!(version.status.success(), "xcodebuild -version failed");
+        crate::error::ensure!(version.status.success(), "xcodebuild -version failed");
         field(&version.stdout);
         for var in [
             "DEVELOPER_DIR",
@@ -548,7 +548,7 @@ fn run_cached(kind: Kind, data: &Path, program: &OsString, args: &[OsString]) ->
             command.env("CARGO_TARGET_DIR", data);
         }
         Kind::Xcode => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 Path::new(program)
                     .file_name()
                     .is_some_and(|p| p == "xcodebuild")

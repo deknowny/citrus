@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 
 use crate::manifest::{Manifest, fingerprint, now};
 use crate::plan;
@@ -114,7 +114,7 @@ impl BoardConfig {
         } else {
             crate::model::load(&repo.root)
         };
-        let Some((project, sources)) = loaded.map_err(anyhow::Error::msg)? else {
+        let Some((project, sources)) = loaded.map_err(crate::error::Error::msg)? else {
             return Ok(None);
         };
         let config = Self {
@@ -168,7 +168,7 @@ impl Context {
                     ),
                     None => config.profiles.first().cloned(),
                 };
-                Ok::<_, anyhow::Error>(crate::model::Project {
+                Ok::<_, crate::error::Error>(crate::model::Project {
                     work_board: config.work_board,
                     ..Default::default()
                 })
@@ -189,7 +189,7 @@ impl Context {
     pub fn open(profile: Option<String>) -> Result<Context> {
         let mut repo = Repo::discover()?;
         let (manifest, project) = match crate::model::load(&repo.root)
-            .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
+            .map_err(|rendered| crate::error::anyhow!("{rendered}"))?
         {
             // `citrus.ci` is the whole configuration; without it, generic defaults.
             Some((project, sources)) => {

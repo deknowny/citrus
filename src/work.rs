@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
-use anyhow::{Result, bail, ensure};
+use crate::error::{Result, bail, ensure};
 use serde::Serialize;
 
 use crate::exec::Context;
@@ -33,7 +33,7 @@ pub fn step_rank(step: &str) -> usize {
 /// `90`, `90s`, `15m`, `2h`, `1d` in seconds.
 pub fn parse_duration(text: &str) -> Result<i64> {
     let text = text.trim();
-    let wrong = || anyhow::anyhow!("a duration is a number with s, m, h or d: {text}");
+    let wrong = || crate::error::anyhow!("a duration is a number with s, m, h or d: {text}");
     let (number, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
         Some(at) => text.split_at(at),
         None => (text, "s"),
@@ -910,7 +910,7 @@ const UNTIL_FORMS: &str =
 /// `parse_until` with the zone local times are read in.
 pub fn parse_until_in(text: &str, at: i64, zone: &crate::tz::Zone) -> Result<i64> {
     let text = text.trim();
-    let wrong = || anyhow::anyhow!("--until is {UNTIL_FORMS}: {text}");
+    let wrong = || crate::error::anyhow!("--until is {UNTIL_FORMS}: {text}");
     let until = if text.contains(':') {
         let (clock, utc) = match text.strip_suffix(['Z', 'z']) {
             Some(clock) => (clock, true),
@@ -947,7 +947,7 @@ pub fn parse_until_in(text: &str, at: i64, zone: &crate::tz::Zone) -> Result<i64
 
 /// `2027-01-15` as a day number.
 fn parse_date(text: &str) -> Result<i64> {
-    let wrong = || anyhow::anyhow!("a date is 2027-01-15: {text}");
+    let wrong = || crate::error::anyhow!("a date is 2027-01-15: {text}");
     let mut parts = text.splitn(3, '-');
     let mut next = || parts.next().ok_or_else(wrong);
     let year: i64 = next()?.parse().map_err(|_| wrong())?;

@@ -217,7 +217,7 @@ fn definitions(context: &Context, files: &[String]) -> Option<Vec<String>> {
     )
 }
 
-fn defined(definitions: &Option<Vec<String>>, name: &str) -> anyhow::Result<bool> {
+fn defined(definitions: &Option<Vec<String>>, name: &str) -> crate::error::Result<bool> {
     let Some(texts) = definitions else {
         return Ok(true);
     };

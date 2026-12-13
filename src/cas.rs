@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use crate::tempfile::{NamedTempFile, tempdir_in};
@@ -122,7 +122,7 @@ impl Cas {
                 return Ok(());
             }
             if known.is_some() && hash(path)? != digest {
-                anyhow::bail!("output changed while caching");
+                crate::error::bail!("output changed while caching");
             }
             let tmp = tempdir_in(path.parent().unwrap())?;
             let copy = tmp.path().join("clone");
@@ -185,7 +185,7 @@ fn inside(path: &Path, target: &Path) -> Result<()> {
             Component::CurDir => (),
             Component::Normal(_) => depth += 1,
             Component::ParentDir if depth > 0 => depth -= 1,
-            _ => anyhow::bail!("link escapes output directory"),
+            _ => crate::error::bail!("link escapes output directory"),
         }
     }
     Ok(())

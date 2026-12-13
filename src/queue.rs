@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use serde_json::Value;
 
 use crate::exec::Context;
@@ -945,7 +945,7 @@ fn check(
     let code = child.wait()?.code().unwrap_or(-1);
     let text = reader
         .join()
-        .map_err(|_| anyhow::anyhow!("batch result reader stopped"))??;
+        .map_err(|_| crate::error::anyhow!("batch result reader stopped"))??;
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if timed_out {
         return Ok(Outcome {

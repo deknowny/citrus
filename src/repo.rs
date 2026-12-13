@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 
 use crate::config::Config;
 use crate::manifest::Receipts;
@@ -183,7 +183,7 @@ pub fn private_dir(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)
-        .map_err(|error| anyhow::anyhow!("create {}: {error}", path.display()))
+        .map_err(|error| crate::error::anyhow!("create {}: {error}", path.display()))
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
