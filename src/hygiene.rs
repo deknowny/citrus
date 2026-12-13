@@ -323,8 +323,10 @@ mod tests {
     #[test]
     fn a_target_over_its_cap_loses_incremental_data_and_the_total_cap_empties_the_oldest() {
         let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("slots/repo/0/cache/cargo-target");
-        let b = dir.path().join("slots/repo/1/cache/cargo-target");
+        // Use shared targets to test eviction order independently of slot
+        // lock contention. Held slots have a separate test below.
+        let a = dir.path().join("shared/old/cargo-target");
+        let b = dir.path().join("shared/new/cargo-target");
         file(&a.join("debug/incremental/c/s/data"), 200_000);
         file(&a.join("debug/deps/liba.rlib"), 200_000);
         file(&b.join("debug/deps/libb.rlib"), 200_000);
@@ -336,9 +338,9 @@ mod tests {
             per_target: single_target,
             total: single_target,
         };
-        prune_until_removed(dir.path(), limits, &a.join("debug/deps/liba.rlib"));
+        prune(dir.path(), limits);
         assert!(!a.join("debug/incremental").exists(), "over its own cap");
-        // Slot 0 is the older one: its build directory is emptied, slot 1's stays.
+        // The older target is emptied and the newer target stays.
         assert!(!a.join("debug/deps/liba.rlib").exists());
         assert!(a.exists(), "the directory itself stays for the next build");
         assert!(b.join("debug/deps/libb.rlib").exists());
