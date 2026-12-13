@@ -3,7 +3,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 const MIB: usize = 1 << 20;
@@ -576,6 +576,225 @@ pub(super) fn run_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()>
     Ok(())
 }
 
+/// The owner's Docker Desktop, reached through the relay in the owner's
+/// session, runs a Docker offer instead of a Lima VM (owner, hub 20462).
+pub(super) fn run_desktop_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()> {
+    let socket = Path::new(relay::SOCKET);
+    if !socket.exists() {
+        return Ok(());
+    }
+    let owner = relay::owner().context("missing Docker Desktop owner")?;
+    let home = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
+    let cache = home.join("cache");
+    ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
+    let mut c = pool::borrowed_connection(url)?;
+    if !c
+        .query_one("select borrowed.vm_available()", &[])?
+        .get::<_, bool>(0)
+    {
+        return Ok(());
+    }
+    // Docker Desktop may be quit or asleep: claim nothing it cannot run.
+    if !relay::ping(socket) {
+        return Ok(());
+    }
+    let eligible = || runtime_eligible(raw) && !native::draining();
+    ensure!(eligible(), "became ineligible before Docker claim");
+    let Some(value) = c
+        .query_one("select borrowed.take_vm($1,$2)", &[&raw, &version()])?
+        .get::<_, Option<serde_json::Value>>(0)
+    else {
+        return Ok(());
+    };
+    let lease: Lease = serde_json::from_value(value)?;
+    let slot = native::Slot {
+        index: 0,
+        limit,
+        share,
+    };
+    let job = Job {
+        native: Some(slot),
+        ticket: lease.ticket.clone(),
+        files: BTreeMap::new(),
+        argv: Vec::new(),
+    };
+    let start = Instant::now();
+    let action = execute_desktop(&mut c, &job, &lease, &owner, &cache, raw, slot, start)
+        .unwrap_or_else(|error| {
+            log(&format!("docker lease returned: {error:#}"));
+            "return"
+        });
+    remove_containers(&lease.ticket);
+    diagnostics::job(&mut c, &job, "executor", action);
+    let verdict = report(&mut c, &job, action, start);
+    c.query_one("select borrowed.vm_offline()", &[])?;
+    verdict?;
+    Ok(())
+}
+
+fn docker() -> Command {
+    let mut cmd = Command::new("/Applications/Docker.app/Contents/Resources/bin/docker");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("DOCKER_HOST", format!("unix://{}", relay::SOCKET))
+        .env(
+            "DOCKER_CONFIG",
+            std::env::temp_dir().join("citrus-docker-config"),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// A preempted job is killed with its Docker client; its containers are not.
+fn remove_containers(ticket: &str) {
+    let Ok(listing) = docker()
+        .args(["ps", "-aq", "--filter"])
+        .arg(format!("label=citrus.borrowed.ticket={ticket}"))
+        .stdout(Stdio::piped())
+        .output()
+    else {
+        return;
+    };
+    let ids: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+        .split_whitespace()
+        .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    if !ids.is_empty() {
+        let _ = docker().args(["rm", "-f"]).args(ids).status();
+    }
+}
+
+/// The work directory must be shared by Docker Desktop (/private is by
+/// default; /Users is not after the owner removes it) and readable by its
+/// file server, which runs as the owner. Files it creates stay removable.
+fn desktop_work(owner: &str) -> Result<tempfile::TempDir> {
+    let work = tempfile::Builder::new()
+        .prefix("citrus-docker.")
+        .tempdir_in("/private/tmp")?;
+    let rights = "read,write,append,execute,delete,delete_child,readattr,writeattr,\
+                  readextattr,writeextattr,readsecurity,file_inherit,directory_inherit";
+    for user in [owner, "citrus"] {
+        ensure!(
+            Command::new("/bin/chmod")
+                .args(["+a", &format!("user:{user} allow {rights}")])
+                .arg(work.path())
+                .status()?
+                .success(),
+            "cannot share the Docker work directory"
+        );
+    }
+    fs::create_dir(work.path().join("home"))?;
+    Ok(work)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_desktop(
+    c: &mut Client,
+    job: &Job,
+    lease: &Lease,
+    owner: &str,
+    cache: &Path,
+    raw: i32,
+    slot: native::Slot,
+    start: Instant,
+) -> Result<&'static str> {
+    for id in [&lease.head, &lease.pin] {
+        ensure!(
+            id.len() == 40 && id.bytes().all(|n| n.is_ascii_hexdigit()),
+            "invalid Docker git id"
+        );
+    }
+    for value in [&lease.target, &lease.profile] {
+        ensure!(
+            !value.starts_with('-')
+                && value
+                    .bytes()
+                    .all(|n| n.is_ascii_alphanumeric() || b"._-".contains(&n)),
+            "invalid Docker target or profile"
+        );
+    }
+    let input = tempfile::tempdir_in(cache)?;
+    let cpus = slot
+        .sample(1)
+        .filter(|n| *n > 0)
+        .context("Docker job preempted before download")?;
+    for (name, digest) in [
+        ("tree.pack", &lease.pack),
+        ("citrus", &lease.exe),
+        ("assets.tar", &lease.assets),
+    ] {
+        native::blob(c, job, digest, &input.path().join(name), cpus, start, slot)?;
+    }
+    let work = desktop_work(owner)?;
+    let exe = work.path().join("citrus");
+    fs::copy(input.path().join("citrus"), &exe)?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o555))?;
+    let mut output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(input.path().join("executor.log"))?;
+    let data = std::env::var("HOME")?;
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command
+        .current_dir(work.path())
+        .env_clear()
+        .env("USER", "citrus")
+        .env("HOME", work.path().join("home"))
+        .env("TMPDIR", work.path())
+        .env(
+            "PATH",
+            "/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+        .env("DOCKER_HOST", format!("unix://{}", relay::SOCKET))
+        .env("DOCKER_CONFIG", work.path().join("home/.docker"));
+    for (k, v) in [
+        ("ROOT", root()?),
+        ("DATA", PathBuf::from(data)),
+        ("WORK", work.path().to_owned()),
+        ("INPUT", input.path().to_owned()),
+        ("RELAY", PathBuf::from(relay::RUN)),
+    ] {
+        command.arg("-D").arg(format!("{k}={}", v.display()));
+    }
+    command
+        .args(["-p", include_str!("../scripts/borrowed/runtime-docker.sb")])
+        .args([
+            "/bin/bash",
+            "-c",
+            include_str!("../scripts/borrowed/runtime-desktop-job.sh"),
+            "citrus-docker",
+            &lease.head,
+            &lease.pin,
+            &lease.target,
+            &lease.profile,
+        ])
+        .arg(if raw == 13 { "8" } else { "4" })
+        .arg(&lease.ticket)
+        .arg(input.path())
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .process_group(0);
+    let status = guarded(c, job, cpus, start, command, |group| {
+        if runtime_eligible(raw) && !native::draining() {
+            slot.sample(group)
+        } else {
+            None
+        }
+    })?;
+    match status.and_then(|status| status.code()) {
+        Some(0) => Ok("pass"),
+        code => {
+            let _ = native::log_tail(&mut output);
+            Ok(if code == Some(78) { "fail" } else { "return" })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_job(
     c: &mut Client,
@@ -693,6 +912,83 @@ mod tests {
         assert!(manifest(listing.replace("limactl", "../limactl").as_bytes(), 1).is_err());
         assert!(manifest(listing.replace(" 42 ", " 2147483648 ").as_bytes(), 1).is_err());
         assert!(manifest(format!("{listing}extra\n").as_bytes(), 1).is_err());
+    }
+
+    /// The Docker job reaches only the relay socket; other sockets and the
+    /// agent's data stay closed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn docker_profile_opens_only_the_relay_socket() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let (relay, other, work, input, data) = (
+            base.join("relay"),
+            base.join("other"),
+            base.join("work"),
+            base.join("input"),
+            base.join("data"),
+        );
+        for dir in [&relay, &other, &work, &input, &data] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(data.join("secret"), "x").unwrap();
+        let _a = std::os::unix::net::UnixListener::bind(relay.join("docker.sock")).unwrap();
+        let _b = std::os::unix::net::UnixListener::bind(other.join("docker.sock")).unwrap();
+        let run = |script: &str| {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args(["-D", &format!("ROOT={}", base.join("root").display())])
+                .args(["-D", &format!("DATA={}", data.display())])
+                .args(["-D", &format!("WORK={}", work.display())])
+                .args(["-D", &format!("INPUT={}", input.display())])
+                .args(["-D", &format!("RELAY={}", relay.display())])
+                .args(["-p", include_str!("../scripts/borrowed/runtime-docker.sb")])
+                .args(["/usr/bin/perl", "-MIO::Socket::UNIX", "-e", script])
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let connect = |path: &Path| {
+            format!(
+                "IO::Socket::UNIX->new(Peer=>q{{{}}}) or die $!",
+                path.join("docker.sock").display()
+            )
+        };
+        let (_, stderr) = run("1");
+        if stderr.contains("sandbox_apply") {
+            return;
+        }
+        assert!(run(&connect(&relay)).0);
+        assert!(!run(&connect(&other)).0);
+        assert!(
+            !run(&format!(
+                "open(F, q{{{}}}) or die",
+                data.join("secret").display()
+            ))
+            .0
+        );
+        assert!(
+            run(&format!(
+                "open(F, q{{>{}}}) or die",
+                work.join("x").display()
+            ))
+            .0
+        );
+    }
+
+    #[test]
+    fn desktop_job_script_parses() {
+        let status = Command::new("/bin/bash")
+            .args([
+                "-n",
+                "-c",
+                include_str!("../scripts/borrowed/runtime-desktop-job.sh"),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     /// Lima lstat()s every ancestor of LIMA_HOME (`lstat /Users: operation

@@ -1,0 +1,13 @@
+(version 1)
+(allow default)
+(deny network* file-write* process-info* signal)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath (param "ROOT")) (subpath (param "DATA")))
+(allow file-read* (subpath (param "INPUT")))
+(allow file-read* file-write* (subpath (param "WORK")))
+(allow file-write* (literal "/dev/null"))
+(allow file-read-metadata (path-ancestors (param "WORK")) (path-ancestors (param "INPUT")))
+; Docker Desktop of the owner, through the relay in the owner's session, and nothing else.
+(allow network-outbound (remote unix-socket (subpath (param "RELAY"))))
+(deny mach-lookup (global-name "com.apple.securityd"))

@@ -980,6 +980,9 @@ enum PoolAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Relay the owner's Docker Desktop socket to the borrowed agent user.
+    #[command(hide = true)]
+    BorrowedRelay,
     /// Offer preemptible, restricted macOS slots.
     Borrowed {
         /// Maximum Cargo jobs. The active-user limit is always at most eight.
@@ -1259,6 +1262,7 @@ fn metrics(pool: &pool::Overview) {
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
         Some(PoolAction::BorrowedTask { args }) => return borrowed::release::task(args),
+        Some(PoolAction::BorrowedRelay) => return borrowed::relay::serve(),
         Some(PoolAction::Borrowed {
             check,
             share,

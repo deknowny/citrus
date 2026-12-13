@@ -75,11 +75,13 @@ pub(super) fn draining() -> bool {
 
 pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
     let runtime_enabled = root()?.join("runtime-enabled").is_file();
+    // Docker Desktop lent by the owner replaces the Lima VM when its relay is installed.
+    let desktop = Path::new(super::relay::DIR).join("owner").is_file();
     // A VM has the parent's full admission budget and is never run with a
     // native check. The guard extends through claiming and returning a lease.
     let admission = std::sync::RwLock::new(());
     std::thread::scope(|scope| {
-        if runtime_enabled {
+        if runtime_enabled || desktop {
             scope.spawn(|| {
                 let mut next_stage = Instant::now();
                 let mut next_job = Instant::now();
@@ -87,7 +89,8 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                     if let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
                         && let Ok(_exclusive) = admission.try_write()
                     {
-                        if Instant::now() >= next_stage {
+                        let lent = desktop && Path::new(super::relay::SOCKET).exists();
+                        if !lent && runtime_enabled && Instant::now() >= next_stage {
                             if let Err(error) =
                                 runtime::stage_and_test(url, raw, || runtime::runtime_eligible(raw))
                             {
@@ -96,7 +99,12 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                             next_stage = Instant::now() + Duration::from_secs(120);
                         }
                         if Instant::now() >= next_job {
-                            if let Err(error) = runtime::run_job(url, raw, share, limit) {
+                            let result = if lent {
+                                runtime::run_desktop_job(url, raw, share, limit)
+                            } else {
+                                runtime::run_job(url, raw, share, limit)
+                            };
+                            if let Err(error) = result {
                                 log(&format!("runtime job aborted: {error:#}"));
                             }
                             next_job = Instant::now() + Duration::from_secs(20);
