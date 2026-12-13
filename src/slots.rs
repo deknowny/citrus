@@ -593,6 +593,23 @@ mod tests {
     /// open lock until it execs, and a slot dropped meanwhile stays locked.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// A child another test just forked holds copies of our descriptors
+    /// (and their flocks) until it execs: retry briefly.
+    fn soon<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+        for _ in 0..50 {
+            if let Some(value) = attempt() {
+                return Some(value);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Wait until slot `index` under `dir` is free again.
+    fn settle(dir: &Path, index: usize) {
+        drop(soon(|| hold(&dir.join(index.to_string())).unwrap()));
+    }
+
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL
             .lock()
@@ -872,6 +889,8 @@ mod tests {
         assert_eq!((a.index, b.index), (0, 1));
         drop(a);
         drop(b);
+        settle(dir.path(), 0);
+        settle(dir.path(), 1);
         // Slot 0 is free and lower, but slot 1 ran "platform" last.
         let again = claim(dir.path(), 3, "platform").unwrap();
         assert_eq!(again.index, 1);
@@ -922,7 +941,7 @@ mod tests {
         assert!(hold(&dir.path().join("0")).unwrap().is_none());
         assert!(hold(&dir.path().join("1")).unwrap().is_some());
         drop(slot);
-        let trim = hold(&dir.path().join("0")).unwrap();
+        let trim = soon(|| hold(&dir.path().join("0")).unwrap());
         assert!(trim.is_some());
         // And a batch does not get a slot a trim holds.
         assert_eq!(claim(dir.path(), 2, "a").unwrap().index, 1);
