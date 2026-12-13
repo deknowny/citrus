@@ -6958,6 +6958,19 @@ fn tracked_work_follows_its_queue_entry_to_the_release() {
     assert!(stuck["stuck"].as_array().unwrap().is_empty(), "{stuck}");
 }
 
+#[test]
+fn queue_and_release_history_use_persisted_state_without_compiling_config() {
+    let project = Project::new("");
+    project.write("citrus.hrs", "invalid project configuration {");
+    let (queue, code) = project.json(&["queue", "list"]);
+    assert_eq!(code, 0, "{queue}");
+    assert_eq!(queue["queue"], serde_json::json!([]));
+    let (history, code) = project.json(&["release", "history", "my_unit"]);
+    assert_eq!(code, 0, "{history}");
+    assert_eq!(history["unit"], "my-unit");
+    assert_eq!(history["releases"], serde_json::json!([]));
+}
+
 /// A fork whose tasks live on another repository's board (`#![work_board]`).
 fn fork_of(board_origin: &Path) -> Project {
     let fork = release_project();
@@ -7034,6 +7047,18 @@ fn a_forks_queue_and_releases_move_the_boards_task() {
             .unwrap()
             .iter()
             .any(|task| task["id"] == "t-fork-hand"),
+        "{listed}"
+    );
+    let (fresh, code) = board.json(&["work", "new", "After first list", "--id", "after-list"]);
+    assert_eq!(code, 0, "{fresh}");
+    let (listed, code) = at(&["works"]);
+    assert_eq!(code, 0, "{listed}");
+    assert!(
+        listed["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == "t-after-list"),
         "{listed}"
     );
 

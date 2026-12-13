@@ -110,6 +110,13 @@ class Reclaim(unittest.TestCase):
                             gc.main()
                         bazel.assert_called_once_with(False)
 
+    def test_retired_slot_names(self):
+        digest = "a" * 32
+        self.assertTrue(gc.retired_slot_name(f".retired-{digest}-42", digest))
+        self.assertTrue(gc.retired_slot_name(f"{digest}.retired-42", digest))
+        self.assertFalse(gc.retired_slot_name(f"{digest}.retired-42.old", digest))
+        self.assertFalse(gc.retired_slot_name(f"{'b' * 32}.retired-42", digest))
+
     def test_links_and_active_bazel_base(self):
         path = self.tree / "target"
         path.symlink_to(self.repo)

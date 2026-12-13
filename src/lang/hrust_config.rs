@@ -659,11 +659,11 @@ fn program(
     Ok(Program { items, inner })
 }
 
-pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), String> {
+fn evaluate_config(root: &Path, revision: Option<&str>) -> Result<(Registry, Sources), String> {
     let source = read_source(root, revision, Path::new(FILE))?;
     let checkout = root.to_path_buf();
     let rev = revision.map(str::to_owned);
-    let (mut registry, mut sources) = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("hrust-config".into())
         .stack_size(256 << 20)
         .spawn(move || {
@@ -682,7 +682,41 @@ pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), S
         })
         .map_err(|error| format!("cannot start the hrust configuration thread: {error}"))?
         .join()
-        .map_err(|_| format!("{FILE}: the hrust configuration thread panicked"))??;
+        .map_err(|_| format!("{FILE}: the hrust configuration thread panicked"))?
+}
+
+pub fn load_board(root: &Path) -> Result<(Project, Sources), String> {
+    let (registry, sources) = evaluate_config(root, None)?;
+    let mut project = Project::default();
+    for declaration in registry.declarations {
+        if matches!(declaration.kind, Kind::Profile) {
+            project.profiles.push(compile::dash(&declaration.name));
+        }
+    }
+    for attr in registry
+        .options
+        .iter()
+        .filter(|attr| attr.name == "work_board")
+    {
+        // The ci::work_board host function supplies one named string literal.
+        let [(Some(key), Expr::Str(parts, _))] = attr.args.as_slice() else {
+            unreachable!("work board host signature");
+        };
+        let [StrPart::Lit(value)] = parts.as_slice() else {
+            unreachable!("work board host literal");
+        };
+        project.work_board = Some(
+            compile::work_board_schema(attr.span, [key.as_str()], |name| {
+                (name == key).then_some(value.as_str())
+            })
+            .map_err(|error| sources.render(&error))?,
+        );
+    }
+    Ok((project, sources))
+}
+
+pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), String> {
+    let (mut registry, mut sources) = evaluate_config(root, revision)?;
     let delivery = std::mem::take(&mut registry.delivery);
     let tests = std::mem::take(&mut registry.tests);
     let lanes = std::mem::take(&mut registry.lanes);
