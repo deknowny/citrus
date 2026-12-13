@@ -273,7 +273,7 @@ fn run_priority() -> i32 {
 /// (formatting, documentation lint, budgets) fails in seconds here instead of
 /// minutes later in a batch that then has to be split. Slower checks stay the
 /// batch's. `CITRUS_QUEUE_GATE=0` skips it.
-fn gate(context: &mut Context, base: &str) -> Result<()> {
+fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) -> Result<()> {
     if std::env::var("CITRUS_QUEUE_GATE").is_ok_and(|value| value == "0") {
         return Ok(());
     }
@@ -305,6 +305,9 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
         priority: Some(run_priority()),
         paths: None,
     })?;
+    // The worker is detached. Queueing another branch must not depend on
+    // when this worker gets a lane or a result from another run.
+    drop(submission.take());
     let run = loop {
         let run = context.reconcile(context.store.run(&run.id)?.context("unknown run")?)?;
         if run.finished() {
@@ -341,21 +344,30 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
     )
 }
 
-/// Queue the current commit for `base`. The tree must be committed: the
-/// queue lands commits, not working trees. Quick checks run first (`gate`).
-pub fn add(
-    context: &mut Context,
-    base: &str,
-    releases: &str,
-    retry: bool,
-) -> Result<(QueueEntry, bool)> {
-    let repo = &context.repo;
+pub struct SubmissionSource {
+    branch: String,
+    commit: String,
+    base: String,
+}
+
+fn clean_submission_tree(repo: &crate::repo::Repo) -> Result<()> {
     if !repo
         .git(&["status", "--porcelain", "--untracked-files=no"])?
         .is_empty()
     {
         bail!("commit the changes first: the queue lands commits");
     }
+    Ok(())
+}
+
+/// Check the exact source that the caller will record under the submission lock.
+pub fn prepare_add(
+    context: &mut Context,
+    base: &str,
+    submission: &mut Option<fs::File>,
+) -> Result<SubmissionSource> {
+    let repo = &context.repo;
+    clean_submission_tree(repo)?;
     // A local base name lands on that branch of origin.
     let base = match crate::integrate::split_base(context, base) {
         (Some(_), _) => base.to_owned(),
@@ -364,10 +376,35 @@ pub fn add(
         }
         _ => bail!("the queue lands on a remote base such as origin/main, not {base}"),
     };
-    let base = base.as_str();
-    gate(context, base)?;
-    let repo = &context.repo;
+    let branch = repo.branch();
     let commit = repo.git(&["rev-parse", "HEAD"])?;
+    gate(context, &base, submission)?;
+    let repo = &context.repo;
+    if submission.is_none() {
+        *submission = Some(lock_submission(&repo.state_dir())?);
+        clean_submission_tree(repo)?;
+        if repo.git(&["rev-parse", "HEAD"])? != commit || repo.branch() != branch {
+            bail!("worktree changed during queue preflight; run citrus queue add again");
+        }
+    }
+    Ok(SubmissionSource {
+        branch,
+        commit,
+        base,
+    })
+}
+
+pub fn add(
+    context: &mut Context,
+    source: SubmissionSource,
+    releases: &str,
+    retry: bool,
+) -> Result<(QueueEntry, bool)> {
+    let SubmissionSource {
+        branch,
+        commit,
+        base,
+    } = source;
     let entry = QueueEntry {
         id: format!(
             "q-{}-{:04x}",
@@ -375,10 +412,10 @@ pub fn add(
             crate::exec::random16()
         ),
         worktree: context.worktree(),
-        branch: repo.branch(),
+        branch,
         agent: crate::exec::agent(),
         commit,
-        base: base.to_owned(),
+        base,
         releases: releases.to_owned(),
         state: "queued".into(),
         note: String::new(),

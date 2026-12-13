@@ -1675,10 +1675,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         _ => {}
     }
     let command = dashed(command);
-    // Serialize submitters across worktrees before compiling the project or
-    // opening Postgres. This lock is independent of the queue processor and
-    // closes on exec, including the handoff to await-state for --wait.
-    let _submission = if matches!(
+    // Serialize memory-heavy submission setup across worktrees. A submitter
+    // releases this lock while its detached preflight waits for resources.
+    let submission = if matches!(
         command,
         Some(Command::Queue {
             action: Some(QueueAction::Add { .. })
@@ -1824,7 +1823,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             no_run,
             release,
         } => integrate_command(&mut context, base, push, !no_run, &release, json),
-        Command::Queue { action } => queue_command(&mut context, action, json),
+        Command::Queue { action } => queue_command(&mut context, action, submission, json),
         Command::Tasks { all, base } => tasks_command(&context, all, base, json),
         Command::Task {
             title,
@@ -3322,7 +3321,10 @@ fn integrate_through_queue(
             );
         }
     }
-    let (entry, _) = queue::add(context, base, &releases, false)?;
+    let mut submission = Some(queue::lock_submission(&context.repo.state_dir())?);
+    let source = queue::prepare_add(context, base, &mut submission)?;
+    let (entry, _) = queue::add(context, source, &releases, false)?;
+    drop(submission);
     if !json {
         println!("queued {}", queue::describe(&entry));
     }
@@ -3378,7 +3380,12 @@ fn queue_exit_code(entry: &state::QueueEntry) -> i32 {
     }
 }
 
-fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool) -> Result<i32> {
+fn queue_command(
+    context: &mut Context,
+    action: Option<QueueAction>,
+    mut submission: Option<std::fs::File>,
+    json: bool,
+) -> Result<i32> {
     let base = context.repo.config.plan.base.clone();
     let here = context.worktree();
     let entry_of = |context: &Context, reference: Option<String>| -> Result<state::QueueEntry> {
@@ -3411,8 +3418,12 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             if let Some(tracked) = &tracked {
                 ensure_open(tracked)?;
             }
+            let source = queue::prepare_add(context, &base, &mut submission)?;
+            if let Some(tracked) = &tracked {
+                ensure_open(&context.board()?.work_resolve(&tracked.id)?)?;
+            }
             let previous = context.store.queue_of(&here)?;
-            let (entry, inserted) = queue::add(context, &base, &releases, retry)?;
+            let (entry, inserted) = queue::add(context, source, &releases, retry)?;
             match tracked {
                 Some(tracked) => link_queue_entry(context, &tracked.id, &entry)?,
                 // A new entry carries on for the task of this worktree's

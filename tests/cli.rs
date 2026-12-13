@@ -6668,6 +6668,7 @@ fi
     let order = lanes.path().join("order");
     let unblock = lanes.path().join("unblock");
     let red = branch_with(&project, "preflight-red", "lint/red", "red");
+    let other = branch_with(&project, "preflight-independent", "src/other.txt", "ok");
     let (seed, code) = citrus_at(
         project.root(),
         queue_dir.path(),
@@ -6757,6 +6758,32 @@ fi
         .spawn()
         .unwrap();
     wait_for_lane("preflight", "waiting");
+
+    let mut independent = command()
+        .current_dir(&other)
+        .args(["queue", "add", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while independent.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            fs::write(&unblock, "").unwrap();
+            let _ = independent.kill();
+            let _ = independent.wait();
+            let _ = blocker.wait();
+            let _ = add.wait_with_output();
+            let _ = release.wait();
+            let _ = agent.wait();
+            panic!("an unrelated submission waited behind preflight");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let independent = independent.wait_with_output().unwrap();
+    let accepted: Value = serde_json::from_slice(&independent.stdout).unwrap();
+    assert!(independent.status.success(), "{accepted}");
+    assert!(accepted["queue"]["id"].is_string(), "{accepted}");
+
     fs::write(unblock, "").unwrap();
     assert!(blocker.wait().unwrap().success());
     assert!(release.wait().unwrap().success());
