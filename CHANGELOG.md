@@ -367,6 +367,11 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
 - `apply` records a release on a workload that already runs the built image
   without touching its pod template, so nothing restarts for an identical build.
 
+- Pool: the TLS connection to the pool uses the pure-Rust RustCrypto
+  provider (`rustls-rustcrypto`) instead of `ring`, so the build no longer
+  compiles C crypto. A bridge until our own `rock` provider passes its TLS
+  suite.
+
 ## 0.3.0 — 2026-10-07
 
 - `citrus apply <env> --approve [--plan HASH]`: builds artifacts whose input
