@@ -28,12 +28,14 @@ cache=()
 if [ -n "${CITRUS_IMAGE_FILE:-}" ]; then
     recipe=$(git rev-parse "HEAD:$CITRUS_IMAGE_CONTEXT")
     file=$(git rev-parse "HEAD:$CITRUS_IMAGE_FILE")
-    runner="citrus-run-image:${recipe:0:12}-${file:0:12}-$CITRUS_IMAGE_TARGET"
+    target_arg=()
+    [ -z "${CITRUS_IMAGE_TARGET:-}" ] || target_arg=(--target "$CITRUS_IMAGE_TARGET")
+    runner="citrus-run-image:${recipe:0:12}-${file:0:12}-${CITRUS_IMAGE_TARGET:-default}"
     if ! docker image inspect "$runner" >/dev/null 2>&1; then
         # The classic builder: every request carries the job token through the
         # relay (BuildKit's session channel would not). BuildKit sets TARGETARCH itself.
         DOCKER_BUILDKIT=0 docker build --quiet "${label[@]}" --build-arg TARGETARCH=arm64 \
-            --target "$CITRUS_IMAGE_TARGET" \
+            ${target_arg[@]+"${target_arg[@]}"} \
             -f "$work/tree/$CITRUS_IMAGE_FILE" -t "$runner" "$work/tree/$CITRUS_IMAGE_CONTEXT" >/dev/null
     fi
     # The agent's cache for this repository, kept between runs inside Docker Desktop.
@@ -42,17 +44,19 @@ fi
 docker run --rm "${label[@]}" --network none --pull never \
     --mount "type=bind,src=$work/citrus,dst=/usr/local/bin/citrus,ro" \
     "$runner" /usr/local/bin/citrus --version | grep -F "$pin" >/dev/null
-# Citrus runs image checks on the host network, here Docker Desktop's VM.
+# Citrus runs image checks on the host network, here Docker Desktop's VM. Each
+# broker slot has its own state port, so two jobs never share a database.
+state_port=${CITRUS_DOCKER_STATE_PORT:-55439}
 state=$(docker run --rm --detach "${label[@]}" --network host --pull never \
     -e POSTGRES_PASSWORD=citrus-test citrus/borrowed-postgres:arm64 \
-    -c listen_addresses=127.0.0.1 -c port=55439)
+    -c listen_addresses=127.0.0.1 -c "port=$state_port")
 trap 'docker rm -f "$state" >/dev/null 2>&1 || true' EXIT
 for attempt in {1..60}; do
-    if docker exec "$state" pg_isready -h 127.0.0.1 -p 55439 -q; then break; fi
+    if docker exec "$state" pg_isready -h 127.0.0.1 -p "$state_port" -q; then break; fi
     [ "$attempt" -lt 60 ] || { docker logs "$state"; exit 1; }
     sleep 1
 done
-export CITRUS_STATE=postgresql://postgres:citrus-test@127.0.0.1:55439/postgres?sslmode=disable
+export CITRUS_STATE="postgresql://postgres:citrus-test@127.0.0.1:$state_port/postgres?sslmode=disable"
 export CITRUS_TEST_STATE="$CITRUS_STATE"
 export CITRUS_BIN=/usr/local/bin/citrus CITRUS_NO_PIN=1 CITRUS_AGENT=pool:macbook CITRUS_PROTOCOL=1
 export CITRUS_POOL= CITRUS_AGENT_POOL= CITRUS_POOL_SHARE="$jobs"

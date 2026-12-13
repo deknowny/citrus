@@ -528,7 +528,10 @@ fn image_recipe(lease: &Lease) -> Result<Option<[String; 4]>> {
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b) || (path && b == b'/'))
     };
     ensure!(
-        safe(&file, true) && safe(&target, false) && safe(&context, true) && safe(&repo, false),
+        safe(&file, true)
+            && (target.is_empty() || safe(&target, false))
+            && safe(&context, true)
+            && safe(&repo, false),
         "invalid image recipe"
     );
     Ok(Some([file, target, context, repo]))
@@ -878,6 +881,11 @@ fn execute_desktop(
             "CITRUS_DOCKER_TCP",
             format!("tcp://host.docker.internal:{}", relay::PORT),
         );
+    // Each slot's job gets its own state Postgres port on the shared host network.
+    command.env(
+        "CITRUS_DOCKER_STATE_PORT",
+        (55439 + 10 * slot.index).to_string(),
+    );
     if let Some([file, target, context, repo]) = image_recipe(lease)? {
         command
             .env("CITRUS_IMAGE_FILE", file)
