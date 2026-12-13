@@ -31,6 +31,7 @@ pub const IDLE_DAYS: u64 = 14;
 /// container still running after the agent died keeps its slot.
 #[derive(Debug)]
 pub struct Slot {
+    #[cfg(test)]
     pub index: usize,
     dir: PathBuf,
     lock: File,
@@ -384,7 +385,12 @@ fn claim_within(root: &Path, count: usize, work: &str, wait: Duration) -> Result
                 // `remove_idle` reads idleness from the lock file's time: a
                 // slot in use every hour is not idle for a day.
                 let _ = lock.set_modified(std::time::SystemTime::now());
-                return Ok(Slot { index, dir, lock });
+                return Ok(Slot {
+                    #[cfg(test)]
+                    index,
+                    dir,
+                    lock,
+                });
             }
         }
         if started.elapsed() > wait {
