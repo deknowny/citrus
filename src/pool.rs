@@ -5,8 +5,7 @@
 //! the agents' executors print (the runner protocol).
 
 use anyhow::{Context as _, Result, bail};
-use postgres::Client;
-use postgres::fallible_iterator::FallibleIterator;
+use crate::pg::Client;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -241,8 +240,7 @@ pub fn connect(url: &str) -> Result<Client> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(config);
-    let mut client = Client::connect(url, tls)
+    let mut client = Client::connect(url, Some(Arc::new(config)))
         .with_context(|| format!("connect to the pool {}", redact(url)))?;
     migrate(&mut client)?;
     Ok(client)
@@ -500,7 +498,7 @@ impl Clock {
 
 /// Postgres may abort one side of a lock conflict (deadlock, serialization):
 /// that statement is safe to run again.
-fn retry<T>(mut statement: impl FnMut() -> Result<T, postgres::Error>) -> Result<T> {
+fn retry<T>(mut statement: impl FnMut() -> Result<T, crate::pg::Error>) -> Result<T> {
     let mut attempt = 0;
     loop {
         match statement() {
@@ -508,8 +506,8 @@ fn retry<T>(mut statement: impl FnMut() -> Result<T, postgres::Error>) -> Result
             Err(error)
                 if attempt < 5
                     && error.code().is_some_and(|code| {
-                        *code == postgres::error::SqlState::T_R_DEADLOCK_DETECTED
-                            || *code == postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+                        *code == crate::pg::SqlState::T_R_DEADLOCK_DETECTED
+                            || *code == crate::pg::SqlState::T_R_SERIALIZATION_FAILURE
                     }) =>
             {
                 attempt += 1;

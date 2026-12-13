@@ -1528,7 +1528,7 @@ mod tests {
         );
         drop(crate::state::Store::open_schema(&url, &schema).unwrap());
         let mut client = crate::pool::connect(&url).unwrap();
-        let exists = |client: &mut postgres::Client| -> bool {
+        let exists = |client: &mut crate::pg::Client| -> bool {
             client
                 .query_one(
                     "select exists (select 1 from pg_indexes where schemaname = $1 and indexname = 'work_tasks_held')",

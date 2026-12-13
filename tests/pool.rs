@@ -5,6 +5,9 @@
 use std::fs;
 
 #[allow(dead_code)]
+#[path = "../src/pg.rs"]
+mod pg;
+#[allow(dead_code)]
 #[path = "../src/tempfile.rs"]
 mod tempfile;
 use std::path::Path;
@@ -902,7 +905,7 @@ check peer {{
             .status
             .success()
     );
-    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let mut client = pg::Client::connect(&pool, None).unwrap();
     client
         .execute(
             "insert into citrus.agents (name, state, labels)
@@ -1284,7 +1287,7 @@ check needs_build_lock {{ run!("true")?; }}
             .split_whitespace()
             .find(|word| word.starts_with("r-"))
             .unwrap();
-        let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+        let mut client = pg::Client::connect(&pool, None).unwrap();
         assert_eq!(client.execute(
             "update citrus.runs set created = now() - interval '61 seconds' where id in ($1, $2)",
             &[&run_id, &lane_id],

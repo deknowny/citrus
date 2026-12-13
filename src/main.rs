@@ -31,6 +31,7 @@ mod manifest;
 mod migrate;
 mod model;
 mod observe;
+mod pg;
 mod pin;
 mod plan;
 mod pool;

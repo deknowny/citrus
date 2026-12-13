@@ -393,7 +393,7 @@ pub struct Evidence {
     pub carried: bool,
 }
 
-type Param<'a> = &'a (dyn postgres::types::ToSql + Sync);
+type Param<'a> = &'a (dyn crate::pg::ToSql + Sync);
 
 macro_rules! params {
     ($($value:expr),* $(,)?) => {
@@ -402,13 +402,13 @@ macro_rules! params {
 }
 
 /// A row read back, with fallible getters.
-struct Row<'a>(&'a postgres::Row);
+struct Row<'a>(&'a crate::pg::Row);
 
 impl Row<'_> {
     fn get<I, T>(&self, index: I) -> Result<T>
     where
-        I: postgres::row::RowIndex + std::fmt::Display,
-        T: for<'b> postgres::types::FromSql<'b>,
+        I: crate::pg::RowIndex + std::fmt::Display,
+        T: for<'b> crate::pg::FromSql<'b>,
     {
         Ok(self.0.try_get(index)?)
     }
@@ -435,9 +435,9 @@ fn sql(text: &str) -> String {
 }
 
 struct Conn {
-    client: RefCell<postgres::Client>,
+    client: RefCell<crate::pg::Client>,
     /// Statements prepared once: a cached one costs one round trip, not two.
-    prepared: RefCell<HashMap<String, postgres::Statement>>,
+    prepared: RefCell<HashMap<String, crate::pg::Statement>>,
 }
 
 impl std::fmt::Debug for Conn {
@@ -447,7 +447,7 @@ impl std::fmt::Debug for Conn {
 }
 
 impl Conn {
-    fn statement(&self, text: &str) -> Result<postgres::Statement> {
+    fn statement(&self, text: &str) -> Result<crate::pg::Statement> {
         let text = sql(text);
         if let Some(statement) = self.prepared.borrow().get(&text) {
             return Ok(statement.clone());
@@ -492,7 +492,7 @@ impl Conn {
 
     fn transaction<T>(
         &self,
-        f: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T>,
+        f: impl FnOnce(&mut crate::pg::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut client = self.client.borrow_mut();
         let mut transaction = client.transaction()?;
@@ -503,7 +503,7 @@ impl Conn {
 }
 
 fn tx_execute(
-    transaction: &mut postgres::Transaction<'_>,
+    transaction: &mut crate::pg::Transaction<'_>,
     text: &str,
     params: &[Param],
 ) -> Result<usize> {
