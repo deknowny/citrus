@@ -1068,6 +1068,12 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             if blocked.is_none() && owner_waiting {
                 blocked = Some("higher-priority iOS waiter");
             }
+            // The pool's turn is held only while this waiter could start but
+            // for the lease: waiting for disk or memory, it lets the pool work
+            // (13.12: a merge-queue build waiting for disk held it 20 minutes).
+            if blocked.is_some() {
+                drop(lease_turn.take());
+            }
             if blocked.is_none() {
                 if lease_turn.is_none()
                     && (priority >= OWNER_BUILD
