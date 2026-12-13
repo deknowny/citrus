@@ -613,7 +613,11 @@ pub(super) fn run_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()>
 
 /// The owner's Docker Desktop, reached through the relay in the owner's
 /// session, runs a Docker offer instead of a Lima VM (owner, hub 20462).
-pub(super) fn run_desktop_job(url: &str, raw: i32, share: i32, limit: i32) -> Result<()> {
+/// Docker jobs run in the broker's ordinary slots, at most this many at once,
+/// beside native checks (Docker Desktop has 10-14 GiB on the MacBook).
+pub(super) const DESKTOP_SLOTS: i32 = 2;
+
+pub(super) fn run_desktop_job(url: &str, raw: i32, slot: native::Slot) -> Result<()> {
     let socket = Path::new(relay::SOCKET);
     if !socket.exists() {
         return Ok(());
@@ -633,20 +637,19 @@ pub(super) fn run_desktop_job(url: &str, raw: i32, share: i32, limit: i32) -> Re
     if !relay::ping(socket) {
         return Ok(());
     }
-    let eligible = || runtime_eligible(raw) && !native::draining();
-    ensure!(eligible(), "became ineligible before Docker claim");
+    if slot.index >= DESKTOP_SLOTS || slot.sample(0).is_none_or(|n| n < 2) {
+        return Ok(());
+    }
     let Some(value) = c
-        .query_one("select borrowed.take_vm($1,$2)", &[&raw, &version()])?
+        .query_one(
+            "select borrowed.take_docker($1,$2,$3)",
+            &[&raw, &version(), &slot.index],
+        )?
         .get::<_, Option<serde_json::Value>>(0)
     else {
         return Ok(());
     };
     let lease: Lease = serde_json::from_value(value)?;
-    let slot = native::Slot {
-        index: 0,
-        limit,
-        share,
-    };
     let job = Job {
         native: Some(slot),
         ticket: lease.ticket.clone(),
@@ -654,14 +657,21 @@ pub(super) fn run_desktop_job(url: &str, raw: i32, share: i32, limit: i32) -> Re
         argv: Vec::new(),
     };
     let start = Instant::now();
-    let action = execute_desktop(&mut c, &job, &lease, &owner, &cache, raw, slot, start)
+    let mut tail = String::new();
+    let action = execute_desktop(&mut c, &job, &lease, &owner, &cache, slot, start, &mut tail)
         .unwrap_or_else(|error| {
             log(&format!("docker lease returned: {error:#}"));
+            tail = format!("broker: {error:#}");
             "return"
         });
     diagnostics::job(&mut c, &job, "executor", action);
+    if action != "pass" {
+        // A bounded tail of the job's own output: the check runs in a container
+        // without the owner's files. The pool keeps it only for this ticket.
+        let _ = c.query_one("select borrowed.job_log($1,$2)", &[&job.ticket, &tail]);
+    }
     let verdict = report(&mut c, &job, action, start);
-    c.query_one("select borrowed.vm_offline()", &[])?;
+    c.query_one("select borrowed.docker_offline()", &[])?;
     verdict?;
     Ok(())
 }
@@ -712,11 +722,34 @@ fn remove_leftovers(config: &Path, ticket: &str) {
 /// file server, which runs as the owner. Files it creates stay removable.
 /// It also holds the job's relay token and the Docker client configuration
 /// that presents it; returns the header value.
-fn desktop_work(owner: &str) -> Result<(tempfile::TempDir, String)> {
-    let work = tempfile::Builder::new()
-        .prefix("citrus-docker.")
-        .rand_bytes(12)
-        .tempdir_in("/private/tmp")?;
+/// One folder per slot, the same path every time: the runner's Cargo cache
+/// volume (per slot) then reuses incremental builds of this source path.
+struct SlotWork(PathBuf);
+
+impl SlotWork {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SlotWork {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn desktop_work(owner: &str, index: i32) -> Result<(SlotWork, String)> {
+    let path = PathBuf::from(format!("{}slot{index}", relay::WORK_PREFIX));
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "unexpected Docker work path"
+        );
+        fs::remove_dir_all(&path)?;
+    }
+    fs::create_dir(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    let work = SlotWork(path);
     let name = work
         .path()
         .file_name()
@@ -783,9 +816,9 @@ fn execute_desktop(
     lease: &Lease,
     owner: &str,
     cache: &Path,
-    raw: i32,
     slot: native::Slot,
     start: Instant,
+    tail: &mut String,
 ) -> Result<&'static str> {
     for id in [&lease.head, &lease.pin] {
         ensure!(
@@ -814,7 +847,7 @@ fn execute_desktop(
     ] {
         native::blob(c, job, digest, &input.path().join(name), cpus, start, slot)?;
     }
-    let (work, header) = desktop_work(owner)?;
+    let (work, header) = desktop_work(owner, slot.index)?;
     let exe = work.path().join("citrus");
     fs::copy(input.path().join("citrus"), &exe)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o555))?;
@@ -850,7 +883,7 @@ fn execute_desktop(
             .env("CITRUS_IMAGE_FILE", file)
             .env("CITRUS_IMAGE_TARGET", target)
             .env("CITRUS_IMAGE_CONTEXT", context)
-            .env("CITRUS_IMAGE_REPO", repo);
+            .env("CITRUS_IMAGE_REPO", format!("{repo}-s{}", slot.index));
     }
     for (k, v) in [
         ("ROOT", root()?),
@@ -873,7 +906,7 @@ fn execute_desktop(
             &lease.target,
             &lease.profile,
         ])
-        .arg(if raw == 13 { "8" } else { "4" })
+        .arg(cpus.to_string())
         .arg(&lease.ticket)
         .arg(input.path())
         .stdin(Stdio::null())
@@ -881,20 +914,39 @@ fn execute_desktop(
         .stderr(output.try_clone()?)
         .process_group(0);
     let status = guarded(c, job, cpus, start, command, |group| {
-        if runtime_eligible(raw) && !native::draining() {
-            slot.sample(group)
-        } else {
+        if native::draining() {
             None
+        } else {
+            slot.sample(group)
         }
     });
     remove_leftovers(&work.path().join("home/.docker"), &lease.ticket);
     match status?.and_then(|status| status.code()) {
         Some(0) => Ok("pass"),
         code => {
+            *tail = output_tail(&mut output);
             let _ = native::log_tail(&mut output);
             Ok(if code == Some(78) { "fail" } else { "return" })
         }
     }
+}
+
+/// The last 4 KiB of a job's output, printable characters only.
+fn output_tail(output: &mut fs::File) -> String {
+    use std::io::Seek;
+    const LIMIT: u64 = 4096;
+    let size = output.metadata().map(|m| m.len()).unwrap_or_default();
+    let mut bytes = Vec::new();
+    if output
+        .seek(std::io::SeekFrom::Start(size.saturating_sub(LIMIT)))
+        .is_ok()
+    {
+        let _ = output.by_ref().take(LIMIT).read_to_end(&mut bytes);
+    }
+    String::from_utf8_lossy(&bytes)
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

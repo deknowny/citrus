@@ -99,12 +99,8 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                             next_stage = Instant::now() + Duration::from_secs(120);
                         }
                         if Instant::now() >= next_job {
-                            let result = if lent {
-                                runtime::run_desktop_job(url, raw, share, limit)
-                            } else {
-                                runtime::run_job(url, raw, share, limit)
-                            };
-                            if let Err(error) = result {
+                            // Lent Docker Desktop jobs run in the ordinary slots below.
+                            if !lent && let Err(error) = runtime::run_job(url, raw, share, limit) {
                                 log(&format!("runtime job aborted: {error:#}"));
                             }
                             next_job = Instant::now() + Duration::from_secs(20);
@@ -131,6 +127,16 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                         log(&format!(
                             "slot {index}: pool connection, poll or report failed; retrying"
                         ));
+                    }
+                    // The same slot also takes a Docker Desktop job when it is lent.
+                    if desktop
+                        && Path::new(super::relay::SOCKET).exists()
+                        && let Ok(_shared) = admission.try_read()
+                        && let Some(raw) = probe(0)
+                        && slot.budget(raw) > 0
+                        && let Err(error) = runtime::run_desktop_job(url, raw, slot)
+                    {
+                        log(&format!("slot {index}: docker job aborted: {error:#}"));
                     }
                     for _ in 0..5 {
                         if STOP.load(Ordering::SeqCst) {
