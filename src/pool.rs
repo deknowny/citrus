@@ -4502,7 +4502,16 @@ mod tests {
         let lock = file.reopen().unwrap();
         flock(&lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
         assert!(sender.send(Ok(lock)).is_err());
-        assert!(!held(file.path()));
+        // A child another test just forked holds a copy of the lock until it
+        // execs: give it a moment.
+        let free = (0..50).any(|_| {
+            let free = !held(file.path());
+            if !free {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            free
+        });
+        assert!(free);
         assert!(handoff.ready().is_none());
         assert!(handoff.released.is_some());
     }
