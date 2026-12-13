@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, tempdir_in};
+use crate::tempfile::{NamedTempFile, tempdir_in};
 
 use crate::worktree_cache;
 

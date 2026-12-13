@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn body_evidence_matches_the_verified_pair_and_expires_when_edited() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -1047,7 +1047,7 @@ fn main() -> Result<(), String> {
 
     #[test]
     fn migrate_static_configuration_and_check_parity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -1200,7 +1200,7 @@ group library {}
 
     #[test]
     fn migrate_private_paths_and_lanes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -1248,7 +1248,7 @@ check smoke {
 
     #[test]
     fn migrate_reports_unsupported_constructs_with_locations() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
             root.join("citrus.ci"),

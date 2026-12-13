@@ -652,7 +652,7 @@ mod tests {
         use std::process::Command;
         use std::time::SystemTime;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let data = vec![1; 128 * 1024];
         let now = SystemTime::now();
         let past = now - Duration::from_secs(86_400);
@@ -673,7 +673,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let external = tempfile::tempdir().unwrap();
+        let external = crate::tempfile::tempdir().unwrap();
         create_dir_all(external.path().join("deps")).unwrap();
         symlink(external.path(), dir.path().join("linked")).unwrap();
         let trim = |limit| {
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn pressure_evicts_only_one_idle_cargo_volume() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let repo = dir.path().join("d5f3947fda80a99a");
         let busy = claim(&repo, 1, "build").unwrap();
         let idle = claim(&repo, 2, "build").unwrap();
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn a_swapped_slot_tree_fails_the_guard() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let (tree, first, second) = slot_tree(dir.path());
         let own = dir.path().join("slots/repo/0/own");
         let guard = Guard::new(&tree, &first, Some(&own));
@@ -774,7 +774,7 @@ mod tests {
     #[test]
     fn the_guard_covers_only_its_slots_tree() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let (tree, first, _) = slot_tree(dir.path());
         let guard = Guard::new(&tree, &first, None);
         assert!(guard.verify(false).is_ok());
@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn work_by_hand_in_a_slot_tree_needs_its_lock() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path().join("slots/repo");
         let tree = root.join("0/tree");
         std::fs::create_dir_all(&tree).unwrap();
@@ -833,7 +833,7 @@ mod tests {
     #[test]
     fn a_slot_held_by_a_waiting_batch_is_not_given_to_the_next() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         // The first batch holds slot 0 for as long as it lives, waiting for a lane or not.
         let waiting = claim(dir.path(), 2, "build-ios").unwrap();
         let next = claim(dir.path(), 2, "build-ios").unwrap();
@@ -865,7 +865,7 @@ mod tests {
     #[test]
     fn slots_are_claimed_lowest_first_and_given_back_on_drop() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let first = claim(dir.path(), 2, "a").unwrap();
         let second = claim(dir.path(), 2, "b").unwrap();
         assert_eq!((first.index, second.index), (0, 1));
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn a_batch_prefers_the_slot_that_last_ran_the_same_work() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let a = claim(dir.path(), 3, "backend").unwrap();
         let b = claim(dir.path(), 3, "platform").unwrap();
         assert_eq!((a.index, b.index), (0, 1));
@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn only_idle_unheld_slots_are_removed() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let held = claim(dir.path(), 2, "a").unwrap();
         drop(claim(dir.path(), 2, "b").unwrap_or_else(|_| unreachable!()));
         let other = dir.path().join("1");
@@ -935,7 +935,7 @@ mod tests {
     #[test]
     fn a_held_slot_cannot_be_held_by_a_trim() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let slot = claim(dir.path(), 2, "a").unwrap();
         // Another open of the same lock file, as a cache trim does it.
         assert!(hold(&dir.path().join("0")).unwrap().is_none());
@@ -951,7 +951,7 @@ mod tests {
     #[test]
     fn a_lock_file_unlinked_under_its_holder_is_not_a_claim() {
         let _serial = serial();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("0.lock");
         // A claim opens the file, then external cleanup unlinks it.
         let early = std::fs::OpenOptions::new()

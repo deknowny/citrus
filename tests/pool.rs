@@ -3,6 +3,10 @@
 //! and CITRUS_TEST_POOL=postgres://postgres:t@localhost:55432/postgres?sslmode=disable).
 
 use std::fs;
+
+#[allow(dead_code)]
+#[path = "../src/tempfile.rs"]
+mod tempfile;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 

@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn reads_only_a_full_commit_pin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let directory = dir.path().join(".citrus");
         std::fs::create_dir(&directory).unwrap();
         let pin_file = directory.join("pin");

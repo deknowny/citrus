@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn old_incremental_sessions_and_artifacts_go_fresh_ones_stay() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let target = dir.path().join("slots/repo/0/cache/cargo-target");
         file(
             &target.join("debug/incremental/backend-abc/s-old/data"),
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_target_over_its_cap_loses_incremental_data_and_the_total_cap_empties_the_oldest() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let a = dir.path().join("slots/repo/0/cache/cargo-target");
         let b = dir.path().join("slots/repo/1/cache/cargo-target");
         file(&a.join("debug/incremental/c/s/data"), 200_000);
@@ -348,7 +348,7 @@ mod tests {
     /// a slot a batch was building in, and the build failed.
     #[test]
     fn a_slot_a_batch_holds_is_not_trimmed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path().join("slots/repo");
         let busy = crate::slots::claim(&root, 2, "misc.unit").unwrap();
         assert_eq!(busy.index, 0);
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn earlier_shared_targets_are_found_too() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("shared/r/cargo-target")).unwrap();
         std::fs::create_dir_all(dir.path().join("shared/r/cargo-target-clyerbot")).unwrap();
         std::fs::create_dir_all(dir.path().join("shared/r/pnpm-store")).unwrap();

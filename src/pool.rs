@@ -4492,7 +4492,7 @@ mod tests {
 
     #[test]
     fn harness_drain_refuses_a_late_lock_handoff() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = crate::tempfile::NamedTempFile::new().unwrap();
         let (sender, receiver) = mpsc::channel();
         let mut handoff = LockHandoff {
             pending: Some((file.path().to_owned(), receiver)),
@@ -4704,7 +4704,7 @@ Pages purgeable:                                 848.
     #[test]
     fn a_build_reports_its_own_version_not_the_one_it_hands_over_to() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let file = dir.path().join("citrus");
         // Put together at run time: a version-shaped literal would sit in
         // this test binary's bytes, which `this_build_carries_its_own_key` reads.
@@ -4728,7 +4728,7 @@ Pages purgeable:                                 848.
 
     #[test]
     fn damaged_slot_checkout_is_recreated_under_its_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         std::fs::create_dir(&source).unwrap();
         git_at(&source, &["init", "-q"]).unwrap();
@@ -4800,7 +4800,7 @@ Pages purgeable:                                 848.
     /// Files the pool overlays are not untracked inputs of the run; a tracked one stays listed.
     #[test]
     fn overlaid_machine_files_are_excluded_from_the_tree_files() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let tree = root.path().join("tree");
         let files = root.path().join("files");
         std::fs::create_dir_all(&tree).unwrap();
@@ -4839,7 +4839,7 @@ Pages purgeable:                                 848.
     #[test]
     fn a_held_lock_is_seen_and_a_free_one_is_not() {
         use std::os::fd::AsRawFd;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("release.lock");
         assert!(!held(&path), "a missing file is free");
         let holder = std::fs::File::create(&path).unwrap();
@@ -4880,7 +4880,7 @@ Pages purgeable:                                 848.
     #[test]
     fn the_pool_password_is_in_a_private_file_not_in_argv() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let tmp = dir.path().join("tmp");
         let url = "postgres://citrus:s3cret@pool.example:5432/citrus?sslmode=require";
         let env = vec![
@@ -4933,7 +4933,7 @@ Pages purgeable:                                 848.
     /// cache trim cannot take the slot under the container.
     #[test]
     fn the_docker_client_keeps_the_slot_claimed_after_the_agent_let_go() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let slot = crate::slots::claim(dir.path(), 1, "a").unwrap();
         let mut client = Command::new("sleep");
         client.arg("30");
@@ -4967,7 +4967,7 @@ Pages purgeable:                                 848.
     /// back: the executor goes first now.
     #[test]
     fn a_dropped_executor_is_stopped_before_its_slot_is_free() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let slot = crate::slots::claim(dir.path(), 1, "a").unwrap();
         let child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
@@ -4990,7 +4990,7 @@ Pages purgeable:                                 848.
     /// build (and the lane it held) going.
     #[test]
     fn a_killed_native_executor_cancels_its_local_run() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let exe = dir.path().join("citrus");
         let said = dir.path().join("said");
         std::fs::write(

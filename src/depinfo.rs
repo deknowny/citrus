@@ -332,7 +332,7 @@ mod tests {
     /// `build/<package>/<hash>/` instead of `deps/` and `build/<name>-<hash>/`.
     #[test]
     fn reads_the_build_dir_layout_of_newer_cargo() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let file = root.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();

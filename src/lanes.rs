@@ -2328,7 +2328,7 @@ mod tests {
 
     #[test]
     fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let create_server = |base: &str, pid: i64, endpoint: &str| {
             let directory = root.path().join(base);
             let server = directory.join("server");
@@ -2401,8 +2401,8 @@ mod tests {
 
     /// Every test's lane files in one temporary directory, never the user's.
     fn isolate() -> &'static Path {
-        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+        static DIR: std::sync::OnceLock<crate::tempfile::TempDir> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| crate::tempfile::tempdir().unwrap());
         // SAFETY: every test sets the same value before reading it.
         unsafe { std::env::set_var("CITRUS_LANES_DIR", dir.path()) };
         dir.path()
@@ -2468,7 +2468,7 @@ mod tests {
 
     #[test]
     fn a_running_entry_is_not_overtaken_and_capacity_holds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let lock = File::create(dir.path().join("x.lock")).unwrap();
         let queue = Queue {
             lane: "x".into(),
@@ -2609,7 +2609,7 @@ mod tests {
     #[test]
     fn a_dead_process_leaves_the_queue_and_is_recorded() {
         isolate();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("x.json");
         let mut dead = entry("dead", 0, 1.0, true);
         dead.pid = 999_999;

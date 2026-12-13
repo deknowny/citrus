@@ -45,6 +45,7 @@ mod slots;
 mod state;
 mod swiftbuild;
 mod tasks;
+mod tempfile;
 mod tz;
 mod versions;
 mod work;

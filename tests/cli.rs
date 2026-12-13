@@ -1,6 +1,10 @@
 //! Behaviour of the real binary on throwaway Git repositories.
 
 use std::fs;
+
+#[allow(dead_code)]
+#[path = "../src/tempfile.rs"]
+mod tempfile;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};

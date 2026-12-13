@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn gc_preserves_leased_entries_and_evicts_oldest_first() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let create = |name: char, age: u64| {
             let path = root.path().join(name.to_string().repeat(64));
             fs::create_dir(&path).unwrap();

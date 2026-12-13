@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn streaming_digest_preserves_fingerprint_bytes() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = crate::tempfile::NamedTempFile::new().unwrap();
         for len in [0, 65536, 131073] {
             let bytes = vec![37u8; len];
             fs::write(file.path(), &bytes).unwrap();

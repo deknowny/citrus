@@ -1328,13 +1328,13 @@ if log:
 "#;
 
     struct Fixture {
-        dir: tempfile::TempDir,
+        dir: crate::tempfile::TempDir,
         log: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Fixture {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("fake_swiftc.py"), FAKE_SWIFTC).unwrap();
             let log = dir.path().join("calls.log");
             let fixture = Fixture { dir, log };
@@ -1404,7 +1404,7 @@ if log:
 
     #[test]
     fn pruning_keeps_recently_used_entries_and_clears_interrupted_writes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let store = Store {
             dir: dir.path().into(),
         };

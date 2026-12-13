@@ -135,7 +135,7 @@ impl BoardConfig {
         // board readers see one complete configuration.
         let write = || -> Result<()> {
             crate::repo::private_dir(&state)?;
-            let mut file = tempfile::NamedTempFile::new_in(&state)?;
+            let mut file = crate::tempfile::NamedTempFile::new_in(&state)?;
             serde_json::to_writer(&mut file, &config)?;
             file.persist(&cache)?;
             Ok(())
@@ -1923,7 +1923,7 @@ mod tests {
         use super::BoardConfig;
         use std::{fs, path::PathBuf};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         let entry = crate::lang::hrust_config::FILE;
         fs::write(root.join(entry), "root config").unwrap();

@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn builds_a_compile_chain_and_reuses_the_declared_outputs() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -848,7 +848,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generates_executable_scripts_and_reuses_directory_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -882,7 +882,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relinks_consumers_against_the_current_stage_instead_of_the_bazel_execroot() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -923,7 +923,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_changed_bundle_symlink_invalidates_a_cached_consumer() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -958,7 +958,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_repointed_input_parent_invalidates_a_file_receipt() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -994,7 +994,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_staged_source_symlink_cannot_host_an_output() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path().join("stage");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
