@@ -6778,6 +6778,65 @@ fi
 }
 
 #[test]
+fn queue_add_lets_other_submitters_in_while_its_quick_checks_run() {
+    // 13.12: one `queue add` held queue-add.lock for 5 h 44 min while its
+    // checks waited, and nine other branches could not even be queued.
+    let project = Project::new(
+        r#"
+#[paths("lint/*")]
+check lint {
+    run!("sh lint.sh")?;
+}
+"#,
+    );
+    let flags = tempfile::tempdir().unwrap();
+    let started = flags.path().join("started");
+    let go = flags.path().join("go");
+    project.write("lint/a", "good\n");
+    project.write(
+        "lint.sh",
+        &format!(
+            "if [ -e lint/slow ]; then touch {0}; i=0; while [ ! -e {1} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; fi\n",
+            started.display(),
+            go.display()
+        ),
+    );
+    project.git(&["add", "-A"]);
+    project.git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "lint"]);
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let seed = branch_with(&project, "lseed", "lint/seed", "fine\n");
+    let (ran, code) = citrus_at(&seed, queue_dir.path(), &["run", "lint", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let slow = branch_with(&project, "lslow", "lint/slow", "slow\n");
+    let mut child = citrus_command()
+        .args(["queue", "add", "--json"])
+        .current_dir(&slow)
+        .env("CITRUS_AGENT", "test")
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "the quick check never started");
+        assert!(child.try_wait().unwrap().is_none(), "queue add ended before its check");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // While the check runs, another submitter can take the lock.
+    let lock = project.root().join(".git/citrus/queue-add.lock");
+    let file = fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    assert!(file.try_lock().is_ok(), "queue add holds {} through its checks", lock.display());
+    drop(file);
+    fs::write(&go, "").unwrap();
+    assert!(child.wait().unwrap().success());
+    let (listed, _) = citrus_at(&slow, queue_dir.path(), &["queue", "list"]);
+    assert_eq!(listed["queue"].as_array().map(Vec::len), Some(1), "{listed}");
+}
+
+#[test]
 fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
     let project = Project::new(
         r#"

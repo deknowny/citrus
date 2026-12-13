@@ -1678,18 +1678,18 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     // Serialize submitters across worktrees before compiling the project or
     // opening Postgres. This lock is independent of the queue processor and
     // closes on exec, including the handoff to await-state for --wait.
-    let _submission = if matches!(
+    // `queue add` lets it go once its quick checks start and takes it again
+    // only to write the entry (`queue::release_submission`).
+    if matches!(
         command,
         Some(Command::Queue {
             action: Some(QueueAction::Add { .. })
         })
     ) {
-        Some(queue::lock_submission(
+        queue::hold_submission(queue::lock_submission(
             &repo::Repo::discover()?.state_dir(),
-        )?)
-    } else {
-        None
-    };
+        )?);
+    }
     let state_read = matches!(
         command,
         Some(Command::Release {

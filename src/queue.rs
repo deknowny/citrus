@@ -175,6 +175,22 @@ pub fn dir(context: &Context) -> PathBuf {
     main.with_file_name(format!("{name}.citrus-queue"))
 }
 
+/// The submission lock `main` takes before loading the project. It bounds
+/// memory (one submitter compiles the project at a time), but must not be
+/// held while the quick checks wait: on 13.12 one `queue add` waited 5 h 44 min
+/// for its checks holding it and nine others could not queue at all.
+static SUBMISSION: Mutex<Option<fs::File>> = Mutex::new(None);
+
+/// Keep the submission lock taken before loading until the checks start.
+pub fn hold_submission(file: fs::File) {
+    *SUBMISSION.lock().unwrap_or_else(|p| p.into_inner()) = Some(file);
+}
+
+/// Let other submitters load while this one waits for its checks.
+pub fn release_submission() {
+    SUBMISSION.lock().unwrap_or_else(|p| p.into_inner()).take();
+}
+
 pub fn lock_submission(dir: &Path) -> Result<fs::File> {
     crate::repo::private_dir(dir)?;
     let path = dir.join("queue-add.lock");
@@ -295,6 +311,7 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
         return Ok(());
     }
     eprintln!("citrus: quick checks before queueing: {}", quick.join(", "));
+    release_submission();
     let run = context.start(&crate::exec::Request {
         targets: quick,
         base: Some(base.to_owned()),
@@ -366,6 +383,9 @@ pub fn add(
     };
     let base = base.as_str();
     gate(context, base)?;
+    // Only the write itself is serialized (seconds), not the checks before it.
+    release_submission();
+    let _write = lock_submission(&context.repo.state_dir())?;
     let repo = &context.repo;
     let commit = repo.git(&["rev-parse", "HEAD"])?;
     let entry = QueueEntry {
