@@ -372,6 +372,15 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
   compiles C crypto. A bridge until our own `rock` provider passes its TLS
   suite.
 
+- Dependencies: Citrus builds from 91 crates instead of 148 (Cargo.lock
+  115 entries, was 189), none with C. The Postgres client is our own
+  synchronous one (`src/pg.rs`: SCRAM/MD5, TLS through rustls, prepared
+  statements, LISTEN/NOTIFY) instead of `postgres` + `tokio`; `toml`,
+  `tempfile`, `hex` and `anyhow` became small std-only modules with the same
+  behaviour (lock-file digests and error output unchanged); rustls lost
+  the unused `logging` feature. Left: clap, serde/serde_json, rustls with
+  the RustCrypto provider and webpki-roots, sha2, libc, hrust.
+
 ## 0.3.0 — 2026-10-07
 
 - `citrus apply <env> --approve [--plan HASH]`: builds artifacts whose input
