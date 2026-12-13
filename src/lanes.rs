@@ -79,11 +79,21 @@ pub fn priority_name(value: i32) -> &'static str {
         .map_or("agent-check", |(name, _)| name)
 }
 
+pub fn inherited_priority() -> i32 {
+    match std::env::var("CITRUS_RUN_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or_default()
+    {
+        20 => RELEASE, // release gates from older requesters
+        value => value,
+    }
+}
+
 fn lane_priority(requested: i32, inherited: i32, release: bool) -> i32 {
-    match inherited {
-        _ if release => requested.max(RELEASE),
-        20 => requested.max(RELEASE), // release gates from older requesters
-        value if value >= OWNER_BUILD => requested.max(value),
+    match (inherited, release) {
+        (_, true) => requested.max(RELEASE),
+        (value, false) if value >= OWNER_BUILD => requested.max(value),
         _ => requested,
     }
 }
@@ -760,7 +770,20 @@ fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
 
 /// Wait for the lane, run the command, return its exit code.
 pub fn run(request: &Request) -> Result<i32> {
+    let priority = lane_priority(
+        request.priority,
+        inherited_priority(),
+        std::env::var_os("CITRUS_RELEASE_ID").is_some(),
+    );
+    run_at_priority(&Request {
+        priority,
+        ..*request
+    })
+}
+
+fn run_at_priority(request: &Request) -> Result<i32> {
     use std::os::unix::process::CommandExt;
+    let priority = request.priority;
     valid_name(request.lane)?;
     if request.command.is_empty() {
         bail!("citrus lane run {} -- <command>", request.lane);
@@ -798,23 +821,10 @@ pub fn run(request: &Request) -> Result<i32> {
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
-    let inherited = std::env::var("CITRUS_RUN_PRIORITY")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or_default();
-    let priority = lane_priority(
-        request.priority,
-        inherited,
-        std::env::var_os("CITRUS_RELEASE_ID").is_some(),
-    );
-    let request = &Request {
-        priority,
-        ..*request
-    };
     // A native pool job already passed the agent's admission check. Blocking
     // it here would hold a pool slot for the work it is waiting on.
     let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
-    let gated_xcode = request.lane == "mac-xcode" && priority < MERGE_QUEUE && !in_batch;
+    let gated_xcode = request.lane == "mac-xcode" && request.priority < MERGE_QUEUE && !in_batch;
     if gated_xcode
         && let Ok(repo) = crate::repo::Repo::discover_at(&here)
         && let Ok(Some(entry)) = crate::queue::matching_lane_entry(&repo)
@@ -2236,7 +2246,7 @@ mod tests {
             waiting_order("mac-xcode", &entries, 3.0)[0].id,
             "owner gate"
         );
-        assert_eq!(lane_priority(0, 20, false), RELEASE);
+        assert_eq!(lane_priority(0, RELEASE, false), RELEASE);
         assert_eq!(lane_priority(RELEASE, OWNER_BUILD, false), RELEASE);
     }
 
@@ -2422,7 +2432,8 @@ mod tests {
     #[test]
     fn a_lane_runs_the_command_and_records_its_times() {
         isolate();
-        let code = run(&Request {
+        // Exercise the fixed priorities even when the suite itself is queued.
+        let code = run_at_priority(&Request {
             lane: "test-run",
             priority: 0,
             label: Some("true"),
@@ -2431,7 +2442,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, 0);
-        let code = run(&Request {
+        let code = run_at_priority(&Request {
             lane: "test-run",
             priority: 30,
             label: Some("exit 3"),
