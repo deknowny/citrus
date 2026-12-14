@@ -112,6 +112,8 @@ pub struct AgentView {
     pub memory: Option<Memory>,
     /// The Xcode lock another process holds.
     pub lock_held: Option<String>,
+    /// The locks the agent pauses on (`--pause-while-locked`), for messages.
+    pub pause_paths: String,
     /// The agent holds the Xcode lock itself (its handoff turn).
     pub lease: bool,
     pub handoff_pending: bool,
@@ -212,6 +214,14 @@ pub fn agent_turn(v: &AgentView) -> Turn {
     }
     let locked = v.lock_held.as_deref().filter(|_| !v.lease);
     let mut classes = if v.mac { all_classes() } else { Vec::new() };
+    // Without Mac classes the agent waits out its own lock turn entirely, as
+    // before: a turn queued, running or just released stops other claims.
+    if !v.mac && v.handoff_pending && !v.lease && !v.pause_paths.is_empty() {
+        turn.limit = 0;
+        turn.low_priority = true;
+        turn.status = format!("queued for flock on {}", v.pause_paths);
+        return turn;
+    }
     if let Some(path) = locked
         && !v.mac
     {

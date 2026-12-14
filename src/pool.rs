@@ -1910,6 +1910,12 @@ fn serve(
             release_waiting,
             memory: memory.as_ref().map(crate::sched::Memory::of),
             lock_held: locked.map(|path| path.display().to_string()),
+            pause_paths: options
+                .pause_while_locked
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
             lease: !lease.is_empty(),
             handoff_pending: handoff_busy,
             workers_lock_lane: workers.iter().map(|(_, _, own)| *own).collect(),

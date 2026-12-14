@@ -687,6 +687,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                 Some(memory)
             },
             lock_held: lock_held.clone(),
+            pause_paths: XC.to_owned(),
             lease: lease_now,
             handoff_pending: handoff_pending || handoff_running,
             workers_lock_lane: running.iter().map(|r| r.own_lock).collect(),
