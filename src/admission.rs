@@ -158,6 +158,16 @@ fn output(path: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Physical memory of this machine (GiB; 0 when unknown), read once.
+pub fn total_gib() -> u64 {
+    static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        output("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map_or(0, |bytes| bytes >> 30)
+    })
+}
+
 pub fn sample() -> Option<Memory> {
     if !managed() {
         return None;
@@ -203,9 +213,7 @@ pub fn sample() -> Option<Memory> {
         swapouts_per_second: 0.,
         window_seconds: 0.,
         hot_seconds: 0.,
-        total_gib: output("/usr/sbin/sysctl", &["-n", "hw.memsize"])
-            .and_then(|text| text.trim().parse::<u64>().ok())
-            .map_or(0, |bytes| bytes >> 30),
+        total_gib: total_gib(),
     };
     memory.observe(previous.as_ref());
     let tmp = dir.join("memory.tmp");

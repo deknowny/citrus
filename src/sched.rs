@@ -61,7 +61,12 @@ impl Memory {
     pub fn of(m: &crate::admission::Memory) -> Memory {
         Memory {
             available_gib: m.available_gib,
-            total_gib: m.total_gib,
+            // A sample written by an older Citrus has no total.
+            total_gib: if m.total_gib > 0 {
+                m.total_gib
+            } else {
+                crate::admission::total_gib()
+            },
             free_percent: m.pressure_free_percent,
             paging: m.paging(),
             blocked: m.blocked(),
