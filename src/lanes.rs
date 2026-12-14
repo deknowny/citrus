@@ -945,6 +945,7 @@ fn run_with_xcode_lock(path: &str, argv: &[String], quiet: bool) -> Result<i32> 
     };
     let status = Command::new(&argv[0])
         .args(&argv[1..])
+        .env("CARGO_INCREMENTAL", "0")
         .env("CITRUS_XCODE_LOCK_HELD", "1")
         .status()
         .with_context(|| format!("run {}", argv[0]))?;
@@ -1025,7 +1026,10 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 return run_with_xcode_lock(&path, &argv, request.quiet);
             }
         }
-        let error = Command::new(&argv[0]).args(&argv[1..]).exec();
+        let error = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("CARGO_INCREMENTAL", "0")
+            .exec();
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
@@ -1065,6 +1069,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         lanes.push(request.lane.to_owned());
         let error = Command::new(&argv[0])
             .args(&argv[1..])
+            .env("CARGO_INCREMENTAL", "0")
             .env("CITRUS_LANE", lanes.join(","))
             .exec();
         bail!("run {}: {error}", argv[0]);
@@ -1395,6 +1400,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     // lease ends (done, cancelled, TTL, holder gone) the whole group ends.
     let mut child = match Command::new(&argv[0])
         .args(&argv[1..])
+        .env("CARGO_INCREMENTAL", "0")
         .env("CITRUS_LANE", lanes.join(","))
         .env("CITRUS_LANE_ID", &id)
         .env(

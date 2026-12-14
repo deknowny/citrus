@@ -8099,3 +8099,26 @@ fn postgres_runs_a_command_beside_a_throwaway_server() {
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
 }
+
+#[test]
+fn a_lane_disables_inherited_cargo_incremental() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_citrus"))
+        .current_dir(dir.path())
+        .env("CITRUS_NO_PIN", "1")
+        .env("CITRUS_LANES_DIR", dir.path())
+        .env_remove("CITRUS_LANE")
+        .env("CARGO_INCREMENTAL", "1")
+        .args([
+            "lane",
+            "run",
+            "cargo-env-test",
+            "--",
+            "printenv",
+            "CARGO_INCREMENTAL",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
+}

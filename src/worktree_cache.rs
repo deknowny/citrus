@@ -31,12 +31,18 @@ pub(super) fn root() -> Result<PathBuf> {
 }
 
 fn lock(path: &Path, nonblocking: bool) -> io::Result<File> {
+    lock_with(
+        path,
+        libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 },
+    )
+}
+
+fn lock_with(path: &Path, flags: libc::c_int) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)?;
-    let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
     // SAFETY: the descriptor belongs to this File, which retains the lock on success.
     if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
         Ok(file)
@@ -269,6 +275,11 @@ fn evict(root: &Path, limit: u64, include_docker: bool) -> Result<()> {
 pub fn docker_lease(volume: &str, nonblocking: bool) -> io::Result<File> {
     let root = root().map_err(io::Error::other)?;
     lock(&root.join(format!("{volume}.lock")), nonblocking)
+}
+
+pub fn docker_shared_lease(volume: &str) -> io::Result<File> {
+    let root = root().map_err(io::Error::other)?;
+    lock_with(&root.join(format!("{volume}.lock")), libc::LOCK_SH)
 }
 
 fn docker_bytes(text: &str) -> Option<u64> {

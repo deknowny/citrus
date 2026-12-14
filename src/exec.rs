@@ -1826,7 +1826,9 @@ fn guarded_step(
         println!("error: {why}");
         return Ok(SWAPPED);
     }
-    let code = crate::model::execute_env(step, root, false, env)?;
+    let mut env = env.to_vec();
+    env.push(("CARGO_INCREMENTAL".to_owned(), "0".to_owned()));
+    let code = crate::model::execute_env(step, root, false, &env)?;
     if let Some(guard) = &guard {
         if let Err(why) = guard.verify(false) {
             println!("error: {why}");

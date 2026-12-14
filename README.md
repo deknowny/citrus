@@ -164,6 +164,14 @@ host and managed Docker stores. Override per-kind budgets with
 also lets the Mac agent archive and retire idle orphaned iOS output bases.
 Mounted volumes and held slot caches stay available until their owners finish.
 
+Pool checks and lane commands set `CARGO_INCREMENTAL=0`. Agents target a
+12 GiB total budget for `citrus-build-target` by default
+(`citrus agent --cargo-target-gib`). They trim idle incremental sessions and
+then the oldest Cargo artifact groups. If the volume is in use, the next idle
+maintenance pass can reclaim it. On Docker Desktop, `citrus disk --trim` and
+the agent's disk-pressure cleanup run `fstrim` in the VM so macOS can reclaim
+the blocks.
+
 On macOS, use `citrus cache ios-run -- citrus lane run mac-xcode -- <command>`
 to run from a stable pool slot. Keep artifact installation and publishing
 outside the slot, using the versioned handoff produced by the build. Acquiring

@@ -364,7 +364,7 @@ enum Command {
     Doctor,
     /// Free disk space and the Cargo target of every worktree; clean build caches.
     Disk {
-        /// Drop incremental data idle for hours and artifacts idle for days, in every worktree.
+        /// Trim host build caches and cap the shared Docker target, then discard Docker Desktop VM blocks.
         #[arg(long)]
         trim: bool,
         /// Also remove the whole target of other worktrees idle for this many days.
@@ -425,8 +425,8 @@ enum Command {
         /// Disk the slots' host Cargo target directories may use together (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 200)]
         cache_gib: u64,
-        /// Post-run budget for a repository's shared Docker Cargo targets (GiB)
-        #[arg(long, value_name = "GIB", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
+        /// Total budget for the shared Docker Cargo target volume (GiB)
+        #[arg(long, value_name = "GIB", default_value_t = disk::DOCKER_CARGO_TARGET_GIB, value_parser = clap::value_parser!(u64).range(1..))]
         cargo_target_gib: u64,
         /// Host free space below which to evict idle legacy Docker Desktop Cargo volumes (GiB, 0 disables)
         #[arg(long, value_name = "GIB", default_value_t = 32)]
