@@ -356,8 +356,8 @@ dependencies = [
 
 [[package]]
 name = "hrust"
-version = "0.1.0"
-source = "git+https://github.com/deknowny/hrust?rev=909baeaab2a40a988b1313cf2d38a6fdfaf3c52b#909baeaab2a40a988b1313cf2d38a6fdfaf3c52b"
+version = "1.0.0"
+source = "git+https://github.com/deknowny/hrust?rev=4f1c134c790bb002d05599b4ff7223a7d3297797#4f1c134c790bb002d05599b4ff7223a7d3297797"
 dependencies = [
  "rustix",
 ]
