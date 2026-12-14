@@ -262,7 +262,7 @@ fn execute_native(
     )?;
     let root = root()?;
     // The sandbox only writes its own transcript. Bound what we copy to
-    // the local rotated agent log. Never send it over the pool connection.
+    // the local rotated agent log and send to the pool on a failed job.
     // Hold the original descriptor. The task can rename files in its
     // workspace but cannot make the broker follow a link out of it.
     let mut output = fs::OpenOptions::new()
@@ -327,7 +327,15 @@ fn execute_native(
         .arg(input.path())
         .arg(work.path())
         .args([&n.head, &n.pin, &n.target, &n.profile]);
-    let status = guarded(c, job, cpus, start, cmd, |group| lane.sample(group))?;
+    let status = guarded(c, job, cpus, start, cmd, |group| {
+        // Android has already claimed its lease and downloaded its inputs.
+        // Before spawn, recheck power and memory without re-admitting for owner CPU.
+        lane.sample(if android_build.is_some() {
+            group.max(1)
+        } else {
+            group
+        })
+    })?;
     let action = match status.and_then(|status| status.code()) {
         Some(0) if render_files.is_some() => {
             render::finish(
@@ -356,6 +364,9 @@ fn execute_native(
                 "executor transcript unavailable: {}",
                 error.kind()
             )),
+        }
+        if tail.is_empty() {
+            tail = format!("broker: executor {action} before producing output\n");
         }
     }
     Ok((action, tail))
@@ -458,8 +469,12 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
         if action != "uploaded" {
             diagnostics::job(c, &job, "executor", action);
             // While the lease is still ours: the requester's `citrus log` shows why.
-            if action != "pass" && !tail.is_empty() {
-                let _ = c.query_one("select borrowed.job_log($1,$2)", &[&job.ticket, &tail]);
+            if action != "pass"
+                && !tail.is_empty()
+                && c.query_one("select borrowed.job_log($1,$2)", &[&job.ticket, &tail])
+                    .is_err()
+            {
+                log("pool rejected the executor transcript");
             }
             report(c, &job, action, start)?;
         }
