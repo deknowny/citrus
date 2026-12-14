@@ -6887,6 +6887,22 @@ fi
     assert!(independent.status.success(), "{accepted}");
     assert!(accepted["queue"]["id"].is_string(), "{accepted}");
 
+    // A caller whose deadline expires leaves the shared preflight waiting.
+    let timed_out = command()
+        .args(["queue", "add", "--json"])
+        .env("CITRUS_QUEUE_PREFLIGHT_SECONDS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(timed_out.status.code(), Some(2));
+    let timeout: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    let error = timeout["error"].as_str().unwrap();
+    assert!(
+        error.contains("not queued: preflight timed out after 1s"),
+        "{timeout}"
+    );
+    assert!(error.contains("citrus wait r-"), "{timeout}");
+    wait_for_lane("preflight", "waiting");
+
     fs::write(unblock, "").unwrap();
     assert!(blocker.wait().unwrap().success());
     assert!(release.wait().unwrap().success());
