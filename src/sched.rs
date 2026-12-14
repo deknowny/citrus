@@ -132,6 +132,8 @@ pub struct AgentView {
     pub aged_lock_work: bool,
     /// Queued Docker work waited past [`TURN_WAIT_SECONDS`].
     pub aged_docker_work: bool,
+    /// A `lane run --perf` measurement runs on this machine (its label).
+    pub perf_holder: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -192,6 +194,18 @@ pub fn agent_turn(v: &AgentView) -> Turn {
             "{} GiB free, under {TRIM_BELOW_GIB} (heavy needs {HEAVY_DISK_GIB}); trimming caches",
             v.disk_free_gib.unwrap_or_default()
         ));
+    }
+    // A measurement wants the machine quiet: no new checks, pending turns
+    // cancelled, running checks finish. `lanes::PERF_MAX_SECONDS` bounds it,
+    // so a forgotten one cannot idle the pool the way a forgotten
+    // `pool drain` did (12.12, 14.12).
+    if let Some(perf) = &v.perf_holder {
+        turn.cancel_turns = true;
+        why.push(format!(
+            "perf measurement {perf}: no new checks, running ones finish"
+        ));
+        turn.status = why.join("; ");
+        return turn;
     }
     let pressure = if v.mac {
         v.memory

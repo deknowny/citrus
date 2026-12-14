@@ -70,6 +70,8 @@ pub struct Waiter {
     pub started: Option<i64>,
     pub ended: Option<i64>,
     pub outcome: &'static str,
+    /// `lane run --perf`.
+    pub perf: bool,
 }
 
 pub fn waiter(
@@ -92,6 +94,7 @@ pub fn waiter(
         started: None,
         ended: None,
         outcome: "",
+        perf: false,
     }
 }
 
@@ -704,6 +707,15 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
             aged_docker_work: !lease_free
                 && !turn_now
                 && aged(Some(&["docker"][..]), i64::from(sched::TURN_WAIT_SECONDS)),
+            perf_holder: waiters
+                .iter()
+                .find(|w| {
+                    w.perf
+                        && w.ended.is_none()
+                        && w.started
+                            .is_some_and(|s| ((t - s) as f64) < crate::lanes::PERF_MAX_SECONDS)
+                })
+                .map(|w| w.name.to_owned()),
         };
         let turn = if c.draining {
             Turn {

@@ -716,6 +716,11 @@ enum LaneAction {
         /// Keep this command on the current host even if a pool agent can run it.
         #[arg(long)]
         local: bool,
+        /// A measurement (Mac lanes): while it runs the pool agent on this
+        /// Mac starts no new checks, running ones finish; at most 30 min.
+        /// Use it instead of `pool drain` / `pool resume` by hand.
+        #[arg(long)]
+        perf: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1065,6 +1070,7 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
                     label: Some("swift build"),
                     command: &command,
                     quiet: json,
+                    perf: false,
                 });
             }
             let jobs = jobs.unwrap_or_else(|| {
@@ -1169,12 +1175,14 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             label,
             quiet,
             local,
+            perf,
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
+                && !perf
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);
@@ -1185,6 +1193,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 label: label.as_deref(),
                 command,
                 quiet: *quiet,
+                perf: *perf,
             })
         }
         LaneAction::Status { days } => {

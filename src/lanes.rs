@@ -155,7 +155,17 @@ pub struct Entry {
     pub check: String,
     #[serde(default)]
     pub class: String,
+    /// `lane run --perf`: a measurement that needs the machine quiet. The
+    /// pool agent starts no new checks while it runs (for at most
+    /// [`PERF_MAX_SECONDS`]); checks already running finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub perf: bool,
 }
+
+/// The longest a `--perf` command keeps the pool from new checks (14.12:
+/// `pool drain` by hand for measurements, resumed late or not at all, left
+/// the pool idle at night; owner 12.12: no pause longer than that).
+pub const PERF_MAX_SECONDS: f64 = 1800.0;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Finished {
@@ -537,6 +547,33 @@ pub fn mac_lease_holder() -> Option<String> {
     })
 }
 
+/// A started `--perf` command of a Mac lane on this host that has not used up
+/// [`PERF_MAX_SECONDS`]: its label, lane and minutes so far.
+pub fn perf_holder() -> Option<String> {
+    let at = now();
+    MAC_LANES.iter().find_map(|lane| {
+        entries(lane).ok()?.into_iter().find_map(|e| {
+            let started = e.started?;
+            perf_active(&e, at).then(|| {
+                format!(
+                    "{} ({lane}, {} of {} min)",
+                    e.label,
+                    ((at - started) / 60.0) as u64,
+                    (PERF_MAX_SECONDS / 60.0) as u64
+                )
+            })
+        })
+    })
+}
+
+/// A started `--perf` entry still within its limit.
+pub fn perf_active(entry: &Entry, at: f64) -> bool {
+    entry.perf
+        && entry
+            .started
+            .is_some_and(|started| at - started < PERF_MAX_SECONDS)
+}
+
 /// A heavy-lane waiter is short of disk.
 pub fn heavy_disk_waiting() -> bool {
     entries("heavy").is_ok_and(|entries| {
@@ -823,6 +860,8 @@ pub struct Request<'a> {
     pub label: Option<&'a str>,
     pub command: &'a [String],
     pub quiet: bool,
+    /// A measurement: the pool starts no new checks while it runs.
+    pub perf: bool,
 }
 
 fn new_id() -> String {
@@ -1069,6 +1108,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             note: String::new(),
             check: check.clone(),
             class: class.into(),
+            perf: request.perf,
         });
         queue.save()?;
     }
@@ -1144,6 +1184,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 note: String::new(),
                 check: check.clone(),
                 class: class.into(),
+                perf: request.perf,
             });
         }
         let first = queue.may_start(&id, capacity);
@@ -1417,6 +1458,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                         note: String::new(),
                         check: check.clone(),
                         class: class.into(),
+                        perf: request.perf,
                     });
                 }
                 let _ = queue.save();
@@ -2484,6 +2526,7 @@ mod tests {
             note: String::new(),
             check: String::new(),
             class: String::new(),
+            perf: false,
         }
     }
 
@@ -2764,6 +2807,7 @@ mod tests {
             label: Some("true"),
             command: &["true".to_owned()],
             quiet: true,
+            perf: false,
         })
         .unwrap();
         assert_eq!(code, 0);
@@ -2773,6 +2817,7 @@ mod tests {
             label: Some("exit 3"),
             command: &["exit 3".to_owned()],
             quiet: true,
+            perf: false,
         })
         .unwrap();
         assert_eq!(code, 3);

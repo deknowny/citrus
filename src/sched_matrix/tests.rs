@@ -665,6 +665,60 @@ fn b19_emulator_sessions_back_to_back_do_not_hold_a_merge_queue_run() {
     );
 }
 
+#[test]
+fn b20_a_perf_session_keeps_new_checks_out_until_it_ends() {
+    // 12.12 and 14.12: `pool drain machome` by hand for an emulator
+    // measurement, resumed 35 min late or by a sleep. `lane run --perf`
+    // holds new checks for exactly the session.
+    let mut c = case(
+        "B20",
+        "perf emulator session 20m in mac-sim; docker and cargo queued",
+    );
+    // An owner-build session: an agent-check one ends at the 15 min sim limit.
+    let mut emulator = waiter("emulator", "mac-sim", 30, "heavy", 0, 20 * MIN);
+    emulator.perf = true;
+    c.waiters.push(emulator);
+    c.jobs.push(job("docker", "docker", 10, 60, 2 * MIN));
+    c.jobs.push(job("cargo", "cargo", 10, 60, 2 * MIN));
+    check(
+        c,
+        |o| {
+            format!(
+                "docker {}, cargo {}",
+                fmt(o.job("docker")),
+                fmt(o.job("cargo"))
+            )
+        },
+        |o| {
+            ["docker", "cargo"].iter().all(|j| {
+                o.job(j)
+                    .is_some_and(|w| (19 * MIN..=22 * MIN).contains(&(w + 60)))
+            }) && o.said("perf measurement")
+        },
+    );
+}
+
+#[test]
+fn b21_a_forgotten_perf_session_frees_the_pool_after_30_minutes() {
+    let mut c = case(
+        "B21",
+        "perf session in heavy runs 90m (lane limit 1h); cargo queued",
+    );
+    c.horizon = 3 * 3600;
+    let mut emulator = waiter("emulator", "heavy", 0, "heavy", 0, 90 * MIN);
+    emulator.perf = true;
+    c.waiters.push(emulator);
+    c.jobs.push(job("cargo", "cargo", 10, 60, 2 * MIN));
+    check(
+        c,
+        |o| fmt(o.job("cargo")),
+        |o| {
+            o.job("cargo")
+                .is_some_and(|w| w + 60 <= 32 * MIN && w + 60 >= 29 * MIN)
+        },
+    );
+}
+
 // ---------------------------------------------------------------- C: pool order and fairness
 
 fn stream(n: usize, every: i64, priority: i32, class: &'static str, duration: i64) -> Vec<Job> {

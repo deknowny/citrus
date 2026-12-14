@@ -1941,6 +1941,7 @@ fn serve(
             mac_turn_pending: turn_busy,
             aged_lock_work,
             aged_docker_work,
+            perf_holder: crate::lanes::perf_holder(),
         };
         let turn = crate::sched::agent_turn(&view);
         if turn.cancel_turns {
