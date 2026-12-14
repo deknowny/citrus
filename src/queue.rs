@@ -31,6 +31,7 @@ mod github;
 /// Branches merged into one batch at most.
 const BATCH: usize = crate::sched::BATCH_CAP;
 const SPLIT_SECONDS: u64 = 30 * 60;
+const PREFLIGHT_SECONDS: u64 = 120;
 pub const READY_STATES: &[&str] = &["queued", "checking", "releasing"];
 
 /// Sample the worker's resource state on the existing wait loop. A wait
@@ -310,12 +311,28 @@ fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) ->
     // The worker is detached. Queueing another branch must not depend on
     // when this worker gets a lane or a result from another run.
     drop(submission.take());
+    let seconds = std::env::var("CITRUS_QUEUE_PREFLIGHT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(PREFLIGHT_SECONDS);
+    let limit = Duration::from_secs(seconds);
+    let started = Instant::now();
     let run = loop {
         let run = context.reconcile(context.store.run(&run.id)?.context("unknown run")?)?;
         if run.finished() {
             break run;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let remaining = limit.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            // Another caller may share this run. Leave it available for reuse.
+            bail!(
+                "not queued: preflight timed out after {seconds}s; quick checks continue in {}. Run citrus wait {} and then queue again",
+                run.id,
+                run.id
+            );
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
     };
     if run.state == "passed" {
         return Ok(());
