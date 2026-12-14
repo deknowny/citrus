@@ -1787,6 +1787,18 @@ fn serve(
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
+        // Without Mac classes (any check may need the lock) the agent lets
+        // the waiting lane take the lock after its own turn, as before: no
+        // claims while its lock batch runs or within a second after it.
+        if !crate::admission::managed()
+            && (handoff.running
+                || handoff
+                    .released
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1)))
+        {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         // A batch never starts on a disk that cannot hold it: a full disk
         // fails checks with errors that look like their own (an aborted
         // transaction), so the agent waits, trims and says why instead.
