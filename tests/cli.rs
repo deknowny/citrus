@@ -5066,6 +5066,117 @@ fn main() -> Result<(), String> {
 }
 
 #[test]
+fn selects_a_rust_test_for_its_fixture_with_a_full_suite_fallback() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let suite = ci::group("suite")?;
+    ci::paths(suite, vec!["fixtures/**".to_string(), "cases.rs".to_string()])?;
+
+    let accounts = ci::check("accounts")?;
+    ci::in_group(accounts, suite)?;
+    ci::paths(accounts, vec!["fixtures/accounts.txt".to_string()])?;
+    ci::reads(accounts, vec!["fixtures/shared.txt".to_string(), "cases.rs".to_string()])?;
+    ci::command(accounts, ".scratch/cases --exact accounts")?;
+
+    let orders = ci::check("orders")?;
+    ci::in_group(orders, suite)?;
+    ci::paths(orders, vec!["fixtures/orders.txt".to_string()])?;
+    ci::reads(orders, vec!["fixtures/shared.txt".to_string(), "cases.rs".to_string()])?;
+    ci::command(orders, ".scratch/cases --exact orders")?;
+
+    let all = ci::check("all")?;
+    ci::in_group(all, suite)?;
+    ci::replaces(all, vec!["accounts".to_string(), "orders".to_string()])?;
+    ci::command(all, ".scratch/cases --test-threads=1")?;
+    Ok(())
+}
+"#,
+    );
+    project.write(
+        "cases.rs",
+        r#"
+fn verify(name: &str) {
+    use std::{fs, io::Write};
+    let mut trace = fs::OpenOptions::new().create(true).append(true)
+        .open(".scratch/test-names").unwrap();
+    writeln!(trace, "{name}").unwrap();
+    let expected = fs::read_to_string("fixtures/shared.txt").unwrap();
+    let actual = fs::read_to_string(format!("fixtures/{name}.txt")).unwrap();
+    assert_eq!(actual.trim(), expected.trim());
+}
+
+#[test]
+fn accounts() { verify("accounts"); }
+
+#[test]
+fn orders() { verify("orders"); }
+"#,
+    );
+    for name in ["accounts", "orders", "shared"] {
+        project.write(&format!("fixtures/{name}.txt"), "valid\n");
+    }
+    project.commit("Rust tests and their dependencies");
+    fs::create_dir(project.root().join(".scratch")).unwrap();
+    let compiled = Command::new("rustc")
+        .args(["--test", "cases.rs", "-o", ".scratch/cases"])
+        .current_dir(project.root())
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let run = |selection: &[&str], expected: &str, tests: &str, succeeds: bool| {
+        let trace = project.root().join(".scratch/test-names");
+        fs::write(&trace, "").unwrap();
+        let args = [&["run", "--local", "--force"][..], selection].concat();
+        let (result, code) = project.json(&args);
+        assert_eq!(code == 0, succeeds, "{result}");
+        assert_eq!(
+            target(&result, expected)["result"],
+            if succeeds { "passed" } else { "failed" },
+            "{result}"
+        );
+        assert_eq!(fs::read_to_string(trace).unwrap(), tests, "{result}");
+    };
+    run(&["suite.all"], "suite.all", "accounts\norders\n", true);
+
+    project.write("fixtures/accounts.txt", " valid\n");
+    project.commit("change only the accounts fixture");
+    run(&["--base", "HEAD~1"], "suite.accounts", "accounts\n", true);
+    run(&["suite.all"], "suite.all", "accounts\norders\n", true);
+
+    project.write("fixtures/accounts.txt", "broken\n");
+    project.commit("introduce an accounts regression");
+    run(&["--base", "HEAD~1"], "suite.accounts", "accounts\n", false);
+    run(&["suite.all"], "suite.all", "accounts\norders\n", false);
+
+    project.write("fixtures/shared.txt", "valid \n");
+    project.commit("change a dependency of both tests");
+    run(
+        &["--base", "HEAD~1"],
+        "suite.all",
+        "accounts\norders\n",
+        false,
+    );
+
+    project.write(
+        "fixtures/new.txt",
+        "dependency without a per-test mapping\n",
+    );
+    project.commit("add an unclassified input within the suite");
+    run(
+        &["--base", "HEAD~1"],
+        "suite.all",
+        "accounts\norders\n",
+        false,
+    );
+}
+
+#[test]
 fn a_service_starts_once_before_the_checks_that_need_it() {
     let project = Project::hrs(
         r#"

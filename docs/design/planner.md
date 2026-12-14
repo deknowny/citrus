@@ -68,6 +68,21 @@ A check that runs several parts at once can be cheaper than the parts:
 `#[replaces(users, orders)]` runs it instead of them when the change goes
 beyond what one part owns, and runs just that part otherwise.
 
+For Rust suites with individually mapped inputs, put each exact test command
+in a check with the paths that belong to that test. For a libtest binary,
+`--exact` takes the fully qualified test name. Give the group the complete
+suite input scope, including the test source and shared fixtures. Put the full
+suite command in a check that inherits the group's paths and replaces the
+individual checks. Shared inputs, changes spanning several tests and new paths
+inside the suite scope select the full check. Declare shared inputs for each
+individual check as well so its result fingerprint includes them.
+
+The CLI test `selects_a_rust_test_for_its_fixture_with_a_full_suite_fallback`
+compares full and selective executions against the same Rust harness, including
+a regression detected by both. Use the full suite when the test-to-input map
+is incomplete or its scope is unknown. Cargo's lock graph identifies package
+dependencies and provides no mapping from files to Rust test functions.
+
 ## 4. Conditions
 
 Some choices depend on the whole change, not on one path. Garvis runs its
