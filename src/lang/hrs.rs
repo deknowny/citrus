@@ -223,7 +223,9 @@ pub fn engine(
     let base = root
         .canonicalize()
         .map_err(|error| format!("{}: {error}", root.display()))?;
-    let perms = hrust::perms::Permissions::new().allow_read(&base).allow_write(&base);
+    let perms = hrust::perms::Permissions::new()
+        .allow_read(&base)
+        .allow_write(&base);
     let mut engine = Engine::new();
     engine
         .permissions(perms)
@@ -477,7 +479,9 @@ fn run_program(
             }
             let base = root.canonicalize().map_err(|error| error.to_string())?;
             if let Some(grant) = native_run_grant(&source) {
-                let mut perms = hrust::perms::Permissions::new().allow_read(&base).allow_write(&base);
+                let mut perms = hrust::perms::Permissions::new()
+                    .allow_read(&base)
+                    .allow_write(&base);
                 perms.parse_flag(&grant)?;
                 let mut child_env = env.clone();
                 if let Some(path) = std::env::var("PATH")
