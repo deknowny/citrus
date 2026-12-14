@@ -1117,10 +1117,15 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         let release_reserved = mac
             && ((priority < RELEASE && release_waiting(request.lane)?)
                 || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
+        // Only an Xcode waiter that could take the Mac now holds heavy back;
+        // one waiting for the delivery queue would hold it for hours (14.12).
         let owner_waiting = gate_heavy
-            && entries("mac-xcode")?
-                .iter()
-                .any(|e| e.priority > priority && e.started.is_none());
+            && entries("mac-xcode")?.iter().any(|e| {
+                e.priority > priority
+                    && e.started.is_none()
+                    && !e.note.starts_with("waiting for ")
+                    && !e.note.starts_with("delivery queue unavailable")
+            });
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
