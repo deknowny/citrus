@@ -27,7 +27,7 @@ use crate::manifest::now;
 use crate::state::QueueEntry;
 
 /// Branches merged into one batch at most.
-const BATCH: usize = 3;
+const BATCH: usize = crate::sched::BATCH_CAP;
 const SPLIT_SECONDS: u64 = 30 * 60;
 pub const READY_STATES: &[&str] = &["queued", "checking", "releasing"];
 
@@ -565,13 +565,31 @@ pub fn work(context: &Context) -> Result<()> {
             break;
         };
         let base = first.base.clone();
-        let batch: Vec<QueueEntry> = queued
+        let keys: Vec<crate::sched::Queued> = queued
+            .iter()
+            .map(|entry| queued_key(context, entry))
+            .collect();
+        let batch: Vec<QueueEntry> = crate::sched::pick_batch(&keys, batch_size())
             .into_iter()
-            .filter(|entry| entry.base == base)
-            .take(batch_size())
+            .map(|index| queued[index].clone())
             .collect();
         if let Err(error) = land(context, &base, batch.clone()) {
-            log(&format!("batch failed outside its checks: {error:#}"));
+            let text = format!("{error:#}");
+            if crate::sched::transient_store_error(&text) {
+                // The state database went away (a restart, a cutover): the
+                // batch is not the branches' fault. Wait for the database, and
+                // let a fresh processor with a fresh connection take over; its
+                // start puts the batch back in the queue (13.12: a cutover at
+                // 01:05 failed a whole batch and stopped both processors).
+                log(&format!(
+                    "the state database is unreachable ({text}); waiting for it, then checking the batch again"
+                ));
+                wait_for_store(context);
+                drop(_lock);
+                prebuild_cancel(None);
+                return ensure_processor(context);
+            }
+            log(&format!("batch failed outside its checks: {text}"));
             for entry in &batch {
                 context.store.queue_move(
                     &entry.id,
@@ -592,10 +610,55 @@ pub fn work(context: &Context) -> Result<()> {
     Ok(())
 }
 
+/// The merge queue's view of an entry: its base and product (release units).
+fn queued_key(context: &Context, entry: &QueueEntry) -> crate::sched::Queued {
+    let mut units: Vec<String> = entry
+        .release_units()
+        .into_iter()
+        .map(|(unit, _)| unit)
+        .collect();
+    units.sort();
+    crate::sched::Queued {
+        id: entry.id.clone(),
+        base: entry.base.clone(),
+        product: units.join(","),
+        urgent: only_ci_config(context, entry),
+    }
+}
+
+/// The entry changes only `.citrus/` (a Citrus pin or the CI's own settings).
+fn only_ci_config(context: &Context, entry: &QueueEntry) -> bool {
+    context
+        .repo
+        .git(&[
+            "diff",
+            "--name-only",
+            &format!("{}...{}", entry.base, entry.commit),
+        ])
+        .is_ok_and(|files| {
+            !files.trim().is_empty() && files.lines().all(|file| file.starts_with(".citrus/"))
+        })
+}
+
+/// Wait until the state database answers a fresh connection.
+fn wait_for_store(context: &Context) {
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        if crate::state::Store::open(&context.repo.state_dir())
+            .and_then(|store| store.queue_in(&["queued"]).map(|_| ()))
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
 struct Outcome {
     state: String,
     run: String,
     error: String,
+    /// The checks that failed (empty when the run broke outside them).
+    failed: Vec<String>,
 }
 
 /// Merge `entries` onto the tip of `base`, check, push; halve a red batch.
@@ -752,6 +815,41 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
             )?;
             return Ok(());
         }
+        // Only one entry's changes select the failed checks: it is the one,
+        // without halving; the others keep their place for the next batch.
+        if let Some(culprit) =
+            crate::sched::eject_by_inputs(&outcome.failed, &selected_alone(context, &tip, &merged))
+        {
+            let entry = merged.remove(culprit);
+            store.queue_move(
+                &entry.id,
+                &["checking"],
+                "failed",
+                &format!(
+                    "run {} {} on {}: {} (only this branch touches the failed checks)",
+                    outcome.run,
+                    outcome.state,
+                    &tip[..12],
+                    outcome.error
+                ),
+            )?;
+            for other in &merged {
+                store.queue_move(
+                    &other.id,
+                    &["checking"],
+                    "queued",
+                    &format!(
+                        "batch {batch}: {} failed it alone; checking again",
+                        entry.branch
+                    ),
+                )?;
+            }
+            log(&format!(
+                "{batch}: {}; {} ejected by the failed checks' inputs",
+                outcome.state, entry.branch
+            ));
+            return Ok(());
+        }
         // Check both halves separately. The second keeps its place and cannot rejoin a big batch.
         let half = merged.len() / 2;
         let rest = merged.split_off(half);
@@ -772,6 +870,7 @@ fn land(context: &Context, base: &str, mut entries: Vec<QueueEntry>) -> Result<(
             merged.len(),
             rest.len()
         ));
+        warm_half(context, &tip, &rest);
         land(context, base, merged)?;
         advance_releases(context)?;
         return land(context, base, rest);
@@ -883,6 +982,7 @@ fn check(
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if timed_out {
         return Ok(Outcome {
+            failed: Vec::new(),
             state: "timed out".into(),
             run,
             error: "batch check time limit".into(),
@@ -917,7 +1017,68 @@ fn check(
     } else {
         "no result".to_owned()
     };
-    Ok(Outcome { state, run, error })
+    let failed = value["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|target| target["result"] == "failed")
+        .filter_map(|target| target["target"].as_str().map(str::to_owned))
+        .collect();
+    Ok(Outcome {
+        state,
+        run,
+        error,
+        failed,
+    })
+}
+
+/// The checks each entry selects on its own (its changes since `tip`).
+fn selected_alone(context: &Context, tip: &str, entries: &[QueueEntry]) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let files = git_in(
+                &context.repo.root,
+                &["diff", "--name-only", &format!("{tip}...{}", entry.commit)],
+            )
+            .unwrap_or_default();
+            let paths: Vec<String> = files.lines().map(str::to_owned).collect();
+            crate::plan::for_paths(&context.repo, &context.manifest, &paths, tip)
+                .map(|plan| plan.targets)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Start the checks of `entries` merged on `tip` in a second checkout and do
+/// not wait: while the first half is checked, the pool proves the second
+/// half's checks, and its own turn reuses every pass (13.12: halves checked
+/// one after the other took 16 hours to find one red branch).
+fn warm_half(context: &Context, tip: &str, entries: &[QueueEntry]) {
+    let warm = || -> Result<()> {
+        let tree = tree_at(context, "queue-warm", tip)?;
+        for entry in entries {
+            let merged = crate::repo::git()
+                .arg("-C")
+                .arg(&tree)
+                .args(["merge", "--no-edit", "--quiet", &entry.commit])
+                .output()?;
+            if !merged.status.success() {
+                let _ = git_in(&tree, &["merge", "--abort"]);
+            }
+        }
+        citrus_in(&tree)?
+            .args(["run", "--base", tip, "--detach", "--json"])
+            .env("CITRUS_PREFER_POOL", "1")
+            .env("CITRUS_RUN_PRIORITY", run_priority().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        Ok(())
+    };
+    if let Err(error) = warm() {
+        log(&format!("second half not started early: {error:#}"));
+    }
 }
 
 /// `git push HEAD:<branch>` without force; remote failures are retried.

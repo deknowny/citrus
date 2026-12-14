@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub const VERSION: &str = env!("CITRUS_COMMIT");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// An agent silent this long has stopped; its checks go back to the queue.
-const STALE_SECONDS: i64 = 60;
+pub(crate) const STALE_SECONDS: i64 = 60;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// Set by SIGTERM/SIGINT: the agent hands its checks back and leaves.
@@ -86,7 +86,7 @@ pub fn admission() -> Result<Admission> {
     let mut client = connect(&url().context("no pool configured")?)?;
     let rows = client.query(
         "select labels, container, state, decline from citrus.agents
-         where state in ('ready', 'draining') and seen > now() - make_interval(secs => 90)",
+         where state in ('ready', 'draining', 'gone') and seen > now() - make_interval(secs => 90)",
         &[],
     )?;
     let mut admission = Admission::default();
@@ -426,7 +426,7 @@ const HUNG_LANE_MARGIN_SECONDS: f64 = 300.0;
 /// How long a check may run before it counts as hung: `typical` its smoothed
 /// duration, `longest` its longest recent pass, `lane_ttl` the time limit of a
 /// lane it holds (0: none). `scale` shrinks the fixed margins (tests only).
-fn hung_limit(typical: f64, longest: f64, lane_ttl: u64, scale: f64) -> f64 {
+pub(crate) fn hung_limit(typical: f64, longest: f64, lane_ttl: u64, scale: f64) -> f64 {
     let mut limit = (typical * HUNG_FACTOR)
         .max(typical + HUNG_MARGIN_SECONDS * scale)
         .max(longest * HUNG_LONGEST_FACTOR)
@@ -1051,7 +1051,8 @@ pub fn overview() -> Result<Overview> {
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
                     extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
-             from citrus.agents order by name",
+             from citrus.agents
+             where state <> 'gone' or seen > now() - interval '1 day' order by name",
             &[],
         )?
         .iter()
@@ -1190,6 +1191,7 @@ pub struct LockedHeadroom {
 }
 
 impl LockedHeadroom {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn allows(self, cpus: usize, load: Option<f64>, free_gib: Option<u64>) -> bool {
         load.is_some_and(|load| {
             load.is_finite() && load >= 0.0 && cpus as f64 - load >= f64::from(self.idle_cpus)
@@ -1413,6 +1415,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
          values ($1, $2, $3, $4, $5, $6, $7, 'ready', 0, now(), now(), $8)
          on conflict (name) do update set labels = $2, container = $3, cpus = $4, share = $5,
              slots = $6, version = $7, running = 0, seen = now(), started = now(), lock_status = '',
+             state = case when citrus.agents.state = 'gone' then 'ready' else citrus.agents.state end,
              decline = $8",
         &[
             &machine.name,
@@ -1611,7 +1614,8 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             while !stop.load(Ordering::SeqCst) {
                 let rows = client.query(
                     "update citrus.agents set seen = now(), load = $2, running = $3,
-                            budget = $4, throttle = $5, resources=$6
+                            budget = $4, throttle = $5, resources=$6,
+                            state = case when state = 'gone' then 'ready' else state end
                      where name = $1 returning state",
                     &[
                         &name,
@@ -1669,12 +1673,18 @@ fn serve(
     client.batch_execute("listen citrus_jobs")?;
     let free = Arc::new(AtomicUsize::new(machine.slots));
     let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // Each batch: its thread, its name, whether it is the agent's own lock turn.
+    let mut workers: Vec<(std::thread::JoinHandle<()>, String, bool)> = Vec::new();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
+    let mut handoff_batch: Option<String> = None;
+    // A turn on the Mac lease for Docker work that waited behind lane holders.
+    let mut mac_turn = LockHandoff::default();
+    let mut mac_turn_batch: Option<String> = None;
     let mut lock_status = String::new();
     let mut disk_waiting = false;
+    let mut trimmed = Instant::now() - Duration::from_secs(3600);
     // A check that uses a lane protected by one of these locks could wait
     // for the agent itself. Older requesters can be excluded by check name.
     let mut handoff_filter = ClaimFilter {
@@ -1697,6 +1707,21 @@ fn serve(
         decline: machine.decline.clone(),
         ..ClaimFilter::default()
     };
+    // Queued work that needs the lock and waited past --lock-wait-seconds.
+    let mut lock_work_filter = ClaimFilter {
+        min_age: options.lock_wait_seconds,
+        build_locks: handoff_filter.build_locks.clone(),
+        decline: handoff_filter.decline.clone(),
+        defer_macos: false,
+        classes: Some(crate::sched::LOCK_CLASSES.to_vec()),
+    };
+    // Docker work that waited behind lane holders for a Mac lease turn.
+    let mut docker_turn_filter = ClaimFilter {
+        min_age: crate::sched::TURN_WAIT_SECONDS,
+        decline: machine.decline.clone(),
+        classes: Some(vec!["docker"]),
+        ..ClaimFilter::default()
+    };
     // Batch names must not repeat after a restart of the agent: the state schema
     // and the container of a stopped batch are still being removed while the
     // requeued checks run again under the next process.
@@ -1709,7 +1734,7 @@ fn serve(
     ));
     let mut batches = 0usize;
     let result = loop {
-        workers.retain(|worker| !worker.is_finished());
+        workers.retain(|(worker, _, _)| !worker.is_finished());
         running.store(
             machine.slots - free.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -1728,86 +1753,74 @@ fn serve(
             eprintln!("citrus agent {}: stopped", machine.name);
             break Ok(0);
         }
-        if handoff.running && workers.is_empty() {
+        let alive_batch = |batch: &Option<String>| {
+            workers
+                .iter()
+                .any(|(_, name, _)| Some(name) == batch.as_ref())
+        };
+        if handoff.running && !alive_batch(&handoff_batch) {
             handoff.running = false;
+            handoff_batch = None;
             handoff.released = Some(Instant::now());
             eprintln!(
                 "citrus agent {}: released the build lock after one batch",
                 machine.name
             );
-            set_lock_status(client, machine, &mut lock_status, String::new())?;
+        }
+        if mac_turn.running && !alive_batch(&mac_turn_batch) {
+            mac_turn.running = false;
+            mac_turn_batch = None;
+            mac_turn.released = Some(Instant::now());
+            eprintln!(
+                "citrus agent {}: released the Mac lease after one Docker batch",
+                machine.name
+            );
         }
         // A drained agent can finish a batch but cannot use another turn.
         // Settle a finished lease above even if resume never comes.
         if draining.load(Ordering::SeqCst) {
             handoff.cancel_pending();
+            mac_turn.cancel_pending();
             if !handoff.running {
                 set_lock_status(client, machine, &mut lock_status, String::new())?;
             }
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
-        // Let the waiting lane take the lock before looking for the next turn.
-        // After this grace period we only queue again if a build holds the lock.
-        if handoff.running
-            || handoff
-                .released
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        }
         // A batch never starts on a disk that cannot hold it: a full disk
         // fails checks with errors that look like their own (an aborted
         // transaction), so the agent waits, trims and says why instead.
-        if let Some(short) = disk_short(&machine.cache, disk_waiting) {
+        let short = disk_short(&machine.cache, disk_waiting);
+        if let Some(short) = &short {
             handoff.discard_ready();
-            let status = if options.pause_while_locked.iter().any(|path| held(path)) {
-                "flock handoff deferred while disk is low".into()
-            } else {
-                String::new()
-            };
-            set_lock_status(client, machine, &mut lock_status, status)?;
+            mac_turn.discard_ready();
             if !disk_waiting {
                 eprintln!(
                     "citrus agent {}: {short}; trimming caches, taking no checks",
                     machine.name
-                );
-                let _ = client.execute(
-                    "update citrus.agents set throttle = $2 where name = $1",
-                    &[&machine.name, &short],
                 );
                 disk_waiting = true;
             }
             if workers.is_empty() {
                 remove_leftovers(&BTreeSet::new());
             }
-            trim_caches(machine);
-            std::thread::sleep(Duration::from_secs(10));
-            continue;
-        }
-        if disk_waiting {
+        } else if disk_waiting {
             eprintln!("citrus agent {}: disk has room again", machine.name);
             disk_waiting = false;
         }
-        let release_reserved = crate::admission::managed() && crate::lanes::release_waiting("")?;
         let mac = crate::admission::managed();
         let memory = crate::admission::sample();
-        let pressure = if mac {
-            memory.as_ref().map_or(
-                Some("memory sample unavailable"),
-                crate::admission::Memory::blocked,
-            )
+        let release_waiting = if mac {
+            crate::lanes::release_waiting_label()?
         } else {
             None
         };
-        // Keep polling for release gates even when no ordinary work fits.
-        let release_reserved = release_reserved || pressure.is_some();
-        if release_reserved {
-            handoff.cancel_pending();
-        }
+        // A turn on the Xcode lock (work that needs it) or on the Mac lease
+        // (Docker work) came through: one batch of that work goes first.
         let mut lease = Vec::new();
-        if let Some((path, result)) = handoff.ready() {
+        if short.is_none()
+            && let Some((path, result)) = handoff.ready()
+        {
             match result
                 .and_then(|file| acquire_other_locks(&options.pause_while_locked, &path, file))
             {
@@ -1824,8 +1837,28 @@ fn serve(
                 handoff.released = Some(Instant::now());
             }
         }
+        let mut turn_file = None;
+        if short.is_none()
+            && let Some((path, result)) = mac_turn.ready()
+        {
+            match result {
+                Ok(file) => turn_file = Some(file),
+                Err(error) => eprintln!(
+                    "citrus agent {}: {}: {error:#}",
+                    machine.name,
+                    path.display()
+                ),
+            }
+            if turn_file.is_none() {
+                mac_turn.released = Some(Instant::now());
+            }
+        }
+        // While the agent's own lock batch runs, the lock is in use by it.
         let locked = if lease.is_empty() {
-            options.pause_while_locked.iter().find(|path| held(path))
+            options
+                .pause_while_locked
+                .iter()
+                .find(|path| handoff.running || held(path))
         } else {
             None
         };
@@ -1833,12 +1866,73 @@ fn serve(
             cfg!(target_os = "macos") && !matches!(crate::queue::priority_backlog(), Ok(None));
         handoff_filter.defer_macos = delivery_backlog;
         normal_filter.defer_macos = delivery_backlog;
-        if let Some(path) = locked
-            && !release_reserved
-            && handoff.pending.is_none()
-            && workers.is_empty()
-            && allowed.load(Ordering::SeqCst) > 0
-            && aged_work(client, machine, &handoff_filter)?
+        lock_work_filter.defer_macos = delivery_backlog;
+        docker_turn_filter.defer_macos = delivery_backlog;
+        let free_now = free.load(Ordering::SeqCst);
+        // The Docker executor builds its image outside the interactive shims.
+        // Reserve before claiming and keep the descriptor through the batch.
+        let mut mac_guard = if mac && free_now > 0 && turn_file.is_none() && short.is_none() {
+            crate::lanes::mac_lease()
+        } else {
+            None
+        };
+        let grace = |released: Option<Instant>| {
+            released.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        };
+        let handoff_busy = handoff.pending.is_some() || handoff.running || grace(handoff.released);
+        let turn_busy = mac_turn.pending.is_some() || mac_turn.running || grace(mac_turn.released);
+        let aged_lock_work = locked.is_some()
+            && !handoff_busy
+            && short.is_none()
+            && aged_work(client, machine, &lock_work_filter)?;
+        let lease_holder = if mac && mac_guard.is_none() && turn_file.is_none() {
+            crate::lanes::mac_lease_holder()
+        } else {
+            None
+        };
+        let aged_docker_work = mac
+            && mac_guard.is_none()
+            && turn_file.is_none()
+            && !turn_busy
+            && short.is_none()
+            && aged_work(client, machine, &docker_turn_filter)?;
+        let view = crate::sched::AgentView {
+            mac,
+            cpus: machine.cpus,
+            slots: machine.slots,
+            free: free_now,
+            allowed: allowed.load(Ordering::SeqCst),
+            disk_short: short.clone(),
+            heavy_disk_waiting: mac && crate::lanes::heavy_disk_waiting(),
+            disk_free_gib: crate::disk::free_bytes(&machine.cache).map(|bytes| bytes >> 30),
+            release_waiting,
+            memory: memory.as_ref().map(crate::sched::Memory::of),
+            lock_held: locked.map(|path| path.display().to_string()),
+            lease: !lease.is_empty(),
+            handoff_pending: handoff_busy,
+            workers_lock_lane: workers.iter().map(|(_, _, own)| *own).collect(),
+            headroom: options
+                .locked_headroom
+                .map(|headroom| (headroom.idle_cpus, headroom.free_gib)),
+            load: load_average(),
+            free_memory_gib: available_memory_gib(),
+            mac_lease: mac_guard.is_some() || turn_file.is_some(),
+            mac_lease_holder: lease_holder,
+            mac_turn_pending: turn_busy,
+            aged_lock_work,
+            aged_docker_work,
+        };
+        let turn = crate::sched::agent_turn(&view);
+        if turn.cancel_turns {
+            handoff.cancel_pending();
+            mac_turn.cancel_pending();
+        }
+        if turn.trim && trimmed.elapsed() >= Duration::from_secs(60) {
+            trimmed = Instant::now();
+            trim_caches(machine);
+        }
+        if turn.queue_lock
+            && let Some(path) = locked
             && let Err(error) = handoff.enqueue(path)
         {
             eprintln!(
@@ -1848,110 +1942,55 @@ fn serve(
             );
             handoff.released = Some(Instant::now());
         }
-        if let Some((path, _)) = &handoff.pending {
-            set_lock_status(
-                client,
-                machine,
-                &mut lock_status,
-                format!(
-                    "queued for flock on {} (pool work waited {}s)",
-                    path.display(),
-                    options.lock_wait_seconds
-                ),
-            )?;
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-        if let Some(path) = locked
-            && !options.locked_headroom.is_some_and(|headroom| {
-                workers.is_empty()
-                    && headroom.allows(machine.cpus, load_average(), available_memory_gib())
-            })
+        if turn.queue_mac_turn
+            && let Err(error) = mac_turn.enqueue(&crate::lanes::root().join("mac.admission"))
         {
-            set_lock_status(
-                client,
-                machine,
-                &mut lock_status,
-                format!("paused while {} is held", path.display()),
-            )?;
-            std::thread::sleep(Duration::from_secs(5));
+            eprintln!(
+                "citrus agent {}: could not queue for the Mac lease: {error:#}",
+                machine.name
+            );
+            mac_turn.released = Some(Instant::now());
+        }
+        let status = if !lease.is_empty() {
+            format!(
+                "holding {} for one batch of the work that waited for it",
+                options
+                    .pause_while_locked
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else if turn_file.is_some() {
+            "holding the Mac lease for one Docker batch".to_owned()
+        } else {
+            turn.status.clone()
+        };
+        set_lock_status(client, machine, &mut lock_status, status)?;
+        if short.is_some() {
+            std::thread::sleep(Duration::from_secs(10));
             continue;
         }
-        if lease.is_empty() {
-            set_lock_status(
-                client,
-                machine,
-                &mut lock_status,
-                pressure.unwrap_or_default().into(),
-            )?;
+        if !turn.keep_mac_lease {
+            mac_guard = None;
         }
-        let free_now = free.load(Ordering::SeqCst);
-        // The governor lowers how many checks run at once beside production.
-        let in_use = machine.slots - free_now;
-        let mut limit = free_now.min(allowed.load(Ordering::SeqCst).saturating_sub(in_use));
-        if locked.is_some() {
-            limit = limit.min(1);
-        }
-        // The Docker executor builds its image outside the interactive shims.
-        // Reserve before claiming and keep the descriptor through the batch.
-        let mut mac_guard = if mac && limit > 0 && locked.is_none() {
-            crate::lanes::mac_lease()
-        } else {
-            None
-        };
-        let filter = if lease.is_empty() {
-            &mut normal_filter
-        } else {
+        let filter = if !lease.is_empty() {
             &mut handoff_filter
+        } else {
+            &mut normal_filter
         };
-        filter.classes = None;
-        let mut release_only = release_reserved;
-        if mac {
-            let classes: Vec<&str> = crate::admission::CLASSES
-                .iter()
-                .filter(|(class, _)| *class != "docker" || mac_guard.is_some())
-                .map(|(class, _)| *class)
-                .collect();
-            // Class estimates size concurrency only. Always allow one
-            // job when current pressure is healthy, including on a small Mac.
-            if let Some(m) = memory
-                && let Some(max) = crate::admission::CLASSES
-                    .iter()
-                    .filter(|(name, _)| classes.contains(name))
-                    .map(|(_, w)| *w)
-                    .max()
-            {
-                let capacity = if m.paging() {
-                    // Modest paging with enough headroom admits one ordinary
-                    // job. The next one must wait for a quiet sample.
-                    1
-                } else {
-                    (m.available_gib / max).max(1) as usize
-                };
-                if capacity <= in_use && limit > 0 {
-                    limit = 1;
-                    release_only = true;
-                } else {
-                    limit = limit.min(capacity.saturating_sub(in_use));
-                }
-            }
-            filter.classes = Some(classes);
-        }
-        // Reserve the last slot for delivery, including queue runs submitted by older clients.
-        let reserved = machine.slots > 1 && free_now == 1;
-        let claimed = if limit > 0 {
+        filter.classes = if turn_file.is_some() {
+            Some(vec!["docker"])
+        } else {
+            turn.classes.clone()
+        };
+        let claimed = if turn.limit > 0 {
             claim(
                 client,
                 machine,
-                limit,
-                if release_only {
-                    crate::lanes::RELEASE
-                } else if reserved {
-                    10
-                } else {
-                    i32::MIN
-                },
-                locked.is_some(),
+                turn.limit,
+                turn.min_priority,
+                turn.low_priority,
                 filter,
             )?
         } else {
@@ -1961,8 +2000,13 @@ fn serve(
             if !run.docker_lease {
                 mac_guard = None;
             }
-            if !lease.is_empty() {
+            free.fetch_sub(checks.len(), Ordering::SeqCst);
+            batches += 1;
+            let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
+            let own_lock = !lease.is_empty();
+            if own_lock {
                 handoff.running = true;
+                handoff_batch = Some(batch.clone());
                 let paths = options
                     .pause_while_locked
                     .iter()
@@ -1976,27 +2020,34 @@ fn serve(
                     format!("holding {paths} for {} ({})", run.id, checks.join(", ")),
                 )?;
             }
-            free.fetch_sub(checks.len(), Ordering::SeqCst);
-            batches += 1;
-            let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
+            if turn_file.is_some() {
+                mac_turn.running = true;
+                mac_turn_batch = Some(batch.clone());
+            }
             ACTIVE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(batch.clone());
             let (url, machine) = (url.to_owned(), machine.clone());
             let (free, fatal) = (free.clone(), fatal.clone());
-            workers.push(std::thread::spawn(move || {
-                let result = work(&url, &machine, &run, &checks, &batch, &free);
-                drop(lease);
-                drop(mac_guard);
-                ACTIVE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&batch);
-                if let Err(error) = result {
-                    *fatal.lock().unwrap() = Some(format!("{error:#}"));
-                }
-            }));
+            let name = batch.clone();
+            workers.push((
+                std::thread::spawn(move || {
+                    let result = work(&url, &machine, &run, &checks, &batch, &free);
+                    drop(lease);
+                    drop(turn_file);
+                    drop(mac_guard);
+                    ACTIVE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&batch);
+                    if let Err(error) = result {
+                        *fatal.lock().unwrap() = Some(format!("{error:#}"));
+                    }
+                }),
+                name,
+                own_lock,
+            ));
             idle_since = Instant::now();
             continue;
         }
@@ -2005,6 +2056,10 @@ fn serve(
             handoff.released = Some(Instant::now());
             drop(lease);
         }
+        if turn_file.take().is_some() {
+            mac_turn.released = Some(Instant::now());
+        }
+        let limit = turn.limit;
         if workers.is_empty()
             && let Some(limit) = options.idle_exit
             && idle_since.elapsed() >= Duration::from_secs(limit)
@@ -2018,7 +2073,7 @@ fn serve(
         while client.notifications().iter().next()?.is_some() {}
     };
     // STOP kills the executors; their checks go back to the queue.
-    for worker in workers {
+    for (worker, _, _) in workers {
         let _ = worker.join();
     }
     running.store(0, Ordering::SeqCst);
@@ -2352,8 +2407,9 @@ fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Re
           where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
             and not (j.check_name like any($5::text[])) and r.created <= now() - make_interval(secs => $6)
             and not (r.build_locks && $7::text[])
-            and (not $8 or r.priority >= 10 or not ('macos' = any(j.requires))))"),
-        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks, &filter.defer_macos],
+            and (not $8 or r.priority >= 10 or not ('macos' = any(j.requires)))
+            and ($9::text[] is null or ({JOB_CLASS})=any($9)))"),
+        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks, &filter.defer_macos, &filter.classes],
     )?.get(0))
 }
 
@@ -2368,8 +2424,8 @@ fn claim(
 ) -> Result<Option<(RunRow, Vec<String>)>> {
     // Older clients submit release gates at 20. Match lane admission
     // both when filtering under pressure and when sorting the backlog.
-    let release = crate::lanes::RELEASE;
-    let priority = format!("case when r.priority = 20 then {release} else r.priority end");
+    // Waiting work ages up to just below the merge queue (`sched::effective_priority`).
+    let priority = crate::sched::effective_priority_sql();
     let query = format!(
         "with oldest as (
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
@@ -4401,11 +4457,17 @@ fn disk_floor_gib() -> f64 {
 /// flip the agent between "low" and "has room" every few seconds.
 fn disk_short(dir: &Path, waiting: bool) -> Option<String> {
     let (free, total) = crate::disk::space(dir)?;
+    disk_short_of(free, total, disk_floor_gib(), waiting)
+}
+
+/// The share rule (95% used) guards small disks only: on a 460 GiB Mac 5% is
+/// 23 GiB and it stopped the pool at 28 GiB free, above its own floor (13.12).
+fn disk_short_of(free: u64, total: u64, floor: f64, waiting: bool) -> Option<String> {
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let floor = disk_floor_gib();
     let used = 1.0 - free as f64 / total.max(1) as f64;
     let (margin_gib, margin_used) = if waiting { (2.0, 0.02) } else { (0.0, 0.0) };
-    (gib(free) < floor + margin_gib || used > 0.95 - margin_used).then(|| {
+    let small = gib(total) < 200.0;
+    (gib(free) < floor + margin_gib || (small && used > 0.95 - margin_used)).then(|| {
         format!(
             "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used; a batch needs {floor:.0} GiB)",
             gib(free),
@@ -4413,6 +4475,16 @@ fn disk_short(dir: &Path, waiting: bool) -> Option<String> {
             used * 100.0
         )
     })
+}
+
+#[test]
+fn the_used_share_guards_only_small_disks() {
+    let gib = |n: u64| n << 30;
+    // 13.12: 28 GiB free of 460, floor 22, waiting: not short.
+    assert_eq!(disk_short_of(gib(28), gib(460), 22.0, true), None);
+    assert!(disk_short_of(gib(23), gib(460), 22.0, true).is_some());
+    // A 100 GiB disk at 96% used is short even above the floor.
+    assert!(disk_short_of(gib(4), gib(100), 2.0, false).is_some());
 }
 
 /// Idle slot trees and their caches go first when the disk is short.
@@ -4427,10 +4499,26 @@ fn trim_caches(machine: &Machine) {
 fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
     requeue_stale(client)?;
     remove_leftovers(&BTreeSet::new());
+    // A run open for 12 hours closes; its checks still queued end as
+    // `expired` with a line in its log, not silently queued in a closed run.
     client.execute(
-        "update citrus.runs set state = 'closed', closed = now()
-         where state = 'open' and created < now() - interval '12 hours'",
+        "with closing as (
+             update citrus.runs set state = 'closed', closed = now()
+             where state = 'open' and created < now() - interval '12 hours' returning id),
+         expired as (
+             update citrus.jobs j set state = 'done', result = 'expired', finished = now()
+             from closing where j.run = closing.id and j.state = 'queued'
+             returning j.run, j.check_name)
+         insert into citrus.events (run, agent, line)
+         select run, '', 'CITRUS_STAGE ' || check_name || ' expired: no agent took it within 12 hours'
+         from expired",
         &[],
+    )?;
+    // An agent that stopped answering an hour ago is gone, not ready (kept for history).
+    client.execute(
+        "update citrus.agents set state = 'gone', running = 0
+         where state = 'ready' and seen < now() - make_interval(secs => $1)",
+        &[&(crate::sched::AGENT_GONE_SECONDS as f64)],
     )?;
     client.execute(
         "delete from citrus.runs where closed < now() - interval '7 days'",

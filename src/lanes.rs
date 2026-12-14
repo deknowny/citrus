@@ -95,7 +95,7 @@ pub fn inherited_priority() -> i32 {
 /// else it is an owner build: ahead of agent checks, but it does not reserve
 /// the Mac lease or stop the pool (13.12: game renders queued at release 46
 /// times in 6 hours and held the pool each time).
-fn lane_priority(requested: i32, inherited: i32, release: bool) -> i32 {
+pub(crate) fn lane_priority(requested: i32, inherited: i32, release: bool) -> i32 {
     if release {
         return requested.max(RELEASE);
     }
@@ -277,6 +277,8 @@ pub fn policies() -> BTreeMap<String, Policy> {
                 None
             },
             about: "Ad hoc builds, benchmarks and end-to-end tests with host headroom".into(),
+            // A forgotten command never holds the Mac (and a waiting release) for good.
+            ttl: crate::sched::HEAVY_TTL_SECONDS,
             ..Policy::default()
         },
     );
@@ -512,6 +514,36 @@ pub fn release_waiting(except: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The label of a release waiting in a Mac lane, for the pool's status.
+pub fn release_waiting_label() -> Result<Option<String>> {
+    for lane in MAC_LANES {
+        if let Some(entry) = entries(lane)?.into_iter().find(waiting_release) {
+            return Ok(Some(format!("{} ({lane})", entry.label)));
+        }
+    }
+    Ok(None)
+}
+
+/// Who holds the Mac lease now: a started entry of a Mac lane.
+pub fn mac_lease_holder() -> Option<String> {
+    MAC_LANES.iter().find_map(|lane| {
+        entries(lane)
+            .ok()?
+            .into_iter()
+            .find(|e| e.started.is_some())
+            .map(|e| format!("{} ({lane}, {})", e.label, priority_name(e.priority)))
+    })
+}
+
+/// A heavy-lane waiter is short of disk.
+pub fn heavy_disk_waiting() -> bool {
+    entries("heavy").is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|e| e.started.is_none() && e.note.starts_with("disk headroom"))
+    })
 }
 
 /// A merge-queue or release waiter in another Mac lane that waits for the Mac
@@ -1110,27 +1142,38 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             });
         }
         let first = queue.may_start(&id, capacity);
-        let mut blocked = if release_reserved {
-            Some("Mac lease reserved for a waiting release")
-        } else {
-            backlog.as_deref()
+        let waited = now() - enqueued;
+        let mut view = crate::sched::LaneView {
+            mac,
+            lane: request.lane.to_owned(),
+            priority,
+            class: command_class.to_owned(),
+            first,
+            release_waiting_elsewhere: release_reserved,
+            backlog: backlog.clone(),
+            memory_blocked: None,
+            cpu_short: false,
+            disk_short: false,
+            owner_waiting,
+            mac_lease_free: true,
+            legacy_lock_free: true,
+            waited,
         };
         let mut guard = None;
-        if first && mac && blocked.is_none() {
-            blocked = crate::admission::blocked(priority);
-            if blocked.is_none() && gate_heavy {
-                blocked = heavy_headroom(&here, priority);
+        // Measure only what the gate reads, in its order (each measure may
+        // take a lease); the gate decides.
+        let mut gate = crate::sched::lane_gate(&view);
+        if first && mac && gate == crate::sched::Gate::Go {
+            view.memory_blocked = crate::admission::blocked(priority);
+            if gate_heavy {
+                match heavy_headroom(&here, priority) {
+                    Some(why) if why.starts_with("disk") => view.disk_short = true,
+                    Some(_) => view.cpu_short = true,
+                    None => {}
+                }
             }
-            if blocked.is_none() && owner_waiting {
-                blocked = Some("higher-priority iOS waiter");
-            }
-            // The pool's turn is held only while this waiter could start but
-            // for the lease: waiting for disk or memory, it lets the pool work
-            // (13.12: a merge-queue build waiting for disk held it 20 minutes).
-            if blocked.is_some() {
-                drop(lease_turn.take());
-            }
-            if blocked.is_none() {
+            gate = crate::sched::lane_gate(&view);
+            if gate == crate::sched::Gate::Go {
                 if lease_turn.is_none()
                     && (priority >= OWNER_BUILD
                         || (request.lane == "heavy" && now() - enqueued >= 1800.0))
@@ -1142,28 +1185,41 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 } else {
                     mac_lease()
                 };
-                if guard.is_none() {
-                    blocked = Some("Mac build or simulator active");
-                } else if let Some(path) = policy
-                    .legacy_lock
-                    .as_ref()
-                    .filter(|_| !takes_lock_by_class || xcode_lock_class(command_class))
+                view.mac_lease_free = guard.is_some();
+                if guard.is_some()
+                    && let Some(path) = &policy.legacy_lock
+                    && (!takes_lock_by_class || xcode_lock_class(command_class))
                 {
                     legacy = try_flock(path);
-                    if legacy.is_none() {
-                        blocked = Some(LEGACY_WAIT);
-                    }
+                    view.legacy_lock_free = legacy.is_some();
                 }
+                gate = crate::sched::lane_gate(&view);
             }
         }
-        // Hold the pool's turn only while nothing but the lease (or the legacy
-        // lock) stops this waiter: a waiting release must not wait for it.
-        if !matches!(
-            blocked,
-            Some("Mac build or simulator active") | Some(LEGACY_WAIT)
-        ) {
+        // The pool's turn is held only while nothing but the lease (or the
+        // legacy lock) stops this waiter: waiting for disk, memory or a
+        // release, it lets the pool and the release go (13.12: a merge-queue
+        // build waiting for disk held it 20 minutes).
+        if !matches!(&gate, crate::sched::Gate::Wait(why)
+            if why == "Mac build or simulator active" || why == LEGACY_WAIT)
+        {
             drop(lease_turn.take());
         }
+        if gate == crate::sched::Gate::Expire {
+            drop(queue);
+            eprintln!(
+                "citrus lane {}: {label} waited {:.0} min without a turn; left the lane (queue again if still needed)",
+                request.lane,
+                waited / 60.0
+            );
+            leave("expired", None, None);
+            return Ok(75);
+        }
+        let blocked: Option<String> = match &gate {
+            crate::sched::Gate::Wait(why) if !why.is_empty() => Some(why.clone()),
+            _ => None,
+        };
+        let blocked = blocked.as_deref();
         let go = first && blocked.is_none();
         let at = now();
         let ahead: Vec<String> = queue

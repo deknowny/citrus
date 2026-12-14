@@ -39,6 +39,9 @@ mod release;
 mod repo;
 mod report;
 mod resources;
+mod sched;
+#[cfg(test)]
+mod sched_matrix;
 mod slots;
 mod state;
 mod swiftbuild;
