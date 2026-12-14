@@ -22,8 +22,8 @@ pub const LOCK_CLASSES: &[&str] = &["swift", "sim"];
 pub const TURN_WAIT_SECONDS: u32 = 300;
 /// A Docker check may run beside a lane holder without the Mac lease when
 /// memory is healthy: no paging, this much free, and this share of memory free.
-pub const BESIDE_MIN_AVAILABLE_GIB: u64 = 4;
-pub const BESIDE_MIN_FREE_PERCENT: u8 = 40;
+pub const BESIDE_MIN_AVAILABLE_GIB: u64 = 6;
+pub const BESIDE_MIN_FREE_PERCENT: u8 = 35;
 /// Pool work below the merge queue gains one level (10) per this many seconds
 /// of waiting, up to [`AGED_CAP`]: an agent check never waits behind an
 /// endless stream of integrate runs, and nothing ages past the merge queue.
@@ -80,11 +80,13 @@ impl Memory {
             .max(self.total_gib * u64::from(self.free_percent) / 100)
     }
 
-    /// A Docker check may run beside a lane holder without the Mac lease.
+    /// A Docker check may run beside a lane holder without the Mac lease:
+    /// memory not under pressure, and free memory (as macOS counts it) for a
+    /// Docker check. A few pageouts are not pressure (14.12: 1.3/s with 39%
+    /// free kept 91 Docker checks waiting); sustained paging is (`blocked`).
     pub fn room_beside(&self) -> bool {
         self.blocked.is_none()
-            && !self.paging
-            && self.available_gib >= BESIDE_MIN_AVAILABLE_GIB
+            && self.effective_gib() >= BESIDE_MIN_AVAILABLE_GIB
             && self.free_percent >= BESIDE_MIN_FREE_PERCENT
     }
 }
