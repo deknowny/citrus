@@ -26,7 +26,7 @@ def direct():
 if not here.is_relative_to(code) or os.getenv("CITRUS_POOL_RUN") or os.getenv("CITRUS_HOST_CACHE_ACTIVE") == tool:
     direct()
 parts = here.relative_to(code).parts
-if (len(parts) < 2 or parts[0] not in {"garvis-wt", "telenok-wt", "telenok-fork-wt", "citrus-wt"}
+if (len(parts) < 2 or parts[0] not in {"garvis-wt", "telenok-wt", "telenok-fork-wt", "telenok-android-wt", "citrus-wt"}
         or parts[1] in {"mthell-ref", "docs-main", "claude-rel-kycok", "rel-main"}):
     direct()
 tree = code / parts[0] / parts[1]
@@ -38,7 +38,7 @@ if git.returncode or len(git.stdout.splitlines()) != 3:
     direct()
 root, common, admin = map(Path, os.fsdecode(git.stdout).splitlines())
 if root != tree or (admin / "locked").exists() or common not in {
-        code / name / ".git" for name in ("garvis", "telenok", "telenok-fork", "citrus")}:
+        code / name / ".git" for name in ("garvis", "telenok", "telenok-fork", "telenok-android", "citrus")}:
     direct()
 
 if tool == "pnpm":

@@ -1614,7 +1614,7 @@ impl Store {
     /// Entries changed since `since`, newest first.
     pub fn queue_recent(&self, since: i64) -> Result<Vec<QueueEntry>> {
         self.conn.query_map(
-            &format!("{QUEUE_SELECT} WHERE updated >= ?1 OR state IN ('queued', 'checking', 'releasing') ORDER BY seq DESC"),
+            &format!("{QUEUE_SELECT} WHERE updated >= ?1 OR state IN ('queued', 'checking', 'releasing') OR (state = 'merged' AND releases <> '') ORDER BY seq DESC"),
             params![since],
             queue_row,
         )
