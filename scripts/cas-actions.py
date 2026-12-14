@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -94,6 +95,12 @@ def verify_mac(path, signature, directory, commit, public_key):
     return verify_claim(path, directory, MAC_PRINCIPAL, commit)
 
 
+def emit_verified(pin):
+    print(f"Verified CAS receipt from {pin['producer']} run {pin['run']}, "
+          f"commit {pin['commit']}, manifest {pin['manifest_sha256']}", file=sys.stderr)
+    print(pin["manifest_sha256"])
+
+
 def unpack(data, digest, dest, mac_receipt=False, emit=True):
     require(len(data) <= MAX_BYTES and hashlib.sha256(data).hexdigest() == digest,
             "wrong archive digest or size")
@@ -150,7 +157,7 @@ def download(run_id, dest, signed=False):
            "--source-ref", "refs/heads/main", "--source-digest", commit, "--deny-self-hosted-runners")
         claim = verify_claim(path, cache, "github-actions", commit, f"{run_id}/{run['run_attempt']}")
         unpack(data, digest, dest, emit=False)
-        print(claim["manifest_sha256"])
+        emit_verified(claim)
 
 
 def dispatch(directory, sign_key=None, commit=None):
@@ -231,7 +238,7 @@ def main():
                 claim = verify_mac(cache / "receipt.json", cache / "receipt.json.sig", cache,
                                    args.signed_commit, os.environ.get("CITRUS_MAC_RECEIPT_KEY", ""))
                 unpack(data, args.digest, args.directory, mac_receipt=True, emit=False)
-                print(claim["manifest_sha256"])
+                emit_verified(claim)
         else:
             unpack(data, args.digest, args.directory)
 
