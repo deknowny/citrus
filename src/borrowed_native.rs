@@ -397,12 +397,10 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
     }
     if lane.index == 0
         && let Ok(current) = std::env::var("CITRUS_CHANNEL_GENERATION")
+        && release::signed_update(c, current.parse::<i64>()?)?
     {
-        let head: i64 = c.query_one("select borrowed.generation()", &[])?.get(0);
-        if head > current.parse::<i64>()? {
-            log("signed channel changed; draining before update");
-            DRAIN.store(true, Ordering::SeqCst);
-        }
+        log("authenticated a new generation; draining before update");
+        DRAIN.store(true, Ordering::SeqCst);
     }
     if DRAIN.load(Ordering::SeqCst) {
         return Ok(());

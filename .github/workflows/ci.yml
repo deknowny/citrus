@@ -34,6 +34,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Verify the signed broker launcher
+        if: runner.os == 'macOS'
+        run: bash scripts/borrowed/test-broker-update.sh "$RUNNER_TEMP/borrowed-broker-update"
       # The CLI tests keep their state in Postgres (CITRUS_TEST_STATE; each
       # throwaway repository its own schema), as citrus.hrs's `test` check:
       # the same postgres:17 with room for the tests' many processes. Not a
