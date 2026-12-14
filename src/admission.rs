@@ -57,6 +57,10 @@ pub fn managed() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Memory {
+    #[serde(default)]
+    cpu_ticks: Option<[u32; 4]>,
+    #[serde(default)]
+    pub cpu_busy_fraction: Option<f64>,
     pub at: f64,
     pub available_gib: u64,
     pub pressure_free_percent: u8,
@@ -103,6 +107,11 @@ impl Memory {
             return;
         }
         self.window_seconds = dt;
+        self.cpu_busy_fraction = self.cpu_ticks.zip(old.cpu_ticks).and_then(|(new, old)| {
+            let ticks = std::array::from_fn::<_, 4, _>(|i| new[i].wrapping_sub(old[i]));
+            let total: u64 = ticks.iter().copied().map(u64::from).sum();
+            (total > 0).then(|| 1.0 - f64::from(ticks[2]) / total as f64)
+        });
         self.pageouts_per_second = self.pageouts.saturating_sub(old.pageouts) as f64 / dt;
         self.swapins_per_second = self.swapins.saturating_sub(old.swapins) as f64 / dt;
         self.swapouts_per_second = self.swapouts.saturating_sub(old.swapouts) as f64 / dt;
@@ -168,6 +177,31 @@ pub fn total_gib() -> u64 {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn cpu_ticks() -> Option<[u32; 4]> {
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    #[allow(deprecated)]
+    // SAFETY: the kernel host port is retained for the process lifetime.
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    let mut ticks = [0u32; 4];
+    let mut count = 4;
+    // SAFETY: ticks has HOST_CPU_LOAD_INFO_COUNT integer slots.
+    let status = unsafe {
+        libc::host_statistics(
+            host,
+            libc::HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    (status == 0 && count == 4).then_some(ticks)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cpu_ticks() -> Option<[u32; 4]> {
+    None
+}
+
 pub fn sample() -> Option<Memory> {
     if !managed() {
         return None;
@@ -200,6 +234,8 @@ pub fn sample() -> Option<Memory> {
         .unwrap_or_default();
     let stats = output("/usr/bin/vm_stat", &[])?;
     let mut memory = Memory {
+        cpu_ticks: cpu_ticks(),
+        cpu_busy_fraction: None,
         at,
         swap_used_mib,
         swap_total_mib,
@@ -283,6 +319,8 @@ mod tests {
         assert_eq!(pressure("missing"), None);
         assert_eq!(swap("total = 1M"), None);
         let mut m = Memory {
+            cpu_ticks: Some([10, 10, 10, 10]),
+            cpu_busy_fraction: None,
             at: 50.,
             available_gib: 4,
             pressure_free_percent: 25,
@@ -307,8 +345,10 @@ mod tests {
         let old = m.clone();
         m.at += 2.;
         m.swapins += 4;
+        m.cpu_ticks = Some([20, 10, 40, 10]);
         m.observe(Some(&old));
         assert_eq!(m.swapins_per_second, 2.);
+        assert_eq!(m.cpu_busy_fraction, Some(0.25));
         assert_eq!(m.blocked(), None);
         m.pressure_free_percent = 24;
         assert_eq!(m.blocked(), Some("memory pressure (under 25% free)"));

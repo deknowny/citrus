@@ -178,6 +178,10 @@ pub struct Finished {
     /// passed, failed, cancelled (left the queue), lost (process gone)
     pub outcome: String,
     pub ended: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<crate::resource_budget::Profile>,
 }
 
 pub fn root() -> PathBuf {
@@ -428,6 +432,8 @@ impl Queue {
                 exit: None,
                 outcome: "lost".into(),
                 ended: at,
+                resource_key: None,
+                peak: None,
             });
         }
     }
@@ -486,7 +492,7 @@ fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry
     waiting
 }
 
-fn record(finished: &Finished) {
+pub(crate) fn record(finished: &Finished) {
     let Ok(line) = serde_json::to_string(finished) else {
         return;
     };
@@ -495,7 +501,7 @@ fn record(finished: &Finished) {
         .append(true)
         .open(root().join("history.jsonl"))
     {
-        let _ = writeln!(file, "{line}");
+        let _ = file.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -914,12 +920,12 @@ fn needs_cpu_headroom(github_hosted: bool, priority: i32) -> bool {
 }
 
 /// Sample only for the first eligible waiter. Missing safety metrics keep the gate closed.
-fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
+fn heavy_headroom(cwd: &Path, priority: i32, budgeted: bool) -> Option<&'static str> {
     let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
         && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
     // A GitHub-hosted VM serves one job and has no co-located release queue.
     // Keep the lane and its lock and let the job use the VM's CPU and RAM.
-    if needs_cpu_headroom(github_hosted, priority) {
+    if !budgeted && needs_cpu_headroom(github_hosted, priority) {
         let Ok(cpus) = std::thread::available_parallelism() else {
             return Some("CPU count unavailable");
         };
@@ -988,13 +994,31 @@ pub fn run(request: &Request) -> Result<i32> {
         inherited_priority(),
         std::env::var_os("CITRUS_RELEASE_ID").is_some(),
     );
-    run_at_priority(&Request {
-        priority,
-        ..*request
-    })
+    run_at_priority(
+        &Request {
+            priority,
+            ..*request
+        },
+        None,
+    )
 }
 
-fn run_at_priority(request: &Request) -> Result<i32> {
+pub fn run_local(request: &Request, workload: &[String]) -> Result<i32> {
+    let priority = lane_priority(
+        request.priority,
+        inherited_priority(),
+        std::env::var_os("CITRUS_RELEASE_ID").is_some(),
+    );
+    run_at_priority(
+        &Request {
+            priority,
+            ..*request
+        },
+        Some(workload),
+    )
+}
+
+fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     let priority = request.priority;
     valid_name(request.lane)?;
@@ -1015,11 +1039,34 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     if request.exclusive && mac_held() && !exclusive_held() {
         bail!("start the outer Mac lane with --exclusive");
     }
-    let class = crate::admission::class(request.lane, &argv.join(" "));
+    let workload = workload.unwrap_or(&argv);
+    let command_line = workload.join(" ");
+    let budgeted = crate::resource_budget::enabled() && (mac || request.lane == "local");
+    let class = if budgeted && request.exclusive && request.lane == "heavy" {
+        "heavy"
+    } else if budgeted {
+        crate::resource_budget::class(
+            request.lane,
+            request.label.unwrap_or_default(),
+            &command_line,
+        )
+    } else {
+        crate::admission::class(request.lane, &command_line)
+    };
+    let inherited_budget = budgeted && std::env::var_os(crate::resource_budget::CPUS_ENV).is_some();
+    if request.exclusive && inherited_budget && !exclusive_held() {
+        bail!("start the exclusive Mac lane before its resource reservation");
+    }
+    let heavy = request.exclusive || crate::resource_budget::heavy(class);
+    let ios = argv.windows(2).any(|args| args == ["ios", "compile"]);
     // heavy and mac-sim take the Xcode lock only for Xcode and simulator
     // commands: an Android emulator session in mac-sim or a Gradle build in
     // heavy does not stop the pool (13.12: 30 minutes, 61 checks).
-    let command_class = crate::admission::class("heavy", &argv.join(" "));
+    let command_class = if ios {
+        "swift"
+    } else {
+        crate::admission::class("heavy", &command_line)
+    };
     let takes_lock_by_class = matches!(request.lane, "heavy" | "mac-sim");
     if mac
         && request.lane == "mac-sim"
@@ -1121,6 +1168,17 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
     let enqueued = now();
+    let resource_key = budgeted.then(|| {
+        crate::resource_budget::key(
+            &crate::resource_budget::local_repo(&here),
+            request.lane,
+            &label,
+            class,
+        )
+    });
+    let profiles = budgeted.then(crate::resource_budget::Profiles::load);
+    let declared = crate::resource_budget::declared_jobs(workload);
+    let mut monitor = crate::resource_budget::Monitor::default();
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
@@ -1147,7 +1205,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         });
         queue.save()?;
     }
-    let leave = |outcome: &str, started: Option<f64>, exit: Option<i32>| {
+    let leave = |outcome: &str, started: Option<f64>, exit: Option<i32>, peak| {
         if let Ok(mut queue) = Queue::open(request.lane) {
             queue.entries.retain(|entry| entry.id != id);
             let _ = queue.save();
@@ -1161,6 +1219,8 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 exit,
                 outcome: outcome.to_owned(),
                 ended: at,
+                resource_key: resource_key.clone(),
+                peak,
             });
         }
     };
@@ -1176,11 +1236,12 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
     let _mac_guard;
     let _exclusive_guard;
+    let mut reservation;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
     let started = loop {
         if SIGNAL.load(Ordering::SeqCst) != 0 {
-            leave("cancelled", None, None);
+            leave("cancelled", None, None, None);
             return Ok(130);
         }
         if gated_xcode && last_probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
@@ -1191,11 +1252,15 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             last_probe = Some(std::time::Instant::now());
         }
         let release_reserved = mac
+            && !inherited_budget
+            && (!budgeted || heavy)
             && ((priority < RELEASE && release_waiting(request.lane)?)
                 || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
         // Only an Xcode waiter that could take the Mac now holds heavy back;
         // one waiting for the delivery queue would hold it for hours (14.12).
         let owner_waiting = gate_heavy
+            && !inherited_budget
+            && (!budgeted || heavy)
             && entries("mac-xcode")?.iter().any(|e| {
                 e.priority > priority
                     && e.started.is_none()
@@ -1223,7 +1288,16 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 perf: request.perf,
             });
         }
-        let first = queue.may_start(&id, capacity);
+        let first = if inherited_budget {
+            true
+        } else if budgeted && (!heavy || request.lane == "heavy") {
+            waiting_order(request.lane, &queue.entries, now())
+                .into_iter()
+                .find(|entry| crate::resource_budget::heavy(&entry.class) == heavy)
+                .is_some_and(|entry| entry.id == id)
+        } else {
+            queue.may_start(&id, capacity)
+        };
         let waited = now() - enqueued;
         let mut view = crate::sched::LaneView {
             mac,
@@ -1243,13 +1317,17 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         };
         let mut guard = None;
         let mut exclusive_guard = None;
+        let mut claim_guard = None;
+        let mut reserved = None;
         // Measure only what the gate reads, in its order (each measure may
         // take a lease); the gate decides.
         let mut gate = crate::sched::lane_gate(&view);
         if first && mac && gate == crate::sched::Gate::Go {
-            view.memory_blocked = crate::admission::blocked(priority);
-            if gate_heavy {
-                match heavy_headroom(&here, priority) {
+            if !budgeted {
+                view.memory_blocked = crate::admission::blocked(priority);
+            }
+            if gate_heavy && (!budgeted || heavy) {
+                match heavy_headroom(&here, priority, budgeted) {
                     Some(why) if why.starts_with("disk") => view.disk_short = true,
                     Some(_) => view.cpu_short = true,
                     None => {}
@@ -1257,23 +1335,26 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             }
             gate = crate::sched::lane_gate(&view);
             if gate == crate::sched::Gate::Go {
-                if lease_turn.is_none()
+                if (!budgeted || heavy && !inherited_budget)
+                    && lease_turn.is_none()
                     && (request.exclusive
                         || priority >= OWNER_BUILD
                         || (request.lane == "heavy" && now() - enqueued >= 1800.0))
                 {
                     lease_turn = take_lease_turn();
                 }
-                guard = if lease_turn.is_some() {
-                    mac_lease_in_turn()
-                } else {
-                    mac_lease()
-                };
+                if !budgeted || heavy && !inherited_budget {
+                    guard = if lease_turn.is_some() {
+                        mac_lease_in_turn()
+                    } else {
+                        mac_lease()
+                    };
+                }
                 if request.exclusive && guard.is_some() {
                     exclusive_guard = mac_claim_lock(libc::LOCK_EX);
                 }
-                view.mac_lease_free =
-                    guard.is_some() && (!request.exclusive || exclusive_guard.is_some());
+                view.mac_lease_free = (budgeted && (!heavy || inherited_budget) || guard.is_some())
+                    && (!request.exclusive || exclusive_guard.is_some());
                 if view.mac_lease_free
                     && let Some(path) = &policy.legacy_lock
                     && (!takes_lock_by_class || xcode_lock_class(command_class))
@@ -1282,6 +1363,50 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                     view.legacy_lock_free = legacy.is_some();
                 }
                 gate = crate::sched::lane_gate(&view);
+            }
+        }
+        if budgeted && gate == crate::sched::Gate::Go && !inherited_budget {
+            if !request.exclusive {
+                claim_guard = mac_pool_claim();
+            }
+            if heavy && !mac {
+                guard = mac_lease();
+            }
+            if (request.exclusive || claim_guard.is_some()) && (!heavy || guard.is_some()) {
+                let host = crate::resource_budget::Host::open()?;
+                let peak = profiles
+                    .as_ref()
+                    .zip(resource_key.as_ref())
+                    .and_then(|(profiles, key)| profiles.peak(key));
+                let profile = crate::resource_budget::estimate(peak, class, host.cpus);
+                let profile = if ios {
+                    host.budget
+                        .ios(declared.map(|jobs| jobs.min(host.cpus)))
+                        .map(|ios| crate::resource_budget::Profile {
+                            rss_mib: ios
+                                .rss_mib
+                                .max(peak.map_or(0, |p| p.rss_mib + p.rss_mib / 4)),
+                            ..ios
+                        })
+                } else {
+                    Some(crate::resource_budget::Profile {
+                        cores: declared.map_or(profile.cores, |jobs| {
+                            if class != "docker" {
+                                jobs.max(peak.map_or(0, |p| p.cores))
+                            } else {
+                                jobs.max(profile.cores)
+                            }
+                            .min(host.cpus)
+                        }),
+                        ..profile
+                    })
+                };
+                if let Some(profile) = profile.filter(|profile| host.budget.fits(*profile)) {
+                    reserved = Some(host.reserve(profile)?);
+                }
+            }
+            if reserved.is_none() {
+                gate = crate::sched::Gate::Wait("waiting for RAM or CPU budget".into());
             }
         }
         // The pool's turn is held only while nothing but the lease (or the
@@ -1300,7 +1425,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 request.lane,
                 waited / 60.0
             );
-            leave("expired", None, None);
+            leave("expired", None, None, None);
             return Ok(75);
         }
         let blocked: Option<String> = match &gate {
@@ -1344,14 +1469,17 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         if go {
             _mac_guard = guard;
             _exclusive_guard = exclusive_guard;
+            reservation = reserved;
             drop(lease_turn.take());
             break at;
         }
         if !first {
             drop(lease_turn.take());
         }
+        drop(claim_guard);
         drop(exclusive_guard);
         drop(guard);
+        drop(legacy.take());
         if !said && !request.quiet {
             eprintln!(
                 "citrus lane {}: waiting ({} {}): {}",
@@ -1372,7 +1500,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             let mut said = false;
             loop {
                 if SIGNAL.load(Ordering::SeqCst) != 0 {
-                    leave("cancelled", None, None);
+                    leave("cancelled", None, None, None);
                     return Ok(130);
                 }
                 if let Some(file) = try_flock(path) {
@@ -1430,14 +1558,18 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     {
         eprintln!("citrus lane {}: {why}", request.lane);
         drop(legacy);
-        leave("failed", Some(started), Some(crate::exec::SWAPPED));
+        leave("failed", Some(started), Some(crate::exec::SWAPPED), None);
         return Ok(crate::exec::SWAPPED);
     }
     let mut lanes = held.clone();
     lanes.push(request.lane.to_owned());
     // The command and everything it starts form one process group: when the
     // lease ends (done, cancelled, TTL, holder gone) the whole group ends.
-    let mut child = match Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    if let Some(reservation) = &reservation {
+        reservation.configure(&mut command);
+    }
+    let mut child = match command
         .args(&argv[1..])
         .env("CITRUS_LANE", lanes.join(","))
         .env("CITRUS_LANE_ID", &id)
@@ -1458,17 +1590,28 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     {
         Ok(child) => child,
         Err(error) => {
-            leave("failed", Some(started), Some(127));
+            leave("failed", Some(started), Some(127), None);
             bail!("run {}: {error}", argv[0]);
         }
     };
     let child_pid = i64::from(child.id());
+    if let Some(reservation) = &mut reservation
+        && let Err(error) = reservation.attach(child.id())
+    {
+        stop_group(child_pid);
+        let _ = child.wait();
+        leave("failed", Some(started), Some(127), None);
+        return Err(error);
+    }
     let mut last_beat = std::time::Instant::now() - BEAT;
     let mut last_look = std::time::Instant::now();
     let mut forwarded = 0;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if budgeted {
+            monitor.tick(child.id());
         }
         let signal = SIGNAL.load(Ordering::SeqCst);
         if signal != 0 && signal != forwarded {
@@ -1484,7 +1627,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             );
             stop_group(child_pid);
             let _ = child.wait();
-            leave("ttl", Some(started), Some(124));
+            leave("ttl", Some(started), Some(124), Some(monitor.peak));
             return Ok(124);
         }
         if last_beat.elapsed() >= BEAT {
@@ -1548,10 +1691,16 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         },
         None => code,
     };
+    if !request.quiet
+        && let Some(line) = monitor.report(&label)
+    {
+        eprintln!("{line}");
+    }
     leave(
         if code == 0 { "passed" } else { "failed" },
         Some(started),
         Some(code),
+        budgeted.then_some(monitor.peak),
     );
     Ok(code)
 }
@@ -1896,7 +2045,7 @@ fn record_violation(what: &str, command: &str) {
         .append(true)
         .open(root().join("violations.jsonl"))
     {
-        let _ = writeln!(file, "{line}");
+        let _ = file.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -2866,7 +3015,7 @@ mod tests {
     fn a_lane_runs_the_command_and_records_its_times() {
         isolate();
         // Exercise the fixed priorities even when the suite itself is queued.
-        let code = run_at_priority(&Request {
+        let code = run(&Request {
             lane: "test-run",
             priority: 0,
             label: Some("true"),
@@ -2877,7 +3026,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, 0);
-        let code = run_at_priority(&Request {
+        let code = run(&Request {
             lane: "test-run",
             priority: 30,
             label: Some("exit 3"),

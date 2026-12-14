@@ -250,7 +250,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -326,6 +326,8 @@ fn migrate(client: &mut Client) -> Result<()> {
         alter table citrus.agents add column if not exists throttle text not null default '';
         alter table citrus.agents add column if not exists resources jsonb;
         alter table citrus.jobs add column if not exists resource_class text;
+        alter table citrus.jobs add column if not exists resource_jobs integer;
+        alter table citrus.jobs add column if not exists budget_class text;
         alter table citrus.agents add column if not exists lock_status text not null default '';
         alter table citrus.events add column if not exists tx xid8 not null default pg_current_xact_id();
         create index if not exists events_by_run on citrus.events (run, id);
@@ -763,18 +765,32 @@ pub fn run(
                 .get(check)
                 .map(|target| target.outputs.clone())
                 .unwrap_or_default();
-            let class = context.manifest.targets.get(check).map(|target| {
-                let mut words = target.resources.clone();
-                for step in &target.steps {
-                    if let crate::model::Work::Process { argv, .. } = &step.work {
-                        words.extend(argv.iter().cloned());
-                    }
-                }
-                crate::admission::class("heavy", &words.join(" "))
-            });
+            let (class, budget_class, jobs) =
+                context
+                    .manifest
+                    .targets
+                    .get(check)
+                    .map_or((None, None, None), |target| {
+                        let mut words = target.resources.clone();
+                        for step in &target.steps {
+                            if let crate::model::Work::Process { argv, .. } = &step.work {
+                                words.extend(argv.iter().cloned());
+                            }
+                        }
+                        (
+                            Some(crate::admission::class("heavy", &words.join(" "))),
+                            Some(crate::resource_budget::class(
+                                "heavy",
+                                check,
+                                &words.join(" "),
+                            )),
+                            crate::resource_budget::declared_jobs(&words)
+                                .map(|jobs| jobs.min(i32::MAX as usize) as i32),
+                        )
+                    });
             tx.execute(
-                "insert into citrus.jobs (run, check_name, requires, outputs,resource_class) values ($1, $2, $3, $4,$5)",
-                &[&id, check, &needs, &outputs,&class],
+                "insert into citrus.jobs (run, check_name, requires, outputs,resource_class,resource_jobs,budget_class) values ($1, $2, $3, $4,$5,$6,$7)",
+                &[&id, check, &needs, &outputs,&class,&jobs,&budget_class],
             )?;
         }
         tx.execute("select pg_notify('citrus_jobs', $1)", &[&id])?;
@@ -1821,6 +1837,7 @@ fn serve(
             disk_waiting = false;
         }
         let mac = crate::admission::managed();
+        let resource_budget = crate::resource_budget::enabled();
         // Without Mac classes any aged work may need the lock (`agent_turn`).
         lock_work_filter.classes = mac.then(|| crate::sched::LOCK_CLASSES.to_vec());
         let memory = crate::admission::sample();
@@ -1905,6 +1922,7 @@ fn serve(
             None
         };
         let aged_docker_work = mac
+            && !resource_budget
             && mac_guard.is_none()
             && turn_file.is_none()
             && !turn_busy
@@ -1918,6 +1936,7 @@ fn serve(
         });
         let view = crate::sched::AgentView {
             mac,
+            resource_budget,
             cpus: machine.cpus,
             slots: machine.slots,
             free: free_now,
@@ -2012,21 +2031,37 @@ fn serve(
         } else {
             turn.classes.clone()
         };
+        let host = (resource_budget && turn.limit > 0)
+            .then(crate::resource_budget::Host::open)
+            .transpose()?;
         let claimed = if turn.limit > 0 {
-            claim(
-                client,
-                machine,
-                turn.limit,
-                turn.min_priority,
-                turn.low_priority,
-                filter,
-            )?
+            if let Some(host) = &host {
+                claim_budgeted(
+                    client,
+                    machine,
+                    turn.min_priority,
+                    turn.low_priority,
+                    filter,
+                    host,
+                )?
+            } else {
+                claim(
+                    client,
+                    machine,
+                    turn.limit,
+                    turn.min_priority,
+                    turn.low_priority,
+                    filter,
+                )?
+                .map(|(run, checks)| (run, checks, None))
+            }
         } else {
             None
         };
+        drop(host);
         drop(pool_claim);
-        if let Some((run, checks)) = claimed {
-            if !run.docker_lease {
+        if let Some((run, checks, reservation)) = claimed {
+            if !run.heavy_lease {
                 mac_guard = None;
             }
             free.fetch_sub(checks.len(), Ordering::SeqCst);
@@ -2062,7 +2097,7 @@ fn serve(
             let name = batch.clone();
             workers.push((
                 std::thread::spawn(move || {
-                    let result = work(&url, &machine, &run, &checks, &batch, &free);
+                    let result = work(&url, &machine, &run, &checks, &batch, &free, reservation);
                     drop(lease);
                     drop(turn_file);
                     drop(mac_guard);
@@ -2118,6 +2153,7 @@ fn work(
     checks: &[String],
     batch: &str,
     free: &AtomicUsize,
+    mut reservation: Option<crate::resource_budget::Reservation>,
 ) -> Result<()> {
     let mut released: Vec<String> = Vec::new();
     let outcome = (|| -> Result<()> {
@@ -2129,7 +2165,7 @@ fn work(
             checks,
             batch,
             free,
-            &mut released,
+            (&mut released, reservation.as_mut()),
         );
         let _ = crate::state::Store::drop_schema(url, &batch_schema(batch));
         // A disk that filled up during the batch is the machine's failure,
@@ -2408,7 +2444,7 @@ struct RunRow {
     prepare: Vec<String>,
     priority: i32,
     low_priority: bool,
-    docker_lease: bool,
+    heavy_lease: bool,
 }
 
 // Older requesters have no class. Keep their images and platform
@@ -2519,9 +2555,171 @@ fn claim(
         prepare: row.get(7),
         priority: row.get(8),
         low_priority,
-        docker_lease: rows.iter().any(|row| row.get::<_, String>(2) == "docker"),
+        heavy_lease: rows.iter().any(|row| row.get::<_, String>(2) == "docker"),
     };
     Ok(Some((run, checks)))
+}
+
+// A native candidate with ordinary tools gives a ready MacBook poll cycle
+// first. This grace is measured from the job's creation, so a busy or
+// budget-limited MacBook cannot keep compatible work indefinitely.
+const PREFERRED_MAC: &str =
+    "(not $14 or coalesce(j.budget_class,j.resource_class,'heavy') not in ('tiny','light','cargo')
+    or 'docker'=any(j.requires)
+    or r.created <= now() - interval '20 seconds'
+    or not exists (select 1 from citrus.agents a where a.name = 'macbook'
+        and a.state = 'ready' and a.running < a.slots
+        and a.seen > now() - interval '30 seconds'
+        and j.requires <@ a.labels
+        and not (j.check_name like any(a.decline))))";
+
+type Claim = (
+    RunRow,
+    Vec<String>,
+    Option<crate::resource_budget::Reservation>,
+);
+
+/// Mac claims reserve one check at a time, before publishing the claim.
+fn claim_budgeted(
+    client: &mut Client,
+    machine: &Machine,
+    min_priority: i32,
+    low_priority: bool,
+    filter: &ClaimFilter,
+    host: &crate::resource_budget::Host,
+) -> Result<Option<Claim>> {
+    let priority = crate::sched::effective_priority_sql();
+    let native = machine.native || !machine.docker;
+    let docker = machine.docker && !low_priority;
+    let slots = 1i64;
+    let prefer = machine.name == "machome";
+    let class = {
+        // An image running natively does not start the Docker VM. Keep
+        // explicit Docker requirements and actual container execution heavy.
+        "case when 'docker'=any(j.requires) or (r.image is not null and $3 and j.requires <@ $2::text[]) then 'docker'
+            when j.resource_class in ('sim','swift') then j.resource_class
+            when j.budget_class is not null then j.budget_class
+            when 'macos'=any(j.requires) then 'swift'
+            else coalesce(j.resource_class,'heavy') end"
+    };
+    let preferred = PREFERRED_MAC;
+    let profiles = {
+        let defaults: serde_json::Map<String, serde_json::Value> = crate::resource_budget::CLASSES
+            .iter()
+            .map(|class| {
+                (
+                    (*class).to_owned(),
+                    serde_json::json!(crate::resource_budget::default_profile(class, host.cpus)),
+                )
+            })
+            .collect();
+        let peaks: serde_json::Map<String, serde_json::Value> =
+            crate::resource_budget::Profiles::load()
+                .iter()
+                .filter_map(|(key, peak)| {
+                    let (_, class) = key.rsplit_once('\u{1f}')?;
+                    Some((
+                        key.to_owned(),
+                        serde_json::json!(crate::resource_budget::estimate(
+                            Some(peak),
+                            class,
+                            host.cpus
+                        )),
+                    ))
+                })
+                .collect();
+        serde_json::json!({"default": defaults, "peaks": peaks, "rss_mib": host.budget.ram_mib,
+            "cores": host.budget.cores, "cpus": host.cpus})
+    };
+    let query = format!(
+        "with eligible as not materialized (
+             select j.run, j.check_name, r.created, ({priority}) as priority, ({class}) as class,
+                 (p.profile->>'rss_mib')::bigint as rss_mib,
+                 case when j.resource_jobs > 0 and ({class}) <> 'docker'
+                     then least(greatest(j.resource_jobs, (observed->>'cores')::int), (($13::jsonb)->>'cpus')::int)
+                     else (p.profile->>'cores')::int end as cores
+             from citrus.jobs j join citrus.runs r on r.id = j.run
+             cross join lateral (select ($13::jsonb)->'peaks'->(encode(sha256(convert_to(r.repo, 'UTF8')), 'hex') || chr(31) || 'pool' || chr(31)
+                 || j.check_name || chr(31) || ({class})) as observed) h
+             cross join lateral (select coalesce(observed, ($13::jsonb)->'default'->({class})) as profile) p
+             where j.state = 'queued' and r.state = 'open' and ({priority}) >= $7 and {CLAIM_FITS}
+               and r.created <= now() - make_interval(secs => $9)
+               and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
+               and ($12::text[] is null or ({class})=any($12))
+               and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
+               and {preferred}),
+         fitting as not materialized (
+             select * from eligible where $13::jsonb is null
+                 or rss_mib <= (($13::jsonb)->>'rss_mib')::bigint and cores <= (($13::jsonb)->>'cores')::int),
+         oldest as (
+             select run from fitting order by priority desc, created limit 1),
+         picked as (
+             select f.* from fitting f join citrus.jobs j using (run, check_name)
+             join citrus.runs r on r.id = f.run
+             left join citrus.durations d on d.repo = r.repo and d.check_name = f.check_name
+             where f.run = (select run from oldest) and j.state = 'queued'
+             order by coalesce(d.seconds, 90) desc, f.check_name limit $5 for update of j skip locked)
+         update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
+         from picked where j.run = picked.run and j.check_name = picked.check_name
+         returning j.run, j.check_name, picked.class, picked.rss_mib, picked.cores,
+                   extract(epoch from now() - picked.created)::double precision"
+    );
+    let mut tx = client.transaction()?;
+    let rows = tx.query(
+        &query,
+        &[
+            &machine.labels,
+            &machine.container,
+            &docker,
+            &native,
+            &slots,
+            &machine.name,
+            &min_priority,
+            &filter.decline,
+            &f64::from(filter.min_age),
+            &filter.build_locks,
+            &filter.defer_macos,
+            &filter.classes,
+            &profiles,
+            &prefer,
+        ],
+    )?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let id: String = first.get(0);
+    let mut checks: Vec<String> = rows.iter().map(|row| row.get(1)).collect();
+    checks.sort();
+    let row = tx.query_one(
+        "select id, repo, commit_sha, ref_name, version, profile, image, prepare, priority from citrus.runs where id = $1",
+        &[&id],
+    )?;
+    let image: Option<serde_json::Value> = row.get(6);
+    let class: String = first.get(2);
+    let run = RunRow {
+        id: row.get(0),
+        repo: row.get(1),
+        commit: row.get(2),
+        refname: row.get(3),
+        version: row.get(4),
+        profile: row.get(5),
+        image: image.map(serde_json::from_value).transpose()?,
+        prepare: row.get(7),
+        priority: row.get(8),
+        low_priority,
+        heavy_lease: crate::resource_budget::heavy(&class),
+    };
+    let mut reservation = host.reserve(crate::resource_budget::Profile {
+        rss_mib: first.get::<_, i64>(3) as u64,
+        cores: first.get::<_, i32>(4) as usize,
+    })?;
+    reservation.check = Some(crate::resource_budget::Check {
+        key: crate::resource_budget::key(&run.repo, "pool", &checks[0], &class),
+        wait: first.get(5),
+        label: checks[0].clone(),
+    });
+    tx.commit()?;
+    Ok(Some((run, checks, Some(reservation))))
 }
 
 fn emit(client: &mut Client, run: &str, agent: &str, lines: &[String]) -> Result<()> {
@@ -3709,7 +3907,10 @@ fn execute(
     checks: &[String],
     batch: &str,
     free: &AtomicUsize,
-    released: &mut Vec<String>,
+    (released, mut reservation): (
+        &mut Vec<String>,
+        Option<&mut crate::resource_budget::Reservation>,
+    ),
 ) -> Result<()> {
     emit(
         client,
@@ -4077,6 +4278,11 @@ fn execute(
             inherit_fd(&mut wrapper, lease.as_raw_fd());
         }
     }
+    if let Some(lease) = reservation.as_ref()
+        && !in_container
+    {
+        lease.configure(&mut wrapper);
+    }
     let mut executor = Executor {
         child: wrapper.spawn().context("start the executor")?,
         container: in_container.then(|| name.clone()),
@@ -4089,6 +4295,11 @@ fn execute(
             id: None,
         }),
     };
+    if let Some(lease) = reservation.as_mut() {
+        lease.attach(executor.child.id())?;
+    }
+    let mut usage = crate::resource_budget::Monitor::default();
+    let resource_started = Instant::now();
     // The hung watch: a check's clock starts when its commands do and stops
     // while it waits for a lane.
     let norms = hung_norms(client, run, checks)?;
@@ -4116,6 +4327,9 @@ fn execute(
     let mut gone: Option<Instant> = None;
     let mut abandoned = false;
     loop {
+        if reservation.is_some() && !in_container {
+            usage.tick(executor.child.id());
+        }
         // The client has read the environment once the container exists.
         if envfile.as_ref().is_some_and(EnvFile::read) {
             envfile = None;
@@ -4334,6 +4548,26 @@ fn execute(
         }
     }
     emit(client, &run.id, &machine.name, &pending)?;
+    if let Some(check) = reservation.and_then(|lease| lease.check.as_ref()) {
+        let passed = reported
+            .get(&check.label)
+            .is_some_and(|(result, _)| result == "PASS");
+        crate::lanes::record(&crate::lanes::Finished {
+            lane: "pool".into(),
+            priority: run.priority,
+            label: check.label.clone(),
+            wait: check.wait,
+            run: resource_started.elapsed().as_secs_f64(),
+            exit: Some(code),
+            outcome: if passed { "passed" } else { "failed" }.into(),
+            ended: crate::lanes::now(),
+            resource_key: Some(check.key.clone()),
+            peak: (!in_container).then_some(usage.peak),
+        });
+        if let Some(line) = usage.report(&check.label) {
+            emit(client, &run.id, &machine.name, &[line])?;
+        }
+    }
     // Their slots come back in `work` once the batch is over.
     settle(client, &run.id, &rest, &reported)
 }
@@ -4606,6 +4840,64 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_claim_skips_a_peak_that_does_not_fit_and_prefers_macbook() {
+        let Ok(url) = std::env::var("CITRUS_TEST_BUDGET_POOL") else {
+            return;
+        };
+        let mut client = connect(&url).unwrap();
+        client.batch_execute(
+            "insert into citrus.agents (name, labels, slots) values ('macbook', array['native'], 3);
+             insert into citrus.runs (id, repo, commit_sha, ref_name, version, priority)
+                 values ('fixture', 'fixture', 'head', 'ref', 'version', 50);
+             insert into citrus.jobs (run, check_name, requires, budget_class, resource_jobs)
+                 values ('fixture', 'cargo.check', array['native'], 'light', 11),
+                        ('fixture', 'docs.links', array['native'], 'tiny', null);"
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::resource_budget::Host::for_test(
+            dir.path(),
+            crate::resource_budget::Budget {
+                ram_mib: 2048,
+                cores: 2,
+            },
+            11,
+        );
+        let mut machine = Machine {
+            name: "machome".into(),
+            slots: 3,
+            cpus: 11,
+            share: 11,
+            labels: vec!["native".into()],
+            container: Vec::new(),
+            native: true,
+            docker: false,
+            cache: dir.path().to_owned(),
+            cargo_target_gib: 0,
+            cargo_target_min_free_gib: 0,
+            decline: Vec::new(),
+        };
+        let filter = ClaimFilter::default();
+        assert!(
+            claim_budgeted(&mut client, &machine, 0, false, &filter, &host)
+                .unwrap()
+                .is_none()
+        );
+        machine.name = "macbook".into();
+        let (_, checks, reservation) =
+            claim_budgeted(&mut client, &machine, 0, false, &filter, &host)
+                .unwrap()
+                .expect("MacBook should claim the small check");
+        assert_eq!(checks, ["docs.links"]);
+        assert!(reservation.is_some());
+        assert!(
+            claim_budgeted(&mut client, &machine, 0, false, &filter, &host)
+                .unwrap()
+                .is_none()
+        );
+        client.batch_execute("delete from citrus.runs where id = 'fixture'; delete from citrus.agents where name = 'macbook';").unwrap();
+    }
 
     #[test]
     fn harness_drain_refuses_a_late_lock_handoff() {

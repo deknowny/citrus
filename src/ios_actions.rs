@@ -676,6 +676,9 @@ fn exclusive_jobs(cpus: usize, available_gib: u64, under_pressure: bool) -> usiz
 }
 
 pub fn default_jobs() -> usize {
+    if let Some(jobs) = crate::resource_budget::inherited_ios_jobs() {
+        return jobs;
+    }
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     if !crate::lanes::exclusive_held() {
         return cpus.saturating_sub(2).max(1);
