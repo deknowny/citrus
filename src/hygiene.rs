@@ -9,13 +9,12 @@
 //! * drops all incremental data of a target above its own cap,
 //! * empties the least recently used slots' build directories while the sum of
 //!   all of them is above the total cap,
-//! * keeps Docker's build cache and unused images within bounds.
+//! * prunes old Docker build cache and dangling images.
 //!
 //! Only caches go; sources, results and production data are never touched,
 //! and a slot's build directories only while no batch holds the slot.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 const INCREMENTAL_IDLE: Duration = Duration::from_secs(6 * 3600);
@@ -231,21 +230,6 @@ pub fn prune(cache: &Path, limits: Limits) -> u64 {
         }
     }
     freed
-}
-
-/// Docker: the build cache and images nothing has used for three days.
-pub fn docker() {
-    for args in [
-        &["builder", "prune", "-f", "--keep-storage", "30gb"][..],
-        &["image", "prune", "-f", "--filter", "until=72h"][..],
-    ] {
-        let _ = Command::new("docker")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 #[cfg(test)]

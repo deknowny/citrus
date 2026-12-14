@@ -149,6 +149,53 @@ fn local_docker() -> bool {
     host.is_some_and(|host| host.starts_with("unix://"))
 }
 
+pub const DOCKER_CHECK_IMAGES: &str = "docker-check-images";
+
+fn docker_prune(args: &[&str], builder: Option<&str>) -> Result<()> {
+    let mut command = Command::new("docker");
+    command.args(args).stdin(Stdio::null());
+    if let Some(builder) = builder {
+        // With Buildx, select the current context's Docker builder even when
+        // the user has selected a different builder for publishing images.
+        command.env("BUILDX_BUILDER", builder);
+    }
+    let status = command
+        .status()
+        .with_context(|| format!("docker {}", args.join(" ")))?;
+    if !status.success() {
+        bail!("docker {} exited with {status}", args.join(" "));
+    }
+    Ok(())
+}
+
+pub fn prune_docker() -> Result<()> {
+    if !local_docker() || docker_text(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
+        return Ok(());
+    }
+    let _lease = match crate::worktree_cache::docker_lease("docker-cache-prune", true) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let images = match crate::worktree_cache::docker_lease(DOCKER_CHECK_IMAGES, true) {
+        Ok(_lease) => docker_prune(
+            &["image", "prune", "--force", "--filter", "until=30m"],
+            None,
+        ),
+        // A check may be about to use an old cached image by ID.
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    let builder = docker_text(&["context", "show"]).context("identify the local Docker builder")?;
+    let cache = docker_prune(
+        &[
+            "builder", "prune", "--all", "--force", "--filter", "until=1h",
+        ],
+        Some(&builder),
+    );
+    images.and(cache)
+}
+
 /// Discard Docker's free VM blocks so that Docker.raw can shrink on macOS.
 pub fn trim_desktop() -> Result<()> {
     if !cfg!(target_os = "macos")
@@ -308,9 +355,10 @@ pub fn run(repo: &Repo, trim: bool, remove_idle_days: Option<u64>) -> Result<i32
     }
     let mut docker_result = Ok(());
     if trim {
+        let pruned = prune_docker();
         let swept = trim_docker_target(DOCKER_CARGO_TARGET_GIB, 0, true);
         let discarded = trim_desktop();
-        docker_result = swept.map(|bytes| freed += bytes).and(discarded);
+        docker_result = swept.map(|bytes| freed += bytes).and(pruned).and(discarded);
     }
     if trim || remove_idle_days.is_some() {
         println!("freed: {}", gib(freed));

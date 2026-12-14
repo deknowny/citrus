@@ -1593,9 +1593,10 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                     break;
                 }
                 let freed = crate::hygiene::prune(&cache, limits);
-                crate::hygiene::docker();
                 if let Some(cap) = docker_cap {
-                    sweep_docker_target(cap, 0, false);
+                    prune_docker_cache();
+                    sweep_docker_target(cap, 0);
+                    fstrim_desktop();
                 }
                 if cfg!(target_os = "macos")
                     && let Err(error) = crate::worktree_cache::gc(24, 35)
@@ -3806,6 +3807,7 @@ fn execute(
     let mut volume_lease = None;
     let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
+    let mut image_lease = None;
     if in_container {
         emit(
             client,
@@ -3813,6 +3815,9 @@ fn execute(
             &machine.name,
             &[format!("CITRUS_STAGE {} prepares the image", machine.name)],
         )?;
+        image_lease = Some(crate::worktree_cache::docker_shared_lease(
+            crate::disk::DOCKER_CHECK_IMAGES,
+        )?);
         let image = build_image(&tree, run.image.as_ref().context("image")?)?;
         let (user, environment) = image_config(&image)?;
         let (owner, home) = check_cache_identity(&image, &user)?;
@@ -4090,6 +4095,7 @@ fn execute(
         // The client has read the environment once the container exists.
         if envfile.as_ref().is_some_and(EnvFile::read) {
             envfile = None;
+            drop(image_lease.take());
         }
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
@@ -4268,9 +4274,10 @@ fn execute(
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
     }
+    drop(image_lease);
     drop(volume_lease);
-    if in_container {
-        sweep_docker_target(machine.cargo_target_gib, 0, false);
+    if in_container && sweep_docker_target(machine.cargo_target_gib, 0) {
+        fstrim_desktop();
     }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
@@ -4487,14 +4494,19 @@ fn fstrim_desktop() {
     }
 }
 
-fn sweep_docker_target(cap: u64, reclaim: u64, pressure: bool) {
-    match crate::disk::trim_docker_target(cap, reclaim, false) {
-        Ok(freed) if freed > 0 && !pressure => fstrim_desktop(),
-        Ok(_) => {}
-        Err(error) => eprintln!("citrus agent: {error:#}"),
+fn prune_docker_cache() {
+    if let Err(error) = crate::disk::prune_docker() {
+        eprintln!("citrus agent: {error:#}");
     }
-    if pressure {
-        fstrim_desktop();
+}
+
+fn sweep_docker_target(cap: u64, reclaim: u64) -> bool {
+    match crate::disk::trim_docker_target(cap, reclaim, false) {
+        Ok(freed) => freed > 0,
+        Err(error) => {
+            eprintln!("citrus agent: {error:#}");
+            false
+        }
     }
 }
 
@@ -4506,13 +4518,21 @@ fn trim_caches(machine: &Machine, disk_low: bool) {
         }
     }
     if machine.docker {
+        if disk_low {
+            prune_docker_cache();
+        }
+        // Return freed VM blocks before deciding how much Cargo cache to
+        // evict below its normal cap.
+        fstrim_desktop();
         let reclaim = if disk_low {
             let floor = ((disk_floor_gib() + 2.0) * (1u64 << 30) as f64) as u64;
             floor.saturating_sub(crate::disk::free_bytes(&machine.cache).unwrap_or(floor))
         } else {
             0
         };
-        sweep_docker_target(machine.cargo_target_gib, reclaim, true);
+        if sweep_docker_target(machine.cargo_target_gib, reclaim) {
+            fstrim_desktop();
+        }
     }
 }
 

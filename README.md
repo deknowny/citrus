@@ -168,9 +168,10 @@ Pool checks and lane commands set `CARGO_INCREMENTAL=0`. Agents target a
 12 GiB total budget for `citrus-build-target` by default
 (`citrus agent --cargo-target-gib`). They trim idle incremental sessions and
 then the oldest Cargo artifact groups. If the volume is in use, the next idle
-maintenance pass can reclaim it. On Docker Desktop, `citrus disk --trim` and
-the agent's disk-pressure cleanup run `fstrim` in the VM so macOS can reclaim
-the blocks.
+maintenance pass can reclaim it. The hourly pass, disk-pressure cleanup and
+`citrus disk --trim` prune dangling Docker images created over 30 minutes ago
+and unused build cache idle over an hour. On Docker Desktop, cleanup runs
+`fstrim` in the VM so macOS can reclaim the blocks.
 
 On macOS, use `citrus cache ios-run -- citrus lane run mac-xcode -- <command>`
 to run from a stable pool slot. Keep artifact installation and publishing
