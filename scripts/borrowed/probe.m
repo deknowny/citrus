@@ -87,6 +87,11 @@ static enum OwnerLoad ownerState(struct OwnerSample sample) {
     return sample.at - sample.heavySince >= OWNER_BUSY_SECONDS ? OWNER_BUSY : OWNER_HEAVY;
 }
 
+static int acBudget(enum OwnerLoad load, long long idle) {
+    if (load == OWNER_BUSY) return 0;
+    return idle > 600000000000LL && load == OWNER_LIGHT ? 13 : 8;
+}
+
 static struct OwnerSample ownerSample(struct OwnerSample previous, uid_t uid, time_t now, double cores) {
     struct OwnerSample next = {.uid = uid, .at = now, .measured = cores >= 0};
     if (cores > OWNER_BUSY_CORES) {
@@ -211,8 +216,8 @@ static int ready(int group) {
     enum OwnerLoad load = group || (condition && strcmp(condition, "1") == 0)
         ? OWNER_LIGHT : ownerLoad();
     if (load == OWNER_BUSY) return blocked("owner-busy");
-    bool full = !battery && idle.longLongValue > 600000000000LL && load == OWNER_LIGHT;
-    int cores = battery ? battery : (full ? 13 : 8);
+    int cores = battery ? battery : acBudget(load, idle.longLongValue);
+    bool full = cores == 13;
     // All slots are children of the same Citrus process. Include every worker,
     // even after setsid(), in one shared RSS budget, also before a new claim.
     int cap = full ? 18 : 14;
@@ -228,6 +233,14 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 2) return 1;
         if (!strcmp(argv[1], "self-test")) {
+            // MacBook owner CPU readings at four-second intervals (hub 13914).
+            const double observed[] = {79.7, 47.8, 42.3, 39.9, 26.7, 32.9};
+            struct OwnerSample light = {0};
+            for (size_t i = 0; i < sizeof(observed) / sizeof(*observed); i++) {
+                light = ownerSample(light, 501, 100 + 4 * (time_t)i, observed[i] / 100);
+                if (acBudget(ownerState(light), 0) != 8) return 1;
+            }
+            if (acBudget(ownerState(light), 601000000000LL) != 13) return 1;
             struct OwnerSample s = {0};
             s = ownerSample(s, 501, 100, 5);
             if (ownerState(s) != OWNER_HEAVY) return 1;

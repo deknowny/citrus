@@ -157,7 +157,7 @@ pub(super) fn blob(
     job: &Job,
     digest: &str,
     dest: &Path,
-    cpus: i32,
+    eligible: impl Fn() -> bool,
     start: Instant,
     lane: Slot,
 ) -> Result<()> {
@@ -199,11 +199,7 @@ pub(super) fn blob(
     let mut beat = Instant::now();
     for n in 0..1024i32 {
         if beat.elapsed().as_millis() > 750 {
-            ensure!(
-                // Group 1: the job is already ours; only a new claim waits for a busy owner.
-                lane.sample(1).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
-                "lease lost"
-            );
+            ensure!(eligible() && report(c, job, "beat", start)?, "lease lost");
             beat = Instant::now();
         }
         let row = c.query_one(
@@ -248,15 +244,26 @@ fn execute_native(
     ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
     let input = tempfile::tempdir_in(&cache)?;
     let work = tempfile::tempdir_in(&cache)?;
+    let android = android::target(&n.target);
+    let lease_budget = |group: u32| {
+        if android {
+            // Admission budgets govern new claims. A claimed Android job runs
+            // alone and keeps its parallelism while the trusted guards allow it.
+            probe(group.max(1)).map(|_| cpus)
+        } else {
+            lane.sample(group)
+        }
+    };
+    let eligible = || lease_budget(1).is_some_and(|p| p >= cpus);
     let exe = input.path().join("citrus");
-    blob(c, job, &n.exe, &exe, cpus, start, lane)?;
+    blob(c, job, &n.exe, &exe, eligible, start, lane)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o500))?;
     blob(
         c,
         job,
         &n.pack,
         &input.path().join("tree.pack"),
-        cpus,
+        eligible,
         start,
         lane,
     )?;
@@ -274,7 +281,7 @@ fn execute_native(
         .then(|| render::create(work.path()))
         .transpose()?;
     // An Android build gets its persistent tree and an exclusive APK descriptor.
-    let android_build = if android::target(&n.target) {
+    let android_build = if android {
         ensure!(android::ready(tools), "android toolchain not installed");
         Some((android::cache(&home)?, android::create(work.path())?))
     } else {
@@ -327,15 +334,7 @@ fn execute_native(
         .arg(input.path())
         .arg(work.path())
         .args([&n.head, &n.pin, &n.target, &n.profile]);
-    let status = guarded(c, job, cpus, start, cmd, |group| {
-        // Android has already claimed its lease and downloaded its inputs.
-        // Before spawn, recheck power and memory without re-admitting for owner CPU.
-        lane.sample(if android_build.is_some() {
-            group.max(1)
-        } else {
-            group
-        })
-    })?;
+    let status = guarded(c, job, cpus, start, cmd, lease_budget)?;
     let action = match status.and_then(|status| status.code()) {
         Some(0) if render_files.is_some() => {
             render::finish(
