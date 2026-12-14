@@ -40,7 +40,7 @@ fn free(port: u32) -> bool {
 }
 
 /// A free block of `size` ports, searched from a start the run id picks.
-fn block(run: &str, size: u32) -> Result<u32> {
+pub(crate) fn block(run: &str, size: u32) -> Result<u32> {
     find_block(run, size, free)
 }
 
