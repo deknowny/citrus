@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -54,6 +55,10 @@ fn uid_of(name: &str) -> Option<libc::uid_t> {
 }
 
 pub(crate) fn serve() -> Result<i32> {
+    ensure!(
+        cfg!(target_os = "macos"),
+        "Docker Desktop relay requires macOS"
+    );
     let owner = owner().context("missing Docker Desktop owner")?;
     // The LaunchAgent is loaded for every GUI session; only the owner relays.
     // SAFETY: getuid cannot fail.
@@ -86,6 +91,10 @@ pub(crate) fn serve() -> Result<i32> {
 /// Verification on Mac Home: the same relay on given paths, for the current
 /// user, in front of this machine's Docker Desktop.
 pub(crate) fn serve_at(socket: &Path, port: u16, upstream: &Path) -> Result<i32> {
+    ensure!(
+        cfg!(target_os = "macos"),
+        "Docker Desktop relay requires macOS"
+    );
     let _ = fs::remove_file(socket);
     let unix = UnixListener::bind(socket)?;
     let tcp = TcpListener::bind(("127.0.0.1", port))?;
@@ -119,10 +128,16 @@ fn listen(unix: UnixListener, tcp: TcpListener, upstream: PathBuf, policy: Polic
     Ok(0)
 }
 
+#[cfg(target_os = "macos")]
 fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: the descriptor is a connected Unix socket owned by `stream`.
     (unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_uid(_: &UnixStream) -> Option<libc::uid_t> {
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -778,7 +793,10 @@ mod tests {
         assert!(ping(&front));
         assert!(!ping(&dir.path().join("missing.sock")));
         let stream = UnixStream::connect(&front).unwrap();
+        #[cfg(target_os = "macos")]
         // SAFETY: getuid cannot fail.
         assert_eq!(peer_uid(&stream), Some(unsafe { libc::getuid() }));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(peer_uid(&stream), None);
     }
 }
