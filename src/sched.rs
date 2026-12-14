@@ -134,6 +134,8 @@ pub struct AgentView {
     pub aged_docker_work: bool,
     /// A `lane run --perf` measurement runs on this machine (its label).
     pub perf_holder: Option<String>,
+    /// An exclusive Mac lane is running (its label).
+    pub exclusive_holder: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -194,6 +196,14 @@ pub fn agent_turn(v: &AgentView) -> Turn {
             "{} GiB free, under {TRIM_BELOW_GIB} (heavy needs {HEAVY_DISK_GIB}); trimming caches",
             v.disk_free_gib.unwrap_or_default()
         ));
+    }
+    if let Some(holder) = &v.exclusive_holder {
+        turn.cancel_turns = true;
+        why.push(format!(
+            "exclusive Mac lane {holder}: no new checks, running ones finish"
+        ));
+        turn.status = why.join("; ");
+        return turn;
     }
     // A measurement wants the machine quiet: no new checks, pending turns
     // cancelled, running checks finish. `lanes::PERF_MAX_SECONDS` bounds it,
@@ -536,4 +546,35 @@ pub fn transient_store_error(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| text.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exclusive_mac_lane_pauses_all_new_pool_claims() {
+        let view = AgentView {
+            mac: true,
+            slots: 4,
+            free: 4,
+            allowed: 4,
+            mac_lease: true,
+            exclusive_holder: Some("App Store (mac-xcode)".into()),
+            ..AgentView::default()
+        };
+        let turn = agent_turn(&view);
+        assert!(turn.cancel_turns);
+        assert_eq!(turn.limit, 0);
+        assert!(!turn.keep_mac_lease);
+        assert!(turn.status.contains("App Store"));
+        assert!(
+            agent_turn(&AgentView {
+                exclusive_holder: None,
+                ..view
+            })
+            .limit
+                > 0
+        );
+    }
 }

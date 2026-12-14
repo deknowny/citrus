@@ -707,6 +707,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
             aged_docker_work: !lease_free
                 && !turn_now
                 && aged(Some(&["docker"][..]), i64::from(sched::TURN_WAIT_SECONDS)),
+            exclusive_holder: None,
             perf_holder: waiters
                 .iter()
                 .find(|w| {
