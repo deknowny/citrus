@@ -1756,8 +1756,60 @@ fn work_row(row: &Row) -> Result<WorkTask> {
 
 impl Store {
     /// Track a new task; false when its id is taken.
-    pub fn work_insert(&self, task: &WorkTask, text: &str) -> Result<bool> {
+    pub fn work_insert(
+        &self,
+        task: &WorkTask,
+        text: &str,
+        issue: Option<&str>,
+        hub: &[u64],
+        force: bool,
+    ) -> Result<bool> {
         self.conn.transaction(|tx| {
+            // Serialize creators in this board schema, including the duplicate lookup.
+            tx_execute(tx, "SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext('work new'))", &[])?;
+            let existing = tx.query_opt(
+                &sql("SELECT title FROM work_tasks WHERE id = ?1"), params![task.id],
+            )?;
+            if let Some(row) = &existing {
+                let title: String = row.get(0);
+                anyhow::ensure!(title == task.title, "task {} exists with another title: {title}", task.id);
+            }
+            if existing.is_none() && !force {
+                let mut numbers = crate::work::hub_numbers(&task.id, text);
+                numbers.extend(hub.iter().copied());
+                let cutoff = task.created - 24 * 3600;
+                let rows = tx.query(&sql(
+                    "SELECT t.id, t.title, t.card, t.created, t.closed,
+                        COALESCE((SELECT text FROM work_events e WHERE e.task = t.id ORDER BY seq LIMIT 1), ''),
+                        ARRAY(SELECT value FROM work_links l WHERE l.task = t.id AND kind = 'hub'),
+                        (SELECT value FROM work_links l WHERE l.task = t.id AND kind = 'issue' ORDER BY added DESC LIMIT 1)
+                     FROM work_tasks t WHERE t.closed IS NULL OR t.created >= ?1 ORDER BY t.created DESC, t.id"
+                ), params![cutoff])?;
+                for row in rows {
+                    let id: String = row.get(0);
+                    let title: String = row.get(1);
+                    let card: String = row.get(2);
+                    let created: i64 = row.get(3);
+                    let closed: Option<i64> = row.get(4);
+                    let about: String = row.get(5);
+                    let linked_hub: Vec<String> = row.get(6);
+                    let linked_issue: Option<String> = row.get(7);
+                    let mut existing_numbers = crate::work::hub_numbers(&id, &about);
+                    existing_numbers.extend(linked_hub.iter().filter_map(|n| n.parse::<u64>().ok()));
+                    let same_card = !task.card.is_empty() && task.card.eq_ignore_ascii_case(&card);
+                    let same_issue = issue.zip(linked_issue.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                    if same_card || !numbers.is_disjoint(&existing_numbers)
+                        || (same_issue && closed.is_none())
+                        || (created >= cutoff && crate::work::similar_title(&task.title, &title))
+                    {
+                        let reference = linked_issue.and_then(|r| {
+                            let (repo, n) = r.split_once('#')?;
+                            Some(format!("https://github.com/{repo}/issues/{n}"))
+                        }).unwrap_or_else(|| format!("citrus work show {id}"));
+                        bail!("possible duplicate: {id} — {title} ({reference}); use --force to create another task");
+                    }
+                }
+            }
             let inserted = tx_execute(tx,
                 "INSERT INTO work_tasks (id, title, card, step, turn, claimed_by, lease, units, agent, created, updated, closed,
                      approved, priority, kind, estimate, pack, paused, deferred, deferred_reason, deferred_until, after)
@@ -1772,6 +1824,15 @@ impl Store {
                 tx_execute(tx,
                     "INSERT INTO work_events (task, at, agent, step, turn, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![task.id, task.updated, task.agent, task.step, task.turn, text],
+                )?;
+            }
+            let hubs: Vec<_> = hub.iter().map(u64::to_string).collect();
+            let links = issue.into_iter().map(|value| ("issue", value))
+                .chain(hubs.iter().map(|value| ("hub", value.as_str())));
+            for (kind, value) in links {
+                tx_execute(tx,
+                    "INSERT INTO work_links (task, kind, value, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                    params![task.id, kind, value, task.created],
                 )?;
             }
             Ok(inserted)

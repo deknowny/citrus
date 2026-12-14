@@ -161,6 +161,48 @@ pub fn check_title(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn hub_numbers(id: &str, text: &str) -> BTreeSet<u64> {
+    let words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let mut previous = "";
+    let mut numbers = BTreeSet::new();
+    for word in words {
+        if previous.eq_ignore_ascii_case("hub")
+            && let Ok(number) = word.parse()
+        {
+            numbers.insert(number);
+        }
+        previous = word;
+    }
+    if let Some(number) = id.strip_prefix("t-owner-").and_then(|n| n.parse().ok()) {
+        numbers.insert(number);
+    }
+    numbers
+}
+
+pub fn similar_title(left: &str, right: &str) -> bool {
+    fn normalized(title: &str) -> Vec<char> {
+        title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .chars()
+            .collect()
+    }
+    let left = normalized(left);
+    let right = normalized(right);
+    if left == right {
+        return !left.is_empty();
+    }
+    let left: BTreeSet<_> = left.windows(3).collect();
+    let right: BTreeSet<_> = right.windows(3).collect();
+    let common = left.intersection(&right).count();
+    common >= 8 && 10 * common >= 4 * (left.len() + right.len())
+}
+
 /// A new id: the given slug (`t-` added) or `t-<utc>-<random>`.
 pub fn new_id(given: Option<&str>) -> Result<String> {
     let Some(given) = given else {
@@ -1265,6 +1307,26 @@ mod tests {
     }
 
     #[test]
+    fn work_duplicate_matches_hub_and_nearly_identical_titles() {
+        assert_eq!(
+            hub_numbers("t-owner-100", "Hub #101, hub 102, Issue #103"),
+            [100, 101, 102].into()
+        );
+        assert!(similar_title(
+            "Сверить список задач Garvis",
+            "Сверить список задач Garvis!"
+        ));
+        assert!(similar_title(
+            "Сверить список задач Garvis",
+            "Сверить списки задач Garvis"
+        ));
+        assert!(!similar_title(
+            "Сверить список задач Garvis",
+            "Исправить оплату VPN"
+        ));
+    }
+
+    #[test]
     fn pull_request_bodies_name_the_issues_they_close() {
         let body = "Fix the board.\n\nCloses #12, fixes: deknowny/citrus#3\nResolves https://github.com/deknowny/garvis/issues/4.\nSee #9; closes #12";
         assert_eq!(
@@ -1582,7 +1644,11 @@ mod tests {
             deferred_until: None,
             after: String::new(),
         };
-        assert!(store.work_insert(&task, "opened").unwrap());
+        assert!(
+            store
+                .work_insert(&task, "opened", None, &[], false)
+                .unwrap()
+        );
         // A refresh reads it…
         let seen = store.work_task("t-race").unwrap().unwrap();
         // …the lead closes it…

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `work new` refuses duplicate hub messages, cards, and recent similar titles. Use `--hub N` to link a hub message or `--force` for an intentional duplicate.
+
 - `citrus postgres [--version N] [--user U] [--database D] [--set K=V] -- COMMAND`:
   COMMAND beside a throwaway PostgreSQL of this machine (initdb in a temporary
   directory, durability off, a free port on 127.0.0.1, locale `C`). COMMAND

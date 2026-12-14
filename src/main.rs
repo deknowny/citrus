@@ -814,6 +814,12 @@ enum WorkAction {
         /// The GitHub issue it is tracked by (`owner/repo#12`).
         #[arg(long)]
         issue: Option<String>,
+        /// Owner-hub message number (repeatable).
+        #[arg(long)]
+        hub: Vec<u64>,
+        /// Allow an intentional duplicate.
+        #[arg(long)]
+        force: bool,
         /// owner, lead, lead2, agent or citrus.
         #[arg(long, default_value = "lead")]
         turn: String,
@@ -3999,6 +4005,8 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             id,
             card,
             issue,
+            hub,
+            force,
             turn,
             units,
             about,
@@ -4058,25 +4066,16 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 after: String::new(),
             };
             let event = about.unwrap_or_else(|| format!("opened: {}", task.title));
-            if !context.board()?.work_insert(&task, &event)? {
+            if !context
+                .board()?
+                .work_insert(&task, &event, issue.as_deref(), &hub, force)?
+            {
                 let existing = context
                     .board()?
                     .work_task(&task.id)?
                     .context("the task disappeared")?;
-                anyhow::ensure!(
-                    existing.title == task.title,
-                    "task {} exists with another title: {}",
-                    task.id,
-                    existing.title
-                );
-                if let Some(issue) = &issue {
-                    context.board()?.work_link(&existing.id, "issue", issue)?;
-                }
                 // Asking again (a lost terminal) returns the same task.
                 return show_work(context, existing, json);
-            }
-            if let Some(issue) = &issue {
-                context.board()?.work_link(&task.id, "issue", issue)?;
             }
             task
         }
