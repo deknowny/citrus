@@ -6,9 +6,11 @@
 //! so closing the terminal does not lose them.
 #![allow(clippy::print_stdout, clippy::print_stderr)] // A CLI: stdout is the interface.
 
+mod admission;
 mod apply;
 mod batch;
 mod budget;
+mod cas;
 mod config;
 mod depinfo;
 mod deploy;
@@ -32,11 +34,15 @@ mod pin;
 mod plan;
 mod pool;
 mod ports;
+mod postgres;
 mod queue;
 mod release;
 mod repo;
 mod report;
 mod resources;
+mod sched;
+#[cfg(test)]
+mod sched_matrix;
 mod slots;
 mod state;
 mod swiftbuild;
@@ -419,10 +425,10 @@ enum Command {
         /// Disk the slots' host Cargo target directories may use together (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 200)]
         cache_gib: u64,
-        /// Post-run budget per Docker Desktop Cargo target volume (GiB)
+        /// Post-run budget for a repository's shared Docker Cargo targets (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
         cargo_target_gib: u64,
-        /// Host free space below which to evict idle Docker Desktop Cargo volumes (GiB, 0 disables)
+        /// Host free space below which to evict idle legacy Docker Desktop Cargo volumes (GiB, 0 disables)
         #[arg(long, value_name = "GIB", default_value_t = 32)]
         cargo_target_min_free_gib: u64,
         /// Write bandwidth the pool's checks may use on the cache disk (MiB/s);
@@ -474,6 +480,28 @@ enum Command {
         /// A variable whose value mentions a port follows it: KEY=NAME
         #[arg(long = "url")]
         urls: Vec<String>,
+    },
+    /// Runs COMMAND beside a throwaway PostgreSQL: initdb in a temporary
+    /// directory, a free port on 127.0.0.1, removed when COMMAND exits
+    /// (COMMAND gets PGHOST, PGPORT, PGUSER, PGDATABASE, CITRUS_POSTGRES_URL)
+    Postgres {
+        /// Server major version (default: the newest installed)
+        #[arg(long)]
+        version: Option<u32>,
+        /// The superuser COMMAND connects as
+        #[arg(long, default_value = "postgres")]
+        user: String,
+        /// Databases to create; the first is PGDATABASE and the URL's
+        #[arg(long = "database")]
+        databases: Vec<String>,
+        /// initdb locale (C sorts the same on macOS and Linux)
+        #[arg(long, default_value = "C")]
+        locale: String,
+        /// A server setting: NAME=VALUE
+        #[arg(long = "set")]
+        settings: Vec<String>,
+        #[arg(required = true, last = true)]
+        command: Vec<String>,
     },
     #[command(hide = true)]
     Worker { run: String },
@@ -594,6 +622,8 @@ enum ReleaseAction {
 
 #[derive(Subcommand, Debug)]
 enum CacheAction {
+    /// Reuse a deterministic check or a freshly generated directory by its complete inputs.
+    Step(cas::Step),
     /// Usage and repeated cache namespaces on the local machine.
     Status,
     /// Build in a bounded, reusable macOS pool checkout.
@@ -663,6 +693,9 @@ enum IosAction {
         root: std::path::PathBuf,
         #[arg(long)]
         cache: Option<std::path::PathBuf>,
+        /// Size of an explicit artifact cache in GiB.
+        #[arg(long, requires = "cache", value_parser = clap::value_parser!(u64).range(1..=1024))]
+        cache_limit_gib: Option<u64>,
         #[arg(long)]
         jobs: Option<usize>,
     },
@@ -683,6 +716,17 @@ enum LaneAction {
         /// No messages while waiting.
         #[arg(long)]
         quiet: bool,
+        /// Keep this command on the current host even if a pool agent can run it.
+        #[arg(long)]
+        local: bool,
+        /// A measurement (Mac lanes): while it runs the pool agent on this
+        /// Mac starts no new checks, running ones finish; at most 30 min.
+        /// Use it instead of `pool drain` / `pool resume` by hand.
+        #[arg(long)]
+        perf: bool,
+        /// Hold the Mac lease and pause new pool checks until the command exits.
+        #[arg(long, conflicts_with = "perf")]
+        exclusive: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -709,8 +753,12 @@ enum LaneAction {
 
 #[derive(Subcommand, Debug)]
 enum QueueAction {
-    /// Queue this worktree's commit to land on the base; asking again returns the same entry.
+    /// Queue a committed worktree or an open GitHub PR to land on its base.
     Add {
+        /// PR number on the GitHub origin; land through GitHub's PR merge API. It
+        /// moves `--task`, else the open tasks linked to the issues its body closes.
+        #[arg(long, conflicts_with_all = ["base"])]
+        pr: Option<u64>,
         /// Release this unit after landing (`unit[:minor|major]`), repeatable.
         #[arg(long = "release", value_name = "UNIT")]
         release: Vec<String>,
@@ -724,6 +772,9 @@ enum QueueAction {
         /// Queue a failed, conflicting or cancelled commit again.
         #[arg(long)]
         retry: bool,
+        /// Check this urgent entry alone in the next batch; let the active batch finish.
+        #[arg(long)]
+        solo: bool,
         /// The tracked work this lands (`citrus work new`): it follows the entry
         /// (and a later entry of this worktree).
         #[arg(long)]
@@ -760,6 +811,9 @@ enum WorkAction {
         /// The owner-hub card it answers (`Q-123`).
         #[arg(long)]
         card: Option<String>,
+        /// The GitHub issue it is tracked by (`owner/repo#12`).
+        #[arg(long)]
+        issue: Option<String>,
         /// owner, lead, lead2, agent or citrus.
         #[arg(long, default_value = "lead")]
         turn: String,
@@ -842,6 +896,9 @@ enum WorkAction {
         units: Vec<String>,
         #[arg(long)]
         card: Option<String>,
+        /// The GitHub issue it is tracked by (`owner/repo#12`).
+        #[arg(long)]
+        issue: Option<String>,
     },
     /// Record that the released result was checked (when no verify or
     /// postcheck step of its release proved it).
@@ -970,6 +1027,10 @@ enum SelfAction {
 
 #[derive(Subcommand, Debug)]
 enum PoolAction {
+    /// Agent resources and queue waits (same as citrus pool).
+    Status,
+    /// Prometheus textfile format for node_exporter.
+    Metrics,
     /// Let an agent finish its checks and take no more (it stays connected).
     Drain { name: String },
     /// Let a drained agent take checks again (when it runs).
@@ -1005,6 +1066,20 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
             jobs,
             dry_run,
         } => {
+            // The graph builder invokes the compiler via an absolute path.
+            if crate::admission::managed() && !*dry_run && !lanes::mac_held() {
+                let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
+                command.extend(std::env::args().skip(1));
+                return lanes::run(&lanes::Request {
+                    lane: "heavy",
+                    priority: 0,
+                    label: Some("swift build"),
+                    command: &command,
+                    quiet: json,
+                    perf: false,
+                    exclusive: false,
+                });
+            }
             let jobs = jobs.unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get().saturating_sub(2).max(1))
@@ -1038,6 +1113,67 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
     }
 }
 
+fn lane_pool_check(command: &[String], json: bool) -> Result<Option<i32>> {
+    let Some(tool) = pool::native_check_tool(command) else {
+        return Ok(None);
+    };
+    if [
+        "CITRUS_LANE",
+        "CITRUS_POOL_RUN",
+        "CITRUS_LOCAL_CHECK",
+        "CITRUS_RELEASE_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        || std::env::var("CITRUS_RUN_PRIORITY").is_ok_and(|value| value != "0")
+    {
+        return Ok(None);
+    }
+    let Ok(mut context) = Context::open(None) else {
+        return Ok(None);
+    };
+    if !context.uses_pool() || std::env::current_dir()? != context.repo.root {
+        return Ok(None);
+    }
+    let check = std::env::var("CITRUS_CHECK").ok();
+    let mut matching = context.manifest.targets.values().filter(|target| {
+        check.as_ref().is_none_or(|name| name == &target.name)
+            && target.outputs.is_empty()
+            && matches!(target.steps.as_slice(), [step]
+                if matches!(&step.work, model::Work::Process { argv, portable: true, .. } if argv == command))
+    });
+    let Some(target) = matching.next().filter(|_| matching.next().is_none()) else {
+        return Ok(None);
+    };
+    let services = context
+        .project
+        .as_ref()
+        .map_or(&[][..], |p| p.services.as_slice());
+    let mut needs = pool::requirements(target, services);
+    if needs
+        .iter()
+        .any(|label| matches!(label.as_str(), "docker" | "macos" | "xcode"))
+    {
+        return Ok(None);
+    }
+    needs.push(tool.to_owned());
+    if !pool::has_free_native_slot(&needs) {
+        return Ok(None);
+    }
+    let run = context.start(&Request {
+        targets: vec![target.name.clone()],
+        base: None,
+        mode: Mode::Pool,
+        key: None,
+        force: true,
+        jobs: 1,
+        priority: None,
+        paths: None,
+    })?;
+    eprintln!("citrus: {} submitted to the pool", run.id);
+    await_state(&context, WaitKind::Run, &run.id, json).map(Some)
+}
+
 fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
     match action {
         LaneAction::Run {
@@ -1045,14 +1181,31 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             priority,
             label,
             quiet,
+            local,
+            perf,
+            exclusive,
             command,
-        } => lanes::run(&lanes::Request {
-            lane,
-            priority: lanes::priority_value(priority)?,
-            label: label.as_deref(),
-            command,
-            quiet: *quiet,
-        }),
+        } => {
+            let priority = lanes::priority_value(priority)?;
+            if lane == "heavy"
+                && priority == 0
+                && !local
+                && !perf
+                && !exclusive
+                && let Some(code) = lane_pool_check(command, json)?
+            {
+                return Ok(code);
+            }
+            lanes::run(&lanes::Request {
+                lane,
+                priority,
+                label: label.as_deref(),
+                command,
+                quiet: *quiet,
+                perf: *perf,
+                exclusive: *exclusive,
+            })
+        }
         LaneAction::Status { days } => {
             let states = lanes::states();
             let times = lanes::times(manifest::now() as f64 - days * 86400.0);
@@ -1163,6 +1316,58 @@ fn print_lane_times(times: &[lanes::Times]) {
     }
 }
 
+fn report_waits(waits: &admission::Waits, agent: &str, metrics: bool) {
+    for (class, _) in admission::CLASSES {
+        let empty = admission::Wait::default();
+        let wait = waits.get(*class).unwrap_or(&empty);
+        if metrics {
+            let labels = format!("agent=\"{agent}\",class=\"{class}\"");
+            println!("citrus_waiting{{{labels}}} {}", wait.count);
+            println!(
+                "citrus_oldest_wait_seconds{{{labels}}} {:.1}",
+                wait.oldest_seconds
+            );
+        } else if wait.count > 0 {
+            println!(
+                "    {class} · {} waiting · oldest {:.0}s",
+                wait.count, wait.oldest_seconds
+            );
+        }
+    }
+}
+
+fn metrics(pool: &pool::Overview) {
+    report_waits(&pool.waits, "", true);
+    for agent in pool.agents.iter().filter(|a| a.seen_seconds < 60.0) {
+        let Some(resources) = &agent.resources else {
+            continue;
+        };
+        let name = agent
+            .name
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        report_waits(&resources.lanes, &name, true);
+        if let Some(m) = &resources.memory {
+            for (key, value) in [
+                ("pageouts_per_second", m.pageouts_per_second),
+                ("swapins_per_second", m.swapins_per_second),
+                ("swapouts_per_second", m.swapouts_per_second),
+                ("swap_used_bytes", m.swap_used_mib * 1048576.),
+                ("swap_total_bytes", m.swap_total_mib * 1048576.),
+                (
+                    "memory_available_bytes",
+                    m.available_gib as f64 * 1073741824.,
+                ),
+                ("pressure_free_percent", f64::from(m.pressure_free_percent)),
+                ("memory_sample_timestamp_seconds", m.at),
+            ] {
+                println!("citrus_{key}{{agent=\"{name}\"}} {value}");
+            }
+        }
+    }
+}
+
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
         Some(PoolAction::Drain { name }) => {
@@ -1227,9 +1432,13 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             }
             return Ok(0);
         }
-        None => {}
+        None | Some(PoolAction::Status | PoolAction::Metrics) => {}
     }
     let overview = pool::overview()?;
+    if matches!(action, Some(PoolAction::Metrics)) {
+        metrics(&overview);
+        return Ok(0);
+    }
     if json {
         println!(
             "{}",
@@ -1238,6 +1447,7 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
         return Ok(0);
     }
     println!("pool {}", overview.pool);
+    report_waits(&overview.waits, "", false);
     for agent in &overview.agents {
         let state = if agent.seen_seconds > 60.0 {
             "gone".to_owned()
@@ -1269,6 +1479,23 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             },
             agent.labels.join(",")
         );
+        if agent.seen_seconds < 60.0
+            && let Some(resources) = &agent.resources
+        {
+            if let Some(m) = &resources.memory {
+                println!(
+                    "    RAM {} GiB available · pressure {}% free · swap {:.1}/{:.1} MiB · {}",
+                    m.available_gib,
+                    m.pressure_free_percent,
+                    m.swap_used_mib,
+                    m.swap_total_mib,
+                    m.blocked().unwrap_or("base memory OK")
+                );
+            } else {
+                println!("    memory sample unavailable");
+            }
+            report_waits(&resources.lanes, &agent.name, false);
+        }
         if agent.seen_seconds < 60.0 && !agent.lock_status.is_empty() {
             println!("    {}", agent.lock_status);
         }
@@ -1372,6 +1599,24 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     if let Some(Command::Ports { file, names, urls }) = &command {
         return ports::run(&ports::Request { file, names, urls });
     }
+    if let Some(Command::Postgres {
+        version,
+        user,
+        databases,
+        locale,
+        settings,
+        command,
+    }) = &command
+    {
+        return postgres::run(&postgres::Request {
+            version: *version,
+            user,
+            databases,
+            locale,
+            settings,
+            command,
+        });
+    }
     if matches!(
         command,
         Some(Command::Release { .. } | Command::ReleaseWorker { .. })
@@ -1448,15 +1693,16 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     plan,
                     root,
                     cache,
+                    cache_limit_gib,
                     jobs,
                 },
         }) => {
-            let jobs = jobs.unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().saturating_sub(2).max(1))
-                    .unwrap_or(1)
-            });
-            let compile = |cache: &std::path::Path| ios_actions::compile(plan, root, cache, jobs);
+            let jobs = jobs.unwrap_or_else(ios_actions::default_jobs);
+            let cache_limit =
+                cache_limit_gib.map_or(swiftbuild::CACHE_LIMIT_BYTES, |gib| gib << 30);
+            let compile = |cache: &std::path::Path| {
+                ios_actions::compile(plan, root, cache, jobs, cache_limit)
+            };
             let cache = cache.clone().or_else(|| {
                 std::env::var_os("CITRUS_IOS_ARTIFACT_CACHE").map(std::path::PathBuf::from)
             });
@@ -1480,6 +1726,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Cache { action }) => {
             return match action {
+                CacheAction::Step(step) => step.run(),
                 CacheAction::Run {
                     kind,
                     inputs,
@@ -1505,7 +1752,42 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         _ => {}
     }
     let command = dashed(command);
-    let mut context = Context::open(profile)?;
+    // Serialize memory-heavy submission setup across worktrees. A submitter
+    // releases this lock while its detached preflight waits for resources.
+    let submission = if matches!(
+        command,
+        Some(Command::Queue {
+            action: Some(QueueAction::Add { .. })
+        })
+    ) {
+        Some(queue::lock_submission(
+            &repo::Repo::discover()?.state_dir(),
+        )?)
+    } else {
+        None
+    };
+    let state_read = matches!(
+        command,
+        Some(Command::Release {
+            action: Some(ReleaseAction::History { .. }),
+        })
+    ) || json
+        && matches!(
+            command,
+            Some(Command::Queue {
+                action: None | Some(QueueAction::List { .. }),
+            })
+        );
+    let explicit_profile =
+        profile.is_some() || std::env::var("CITRUS_PROFILE").is_ok_and(|value| !value.is_empty());
+    let mut context = if state_read && !explicit_profile {
+        // These views use only the repository's persisted queue and release state.
+        Context::open_waiter(None)?
+    } else if matches!(command, Some(Command::Works { stuck: false, .. })) {
+        Context::open_board(profile)?
+    } else {
+        Context::open(profile)?
+    };
     let Some(command) = command else {
         return overview(&mut context, json);
     };
@@ -1564,6 +1846,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 Mode::Local
             } else if remote {
                 Mode::Remote
+            } else if std::env::var("CITRUS_PREFER_POOL").as_deref() == Ok("1") {
+                Mode::PreferPool
             } else {
                 Mode::Auto
             };
@@ -1574,6 +1858,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 key,
                 force,
                 jobs,
+                priority: None,
                 paths,
             })?;
             if detach || run.finished() {
@@ -1615,7 +1900,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             no_run,
             release,
         } => integrate_command(&mut context, base, push, !no_run, &release, json),
-        Command::Queue { action } => queue_command(&mut context, action, json),
+        Command::Queue { action } => queue_command(&mut context, action, submission, json),
         Command::Tasks { all, base } => tasks_command(&context, all, base, json),
         Command::Task {
             title,
@@ -1955,7 +2240,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         | Command::Myself { .. } => {
             unreachable!("handled before the configuration")
         }
-        Command::AwaitState { .. } | Command::Ports { .. } => {
+        Command::AwaitState { .. } | Command::Ports { .. } | Command::Postgres { .. } => {
             unreachable!("handled before the configuration is read")
         }
         Command::Worker { run } => {
@@ -2601,9 +2886,9 @@ fn why(context: &mut Context, target: &str, base: Option<&str>, json: bool) -> R
     let mut changed: Vec<String> = Vec::new();
     if decision.reason == "input_changed" {
         if let Some(entry) = declared.filter(|entry| entry.cache) {
-            if let Some(previous) = context.store.latest_evidence(target, "inputs")? {
+            if let Some((_, detail)) = context.store.latest_evidence(target, "inputs")? {
                 let before: Vec<(String, String)> =
-                    serde_json::from_str(&previous.detail).unwrap_or_default();
+                    serde_json::from_str(&detail).unwrap_or_default();
                 let now = manifest::fingerprint(
                     &context.repo.root,
                     &files,
@@ -2623,8 +2908,8 @@ fn why(context: &mut Context, target: &str, base: Option<&str>, json: bool) -> R
                         .map(|(path, _)| format!("{path} (removed)")),
                 );
             }
-        } else if let Some(previous) = context.store.latest_evidence(target, "snapshot")? {
-            changed = context.repo.changed_between(&previous.key, &snapshot);
+        } else if let Some((key, _)) = context.store.latest_evidence(target, "snapshot")? {
+            changed = context.repo.changed_between(&key, &snapshot);
         }
     }
     let selected = plan.targets.iter().any(|name| name == target);
@@ -3002,6 +3287,7 @@ fn integrate_command(
                     .and_then(|value| value.parse().ok())
                     .unwrap_or_else(default_jobs)
                     .max(1),
+                priority: None,
                 paths: None,
             })?;
             let run = if run.finished() {
@@ -3112,7 +3398,10 @@ fn integrate_through_queue(
             );
         }
     }
-    let (entry, _) = queue::add(context, base, &releases, false)?;
+    let mut submission = Some(queue::lock_submission(&context.repo.state_dir())?);
+    let source = queue::prepare_add(context, base, &mut submission)?;
+    let (entry, _) = queue::add(context, source, &releases, false, false)?;
+    drop(submission);
     if !json {
         println!("queued {}", queue::describe(&entry));
     }
@@ -3168,7 +3457,12 @@ fn queue_exit_code(entry: &state::QueueEntry) -> i32 {
     }
 }
 
-fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool) -> Result<i32> {
+fn queue_command(
+    context: &mut Context,
+    action: Option<QueueAction>,
+    mut submission: Option<std::fs::File>,
+    json: bool,
+) -> Result<i32> {
     let base = context.repo.config.plan.base.clone();
     let here = context.worktree();
     let entry_of = |context: &Context, reference: Option<String>| -> Result<state::QueueEntry> {
@@ -3185,13 +3479,56 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
     };
     match action.unwrap_or(QueueAction::List { all: false }) {
         QueueAction::Add {
+            pr,
             release,
             base: given,
             wait,
             wait_release,
             retry,
+            solo,
             task,
         } => {
+            if let Some(pr) = pr {
+                let releases = queue::parse_releases(context, &release)?;
+                let tracked = task
+                    .map(|task| context.board()?.work_resolve(&task))
+                    .transpose()?;
+                if let Some(tracked) = &tracked {
+                    ensure_open(tracked)?;
+                }
+                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry)?;
+                // The task named, else the open tasks of the issues the PR closes.
+                let mut linked = Vec::new();
+                match tracked {
+                    Some(tracked) => linked.push(tracked),
+                    None => {
+                        for issue in &closes {
+                            linked.extend(context.board()?.work_linked("issue", issue)?);
+                        }
+                    }
+                }
+                for tracked in &linked {
+                    link_queue_entry(context, &tracked.id, &entry)?;
+                }
+                if !json && !linked.is_empty() {
+                    let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
+                    println!("tasks: {}", ids.join(", "));
+                }
+                if wait || wait_release {
+                    let kind = if wait_release {
+                        WaitKind::QueueRelease
+                    } else {
+                        WaitKind::Queue
+                    };
+                    return await_state(context, kind, &entry.id, json);
+                }
+                emit_queue(
+                    &entry,
+                    vec![format!("citrus queue wait {}", entry.id)],
+                    json,
+                )?;
+                return Ok(queue_exit_code(&entry));
+            }
             let releases = queue::parse_releases(context, &release)?;
             let base = given.unwrap_or(base);
             // The task first: a closed or unknown one queues nothing.
@@ -3201,8 +3538,12 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             if let Some(tracked) = &tracked {
                 ensure_open(tracked)?;
             }
+            let source = queue::prepare_add(context, &base, &mut submission)?;
+            if let Some(tracked) = &tracked {
+                ensure_open(&context.board()?.work_resolve(&tracked.id)?)?;
+            }
             let previous = context.store.queue_of(&here)?;
-            let (entry, inserted) = queue::add(context, &base, &releases, retry)?;
+            let (entry, inserted) = queue::add(context, source, &releases, retry, solo)?;
             match tracked {
                 Some(tracked) => link_queue_entry(context, &tracked.id, &entry)?,
                 // A new entry carries on for the task of this worktree's
@@ -3237,7 +3578,8 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
             if !inserted && !json {
                 println!("already queued (the same commit):");
             }
-            if !entry.settled()
+            if !entry.solo
+                && !entry.settled()
                 && let Err(error) = batch::queue_hint(context, &entry)
             {
                 eprintln!("citrus: batch hint unavailable: {error:#}");
@@ -3320,6 +3662,7 @@ fn queue_command(context: &mut Context, action: Option<QueueAction>, json: bool)
                 );
             }
             let entry = entry_of(context, Some(entry.id))?;
+            queue::publish_pr_status(context, &entry);
             emit_queue(&entry, Vec::new(), json)?;
             Ok(0)
         }
@@ -3421,9 +3764,18 @@ fn works_command(
         .filter(|(task, _)| turn.is_none_or(|turn| task.turn == turn && task.closed.is_none()))
         .collect();
     if json {
+        let mut issues: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (task, issue) in context.board()?.work_link_values("issue")? {
+            issues.insert(task, issue);
+        }
         let works: Vec<Value> = works
             .iter()
-            .map(|(task, hold)| held_json(task, hold.as_ref(), &open))
+            .map(|(task, hold)| {
+                let mut value = held_json(task, hold.as_ref(), &open)?;
+                value["issue"] = json!(issues.get(&task.id));
+                Ok(value)
+            })
             .collect::<Result<_>>()?;
         println!(
             "{}",
@@ -3464,7 +3816,8 @@ fn works_command(
 }
 
 /// A task as `works --json` gives it: as stored, with `hold` (deferred,
-/// waiting or null) and `waiting_for` (the tasks it still waits for).
+/// waiting or null), `waiting_for` (the tasks it still waits for) and
+/// `issue` (its newest linked GitHub issue or null).
 fn held_json(
     task: &state::WorkTask,
     hold: Option<&work::Hold>,
@@ -3645,6 +3998,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             title,
             id,
             card,
+            issue,
             turn,
             units,
             about,
@@ -3670,6 +4024,9 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             work::check_turn(&turn)?;
             if let Some(card) = &card {
                 work::check_name("a card", card)?;
+            }
+            if let Some(issue) = &issue {
+                work::check_issue(issue)?;
             }
             if let Some(about) = &about {
                 work::check_text(about)?;
@@ -3712,8 +4069,14 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     task.id,
                     existing.title
                 );
+                if let Some(issue) = &issue {
+                    context.board()?.work_link(&existing.id, "issue", issue)?;
+                }
                 // Asking again (a lost terminal) returns the same task.
                 return show_work(context, existing, json);
+            }
+            if let Some(issue) = &issue {
+                context.board()?.work_link(&task.id, "issue", issue)?;
             }
             task
         }
@@ -3785,6 +4148,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             release,
             units,
             card,
+            issue,
         } => {
             let found = context.board()?.work_resolve(&task)?;
             ensure_open(&found)?;
@@ -3795,6 +4159,9 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             }
             if let Some(card) = &card {
                 work::check_name("a card", card)?;
+            }
+            if let Some(issue) = &issue {
+                work::check_issue(issue)?;
             }
             let entries = queue
                 .iter()
@@ -3815,14 +4182,18 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     && entries.is_empty()
                     && releases.is_empty()
                     && units.is_empty()
-                    && card.is_none()),
-                "link what: --branch, --queue, --release, --unit or --card"
+                    && card.is_none()
+                    && issue.is_none()),
+                "link what: --branch, --queue, --release, --unit, --card or --issue"
             );
             for entry in &entries {
                 link_queue_entry(context, &id, entry)?;
             }
             for name in &branch {
                 context.board()?.work_link(&id, "branch", name)?;
+            }
+            if let Some(issue) = &issue {
+                context.board()?.work_link(&id, "issue", issue)?;
             }
             for found in &releases {
                 context
@@ -3831,6 +4202,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             }
             let mut linked: Vec<String> =
                 branch.iter().map(|name| format!("branch {name}")).collect();
+            linked.extend(issue.iter().map(|issue| format!("issue {issue}")));
             linked.extend(entries.iter().map(|entry| format!("queue {}", entry.id)));
             linked.extend(releases.iter().map(|found| format!("release {}", found.id)));
             context.board()?.work_modify(&id, &agent, |task| {
@@ -4589,13 +4961,10 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
     } else {
         None
     };
+    let passes = context.store.last_passes()?;
     let mut rows = Vec::new();
     for target in context.manifest.targets.values() {
-        let last = context
-            .store
-            .latest_evidence(&target.name, "inputs")?
-            .or(context.store.latest_evidence(&target.name, "snapshot")?);
-        rows.push((target, last));
+        rows.push((target, passes.get(&target.name)));
     }
     if json {
         let export = context
@@ -4608,10 +4977,21 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
             .zip(&rows)
             .map(|(check, (_, last))| {
                 let mut check = check.clone();
-                check["last_pass"] = json!(last.as_ref().map(|evidence| json!({"run": evidence.run, "seconds_ago": now() as i64 - evidence.created})));
-                if let (Some(files), Some(target)) = (&files, check["target"].as_str().and_then(|name| context.manifest.targets.get(name)))
-                    && target.cache
-                    && let Ok(found) = manifest::fingerprint(&context.repo.root, files, target, &context.repo.config.toolchain_files)
+                check["last_pass"] = json!(last.map(
+                    |(run, created)| json!({"run": run, "seconds_ago": now() as i64 - created})
+                ));
+                if let (Some(files), Some(target)) = (
+                    &files,
+                    check["target"]
+                        .as_str()
+                        .and_then(|name| context.manifest.targets.get(name)),
+                ) && target.cache
+                    && let Ok(found) = manifest::fingerprint(
+                        &context.repo.root,
+                        files,
+                        target,
+                        &context.repo.config.toolchain_files,
+                    )
                 {
                     check["fingerprint"] = json!(found.value);
                 }
@@ -4629,7 +5009,7 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
     println!("{} declared checks", rows.len());
     for (target, last) in rows {
         let when = last
-            .map(|evidence| format!("passed {} ago", age(now() as i64 - evidence.created)))
+            .map(|(_, created)| format!("passed {} ago", age(now() as i64 - created)))
             .unwrap_or_else(|| "never passed here".into());
         println!(
             "  {:<36} {}{} · {when}",

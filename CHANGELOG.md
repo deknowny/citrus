@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `citrus postgres [--version N] [--user U] [--database D] [--set K=V] -- COMMAND`:
+  COMMAND beside a throwaway PostgreSQL of this machine (initdb in a temporary
+  directory, durability off, a free port on 127.0.0.1, locale `C`). COMMAND
+  gets `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `CITRUS_POSTGRES_URL` and the
+  server's `bin` first on `PATH`; the server stops and its directory goes when
+  COMMAND exits, a killed run's directory is swept by the next. Replaces a
+  Postgres container per check (starts in ~1.5 s instead of 5–15 s) and works
+  without Docker. Binaries: `CITRUS_POSTGRES_BIN`, Homebrew `postgresql@N`,
+  Debian `/usr/lib/postgresql/N`, PGDG, then PATH. Not as root.
+
 - Work: `work report` without `--turn` leaves lead2's work with lead2 (a
   note hands nothing on); any other turn returns to the lead as before.
   09.12: 43 of lead2's tasks bounced to the lead in a week on lead2's own

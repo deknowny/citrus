@@ -317,9 +317,6 @@ pub(crate) struct FileStamp {
 
 impl FileStamp {
     pub(crate) fn read(path: &Path, follow: bool) -> Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-
         let metadata = if follow {
             path.metadata()?
         } else {
@@ -330,6 +327,13 @@ impl FileStamp {
             "not a regular artifact: {}",
             path.display()
         );
+        Self::from_metadata(&metadata)
+    }
+
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
         Ok(Self {
             size: metadata.len(),
             modified: metadata.modified()?,
@@ -539,6 +543,12 @@ impl Store {
     /// Moves a finished scratch directory into the store. Another process
     /// that stored the same key first wins; both results are the same step.
     pub(crate) fn commit(&self, key: &str, scratch: &Path) -> Result<()> {
+        // Both Swift and the iOS graph publish through this point. Only touch
+        // private scratch, never the mutable incremental workspace.
+        #[cfg(target_os = "macos")]
+        if let Ok(cas) = crate::cas::Cas::open() {
+            let _ = cas.intern_tree(scratch);
+        }
         let bytes = tree_bytes(scratch)?;
         std::fs::write(scratch.join(".done"), format!("{key}\n{bytes}"))?;
         let entry = self.entry(key);

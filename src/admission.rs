@@ -1,0 +1,358 @@
+//! Memory admission shared by Mac lanes and the pool. The sample lives on
+//! the host so a fresh lane process sees paging measured by the agent.
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+pub const CLASSES: &[(&str, u64)] = &[
+    ("swift", 5),
+    ("docker", 6),
+    ("sim", 3),
+    ("cargo", 4),
+    ("heavy", 3),
+];
+
+const MAX_BACKGROUND_PAGING_PER_SECOND: f64 = 64.0;
+const MAX_BACKGROUND_SWAPOUTS_PER_SECOND: f64 = 50.0;
+/// Paging above the limits blocks only once it lasted this long: a burst
+/// while a build links is not pressure (13.12: the pool stood 30 minutes on
+/// 1.9 pageouts/s with 61% of memory free).
+const SUSTAINED_SECONDS: f64 = 60.0;
+const PRESSURE_FLOOR_PERCENT: u8 = 25;
+const PAGING_HEADROOM_FREE_PERCENT: u8 = 30;
+
+pub fn class(lane: &str, command: &str) -> &'static str {
+    if lane == "mac-sim" {
+        return "sim";
+    }
+    let mut result = "heavy";
+    for token in command.split(|c: char| c.is_whitespace() || "'\";|&".contains(c)) {
+        let tool = token.rsplit('/').next().unwrap_or(token);
+        if matches!(tool, "docker" | "docker-compose" | "buildx") {
+            return "docker";
+        }
+        if tool.starts_with("swift")
+            || matches!(tool, "bazel" | "bazelisk" | "xcodebuild" | "mac-xcode")
+        {
+            return "swift";
+        }
+        if matches!(tool, "simctl" | "mac-sim") {
+            return "sim";
+        }
+        if matches!(tool, "rustc" | "cargo" | "clippy") {
+            result = "cargo";
+        }
+    }
+    if lane == "mac-xcode" { "swift" } else { result }
+}
+
+pub fn managed() -> bool {
+    cfg!(target_os = "macos")
+        && !(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Memory {
+    pub at: f64,
+    pub available_gib: u64,
+    pub pressure_free_percent: u8,
+    pub swap_used_mib: f64,
+    pub swap_total_mib: f64,
+    pub pageouts: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+    pub pageouts_per_second: f64,
+    pub swapins_per_second: f64,
+    pub swapouts_per_second: f64,
+    pub window_seconds: f64,
+    /// How long paging has stayed above the limits (seconds).
+    #[serde(default)]
+    pub hot_seconds: f64,
+    /// Physical memory (GiB).
+    #[serde(default)]
+    pub total_gib: u64,
+}
+
+impl Memory {
+    pub fn paging(&self) -> bool {
+        self.pageouts_per_second > 0. || self.swapouts_per_second > 0.
+    }
+
+    pub fn blocked(&self) -> Option<&'static str> {
+        if self.pressure_free_percent < PRESSURE_FLOOR_PERCENT {
+            Some("memory pressure (under 25% free)")
+        } else if self.window_seconds == 0. {
+            Some("sampling paging activity")
+        } else if self.hot_seconds >= SUSTAINED_SECONDS {
+            Some("sustained pageouts or swapouts")
+        } else if self.paging() && self.pressure_free_percent < PAGING_HEADROOM_FREE_PERCENT {
+            Some("paging without enough free memory")
+        } else {
+            None
+        }
+    }
+
+    fn observe(&mut self, previous: Option<&Self>) {
+        let Some(old) = previous else { return };
+        let dt = self.at - old.at;
+        if !(2.0..=30.0).contains(&dt) {
+            return;
+        }
+        self.window_seconds = dt;
+        self.pageouts_per_second = self.pageouts.saturating_sub(old.pageouts) as f64 / dt;
+        self.swapins_per_second = self.swapins.saturating_sub(old.swapins) as f64 / dt;
+        self.swapouts_per_second = self.swapouts.saturating_sub(old.swapouts) as f64 / dt;
+        let hot = self.pageouts_per_second > MAX_BACKGROUND_PAGING_PER_SECOND
+            || self.swapouts_per_second > MAX_BACKGROUND_SWAPOUTS_PER_SECOND;
+        self.hot_seconds = if hot { old.hot_seconds + dt } else { 0. };
+    }
+}
+
+fn counter(stats: &str, key: &str) -> Option<u64> {
+    stats
+        .lines()
+        .find_map(|line| line.strip_prefix(key))?
+        .trim()
+        .trim_end_matches('.')
+        .parse()
+        .ok()
+}
+
+fn swap(line: &str) -> Option<(f64, f64)> {
+    let value = |key: &str| {
+        let raw = line
+            .split_once(key)?
+            .1
+            .trim_start()
+            .strip_prefix('=')?
+            .split_whitespace()
+            .next()?;
+        let n = raw.strip_suffix('M')?.parse::<f64>().ok()?;
+        (n.is_finite() && n >= 0.0).then_some(n)
+    };
+    Some((value("used")?, value("total")?))
+}
+
+fn pressure(line: &str) -> Option<u8> {
+    line.split_once("System-wide memory free percentage:")?
+        .1
+        .trim()
+        .strip_suffix('%')?
+        .parse()
+        .ok()
+        .filter(|n: &u8| *n <= 100)
+}
+
+fn output(path: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(path)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Physical memory of this machine (GiB; 0 when unknown), read once.
+pub fn total_gib() -> u64 {
+    static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        output("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map_or(0, |bytes| bytes >> 30)
+    })
+}
+
+pub fn sample() -> Option<Memory> {
+    if !managed() {
+        return None;
+    }
+    let dir = crate::lanes::root();
+    std::fs::create_dir_all(&dir).ok()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("memory.guard"))
+        .ok()?;
+    // SAFETY: held through the read, sample and atomic replacement.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return None;
+    }
+    let at = crate::lanes::now();
+    let path = dir.join("paging.sample");
+    let previous: Option<Memory> = std::fs::read(&path)
+        .ok()
+        .and_then(|v| serde_json::from_slice(&v).ok());
+    if previous
+        .as_ref()
+        .is_some_and(|p| (0.0..2.0).contains(&(at - p.at)))
+    {
+        return previous;
+    }
+    let (swap_used_mib, swap_total_mib) = output("/usr/sbin/sysctl", &["-n", "vm.swapusage"])
+        .and_then(|line| swap(&line))
+        .unwrap_or_default();
+    let stats = output("/usr/bin/vm_stat", &[])?;
+    let mut memory = Memory {
+        at,
+        swap_used_mib,
+        swap_total_mib,
+        pressure_free_percent: pressure(&output("/usr/bin/memory_pressure", &["-Q"])?)?,
+        available_gib: crate::pool::vm_stat_available_gib(&stats).unwrap_or_default(),
+        pageouts: counter(&stats, "Pageouts:")?,
+        swapins: counter(&stats, "Swapins:")?,
+        swapouts: counter(&stats, "Swapouts:")?,
+        pageouts_per_second: 0.,
+        swapins_per_second: 0.,
+        swapouts_per_second: 0.,
+        window_seconds: 0.,
+        hot_seconds: 0.,
+        total_gib: total_gib(),
+    };
+    memory.observe(previous.as_ref());
+    let tmp = dir.join("memory.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&memory).ok()?).ok()?;
+    std::fs::rename(tmp, path).ok()?;
+    Some(memory)
+}
+
+pub fn blocked(priority: i32) -> Option<&'static str> {
+    if priority >= crate::lanes::RELEASE || !managed() {
+        return None;
+    }
+    sample().map_or(Some("memory sample unavailable"), |m| m.blocked())
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct Wait {
+    pub count: i64,
+    pub oldest_seconds: f64,
+}
+pub type Waits = BTreeMap<String, Wait>;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub memory: Option<Memory>,
+    pub lanes: Waits,
+}
+
+pub fn status() -> Option<serde_json::Value> {
+    if !managed() {
+        return None;
+    }
+    let mut lanes = Waits::new();
+    let now = crate::lanes::now();
+    for state in crate::lanes::states() {
+        for entry in state.waiting {
+            let name = if entry.class.is_empty() {
+                class(&state.lane, &entry.label)
+            } else {
+                &entry.class
+            };
+            let wait = lanes.entry(name.into()).or_default();
+            wait.count += 1;
+            wait.oldest_seconds = wait.oldest_seconds.max(now - entry.enqueued);
+        }
+    }
+    serde_json::to_value(Status {
+        memory: sample(),
+        lanes,
+    })
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mac_samples_and_boundaries() {
+        assert_eq!(
+            swap("total = 14336.00M  used = 13343.75M free = 992.25M (encrypted)"),
+            Some((13343.75, 14336.0))
+        );
+        assert_eq!(
+            pressure("stats\nSystem-wide memory free percentage: 47%\n"),
+            Some(47)
+        );
+        assert_eq!(pressure("missing"), None);
+        assert_eq!(swap("total = 1M"), None);
+        let mut m = Memory {
+            at: 50.,
+            available_gib: 4,
+            pressure_free_percent: 25,
+            swap_used_mib: 99.,
+            swap_total_mib: 100.,
+            pageouts: 123,
+            swapins: 25,
+            swapouts: 0,
+            pageouts_per_second: 0.,
+            swapins_per_second: 0.,
+            swapouts_per_second: 0.,
+            window_seconds: 0.,
+            hot_seconds: 0.,
+            total_gib: 18,
+        };
+        assert_eq!(
+            counter("Pageouts:    123.\nSwapins: 25.", "Pageouts:"),
+            Some(123)
+        );
+        // No window yet: wait for a second sample.
+        assert!(m.blocked().is_some());
+        let old = m.clone();
+        m.at += 2.;
+        m.swapins += 4;
+        m.observe(Some(&old));
+        assert_eq!(m.swapins_per_second, 2.);
+        assert_eq!(m.blocked(), None);
+        m.pressure_free_percent = 24;
+        assert_eq!(m.blocked(), Some("memory pressure (under 25% free)"));
+        // 13.12: 1.9 pageouts/s with 61% free is a healthy Mac.
+        m.pressure_free_percent = 61;
+        m.available_gib = 3;
+        m.pageouts += 4;
+        m.observe(Some(&old));
+        assert!(m.paging());
+        assert_eq!(m.blocked(), None);
+        // Paging with little free memory blocks.
+        m.pressure_free_percent = 29;
+        assert_eq!(m.blocked(), Some("paging without enough free memory"));
+        m.pressure_free_percent = 61;
+        // A burst above the limits is not pressure until it lasts a minute.
+        let mut hot = m.clone();
+        let mut previous = hot.clone();
+        for _ in 0..5 {
+            hot.at += 10.;
+            hot.swapouts += 600;
+            hot.observe(Some(&previous));
+            previous = hot.clone();
+        }
+        assert_eq!(hot.hot_seconds, 50.);
+        assert_eq!(hot.blocked(), None);
+        hot.at += 10.;
+        hot.swapouts += 600;
+        hot.observe(Some(&previous));
+        assert_eq!(hot.blocked(), Some("sustained pageouts or swapouts"));
+        // It ends with the first quiet sample.
+        let previous = hot.clone();
+        hot.at += 10.;
+        hot.observe(Some(&previous));
+        assert_eq!(hot.hot_seconds, 0.);
+        assert_eq!(hot.blocked(), None);
+        assert_eq!(blocked(crate::lanes::RELEASE), None);
+    }
+    #[test]
+    fn wrapped_commands() {
+        assert_eq!(class("heavy", "/usr/bin/env -u X /bin/cargo test"), "cargo");
+        assert_eq!(class("heavy", "sh -c 'docker buildx build'"), "docker");
+        assert_eq!(class("heavy", "xcrun swiftc -c"), "swift");
+        assert_eq!(class("heavy", "bazel build"), "swift");
+        assert_eq!(class("mac-xcode", "xcrun simctl boot"), "sim");
+        assert_eq!(class("mac-sim", "axe"), "sim");
+    }
+}

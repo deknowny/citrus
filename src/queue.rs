@@ -28,10 +28,53 @@ use crate::exec::Context;
 use crate::manifest::now;
 use crate::state::QueueEntry;
 
+mod github;
+
 /// Branches merged into one batch at most.
-const BATCH: usize = 3;
+const BATCH: usize = crate::sched::BATCH_CAP;
 const SPLIT_SECONDS: u64 = 30 * 60;
 pub const READY_STATES: &[&str] = &["queued", "checking", "releasing"];
+
+/// Sample the worker's resource state on the existing wait loop. A wait
+/// pauses the budget instead of resetting it on each new pool assignment.
+#[derive(Default)]
+struct BatchClock {
+    active: Duration,
+    waiting: bool,
+}
+
+impl BatchClock {
+    fn expired(&mut self, elapsed: Duration, state: &str, limit: Duration) -> bool {
+        let waiting = state == "waiting";
+        // At a transition the exact acquisition time is unknown. Give that
+        // poll interval to the waiter, including a long sleep of the host.
+        if !self.waiting && !waiting {
+            self.active += elapsed;
+        }
+        self.waiting = waiting;
+        !waiting && self.active >= limit
+    }
+}
+
+#[test]
+fn harness_batch_budget_survives_resource_waits() {
+    let mut clock = BatchClock::default();
+    let mut expired = |seconds, state| {
+        clock.expired(
+            Duration::from_secs(seconds),
+            state,
+            Duration::from_secs(1800),
+        )
+    };
+    assert!(!expired(3600, "waiting"));
+    assert!(!expired(2, "running"));
+    assert!(!expired(1200, "running"));
+    assert!(!expired(2, "waiting"));
+    assert!(!expired(3600, "waiting"));
+    assert!(!expired(2, "running"));
+    assert!(!expired(599, "running"));
+    assert!(expired(1, "running"));
+}
 
 /// The end-to-end age of the oldest entry still awaiting a merge or release.
 pub fn oldest(entries: &[QueueEntry], at: i64) -> Option<(&QueueEntry, i64)> {
@@ -136,6 +179,20 @@ pub fn dir(context: &Context) -> PathBuf {
     main.with_file_name(format!("{name}.citrus-queue"))
 }
 
+pub fn lock_submission(dir: &Path) -> Result<fs::File> {
+    crate::repo::private_dir(dir)?;
+    let path = dir.join("queue-add.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
 fn lock_path(context: &Context) -> PathBuf {
     context.repo.state_dir().join("queue.lock")
 }
@@ -211,12 +268,16 @@ pub fn parse_releases(context: &mut Context, items: &[String]) -> Result<String>
     Ok(parsed.join(","))
 }
 
+fn run_priority() -> i32 {
+    crate::lanes::inherited_priority().max(crate::lanes::MERGE_QUEUE)
+}
+
 /// The quick checks this commit needs and has not proven, run here before it
 /// is queued: a check that took at most `QUICK_SECONDS` in its recent passes
 /// (formatting, documentation lint, budgets) fails in seconds here instead of
 /// minutes later in a batch that then has to be split. Slower checks stay the
 /// batch's. `CITRUS_QUEUE_GATE=0` skips it.
-fn gate(context: &mut Context, base: &str) -> Result<()> {
+fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) -> Result<()> {
     if std::env::var("CITRUS_QUEUE_GATE").is_ok_and(|value| value == "0") {
         return Ok(());
     }
@@ -245,8 +306,12 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
         key: None,
         force: false,
         jobs: 1,
+        priority: Some(run_priority()),
         paths: None,
     })?;
+    // The worker is detached. Queueing another branch must not depend on
+    // when this worker gets a lane or a result from another run.
+    drop(submission.take());
     let run = loop {
         let run = context.reconcile(context.store.run(&run.id)?.context("unknown run")?)?;
         if run.finished() {
@@ -283,21 +348,30 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
     )
 }
 
-/// Queue the current commit for `base`. The tree must be committed: the
-/// queue lands commits, not working trees. Quick checks run first (`gate`).
-pub fn add(
-    context: &mut Context,
-    base: &str,
-    releases: &str,
-    retry: bool,
-) -> Result<(QueueEntry, bool)> {
-    let repo = &context.repo;
+pub struct SubmissionSource {
+    branch: String,
+    commit: String,
+    base: String,
+}
+
+fn clean_submission_tree(repo: &crate::repo::Repo) -> Result<()> {
     if !repo
         .git(&["status", "--porcelain", "--untracked-files=no"])?
         .is_empty()
     {
         bail!("commit the changes first: the queue lands commits");
     }
+    Ok(())
+}
+
+/// Check the exact source that the caller will record under the submission lock.
+pub fn prepare_add(
+    context: &mut Context,
+    base: &str,
+    submission: &mut Option<fs::File>,
+) -> Result<SubmissionSource> {
+    let repo = &context.repo;
+    clean_submission_tree(repo)?;
     // A local base name lands on that branch of origin.
     let base = match crate::integrate::split_base(context, base) {
         (Some(_), _) => base.to_owned(),
@@ -306,22 +380,88 @@ pub fn add(
         }
         _ => bail!("the queue lands on a remote base such as origin/main, not {base}"),
     };
-    let base = base.as_str();
-    gate(context, base)?;
-    let repo = &context.repo;
+    let branch = repo.branch();
     let commit = repo.git(&["rev-parse", "HEAD"])?;
+    gate(context, &base, submission)?;
+    let repo = &context.repo;
+    if submission.is_none() {
+        *submission = Some(lock_submission(&repo.state_dir())?);
+        clean_submission_tree(repo)?;
+        if repo.git(&["rev-parse", "HEAD"])? != commit || repo.branch() != branch {
+            bail!("worktree changed during queue preflight; run citrus queue add again");
+        }
+    }
+    Ok(SubmissionSource {
+        branch,
+        commit,
+        base,
+    })
+}
+
+pub fn add(
+    context: &mut Context,
+    source: SubmissionSource,
+    releases: &str,
+    retry: bool,
+    solo: bool,
+) -> Result<(QueueEntry, bool)> {
+    let SubmissionSource {
+        branch,
+        commit,
+        base,
+    } = source;
+    let worktree = context.worktree();
+    enqueue(
+        context, worktree, branch, commit, base, releases, retry, solo,
+    )
+}
+
+/// Queue an open PR of the GitHub origin: the entry, whether it is new, and
+/// the issues its body closes (`owner/repo#N`).
+pub fn add_pr(
+    context: &Context,
+    number: u64,
+    releases: &str,
+    retry: bool,
+) -> Result<(QueueEntry, bool, Vec<String>)> {
+    let admitted = github::admission(context, number)?;
+    let (entry, inserted) = enqueue(
+        context,
+        admitted.url,
+        admitted.branch,
+        admitted.commit,
+        admitted.base,
+        releases,
+        retry,
+        false,
+    )?;
+    Ok((entry, inserted, admitted.closes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue(
+    context: &Context,
+    worktree: String,
+    branch: String,
+    commit: String,
+    base: String,
+    releases: &str,
+    retry: bool,
+    solo: bool,
+) -> Result<(QueueEntry, bool)> {
     let entry = QueueEntry {
         id: format!(
             "q-{}-{:04x}",
             crate::report::compact_utc(now()),
             crate::exec::random16()
         ),
-        worktree: context.worktree(),
-        branch: repo.branch(),
+        worktree,
+        branch,
         agent: crate::exec::agent(),
         commit,
-        base: base.to_owned(),
+        base,
         releases: releases.to_owned(),
+        solo,
         state: "queued".into(),
         note: String::new(),
         batch: String::new(),
@@ -335,8 +475,8 @@ pub fn add(
     // An older commit of this worktree still waiting is replaced by this one.
     for waiting in context.store.queue_in(&["queued"])? {
         if waiting.worktree == entry.worktree
-            && waiting.base == entry.base
-            && waiting.commit != entry.commit
+            && (waiting.base == entry.base || entry.base.starts_with(github::BASE_PREFIX))
+            && (waiting.commit != entry.commit || waiting.base != entry.base)
         {
             context.store.queue_move(
                 &waiting.id,
@@ -347,13 +487,30 @@ pub fn add(
                     &entry.commit[..12.min(entry.commit.len())]
                 ),
             )?;
+            publish_pr_status(context, &waiting);
         }
     }
     let (stored, inserted) = context.store.queue_add(&entry, retry)?;
+    if solo && !stored.solo {
+        bail!(
+            "{} already exists as a regular entry ({}); cancel it if queued, then use queue add --retry --solo",
+            stored.id,
+            stored.state
+        );
+    }
+    publish_pr_status(context, &stored);
     if !stored.settled() {
         ensure_processor(context)?;
     }
     Ok((stored, inserted))
+}
+
+pub fn publish_pr_status(context: &Context, entry: &QueueEntry) {
+    if entry.base.starts_with(github::BASE_PREFIX)
+        && let Err(error) = github::publish(context, entry)
+    {
+        eprintln!("citrus: {} GitHub status: {error:#}", entry.id);
+    }
 }
 
 /// Wait until `id` lands or fails (its releases are followed when `releases`).
@@ -486,14 +643,47 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
-        let base = first.base.clone();
-        let batch: Vec<QueueEntry> = queued
-            .into_iter()
-            .filter(|entry| entry.base == base)
-            .take(batch_size())
-            .collect();
+        if first.base.starts_with(github::BASE_PREFIX) {
+            if let Err(error) = github::land(context, first) {
+                log(&format!("{} PR queue: {error:#}", first.id));
+                context.store.queue_move(
+                    &first.id,
+                    &["queued", "checking"],
+                    "failed",
+                    &error.to_string(),
+                )?;
+            }
+            publish_pr_status(context, first);
+            continue;
+        }
+        let Some((base, batch)) = pick_batch(context, &queued) else {
+            continue;
+        };
+        // The next batch goes with the Citrus its base pins, whoever started
+        // this processor: a waiter on an older build (14.12: three times in
+        // one night) or a processor that just landed a new pin.
+        if let Some((pin, binary)) = base_pinned_build(context, &base) {
+            drop(_lock);
+            prebuild_cancel(None);
+            return hand_over(&pin, &binary);
+        }
         if let Err(error) = land(context, &base, batch.clone(), true) {
-            log(&format!("batch failed outside its checks: {error:#}"));
+            let text = format!("{error:#}");
+            if crate::sched::transient_store_error(&text) {
+                // The state database went away (a restart, a cutover): the
+                // batch is not the branches' fault. Wait for the database, and
+                // let a fresh processor with a fresh connection take over; its
+                // start puts the batch back in the queue (13.12: a cutover at
+                // 01:05 failed a whole batch and stopped both processors).
+                log(&format!(
+                    "the state database is unreachable ({text}); waiting for it, then checking the batch again"
+                ));
+                wait_for_store(context);
+                drop(_lock);
+                prebuild_cancel(None);
+                return ensure_processor(context);
+            }
+            log(&format!("batch failed outside its checks: {text}"));
             for entry in &batch {
                 context.store.queue_move(
                     &entry.id,
@@ -514,10 +704,131 @@ pub fn work(context: &Context) -> Result<()> {
     Ok(())
 }
 
+/// The build `base` pins (`.citrus/pin` at its fetched tip) when this
+/// processor is another build, prepared on this machine. `None`: run on
+/// (same build, no pin, `CITRUS_NO_PIN`, a GitHub PR base, a handover to
+/// this pin already tried, or the build could not be prepared).
+fn base_pinned_build(context: &Context, base: &str) -> Option<(String, PathBuf)> {
+    if base.starts_with(github::BASE_PREFIX)
+        || std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty())
+    {
+        return None;
+    }
+    let (remote, branch) = crate::integrate::split_base(context, base);
+    if let Some(remote) = remote {
+        let _ = git_in(&context.repo.root, &["fetch", "--quiet", &remote, &branch]);
+    }
+    let pin = git_in(
+        &context.repo.root,
+        &["show", &format!("{base}:.citrus/pin")],
+    )
+    .ok()?;
+    let pin = pin.trim();
+    if !crate::pin::is_commit(pin) || pin == crate::pool::VERSION {
+        return None;
+    }
+    // One handover per pin: a build that reports another version than its
+    // pin must not bounce the processor forever.
+    if std::env::var("CITRUS_QUEUE_HANDOVER").is_ok_and(|tried| tried == pin) {
+        return None;
+    }
+    match crate::pin::prepare(&context.repo.root, pin) {
+        Ok(binary) => {
+            log(&format!(
+                "{base} pins Citrus {}; this processor is {}: handing the queue to the pinned build",
+                &pin[..12],
+                &crate::pool::VERSION[..12.min(crate::pool::VERSION.len())]
+            ));
+            Some((pin.to_owned(), binary))
+        }
+        Err(error) => {
+            log(&format!(
+                "{base} pins Citrus {}, which could not be prepared ({error:#}); going on with {}",
+                &pin[..12],
+                crate::pool::VERSION
+            ));
+            None
+        }
+    }
+}
+
+/// Replace this processor with `binary queue work` (same log, same clone).
+fn hand_over(pin: &str, binary: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let error = Command::new(binary)
+        .args(["queue", "work"])
+        .env("CITRUS_BIN", binary)
+        .env("CITRUS_QUEUE_HANDOVER", pin)
+        .exec();
+    Err(error).with_context(|| format!("hand the queue to {}", binary.display()))
+}
+
+/// Choose the next batch exactly as the processor does for its foreground turn.
+fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<QueueEntry>)> {
+    Some(if let Some(solo) = queued.iter().find(|entry| entry.solo) {
+        (solo.base.clone(), vec![solo.clone()])
+    } else {
+        let keys: Vec<crate::sched::Queued> = queued
+            .iter()
+            .map(|entry| queued_key(context, entry))
+            .collect();
+        let batch: Vec<QueueEntry> = crate::sched::pick_batch(&keys, batch_size())
+            .into_iter()
+            .map(|index| queued[index].clone())
+            .collect();
+        (batch.first()?.base.clone(), batch)
+    })
+}
+
+/// The merge queue's view of an entry: its base and product (release units).
+fn queued_key(context: &Context, entry: &QueueEntry) -> crate::sched::Queued {
+    let mut units: Vec<String> = entry
+        .release_units()
+        .into_iter()
+        .map(|(unit, _)| unit)
+        .collect();
+    units.sort();
+    crate::sched::Queued {
+        id: entry.id.clone(),
+        base: entry.base.clone(),
+        product: units.join(","),
+        urgent: only_ci_config(context, entry),
+    }
+}
+
+/// The entry changes only `.citrus/` (a Citrus pin or the CI's own settings).
+fn only_ci_config(context: &Context, entry: &QueueEntry) -> bool {
+    context
+        .repo
+        .git(&[
+            "diff",
+            "--name-only",
+            &format!("{}...{}", entry.base, entry.commit),
+        ])
+        .is_ok_and(|files| {
+            !files.trim().is_empty() && files.lines().all(|file| file.starts_with(".citrus/"))
+        })
+}
+
+/// Wait until the state database answers a fresh connection.
+fn wait_for_store(context: &Context) {
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        if crate::state::Store::open(&context.repo.state_dir())
+            .and_then(|store| store.queue_in(&["queued"]).map(|_| ()))
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
 struct Outcome {
     state: String,
     run: String,
     error: String,
+    /// The checks that failed (empty when the run broke outside them).
+    failed: Vec<String>,
 }
 
 // Each checkout keeps one exact merge commit and its check's idempotency key.
@@ -709,14 +1020,11 @@ fn prepare_batch(
 }
 
 fn check_next(context: &Context, base: &str, tip: &str, active: &Path) -> Result<bool> {
-    let next: Vec<_> = context
-        .store
-        .queue_in(&["queued"])?
-        .into_iter()
-        .filter(|entry| entry.base == base)
-        .take(batch_size())
-        .collect();
-    if next.is_empty() {
+    let queued = context.store.queue_in(&["queued"])?;
+    let Some((next_base, next)) = pick_batch(context, &queued) else {
+        return Ok(false);
+    };
+    if next_base != base || next_base.starts_with(github::BASE_PREFIX) {
         return Ok(false);
     }
     if let Some((tree, batch, _)) = resume_batch(context, tip, &next)? {
@@ -810,9 +1118,12 @@ fn land(
             }
         }
         let deadline = split_after(context).filter(|_| merged.len() > 1);
+        // A changed pin gets its own processor handover before the next batch.
+        let same_pin = git_in(&tree, &["show", &format!("{tip}:.citrus/pin")]).ok()
+            == git_in(&tree, &["show", &format!("{head}:.citrus/pin")]).ok();
         let outcome = check(
             context,
-            lookahead.then_some(base),
+            (lookahead && same_pin).then_some(base),
             &tree,
             &saved,
             &units,
@@ -871,6 +1182,41 @@ fn land(
             )?;
             return Ok(());
         }
+        // Only one entry's changes select the failed checks: it is the one,
+        // without halving; the others keep their place for the next batch.
+        if let Some(culprit) =
+            crate::sched::eject_by_inputs(&outcome.failed, &selected_alone(context, &tip, &merged))
+        {
+            let entry = merged.remove(culprit);
+            store.queue_move(
+                &entry.id,
+                &["checking"],
+                "failed",
+                &format!(
+                    "run {} {} on {}: {} (only this branch touches the failed checks)",
+                    outcome.run,
+                    outcome.state,
+                    &tip[..12],
+                    outcome.error
+                ),
+            )?;
+            for other in &merged {
+                store.queue_move(
+                    &other.id,
+                    &["checking"],
+                    "queued",
+                    &format!(
+                        "batch {batch}: {} failed it alone; checking again",
+                        entry.branch
+                    ),
+                )?;
+            }
+            log(&format!(
+                "{batch}: {}; {} ejected by the failed checks' inputs",
+                outcome.state, entry.branch
+            ));
+            return Ok(());
+        }
         // Check both halves separately. The second keeps its place and cannot rejoin a big batch.
         let half = merged.len() / 2;
         let rest = merged.split_off(half);
@@ -891,6 +1237,7 @@ fn land(
             merged.len(),
             rest.len()
         ));
+        warm_half(context, base, &branch, &tip, &rest);
         land(context, base, merged, false)?;
         advance_releases(context)?;
         return land(context, base, rest, false);
@@ -934,19 +1281,12 @@ fn start_check(context: &Context, tree: &Path, batch: &SavedBatch) -> Result<Str
         "batch checkout changed before its check"
     );
     let mut command = citrus_in(tree)?;
-    command.args([
-        "run", "--base", &batch.tip, "--key", &key, "--detach", "--json",
-    ]);
-    let priority = std::env::var("CITRUS_RUN_PRIORITY")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or_default()
-        .max(crate::lanes::MERGE_QUEUE);
-    command.env("CITRUS_RUN_PRIORITY", priority.to_string());
-    // The queue's checkout has no dependencies installed: checks go to the pool.
-    if crate::pool::has_live_agent() {
-        command.arg("--remote");
-    }
+    command
+        .args([
+            "run", "--base", &batch.tip, "--key", &key, "--detach", "--json",
+        ])
+        .env("CITRUS_PREFER_POOL", "1")
+        .env("CITRUS_RUN_PRIORITY", run_priority().to_string());
     let started = command.stderr(Stdio::inherit()).output()?;
     let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);
     let run = value["run"]["id"]
@@ -989,7 +1329,8 @@ fn check(
         let mut text = String::new();
         stdout.read_to_string(&mut text).map(|_| text)
     });
-    let started = Instant::now();
+    let mut sampled = Instant::now();
+    let mut clock = BatchClock::default();
     let mut prebuild_started = units.is_empty() || !prebuild_enabled();
     let checking_since = context
         .store
@@ -1002,9 +1343,12 @@ fn check(
         if child.try_wait()?.is_some() {
             break;
         }
-        if !timed_out && deadline.is_some_and(|limit| started.elapsed() >= limit) {
+        if !timed_out && let Some(limit) = deadline {
             let current = context.store.run(&run)?.context("batch run disappeared")?;
-            if !current.finished() {
+            let at = Instant::now();
+            let elapsed = at.duration_since(sampled);
+            sampled = at;
+            if !current.finished() && clock.expired(elapsed, &current.state, limit) {
                 log(&format!(
                     "run {run} reached the batch check time limit; cancelling"
                 ));
@@ -1045,6 +1389,7 @@ fn check(
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if timed_out {
         return Ok(Outcome {
+            failed: Vec::new(),
             state: "timed out".into(),
             run,
             error: "batch check time limit".into(),
@@ -1079,7 +1424,58 @@ fn check(
     } else {
         "no result".to_owned()
     };
-    Ok(Outcome { state, run, error })
+    let failed = value["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|target| target["result"] == "failed")
+        .filter_map(|target| target["target"].as_str().map(str::to_owned))
+        .collect();
+    Ok(Outcome {
+        state,
+        run,
+        error,
+        failed,
+    })
+}
+
+/// The checks each entry selects on its own (its changes since `tip`).
+fn selected_alone(context: &Context, tip: &str, entries: &[QueueEntry]) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let files = git_in(
+                &context.repo.root,
+                &["diff", "--name-only", &format!("{tip}...{}", entry.commit)],
+            )
+            .unwrap_or_default();
+            let paths: Vec<String> = files.lines().map(str::to_owned).collect();
+            crate::plan::for_paths(&context.repo, &context.manifest, &paths, tip)
+                .map(|plan| plan.targets)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Start the checks of `entries` merged on `tip` in a second checkout and do
+/// not wait: while the first half is checked, the pool proves the second
+/// half's checks, and its own turn reuses every pass (13.12: halves checked
+/// one after the other took 16 hours to find one red branch).
+fn warm_half(context: &Context, base: &str, branch: &str, tip: &str, entries: &[QueueEntry]) {
+    let warm = || -> Result<()> {
+        let Some(slot) = queue_slot(context, None, false)? else {
+            return Ok(());
+        };
+        if let Some((tree, batch, _)) =
+            prepare_batch(context, base, branch, tip, entries.to_vec(), slot, true)?
+        {
+            start_check(context, &tree, &batch)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = warm() {
+        log(&format!("second half not started early: {error:#}"));
+    }
 }
 
 /// Push the checked commit without force; remote failures are retried.
@@ -1470,11 +1866,12 @@ pub fn describe(entry: &QueueEntry) -> String {
     };
     let took = entry.ended.unwrap_or(now() as i64) - entry.added;
     format!(
-        "{} {:<14} {} {}{} · {}{}",
+        "{} {:<14} {} {}{}{} · {}{}",
         entry.id,
         entry.state,
         entry.branch,
         &entry.commit[..10.min(entry.commit.len())],
+        if entry.solo { " [solo]" } else { "" },
         releases,
         crate::report::age(took),
         if entry.note.is_empty() {

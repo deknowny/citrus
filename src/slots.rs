@@ -31,6 +31,7 @@ pub const IDLE_DAYS: u64 = 14;
 /// container still running after the agent died keeps its slot.
 #[derive(Debug)]
 pub struct Slot {
+    #[cfg(test)]
     pub index: usize,
     dir: PathBuf,
     lock: File,
@@ -384,7 +385,12 @@ fn claim_within(root: &Path, count: usize, work: &str, wait: Duration) -> Result
                 // `remove_idle` reads idleness from the lock file's time: a
                 // slot in use every hour is not idle for a day.
                 let _ = lock.set_modified(std::time::SystemTime::now());
-                return Ok(Slot { index, dir, lock });
+                return Ok(Slot {
+                    #[cfg(test)]
+                    index,
+                    dir,
+                    lock,
+                });
             }
         }
         if started.elapsed() > wait {
@@ -587,6 +593,23 @@ mod tests {
     /// open lock until it execs, and a slot dropped meanwhile stays locked.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// A child another test just forked holds copies of our descriptors
+    /// (and their flocks) until it execs: retry briefly.
+    fn soon<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+        for _ in 0..50 {
+            if let Some(value) = attempt() {
+                return Some(value);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Wait until slot `index` under `dir` is free again.
+    fn settle(dir: &Path, index: usize) {
+        drop(soon(|| hold(&dir.join(index.to_string())).unwrap()));
+    }
+
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL
             .lock()
@@ -688,6 +711,7 @@ mod tests {
         let repo = dir.path().join("d5f3947fda80a99a");
         let busy = claim(&repo, 1, "build").unwrap();
         let idle = claim(&repo, 2, "build").unwrap();
+        idle.lock.unlock().unwrap();
         drop(idle);
         let listing = "citrus-slot-d5f3947fda80a99a-0-cargo-target\n\
                        citrus-slot-d5f3947fda80a99a-1-cargo-target-extra\n\
@@ -863,8 +887,15 @@ mod tests {
         let a = claim(dir.path(), 3, "backend").unwrap();
         let b = claim(dir.path(), 3, "platform").unwrap();
         assert_eq!((a.index, b.index), (0, 1));
+        // Other tests can fork while these files are open. End the leases
+        // before closing the descriptors so a child between fork and exec
+        // cannot turn the affinity assertion into a test of lock contention.
+        a.lock.unlock().unwrap();
+        b.lock.unlock().unwrap();
         drop(a);
         drop(b);
+        settle(dir.path(), 0);
+        settle(dir.path(), 1);
         // Slot 0 is free and lower, but slot 1 ran "platform" last.
         let again = claim(dir.path(), 3, "platform").unwrap();
         assert_eq!(again.index, 1);
@@ -872,6 +903,9 @@ mod tests {
         assert_eq!(other.index, 0);
         let new = claim(dir.path(), 3, "docs").unwrap();
         assert_eq!(new.index, 2, "unknown work takes the lowest free slot");
+        again.lock.unlock().unwrap();
+        other.lock.unlock().unwrap();
+        new.lock.unlock().unwrap();
         drop((again, other, new));
         // One shared check is enough to count.
         let partial = claim(dir.path(), 3, "platform,docs").unwrap();
@@ -915,7 +949,7 @@ mod tests {
         assert!(hold(&dir.path().join("0")).unwrap().is_none());
         assert!(hold(&dir.path().join("1")).unwrap().is_some());
         drop(slot);
-        let trim = hold(&dir.path().join("0")).unwrap();
+        let trim = soon(|| hold(&dir.path().join("0")).unwrap());
         assert!(trim.is_some());
         // And a batch does not get a slot a trim holds.
         assert_eq!(claim(dir.path(), 2, "a").unwrap().index, 1);

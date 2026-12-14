@@ -4002,6 +4002,9 @@ fn main() -> Result<(), String> {
         "verify-links.hrs",
         r#"
 fn main() -> Result<(), String> {
+    let commit = ci::var("CITRUS_RELEASE_COMMIT")?;
+    assert_eq!(commit, ci::arg("commit")?);
+    assert!(!ci::var("CITRUS_BIN")?.is_empty());
     let text = ci::read("README.md")?;
     if text.contains("src/missing.txt") {
         ci::read("src/missing.txt")?;
@@ -4401,6 +4404,106 @@ check test_tool {
         plan["plan"]["targets"],
         serde_json::json!(["test-app", "test-tool"]),
         "{plan}"
+    );
+}
+
+#[test]
+fn cargo_dependency_plans_cover_direct_transitive_shared_and_unknown() {
+    let project = Project::new(
+        r#"#[paths(std::paths::cargo("app"))]
+check test_app {
+    run!("make ok")?;
+}
+
+#[paths(std::paths::cargo("tool"))]
+check test_tool {
+    run!("make ok")?;
+}
+
+#[paths(std::paths::cargo("other"))]
+check test_other {
+    run!("make ok")?;
+}
+
+"#,
+    );
+    project.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    project.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\n[dependencies]\ndirect = \"1\"\nshared = \"1\"\n",
+    );
+    project.write(
+        "crates/tool/Cargo.toml",
+        "[package]\nname = \"tool\"\n[dependencies]\nshared = \"1\"\n",
+    );
+    project.write(
+        "crates/other/Cargo.toml",
+        "[package]\nname = \"other\"\n[dependencies]\nunused = \"1\"\n",
+    );
+    project.write(
+        "crates/direct/Cargo.toml",
+        "[package]\nname = \"direct\"\n[dependencies]\ntransitive = \"1\"\n",
+    );
+    for name in ["shared", "transitive", "unused"] {
+        project.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\n"),
+        );
+    }
+    let lock = |direct: &str, transitive: &str, shared: &str, unused: &str| {
+        format!(
+            "version = 4\n\n\
+             [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"direct 1.0.0\", \"shared 1.0.0\"]\n\n\
+             [[package]]\nname = \"tool\"\nversion = \"0.1.0\"\ndependencies = [\"shared 1.0.0\"]\n\n\
+             [[package]]\nname = \"other\"\nversion = \"0.1.0\"\ndependencies = [\"unused 1.0.0\"]\n\n\
+             [[package]]\nname = \"direct\"\nversion = \"{direct}\"\ndependencies = [\"transitive 1.0.0\"]\n\n\
+             [[package]]\nname = \"transitive\"\nversion = \"{transitive}\"\n\n\
+             [[package]]\nname = \"shared\"\nversion = \"{shared}\"\n\n\
+             [[package]]\nname = \"unused\"\nversion = \"{unused}\"\n"
+        )
+    };
+    project.write("Cargo.lock", &lock("1.0.0", "1.0.0", "1.0.0", "1.0.0"));
+    project.commit("dependency fixture");
+
+    let plan_for = |lock_text: &str, expected: &[&str], message: &str| {
+        project.write("Cargo.lock", lock_text);
+        project.commit(message);
+        let (plan, code) = project.json(&["plan", "--base", "HEAD~1"]);
+        assert_eq!(code, 0, "{plan}");
+        assert_eq!(
+            plan["plan"]["targets"],
+            serde_json::json!(expected),
+            "{plan}"
+        );
+    };
+
+    plan_for(
+        &lock("1.0.1", "1.0.0", "1.0.0", "1.0.0"),
+        &["test-app"],
+        "direct dependency changed",
+    );
+    plan_for(
+        &lock("1.0.1", "1.0.1", "1.0.0", "1.0.0"),
+        &["test-app"],
+        "transitive dependency changed",
+    );
+    plan_for(
+        &lock("1.0.1", "1.0.1", "1.0.1", "1.0.0"),
+        &["test-app", "test-tool"],
+        "shared dependency changed",
+    );
+    plan_for(
+        "not a Cargo.lock file\n",
+        &["test-app", "test-tool", "test-other"],
+        "unknown dependency graph falls back conservatively",
+    );
+    plan_for(
+        &lock("1.0.0", "1.0.0", "1.0.0", "1.0.0").replace(
+            "direct 1.0.0\", \"shared 1.0.0",
+            "direct 1.0.0\", \"shared 1.0.0\", \"missing 1.0.0",
+        ),
+        &["test-app", "test-tool", "test-other"],
+        "incomplete dependency graph falls back conservatively",
     );
 }
 
@@ -6448,6 +6551,104 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn urgent_entry_lands_alone_before_waiting_regular_entries() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let a = branch_with(&project, "qa", "src/qa.txt", "a\n");
+    let b = branch_with(&project, "qb", "src/qb.txt", "b\n");
+    let urgent = branch_with(&project, "urgent", "src/urgent.txt", "urgent\n");
+    for dir in [&a, &b] {
+        let (added, code) = citrus_at(dir, queue_dir.path(), &["queue", "add"]);
+        assert_eq!(code, 0, "{added}");
+        assert_eq!(added["queue"]["solo"], false);
+    }
+    let (added, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "add", "--solo"]);
+    assert_eq!(code, 0, "{added}");
+    assert_eq!(added["queue"]["solo"], true);
+    drop(lock);
+
+    let (urgent, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{urgent}");
+    let (a, code) = citrus_at(&a, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{a}");
+    let (b, code) = citrus_at(&b, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{b}");
+    assert_eq!(a["queue"]["batch"], b["queue"]["batch"]);
+    assert_ne!(urgent["queue"]["batch"], a["queue"]["batch"]);
+    let merged = urgent["queue"]["merged"].as_str().unwrap();
+    let commit = a["queue"]["commit"].as_str().unwrap();
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", commit, merged])
+        .current_dir(project.root())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "regular entry landed before urgent");
+}
+
+#[test]
+fn the_queue_processor_hands_over_to_the_build_its_base_pins() {
+    // 14.12: waiters on older builds started the processor three times in a
+    // night, and batches ran with an older Citrus than main pinned.
+    let project = Project::new("");
+    let origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let a = branch_with(&project, "qa", "src/qa.txt", "a\n");
+    let (added, code) = citrus_at(&a, queue_dir.path(), &["queue", "add"]);
+    assert_eq!(code, 0, "{added}");
+    drop(lock);
+
+    let pin = "0123456789abcdef0123456789abcdef01234567";
+    commit_upstream(&origin, ".citrus/pin", &format!("{pin}\n"));
+    let cache = tempfile::tempdir().unwrap();
+    let marker = cache.path().join("ran");
+    let fake = cache.path().join(format!("citrus-{pin}"));
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$* $CITRUS_QUEUE_HANDOVER\" > {}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(&a)
+        .env("CITRUS_AGENT", "test")
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .env("CITRUS_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{log}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("handing the queue to the pinned build"),
+        "{log}"
+    );
+    let ran = fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(ran.trim(), format!("queue work {pin}"), "{log}");
+    // Nothing landed with the old build.
+    let (entry, _) = citrus_at(&a, queue_dir.path(), &["queue", "list"]);
+    assert_eq!(entry["queue"][0]["state"], "queued", "{entry}");
+}
+
+#[test]
 fn merge_train_checks_ahead_and_resumes_after_a_restart() {
     use std::os::fd::AsRawFd;
 
@@ -6690,6 +6891,256 @@ fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
 }
 
 #[test]
+fn queue_preflight_runs_between_a_waiting_release_and_agent_check() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let lint = ci::check("lint")?;
+    ci::paths(lint, vec!["lint/*".to_string()])?;
+    ci::command(lint, "sh lint.sh")?;
+    Ok(())
+}
+"#,
+    );
+    project.write(
+        "lint.sh",
+        r#"if test -f lint/red; then
+    "$TEST_CITRUS" lane run preflight-test --label preflight -- \
+        sh -c 'echo preflight >> "$1"' sh "$TEST_ORDER" || exit
+    exit 1
+fi
+"#,
+    );
+    project.commit("lint with a lane");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let lanes = tempfile::tempdir().unwrap();
+    let order = lanes.path().join("order");
+    let unblock = lanes.path().join("unblock");
+    let red = branch_with(&project, "preflight-red", "lint/red", "red");
+    let other = branch_with(&project, "preflight-independent", "src/other.txt", "ok");
+    let (seed, code) = citrus_at(
+        project.root(),
+        queue_dir.path(),
+        &["run", "lint", "--local"],
+    );
+    assert_eq!(code, 0, "{seed}");
+
+    let command = || {
+        let mut command = citrus_command();
+        command
+            .current_dir(&red)
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env("CITRUS_QUEUE_DIR", queue_dir.path());
+        command
+    };
+    let wait_for_lane = |label: &str, state: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = command()
+                .args(["lane", "status", "--json"])
+                .output()
+                .unwrap();
+            let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if status["lanes"].as_array().unwrap().iter().any(|lane| {
+                lane["lane"] == "preflight-test"
+                    && lane[state]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["label"] == label)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{label} never {state}: {status}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut blocker = command()
+        .args([
+            "lane",
+            "run",
+            "preflight-test",
+            "--label",
+            "blocker",
+            "--",
+            "sh",
+            "-c",
+            "for i in $(seq 1 800); do test ! -f \"$1\" || exit 0; sleep 0.1; done; exit 1",
+            "sh",
+        ])
+        .arg(&unblock)
+        .spawn()
+        .unwrap();
+    wait_for_lane("blocker", "running");
+
+    let waiter = |label: &str, priority: &str| {
+        let mut waiter = command();
+        waiter
+            .args([
+                "lane",
+                "run",
+                "preflight-test",
+                "--label",
+                label,
+                "--priority",
+                priority,
+                "--",
+                "sh",
+                "-c",
+                "echo \"$1\" >> \"$2\"",
+                "sh",
+                label,
+            ])
+            .arg(&order);
+        // Release priority comes from a release (a self-declared one is an
+        // owner build).
+        if priority == "release" {
+            waiter.env("CITRUS_RELEASE_ID", "rel-test");
+        }
+        waiter.spawn().unwrap()
+    };
+    let mut agent = waiter("agent", "agent-check");
+    wait_for_lane("agent", "waiting");
+    let mut release = waiter("release", "release");
+    wait_for_lane("release", "waiting");
+
+    let add = command()
+        .args(["queue", "add", "--json"])
+        .env("TEST_CITRUS", env!("CARGO_BIN_EXE_citrus"))
+        .env("TEST_ORDER", &order)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_lane("preflight", "waiting");
+
+    let mut independent = command()
+        .current_dir(&other)
+        .args(["queue", "add", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while independent.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            fs::write(&unblock, "").unwrap();
+            let _ = independent.kill();
+            let _ = independent.wait();
+            let _ = blocker.wait();
+            let _ = add.wait_with_output();
+            let _ = release.wait();
+            let _ = agent.wait();
+            panic!("an unrelated submission waited behind preflight");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let independent = independent.wait_with_output().unwrap();
+    let accepted: Value = serde_json::from_slice(&independent.stdout).unwrap();
+    assert!(independent.status.success(), "{accepted}");
+    assert!(accepted["queue"]["id"].is_string(), "{accepted}");
+
+    fs::write(unblock, "").unwrap();
+    assert!(blocker.wait().unwrap().success());
+    assert!(release.wait().unwrap().success());
+    let refused = add.wait_with_output().unwrap();
+    assert!(!refused.status.success());
+    let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("not queued: quick checks failed"),
+        "{refused}"
+    );
+    assert!(agent.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(order).unwrap(),
+        "release\npreflight\nagent\n"
+    );
+}
+
+#[test]
+fn queue_add_lets_other_submitters_in_while_its_quick_checks_run() {
+    // 13.12: one `queue add` held queue-add.lock for 5 h 44 min while its
+    // checks waited, and nine other branches could not even be queued.
+    let project = Project::new(
+        r#"
+#[paths("lint/*")]
+check lint {
+    run!("sh lint.sh")?;
+}
+"#,
+    );
+    let flags = tempfile::tempdir().unwrap();
+    let started = flags.path().join("started");
+    let go = flags.path().join("go");
+    project.write("lint/a", "good\n");
+    project.write(
+        "lint.sh",
+        &format!(
+            "if [ -e lint/slow ]; then touch {0}; i=0; while [ ! -e {1} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; fi\n",
+            started.display(),
+            go.display()
+        ),
+    );
+    project.git(&["add", "-A"]);
+    project.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "lint",
+    ]);
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let seed = branch_with(&project, "lseed", "lint/seed", "fine\n");
+    let (ran, code) = citrus_at(&seed, queue_dir.path(), &["run", "lint", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let slow = branch_with(&project, "lslow", "lint/slow", "slow\n");
+    let mut child = citrus_command()
+        .args(["queue", "add", "--json"])
+        .current_dir(&slow)
+        .env("CITRUS_AGENT", "test")
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the quick check never started"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "queue add ended before its check"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // While the check runs, another submitter can take the lock.
+    let lock = project.root().join(".git/citrus/queue-add.lock");
+    let file = fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    assert!(
+        file.try_lock().is_ok(),
+        "queue add holds {} through its checks",
+        lock.display()
+    );
+    drop(file);
+    fs::write(&go, "").unwrap();
+    assert!(child.wait().unwrap().success());
+    let (listed, _) = citrus_at(&slow, queue_dir.path(), &["queue", "list"]);
+    assert_eq!(
+        listed["queue"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+}
+
+#[test]
 fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
     let project = Project::new(
         r#"
@@ -6870,6 +7321,19 @@ fn tracked_work_follows_its_queue_entry_to_the_release() {
     assert!(stuck["stuck"].as_array().unwrap().is_empty(), "{stuck}");
 }
 
+#[test]
+fn queue_and_release_history_use_persisted_state_without_compiling_config() {
+    let project = Project::new("");
+    project.write("citrus.hrs", "invalid project configuration {");
+    let (queue, code) = project.json(&["queue", "list"]);
+    assert_eq!(code, 0, "{queue}");
+    assert_eq!(queue["queue"], serde_json::json!([]));
+    let (history, code) = project.json(&["release", "history", "my_unit"]);
+    assert_eq!(code, 0, "{history}");
+    assert_eq!(history["unit"], "my-unit");
+    assert_eq!(history["releases"], serde_json::json!([]));
+}
+
 /// A fork whose tasks live on another repository's board (`#![work_board]`).
 fn fork_of(board_origin: &Path) -> Project {
     let fork = release_project();
@@ -6946,6 +7410,18 @@ fn a_forks_queue_and_releases_move_the_boards_task() {
             .unwrap()
             .iter()
             .any(|task| task["id"] == "t-fork-hand"),
+        "{listed}"
+    );
+    let (fresh, code) = board.json(&["work", "new", "After first list", "--id", "after-list"]);
+    assert_eq!(code, 0, "{fresh}");
+    let (listed, code) = at(&["works"]);
+    assert_eq!(code, 0, "{listed}");
+    assert!(
+        listed["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == "t-after-list"),
         "{listed}"
     );
 
@@ -7628,4 +8104,150 @@ fn hrust_reports_invalid_configuration() {
         assert!(!output.status.success());
         assert!(stderr.contains(message), "{stderr}");
     }
+}
+
+/// Measure one CLI child, excluding other tests, the database and workers.
+/// RUSAGE_CHILDREN would return the peak over every child of this test binary.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[allow(clippy::zombie_processes)] // wait4 reaps the child and returns its individual RSS.
+fn large_hrust_project_stays_under_200_mb_peak_rss() {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut source = String::from("fn main() -> Result<(), String> {\n");
+    for i in 0..300 {
+        source.push_str(&format!(
+            "let x{i} = ci::check(\"demo{i}\")?;\nci::paths(x{i}, vec![\"src/{i}\".to_string()])?;\nci::command(x{i}, \"true\")?;\n"
+        ));
+    }
+    source.push_str("Ok(())\n}\n");
+    let project = Project::hrs(&source);
+    project.git(&[
+        "remote",
+        "add",
+        "origin",
+        project.root().join("unused.git").to_str().unwrap(),
+    ]);
+    project.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    project.git(&["switch", "-qc", "queue-fixture"]);
+    project.write("src/1", "one");
+    project.commit("select one check");
+    // Prevent any processor or remote push. Exercise the real submission path.
+    let state = project.root().join(".git/citrus");
+    fs::create_dir_all(&state).unwrap();
+    let processor = fs::File::create(state.join("queue.lock")).unwrap();
+    processor.lock().unwrap();
+
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(
+        project.root().as_os_str().as_encoded_bytes(),
+    ));
+    let schema = format!("citrus_rss_{}", &hash[..16]);
+    for args in [&["works"][..], &["status"], &["queue", "add"]] {
+        let mut output = tempfile::tempfile().unwrap();
+        let child = citrus_command()
+            .env("CITRUS_STATE_SCHEMA", &schema)
+            .args(args)
+            .arg("--json")
+            .current_dir(project.root())
+            .stdout(output.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut status = 0;
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        loop {
+            // SAFETY: this test owns the child and both writable result slots.
+            let pid = unsafe { libc::wait4(child.id() as _, &mut status, 0, usage.as_mut_ptr()) };
+            if pid > 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        }
+        // SAFETY: a successful blocking wait4 initialized usage and reaped child.
+        let rss = unsafe { usage.assume_init() }.ru_maxrss as u64
+            * if cfg!(target_os = "linux") { 1024 } else { 1 };
+        std::io::Seek::rewind(&mut output).unwrap();
+        let mut result = String::new();
+        output.read_to_string(&mut result).unwrap();
+        assert!(
+            std::process::ExitStatus::from_raw(status).success(),
+            "{args:?}: {result}"
+        );
+        if args == ["works"] {
+            // The first command created a private schema. Seed 256 MiB of
+            // compressible historical detail on the server, including proofs
+            // for the selected target. Neither CLI should fetch the file lists.
+            postgres::Client::connect(&test_state(), postgres::NoTls)
+                .unwrap()
+                .batch_execute(&format!(
+                    "INSERT INTO {schema}.evidence (target, kind, key, result, run, created, detail)
+                     SELECT 'demo1', 'inputs', i::text, 'passed', 'old', i, repeat('x', 524288)
+                     FROM generate_series(1,512) AS i"
+                ))
+                .unwrap();
+        }
+        eprintln!("{args:?} peak RSS {rss} bytes");
+        assert!(
+            rss > 0 && rss < 200_000_000,
+            "{args:?} peak RSS {rss} bytes"
+        );
+    }
+}
+
+/// `citrus postgres -- COMMAND`: COMMAND reaches a throwaway server through
+/// the PG* variables and the URL, gets its own exit code back, and the
+/// server's directory is gone afterwards. Skipped where no server is
+/// installed or as root (Postgres refuses root; the pool's Linux image).
+#[test]
+fn postgres_runs_a_command_beside_a_throwaway_server() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let script = "psql -XAtc \"select current_user, current_database(), current_setting('work_mem'), \
+                  (select datcollate from pg_database where datname = current_database())\" \
+                  && echo \"url=$CITRUS_POSTGRES_URL\" && exit 7";
+    let output = citrus_command()
+        .env("TMPDIR", tmp.path())
+        .args([
+            "postgres",
+            "--user",
+            "garvis",
+            "--database",
+            "garvis_test",
+            "--set",
+            "work_mem=8MB",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("no PostgreSQL") {
+        eprintln!("skipped: {stderr}");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(7), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("garvis|garvis_test|8MB|C"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("url=postgres://garvis@127.0.0.1:")
+            && stdout.contains("/garvis_test?sslmode=disable"),
+        "{stdout}"
+    );
+    let left: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }

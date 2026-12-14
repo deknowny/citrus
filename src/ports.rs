@@ -40,7 +40,11 @@ fn free(port: u32) -> bool {
 }
 
 /// A free block of `size` ports, searched from a start the run id picks.
-fn block(run: &str, size: u32) -> Result<u32> {
+pub(crate) fn block(run: &str, size: u32) -> Result<u32> {
+    find_block(run, size, free)
+}
+
+fn find_block(run: &str, size: u32, available: impl Fn(u32) -> bool) -> Result<u32> {
     let stride = size.div_ceil(STRIDE).max(1) * STRIDE;
     let slots = (HIGH - LOW) / stride;
     let digest = Sha256::digest(run.as_bytes());
@@ -48,7 +52,7 @@ fn block(run: &str, size: u32) -> Result<u32> {
     let start = (seed % u64::from(slots)) as u32;
     for step in 0..slots {
         let base = LOW + (start + step) % slots * stride;
-        if (0..size).all(|offset| free(base + offset)) {
+        if (0..size).all(|offset| available(base + offset)) {
             return Ok(base);
         }
     }
@@ -205,9 +209,11 @@ mod tests {
     }
 
     #[test]
-    fn a_block_is_free_and_stays_in_range() {
-        let base = block("r-test", 8).unwrap();
-        assert!((LOW..HIGH).contains(&base));
-        assert!((0..8).all(|offset| free(base + offset)));
+    fn a_block_skips_an_occupied_port_and_stays_in_range() {
+        let first = find_block("r-test", 8, |_| true).unwrap();
+        let occupied = first + 7;
+        let base = find_block("r-test", 8, |port| port != occupied).unwrap();
+        assert!(base >= LOW && base + 8 <= HIGH);
+        assert!(!(base..base + 8).contains(&occupied));
     }
 }

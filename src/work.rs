@@ -88,6 +88,58 @@ pub fn check_name(what: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A GitHub issue as a task links it: `owner/repo#12`.
+pub fn check_issue(value: &str) -> Result<()> {
+    let valid = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    let ok = value.split_once('#').is_some_and(|(repo, number)| {
+        repo.split_once('/')
+            .is_some_and(|(owner, name)| valid(owner) && valid(name))
+            && !number.is_empty()
+            && number.len() <= 9
+            && number.bytes().all(|c| c.is_ascii_digit())
+            && !number.starts_with('0')
+    });
+    ensure!(ok, "an issue is owner/repo#number: {value:?}");
+    Ok(())
+}
+
+/// The issues a pull request body closes (`Closes #12`, `fixes owner/repo#3`,
+/// `Resolves https://github.com/owner/repo/issues/4`), as `owner/repo#N`;
+/// a bare `#N` is on `repo`.
+pub fn closing_issues(body: &str, repo: &str) -> Vec<String> {
+    const KEYWORDS: [&str; 9] = [
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+    ];
+    let words: Vec<&str> = body.split_whitespace().collect();
+    let mut found = Vec::new();
+    for pair in words.windows(2) {
+        let keyword = pair[0].trim_end_matches(':').to_ascii_lowercase();
+        if !KEYWORDS.contains(&keyword.as_str()) {
+            continue;
+        }
+        let target = pair[1].trim_end_matches(['.', ',', ';', ')']);
+        let issue = if let Some(number) = target.strip_prefix('#') {
+            format!("{repo}#{number}")
+        } else if let Some(rest) = target.strip_prefix("https://github.com/") {
+            match rest.split('/').collect::<Vec<_>>()[..] {
+                [owner, name, "issues", number] => format!("{owner}/{name}#{number}"),
+                _ => continue,
+            }
+        } else {
+            target.to_owned()
+        };
+        if check_issue(&issue).is_ok() && !found.contains(&issue) {
+            found.push(issue);
+        }
+    }
+    found
+}
+
 pub fn check_text(value: &str) -> Result<()> {
     ensure!(
         value.chars().count() <= 2000
@@ -1196,6 +1248,35 @@ pub fn describe(task: &WorkTask) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issues_are_owner_repo_number() {
+        assert!(check_issue("deknowny/garvis#12").is_ok());
+        for bad in [
+            "garvis#12",
+            "deknowny/garvis",
+            "deknowny/garvis#",
+            "deknowny/garvis#012",
+            "a/b#1x",
+            "../x#1",
+        ] {
+            assert!(check_issue(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pull_request_bodies_name_the_issues_they_close() {
+        let body = "Fix the board.\n\nCloses #12, fixes: deknowny/citrus#3\nResolves https://github.com/deknowny/garvis/issues/4.\nSee #9; closes #12";
+        assert_eq!(
+            closing_issues(body, "deknowny/garvis"),
+            [
+                "deknowny/garvis#12",
+                "deknowny/citrus#3",
+                "deknowny/garvis#4"
+            ]
+        );
+        assert!(closing_issues("Refs #5", "deknowny/garvis").is_empty());
+    }
 
     #[test]
     fn durations_read_units() {

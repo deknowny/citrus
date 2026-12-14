@@ -1379,7 +1379,22 @@ fn build_artifact(
                     run(&mut create)?;
                 }
             }
-            let mut docker = Command::new("docker");
+            // The release worker may run without an interactive shell's PATH shims.
+            let mut docker = if cfg!(target_os = "macos") {
+                let mut lane = Command::new(std::env::current_exe()?);
+                lane.env("CITRUS_NO_PIN", "1").args([
+                    "lane",
+                    "run",
+                    "heavy",
+                    "--label",
+                    "docker buildx build",
+                    "--",
+                    "docker",
+                ]);
+                lane
+            } else {
+                Command::new("docker")
+            };
             docker.arg("buildx");
             if let Some(builder) = &builder {
                 docker.args(["--builder", builder]);

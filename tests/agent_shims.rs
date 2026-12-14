@@ -123,12 +123,16 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         ("xcodebuild", &["-scheme", "Telenok", "test"][..]),
         ("xcodebuild", &[]),
         ("xcrun", &["xcodebuild", "-scheme", "Telenok", "build"]),
-        ("xcrun", &["--run", "simctl", "boot", "device"]),
     ] {
         run(tool, args, Some("CODEX_THREAD_ID"), None, "mac-xcode\n");
         run(tool, args, Some("CLAUDECODE"), None, "mac-xcode\n");
         run(tool, args, Some("CODEX_THREAD_ID"), Some("mac-xcode"), "");
         run(tool, args, None, None, "");
+    }
+    for action in ["boot", "install", "launch", "io", "spawn"] {
+        let args = ["--run", "simctl", action, "device"];
+        run("xcrun", &args, Some("CODEX_THREAD_ID"), None, "mac-sim\n");
+        run("xcrun", &args, Some("CLAUDECODE"), Some("mac-sim"), "");
     }
     for (tool, args) in [
         ("cargo", &["fmt", "--check"][..]),

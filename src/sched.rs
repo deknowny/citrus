@@ -1,0 +1,580 @@
+//! Scheduling decisions of the Mac pool agent, the Mac lanes and the merge
+//! queue as pure functions of what each one sees. `pool::serve`,
+//! `lanes::run_at_priority` and `queue::work` measure the machine and call
+//! these; the case matrix (`sched_matrix`) runs the same functions on a
+//! virtual clock, so a case there is the production rule, not a copy.
+//!
+//! Rules (each one is a case of the matrix, docs/design/scheduling.md):
+//! - A held Xcode lock (`--pause-while-locked`) stops only checks that use
+//!   Xcode (`swift`, `sim`). Docker, Cargo and other checks keep running under
+//!   memory admission; CPU headroom only decides whether more than one runs.
+//! - A Docker check needs the Mac lease, or a healthy memory sample when a
+//!   lane holds the lease. Docker work that waited [`TURN_WAIT_SECONDS`] queues
+//!   for the lease: the next lane holder lets one pool batch go first.
+//! - A release waiting in a Mac lane keeps the Mac lease for itself; the pool
+//!   still runs what does not take the lease.
+//! - Whenever the agent takes less than it could, it says why (`status`).
+use crate::lanes::{MERGE_QUEUE, RELEASE};
+
+/// Classes that use Xcode and the simulator: they need the Xcode lock.
+pub const LOCK_CLASSES: &[&str] = &["swift", "sim"];
+/// Pool Docker work older than this queues for the Mac lease (seconds).
+pub const TURN_WAIT_SECONDS: u32 = 300;
+/// A Docker check may run beside a lane holder without the Mac lease when
+/// memory is healthy: no paging, this much free, and this share of memory free.
+pub const BESIDE_MIN_AVAILABLE_GIB: u64 = 6;
+pub const BESIDE_MIN_FREE_PERCENT: u8 = 35;
+/// Pool work below the merge queue gains one level (10) per this many seconds
+/// of waiting, up to [`AGED_CAP`]: an agent check never waits behind an
+/// endless stream of integrate runs, and nothing ages past the merge queue.
+pub const AGING_SECONDS: i64 = 1800;
+pub const AGED_CAP: i32 = MERGE_QUEUE - 1;
+/// An agent-check or integrate lane waiter that waited this long leaves the
+/// lane (outcome `expired`, exit 75): a waiter of a gone session never holds a
+/// place for a day. Owner builds and above never expire.
+pub const LANE_WAIT_LIMIT_SECONDS: f64 = 4.0 * 3600.0;
+/// The heavy lane's time limit when the project sets none (seconds).
+pub const HEAVY_TTL_SECONDS: u64 = 3600;
+/// The free space the heavy lane needs (GiB). The agent trims caches from
+/// [`TRIM_BELOW_GIB`] down, above its own floor, so heavy never waits for space
+/// nobody frees (13.12: 24 GiB free, heavy waiting, agent floor 22).
+pub const HEAVY_DISK_GIB: u64 = 28;
+pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
+/// Branches merged into one batch at most.
+pub const BATCH_CAP: usize = 8;
+/// Pool agents unseen this long are shown as gone (seconds).
+pub const AGENT_GONE_SECONDS: i64 = 3600;
+
+/// The memory sample as admission sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Memory {
+    pub available_gib: u64,
+    /// Physical memory (GiB; 0 when unknown).
+    pub total_gib: u64,
+    pub free_percent: u8,
+    pub paging: bool,
+    /// `admission::Memory::blocked`: no ordinary work starts.
+    pub blocked: Option<&'static str>,
+}
+
+impl Memory {
+    pub fn of(m: &crate::admission::Memory) -> Memory {
+        Memory {
+            available_gib: m.available_gib,
+            // A sample written by an older Citrus has no total.
+            total_gib: if m.total_gib > 0 {
+                m.total_gib
+            } else {
+                crate::admission::total_gib()
+            },
+            free_percent: m.pressure_free_percent,
+            paging: m.paging(),
+            blocked: m.blocked(),
+        }
+    }
+
+    /// Free memory as macOS counts it: vm_stat's free and inactive pages
+    /// understate it (compressed memory), the pressure share does not.
+    pub fn effective_gib(&self) -> u64 {
+        self.available_gib
+            .max(self.total_gib * u64::from(self.free_percent) / 100)
+    }
+
+    /// A Docker check may run beside a lane holder without the Mac lease:
+    /// memory not under pressure, and free memory (as macOS counts it) for a
+    /// Docker check. A few pageouts are not pressure (14.12: 1.3/s with 39%
+    /// free kept 91 Docker checks waiting); sustained paging is (`blocked`).
+    pub fn room_beside(&self) -> bool {
+        self.blocked.is_none()
+            && self.effective_gib() >= BESIDE_MIN_AVAILABLE_GIB
+            && self.free_percent >= BESIDE_MIN_FREE_PERCENT
+    }
+}
+
+/// What the pool agent sees at the top of its loop.
+#[derive(Clone, Debug, Default)]
+pub struct AgentView {
+    /// A Mac with memory admission (`admission::managed`).
+    pub mac: bool,
+    pub cpus: usize,
+    pub slots: usize,
+    pub free: usize,
+    /// Slots the governor allows.
+    pub allowed: usize,
+    pub disk_short: Option<String>,
+    /// A heavy-lane waiter is short of [`HEAVY_DISK_GIB`].
+    pub heavy_disk_waiting: bool,
+    /// Free space on the cache disk (GiB).
+    pub disk_free_gib: Option<u64>,
+    /// Label of a release waiting in a Mac lane.
+    pub release_waiting: Option<String>,
+    /// `None` on a Mac: the sample is unavailable.
+    pub memory: Option<Memory>,
+    /// The Xcode lock another process holds.
+    pub lock_held: Option<String>,
+    /// The locks the agent pauses on (`--pause-while-locked`), for messages.
+    pub pause_paths: String,
+    /// The agent holds the Xcode lock itself (its handoff turn).
+    pub lease: bool,
+    pub handoff_pending: bool,
+    /// One entry per running batch: whether it is the locked lane's own build.
+    pub workers_lock_lane: Vec<bool>,
+    /// `--locked-min-idle-cpus`, `--locked-min-free-gib`.
+    pub headroom: Option<(u32, u64)>,
+    pub load: Option<f64>,
+    pub free_memory_gib: Option<u64>,
+    /// The agent holds the Mac lease (taken for this turn or by its turn).
+    pub mac_lease: bool,
+    /// A lane holder has the Mac lease.
+    pub mac_lease_holder: Option<String>,
+    pub mac_turn_pending: bool,
+    /// Queued work that needs the Xcode lock waited past `--lock-wait-seconds`.
+    pub aged_lock_work: bool,
+    /// Queued Docker work waited past [`TURN_WAIT_SECONDS`].
+    pub aged_docker_work: bool,
+    /// A `lane run --perf` measurement runs on this machine (its label).
+    pub perf_holder: Option<String>,
+    /// An exclusive Mac lane is running (its label).
+    pub exclusive_holder: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Turn {
+    /// Checks to claim now (0: none this turn).
+    pub limit: usize,
+    pub min_priority: i32,
+    /// Classes this turn may take (`None`: any).
+    pub classes: Option<Vec<&'static str>>,
+    /// Image runs go native (the agent runs beside a held lock).
+    pub low_priority: bool,
+    /// Queue for the Xcode lock (a turn for work that needs it).
+    pub queue_lock: bool,
+    /// Queue for the Mac lease (a turn for Docker work).
+    pub queue_mac_turn: bool,
+    /// Cancel a pending turn (a release or memory pressure came first).
+    pub cancel_turns: bool,
+    /// Trim caches now.
+    pub trim: bool,
+    /// Keep the Mac lease taken for this turn (Docker may be claimed with it).
+    pub keep_mac_lease: bool,
+    /// Why the agent takes less than its free slots ("" when it takes all).
+    pub status: String,
+}
+
+fn all_classes() -> Vec<&'static str> {
+    crate::admission::CLASSES.iter().map(|(c, _)| *c).collect()
+}
+
+fn weight(class: &str) -> u64 {
+    crate::admission::CLASSES
+        .iter()
+        .find(|(c, _)| *c == class)
+        .map_or(3, |(_, w)| *w)
+}
+
+/// The pool agent's turn.
+pub fn agent_turn(v: &AgentView) -> Turn {
+    let mut turn = Turn {
+        min_priority: i32::MIN,
+        ..Turn::default()
+    };
+    let mut why: Vec<String> = Vec::new();
+    if let Some(short) = &v.disk_short {
+        turn.trim = true;
+        turn.cancel_turns = true;
+        turn.status = format!("{short}; trimming caches, taking no checks");
+        return turn;
+    }
+    if v.heavy_disk_waiting {
+        turn.trim = true;
+        why.push(format!(
+            "heavy lane needs {HEAVY_DISK_GIB} GiB free; trimming caches"
+        ));
+    } else if v.disk_free_gib.is_some_and(|free| free < TRIM_BELOW_GIB) {
+        turn.trim = true;
+        why.push(format!(
+            "{} GiB free, under {TRIM_BELOW_GIB} (heavy needs {HEAVY_DISK_GIB}); trimming caches",
+            v.disk_free_gib.unwrap_or_default()
+        ));
+    }
+    if let Some(holder) = &v.exclusive_holder {
+        turn.cancel_turns = true;
+        why.push(format!(
+            "exclusive Mac lane {holder}: no new checks, running ones finish"
+        ));
+        turn.status = why.join("; ");
+        return turn;
+    }
+    // A measurement wants the machine quiet: no new checks, pending turns
+    // cancelled, running checks finish. `lanes::PERF_MAX_SECONDS` bounds it,
+    // so a forgotten one cannot idle the pool the way a forgotten
+    // `pool drain` did (12.12, 14.12).
+    if let Some(perf) = &v.perf_holder {
+        turn.cancel_turns = true;
+        why.push(format!(
+            "perf measurement {perf}: no new checks, running ones finish"
+        ));
+        turn.status = why.join("; ");
+        return turn;
+    }
+    let pressure = if v.mac {
+        v.memory
+            .map_or(Some("memory sample unavailable"), |m| m.blocked)
+    } else {
+        None
+    };
+    let in_use = v.slots - v.free;
+    let mut limit = v.free.min(v.allowed.saturating_sub(in_use));
+    if limit < v.free {
+        why.push(format!(
+            "governor allows {} of {} slots",
+            v.allowed, v.slots
+        ));
+    }
+    if let Some(p) = pressure {
+        turn.cancel_turns = true;
+        turn.min_priority = RELEASE;
+        why.push(format!("{p}: release checks only"));
+    }
+    let locked = v.lock_held.as_deref().filter(|_| !v.lease);
+    let mut classes = if v.mac { all_classes() } else { Vec::new() };
+    // Without Mac classes the agent waits out its own lock turn entirely, as
+    // before: a turn queued, running or just released stops other claims.
+    if !v.mac && v.handoff_pending && !v.lease && !v.pause_paths.is_empty() {
+        turn.limit = 0;
+        turn.low_priority = true;
+        turn.status = format!("queued for flock on {}", v.pause_paths);
+        return turn;
+    }
+    if let Some(path) = locked
+        && !v.mac
+    {
+        // Without check classes (no Mac admission) any check may need the
+        // lock: pause, and give work that waited its threshold a turn, as
+        // before. One more check may still go beside the agent's own build.
+        turn.low_priority = true;
+        if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
+            turn.queue_lock = true;
+        }
+        if v.handoff_pending || turn.queue_lock {
+            turn.limit = 0;
+            turn.status = format!("queued for flock on {path}");
+            return turn;
+        }
+        let allows = v.headroom.is_some_and(|(idle, free_gib)| {
+            v.workers_lock_lane.iter().all(|own| *own)
+                && v.load.is_some_and(|load| {
+                    load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
+                })
+                && v.free_memory_gib.is_some_and(|free| free >= free_gib)
+        });
+        if !allows {
+            turn.limit = 0;
+            turn.status = format!("paused while {path} is held");
+            return turn;
+        }
+        limit = limit.min(1);
+    } else if let Some(path) = locked {
+        turn.low_priority = true;
+        classes.retain(|c| !LOCK_CLASSES.contains(c));
+        // Work that needs the lock gets a turn; the rest does not wait for it.
+        if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
+            turn.queue_lock = true;
+        }
+        let cpu_ok = v.headroom.is_none_or(|(idle, free_gib)| {
+            v.load.is_some_and(|load| {
+                load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
+            }) && v.free_memory_gib.is_some_and(|free| free >= free_gib)
+        });
+        if !cpu_ok {
+            // One check always goes on beside the lock; more need idle CPUs.
+            let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
+            limit = limit.min(1usize.saturating_sub(extra));
+            why.push(format!(
+                "{path} is held: Xcode checks wait, one other check at a time (CPU busy)"
+            ));
+        } else {
+            why.push(format!("{path} is held: Xcode checks wait, others run"));
+        }
+    }
+    if v.mac {
+        // Docker: with the Mac lease, or beside a lane holder on healthy memory.
+        let beside = v.memory.is_some_and(|m| m.room_beside());
+        let lease = v.mac_lease && v.release_waiting.is_none();
+        turn.keep_mac_lease = lease;
+        if !lease && !beside {
+            classes.retain(|c| *c != "docker");
+            let holder = if let Some(release) = &v.release_waiting {
+                format!("Mac lease reserved for release {release}")
+            } else if let Some(lane) = &v.mac_lease_holder {
+                format!("Mac lease held by {lane}")
+            } else {
+                "Mac lease held by this agent's Docker batch".to_owned()
+            };
+            // A turn is taken only from a lane holder: queued behind its own
+            // batch, the agent kept the turn and every lane out (14.12).
+            if v.aged_docker_work
+                && v.mac_lease_holder.is_some()
+                && v.release_waiting.is_none()
+                && pressure.is_none()
+                && !v.mac_turn_pending
+                && limit > 0
+            {
+                turn.queue_mac_turn = true;
+                why.push(format!("{holder}: Docker checks queued for the next turn"));
+            } else {
+                why.push(format!("{holder}: Docker checks wait"));
+            }
+        }
+        if let Some(m) = v.memory {
+            let max = classes.iter().map(|c| weight(c)).max();
+            if let Some(max) = max {
+                // The sample already leaves out what running checks use: the
+                // checks that fit are those the free memory holds now, without
+                // taking the running ones off again (13.12: one check at a time
+                // on the 18 GiB Mac). One check always goes when none runs.
+                let fits = (m.effective_gib() / max) as usize;
+                let fits = if in_use == 0 { fits.max(1) } else { fits };
+                if fits == 0 && limit > 0 {
+                    limit = 1;
+                    turn.min_priority = RELEASE;
+                    why.push(format!(
+                        "memory: {} GiB free, a check needs {max}: release checks only",
+                        m.effective_gib()
+                    ));
+                } else {
+                    limit = limit.min(fits);
+                }
+            }
+        }
+        turn.classes = Some(classes);
+    }
+    // The last slot stays for delivery (aged agent checks count as integrate).
+    if v.slots > 1 && v.free == 1 && turn.min_priority < 10 {
+        turn.min_priority = 10;
+        why.push("last slot kept for integrate and above".into());
+    }
+    if v.handoff_pending {
+        why.push(format!(
+            "queued for flock on {}",
+            v.lock_held.as_deref().unwrap_or("the Xcode lock")
+        ));
+    }
+    turn.limit = limit;
+    turn.status = why.join("; ");
+    turn
+}
+
+/// What a lane waiter that is first in its lane sees.
+#[derive(Clone, Debug, Default)]
+pub struct LaneView {
+    pub mac: bool,
+    pub lane: String,
+    pub priority: i32,
+    pub class: String,
+    /// `class` is the command's class as in heavy (`admission::class`).
+    /// It is the first waiter that may start (`Queue::may_start`).
+    pub first: bool,
+    pub release_waiting_elsewhere: bool,
+    pub backlog: Option<String>,
+    pub memory_blocked: Option<&'static str>,
+    pub cpu_short: bool,
+    pub disk_short: bool,
+    pub owner_waiting: bool,
+    pub mac_lease_free: bool,
+    pub legacy_lock_free: bool,
+    pub waited: f64,
+}
+
+/// Whether a heavy-lane command takes the Xcode lock (`lanes::xcode_lock_class`).
+pub fn heavy_takes_xcode_lock(class: &str) -> bool {
+    crate::lanes::xcode_lock_class(class)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gate {
+    Go,
+    Wait(String),
+    /// Leave the lane: waited past [`LANE_WAIT_LIMIT_SECONDS`].
+    Expire,
+}
+
+/// The gate of a lane waiter (`lanes::run_at_priority`).
+pub fn lane_gate(v: &LaneView) -> Gate {
+    if v.priority < 30 && v.waited >= LANE_WAIT_LIMIT_SECONDS {
+        return Gate::Expire;
+    }
+    let mut blocked: Option<String> =
+        if v.mac && v.priority < RELEASE && v.release_waiting_elsewhere {
+            Some("Mac lease reserved for a waiting release".into())
+        } else {
+            v.backlog.clone()
+        };
+    if v.first && v.mac && blocked.is_none() {
+        let priority_free = v.priority >= RELEASE;
+        blocked = if !priority_free && v.memory_blocked.is_some() {
+            v.memory_blocked.map(str::to_owned)
+        } else if v.lane == "heavy" && !priority_free && v.cpu_short {
+            Some("CPU headroom (needs two idle cores on the Mac)".into())
+        } else if v.lane == "heavy" && v.disk_short {
+            Some(format!(
+                "disk headroom (needs {HEAVY_DISK_GIB} GiB free on the worktree and home volumes)"
+            ))
+        } else if v.lane == "heavy" && v.owner_waiting {
+            Some("higher-priority iOS waiter".into())
+        } else if !v.mac_lease_free {
+            Some("Mac build or simulator active".into())
+        } else if !v.legacy_lock_free
+            && (!matches!(v.lane.as_str(), "heavy" | "mac-sim") || heavy_takes_xcode_lock(&v.class))
+        {
+            Some("waits for the legacy lock".into())
+        } else {
+            None
+        };
+    }
+    match blocked {
+        None if v.first => Gate::Go,
+        None => Gate::Wait(String::new()),
+        Some(why) => Gate::Wait(why),
+    }
+}
+
+/// Pool claim order: the effective priority of a run that waited `age` seconds
+/// (the matrix's model of [`effective_priority_sql`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn effective_priority(priority: i32, age_seconds: i64) -> i32 {
+    let priority = if priority == 20 { RELEASE } else { priority };
+    if priority >= MERGE_QUEUE {
+        return priority;
+    }
+    (priority + 10 * (age_seconds.max(0) / AGING_SECONDS) as i32).min(AGED_CAP.max(priority))
+}
+
+/// The same rule in SQL for `pool::claim` (`r` is `citrus.runs`).
+pub fn effective_priority_sql() -> String {
+    format!(
+        "(case when r.priority = 20 then {RELEASE} when r.priority >= {MERGE_QUEUE} then r.priority
+          else greatest(r.priority, least({AGED_CAP}, r.priority + 10 * floor(extract(epoch from now() - r.created) / {AGING_SECONDS})::int)) end)"
+    )
+}
+
+/// A queued branch as the merge queue batches it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Queued {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub id: String,
+    pub base: String,
+    /// The product it changes: its release units, else "".
+    pub product: String,
+    /// It changes only the CI's own configuration (`.citrus/`: the pin of a
+    /// Citrus fix): it goes first, alone with other such entries.
+    pub urgent: bool,
+}
+
+/// The next batch (OD-360: ready changes are checked once together): every
+/// queued entry of the oldest one's base up to `cap`, the oldest one's product
+/// first and each product contiguous, so halving a red batch splits products
+/// apart before it splits a product.
+pub fn pick_batch(queued: &[Queued], cap: usize) -> Vec<usize> {
+    // A fix of the delivery itself never waits behind the backlog it unblocks
+    // (13.12: the pin of the queue-add fix was 16th in line).
+    if let Some(first) = queued.iter().find(|q| q.urgent) {
+        return (0..queued.len())
+            .filter(|i| queued[*i].urgent && queued[*i].base == first.base)
+            .take(cap.max(1))
+            .collect();
+    }
+    let Some(first) = queued.first() else {
+        return Vec::new();
+    };
+    let mut picked: Vec<usize> = (0..queued.len())
+        .filter(|i| queued[*i].base == first.base)
+        .collect();
+    // Products in order of their oldest entry, the first entry's product first.
+    let mut order: Vec<&str> = Vec::new();
+    for i in &picked {
+        if !order.contains(&queued[*i].product.as_str()) {
+            order.push(&queued[*i].product);
+        }
+    }
+    picked.sort_by_key(|i| {
+        (
+            order
+                .iter()
+                .position(|p| *p == queued[*i].product)
+                .unwrap_or(usize::MAX),
+            *i,
+        )
+    });
+    picked.truncate(cap.max(1));
+    picked
+}
+
+/// After a red batch: the one entry to eject without halving, when exactly one
+/// entry's changes select the failed checks (`touches[i]`: the checks entry i
+/// selects on its own). `None`: halve as before (several or none touch them,
+/// or the batch failed outside a check).
+pub fn eject_by_inputs(failed: &[String], touches: &[Vec<String>]) -> Option<usize> {
+    if failed.is_empty() {
+        return None;
+    }
+    let culprits: Vec<usize> = touches
+        .iter()
+        .enumerate()
+        .filter(|(_, selected)| failed.iter().any(|check| selected.contains(check)))
+        .map(|(i, _)| i)
+        .collect();
+    match culprits.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// An error of the state database itself (gone, restarted, refusing), not of
+/// the batch: the queue waits for it instead of failing the branches.
+pub fn transient_store_error(text: &str) -> bool {
+    [
+        "terminating connection",
+        "connection closed",
+        "connection refused",
+        "no pg_hba.conf entry",
+        "the database system is shutting down",
+        "the database system is starting up",
+        "server closed the connection",
+        "connect to the pool",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exclusive_mac_lane_pauses_all_new_pool_claims() {
+        let view = AgentView {
+            mac: true,
+            slots: 4,
+            free: 4,
+            allowed: 4,
+            mac_lease: true,
+            exclusive_holder: Some("App Store (mac-xcode)".into()),
+            ..AgentView::default()
+        };
+        let turn = agent_turn(&view);
+        assert!(turn.cancel_turns);
+        assert_eq!(turn.limit, 0);
+        assert!(!turn.keep_mac_lease);
+        assert!(turn.status.contains("App Store"));
+        assert!(
+            agent_turn(&AgentView {
+                exclusive_holder: None,
+                ..view
+            })
+            .limit
+                > 0
+        );
+    }
+}

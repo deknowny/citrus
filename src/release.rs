@@ -730,14 +730,7 @@ fn start_profile_run(
     // In the pool when it can take the work: its caches are warm. A pool that is unreachable
     // or has no agent would only fail the gate, so the checks then run on this machine.
     let mut run = std::process::Command::new(std::env::current_exe()?);
-    run.arg("run");
-    if crate::pool::has_live_agent() {
-        run.arg("--remote");
-    } else if crate::pool::url().is_some() {
-        eprintln!(
-            "{environment}: the pool is unreachable or has no agent; running the checks here"
-        );
-    }
+    run.arg("run").env("CITRUS_PREFER_POOL", "1");
     if !profile.is_empty() {
         run.args(["--profile", profile]);
     }
@@ -948,6 +941,10 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
     let units = Releases::load(context)?;
     let unit = units.unit(&release.unit)?;
     let mut version = release.version.clone();
+    let executable = std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}"))?;
     let steps: Vec<Step> = if release.kind == "rollback" {
         vec![Step {
             name: "rollback".into(),
@@ -1048,12 +1045,7 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
                 if let crate::model::Work::Process { argv, .. } = &mut step.work
                     && argv.first().is_some_and(|program| program == "citrus")
                 {
-                    argv[0] = std::env::current_exe()?
-                        .into_os_string()
-                        .into_string()
-                        .map_err(|path| {
-                            anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}")
-                        })?;
+                    argv[0] = executable.clone();
                 }
                 // A step may run `citrus apply`: it releases under this
                 // release's lock and records this version.
@@ -1064,6 +1056,8 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
                     &[
                         ("CITRUS_RELEASE_ID".to_owned(), release.id.clone()),
                         ("CITRUS_RELEASE_VERSION".to_owned(), version.clone()),
+                        ("CITRUS_RELEASE_COMMIT".to_owned(), release.commit.clone()),
+                        ("CITRUS_BIN".to_owned(), executable.clone()),
                     ],
                 )?);
                 if code != 0 {

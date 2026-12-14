@@ -387,11 +387,10 @@ pub struct Stats {
 
 #[derive(Debug, Clone)]
 pub struct Evidence {
-    pub key: String,
     pub result: String,
     pub run: String,
     pub created: i64,
-    pub detail: String,
+    pub carried: bool,
 }
 
 type Param<'a> = &'a (dyn postgres::types::ToSql + Sync);
@@ -511,12 +510,10 @@ fn tx_execute(
     Ok(transaction.execute(&sql(text), params)? as usize)
 }
 
-/// Evidence and pass times, read once per process: deciding a plan asks for
-/// them for every target, and each question would be a round trip.
+/// Small summaries used across a plan. Never retain evidence file lists.
 #[derive(Debug, Default)]
 struct Cache {
     facts: Option<HashMap<String, (String, i64)>>,
-    evidence: Option<HashMap<(String, String), Vec<Evidence>>>,
     typical: Option<HashMap<String, i64>>,
 }
 
@@ -594,10 +591,17 @@ impl Store {
         let mut client = crate::pool::connect(url)?;
         let current: bool = client
             .query_one(
-                // The newest object of SCHEMA: a schema without it is set up
-                // again (every statement there is idempotent).
-                "select exists (select 1 from pg_indexes
-                 where schemaname = $1 and indexname = 'work_tasks_held')",
+                // The newest objects (the queue's solo column, the held-task
+                // index): a schema without either is set up again (every
+                // statement there is idempotent).
+                "select exists (
+                     select 1 from pg_attribute a
+                     join pg_class c on c.oid = a.attrelid
+                     join pg_namespace n on n.oid = c.relnamespace
+                     where n.nspname = $1 and c.relname = 'queue'
+                       and a.attname = 'solo' and not a.attisdropped
+                 ) and exists (select 1 from pg_indexes
+                     where schemaname = $1 and indexname = 'work_tasks_held')",
                 &[&schema],
             )?
             .get(0);
@@ -633,6 +637,7 @@ impl Store {
              alter table work_tasks add column if not exists deferred_until bigint;
              alter table work_tasks add column if not exists after text not null default '';
              create index if not exists work_tasks_held on work_tasks (closed, deferred);
+             alter table queue add column if not exists solo boolean not null default false;
              commit;"
         ));
         client.execute("select pg_advisory_unlock(hashtext($1))", &[&schema])?;
@@ -1339,61 +1344,53 @@ impl Store {
              ON CONFLICT (target, kind, key) DO UPDATE SET result = ?4, run = ?5, created = ?6, detail = ?7",
             params![target, kind, key, result, run, created, detail],
         )?;
-        if let Some(all) = self.cache.borrow_mut().evidence.as_mut() {
-            let list = all.entry((target.to_owned(), kind.to_owned())).or_default();
-            list.retain(|item| item.key != key);
-            list.push(Evidence {
-                key: key.to_owned(),
-                result: result.to_owned(),
-                run: run.to_owned(),
-                created,
-                detail: detail.to_owned(),
-            });
-        }
         Ok(())
     }
 
-    /// Every evidence row by (target, kind), read in one query.
-    fn with_evidence<T>(
-        &self,
-        f: impl FnOnce(&HashMap<(String, String), Vec<Evidence>>) -> T,
-    ) -> Result<T> {
-        if self.cache.borrow().evidence.is_none() {
-            let rows = self.conn.query_map(
-                "SELECT target, kind, key, result, run, created, detail FROM evidence",
-                params![],
-                |row| {
-                    Ok((
-                        (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                        Evidence {
-                            key: row.get(2)?,
-                            result: row.get(3)?,
-                            run: row.get(4)?,
-                            created: row.get(5)?,
-                            detail: row.get(6)?,
-                        },
-                    ))
-                },
-            )?;
-            let mut all: HashMap<(String, String), Vec<Evidence>> = HashMap::new();
-            for (at, item) in rows {
-                all.entry(at).or_default().push(item);
-            }
-            self.cache.borrow_mut().evidence = Some(all);
-        }
-        Ok(f(self
-            .cache
-            .borrow()
-            .evidence
-            .as_ref()
-            .unwrap_or_else(|| unreachable!())))
+    /// The primary key identifies one proof. Input details are serialized file
+    /// lists and can total gigabytes. Only 'why' needs the full list.
+    pub fn evidence(&self, target: &str, kind: &str, key: &str) -> Result<Option<Evidence>> {
+        self.conn.query_row(
+            "SELECT result, run, created,
+                    CASE WHEN kind = 'snapshot' THEN left(detail, 7) = 'carried' ELSE false END
+             FROM evidence WHERE target = ?1 AND kind = ?2 AND key = ?3",
+            params![target, kind, key],
+            |row| {
+                Ok(Evidence {
+                    result: row.get(0)?,
+                    run: row.get(1)?,
+                    created: row.get(2)?,
+                    carried: row.get(3)?,
+                })
+            },
+        )
     }
 
-    pub fn evidence(&self, target: &str, kind: &str, key: &str) -> Result<Option<Evidence>> {
-        self.with_evidence(|all| {
-            all.get(&(target.to_owned(), kind.to_owned()))
-                .and_then(|list| list.iter().find(|item| item.key == key).cloned())
-        })
+    pub fn has_evidence(&self, target: &str, kind: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM evidence WHERE target = ?1 AND kind = ?2 LIMIT 1",
+                params![target, kind],
+                |_| Ok(()),
+            )?
+            .is_some())
+    }
+
+    /// 'targets' prefers an input proof over a snapshot, then the newest
+    /// proof of that kind. Fetch all summaries in one round trip.
+    pub fn last_passes(&self) -> Result<HashMap<String, (String, i64)>> {
+        Ok(self
+            .conn
+            .query_map(
+                "SELECT DISTINCT ON (target) target, run, created FROM evidence
+             WHERE kind IN ('inputs', 'snapshot')
+             ORDER BY target, (kind = 'inputs') DESC, created DESC, key DESC",
+                params![],
+                |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// The longest of the last five passes of `target` in seconds, if any.
@@ -1419,11 +1416,13 @@ impl Store {
             .and_then(|all| all.get(target).copied()))
     }
 
-    pub fn latest_evidence(&self, target: &str, kind: &str) -> Result<Option<Evidence>> {
-        self.with_evidence(|all| {
-            all.get(&(target.to_owned(), kind.to_owned()))
-                .and_then(|list| list.iter().max_by_key(|item| item.created).cloned())
-        })
+    pub fn latest_evidence(&self, target: &str, kind: &str) -> Result<Option<(String, String)>> {
+        self.conn.query_row(
+            "SELECT key, detail FROM evidence WHERE target = ?1 AND kind = ?2
+             ORDER BY created DESC, key DESC LIMIT 1",
+            params![target, kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 }
 
@@ -1485,6 +1484,7 @@ pub struct QueueEntry {
     pub base: String,
     /// Units released after the merge, `unit[:bump]` separated by commas.
     pub releases: String,
+    pub solo: bool,
     pub state: String,
     pub note: String,
     pub batch: String,
@@ -1538,7 +1538,7 @@ impl QueueEntry {
     }
 }
 
-const QUEUE_SELECT: &str = "SELECT id, worktree, branch, agent, commit_sha, base, releases, state, note, batch, run, merged, started_releases, added, updated, ended FROM queue";
+const QUEUE_SELECT: &str = "SELECT id, worktree, branch, agent, commit_sha, base, releases, state, note, batch, run, merged, started_releases, added, updated, ended, solo FROM queue";
 
 fn queue_row(row: &Row) -> Result<QueueEntry> {
     Ok(QueueEntry {
@@ -1558,6 +1558,7 @@ fn queue_row(row: &Row) -> Result<QueueEntry> {
         added: row.get(13)?,
         updated: row.get(14)?,
         ended: row.get(15)?,
+        solo: row.get(16)?,
     })
 }
 
@@ -1568,17 +1569,17 @@ impl Store {
     /// conflicting or cancelled entry of the same commit back in the queue.
     pub fn queue_add(&self, entry: &QueueEntry, retry: bool) -> Result<(QueueEntry, bool)> {
         let inserted = self.conn.execute(
-            "INSERT INTO queue (id, worktree, branch, agent, commit_sha, base, releases, state, note, added, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', '', ?8, ?8)
+            "INSERT INTO queue (id, worktree, branch, agent, commit_sha, base, releases, state, note, added, updated, solo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', '', ?8, ?8, ?9)
              ON CONFLICT (worktree, commit_sha, base) DO NOTHING",
-            params![entry.id, entry.worktree, entry.branch, entry.agent, entry.commit, entry.base, entry.releases, entry.added],
+            params![entry.id, entry.worktree, entry.branch, entry.agent, entry.commit, entry.base, entry.releases, entry.added, entry.solo],
         )? == 1;
         if !inserted && retry {
             self.conn.execute(
                 "UPDATE queue SET state = 'queued', note = 'queued again', batch = '', run = '', releases = ?4,
-                     updated = ?5, ended = NULL
+                     updated = ?5, ended = NULL, solo = solo OR ?6
                  WHERE worktree = ?1 AND commit_sha = ?2 AND base = ?3 AND state IN ('failed', 'conflict', 'cancelled')",
-                params![entry.worktree, entry.commit, entry.base, entry.releases, now() as i64],
+                params![entry.worktree, entry.commit, entry.base, entry.releases, now() as i64, entry.solo],
             )?;
         }
         let stored = self
@@ -1874,7 +1875,7 @@ impl Store {
     }
 
     /// A full id (`t-` may be left out), a card (`Q-123`: its newest open
-    /// task) or a unique prefix.
+    /// task), a linked GitHub issue (`owner/repo#12`) or a unique prefix.
     pub fn work_resolve(&self, reference: &str) -> Result<WorkTask> {
         let reference = reference.trim();
         anyhow::ensure!(
@@ -1899,6 +1900,20 @@ impl Store {
         if let Some(task) = by_card {
             return Ok(task);
         }
+        // `owner/repo#12`: the newest open task linked to that issue, else the newest one.
+        if crate::work::check_issue(reference).is_ok() {
+            let by_issue = self.conn.query_row(
+                &format!(
+                    "{WORK_SELECT} WHERE id IN (SELECT task FROM work_links WHERE kind = 'issue' AND value = ?1)
+                     ORDER BY closed IS NULL DESC, created DESC LIMIT 1"
+                ),
+                params![reference],
+                work_row,
+            )?;
+            if let Some(task) = by_issue {
+                return Ok(task);
+            }
+        }
         // `weekly` finds `t-weekly-left` as `t-weekly` does.
         let bare = like_prefix(reference);
         let prefixed = like_prefix(&format!("t-{reference}"));
@@ -1922,6 +1937,15 @@ impl Store {
             "INSERT INTO work_links (task, kind, value, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
             params![task, kind, value, now() as i64],
         )? == 1)
+    }
+
+    /// Every link of `kind` as (task, value), oldest first: one read for a listing.
+    pub fn work_link_values(&self, kind: &str) -> Result<Vec<(String, String)>> {
+        self.conn.query_map(
+            "SELECT task, value FROM work_links WHERE kind = ?1 ORDER BY added, value",
+            params![kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     pub fn work_links(&self, task: &str) -> Result<Vec<WorkLink>> {

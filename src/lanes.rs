@@ -79,6 +79,38 @@ pub fn priority_name(value: i32) -> &'static str {
         .map_or("agent-check", |(name, _)| name)
 }
 
+pub fn inherited_priority() -> i32 {
+    match std::env::var("CITRUS_RUN_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or_default()
+    {
+        20 => RELEASE, // release gates from older requesters
+        value => value,
+    }
+}
+
+/// The lane priority of a request. Release priority comes from a release
+/// (`CITRUS_RELEASE_ID`) or a release-priority caller; asked for by anyone
+/// else it is an owner build: ahead of agent checks, but it does not reserve
+/// the Mac lease or stop the pool (13.12: game renders queued at release 46
+/// times in 6 hours and held the pool each time).
+pub(crate) fn lane_priority(requested: i32, inherited: i32, release: bool) -> i32 {
+    if release {
+        return requested.max(RELEASE);
+    }
+    let requested = if requested >= RELEASE && inherited < RELEASE {
+        OWNER_BUILD
+    } else {
+        requested
+    };
+    if inherited >= OWNER_BUILD {
+        requested.max(inherited)
+    } else {
+        requested
+    }
+}
+
 /// A lane as the project declares it: `#![lane("mac-xcode", capacity = 1)]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Policy {
@@ -121,7 +153,19 @@ pub struct Entry {
     /// agent tells a check waiting for the lane from one running in it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub check: String,
+    #[serde(default)]
+    pub class: String,
+    /// `lane run --perf`: a measurement that needs the machine quiet. The
+    /// pool agent starts no new checks while it runs (for at most
+    /// [`PERF_MAX_SECONDS`]); checks already running finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub perf: bool,
 }
+
+/// The longest a `--perf` command keeps the pool from new checks (14.12:
+/// `pool drain` by hand for measurements, resumed late or not at all, left
+/// the pool idle at night; owner 12.12: no pause longer than that).
+pub const PERF_MAX_SECONDS: f64 = 1800.0;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Finished {
@@ -149,7 +193,7 @@ fn home() -> PathBuf {
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
@@ -243,6 +287,8 @@ pub fn policies() -> BTreeMap<String, Policy> {
                 None
             },
             about: "Ad hoc builds, benchmarks and end-to-end tests with host headroom".into(),
+            // A forgotten command never holds the Mac (and a waiting release) for good.
+            ttl: crate::sched::HEAVY_TTL_SECONDS,
             ..Policy::default()
         },
     );
@@ -324,7 +370,7 @@ impl Queue {
         let reason = self.entries.iter().find_map(|entry| {
             if entry.started.is_none() && entry.priority >= OWNER_BUILD && entry.note.is_empty() {
                 Some(format!("owner build {} waits", entry.label))
-            } else if entry.started.is_some() && entry.note.starts_with(LEGACY_WAIT) {
+            } else if entry.note.starts_with(LEGACY_WAIT) {
                 Some(format!("{} waits for the legacy lock", entry.label))
             } else {
                 None
@@ -407,23 +453,33 @@ impl Queue {
             .filter(|entry| entry.started.is_some())
             .count();
         let free = capacity.max(1).saturating_sub(running);
-        waiting_order(&self.entries)
+        waiting_order(&self.lane, &self.entries, now())
             .iter()
             .take(free)
             .any(|entry| entry.id == id)
     }
 }
 
-/// Waiters in the order they start.
-pub fn waiting_order(entries: &[Entry]) -> Vec<&Entry> {
+/// In the ad hoc queue, stop letting fresh builds overtake checks
+/// after half an hour. This rank never propagates to the iOS lock or
+/// the pool, and merge and release work still takes precedence.
+fn rank(lane: &str, entry: &Entry, at: f64) -> i32 {
+    if lane == "heavy" && entry.priority <= 10 && at - entry.enqueued >= 1800.0 {
+        OWNER_BUILD
+    } else {
+        entry.priority
+    }
+}
+
+/// Waiters in the order they start, with one timestamp for the whole sort.
+fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry> {
     let mut waiting: Vec<&Entry> = entries
         .iter()
         .filter(|entry| entry.started.is_none())
         .collect();
     waiting.sort_by(|left, right| {
-        right
-            .priority
-            .cmp(&left.priority)
+        rank(lane, right, at)
+            .cmp(&rank(lane, left, at))
             .then(left.enqueued.total_cmp(&right.enqueued))
             .then(left.id.cmp(&right.id))
     });
@@ -448,6 +504,180 @@ pub fn entries(lane: &str) -> Result<Vec<Entry>> {
     let queue = Queue::open(lane)?;
     queue.save()?;
     Ok(queue.entries.clone())
+}
+
+const MAC_LANES: &[&str] = &["heavy", "mac-xcode", "mac-sim"];
+
+pub fn mac_held() -> bool {
+    std::env::var("CITRUS_LANE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| MAC_LANES.contains(&name))
+}
+
+/// A release reserves the next Mac lease once it joins a lane. A running
+/// release already holds the lease. Consult peers without nested queue locks.
+pub fn release_waiting(except: &str) -> Result<bool> {
+    for lane in MAC_LANES {
+        if *lane != except && entries(lane)?.iter().any(waiting_release) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The label of a release waiting in a Mac lane, for the pool's status.
+pub fn release_waiting_label() -> Result<Option<String>> {
+    for lane in MAC_LANES {
+        if let Some(entry) = entries(lane)?.into_iter().find(waiting_release) {
+            return Ok(Some(format!("{} ({lane})", entry.label)));
+        }
+    }
+    Ok(None)
+}
+
+/// Who holds the Mac lease now: a started entry of a Mac lane.
+pub fn mac_lease_holder() -> Option<String> {
+    MAC_LANES.iter().find_map(|lane| {
+        entries(lane)
+            .ok()?
+            .into_iter()
+            .find(|e| e.started.is_some())
+            .map(|e| format!("{} ({lane}, {})", e.label, priority_name(e.priority)))
+    })
+}
+
+/// Whether this command inherited an exclusive slot from its Mac lane.
+pub fn exclusive_held() -> bool {
+    mac_held() && std::env::var_os("CITRUS_MAC_EXCLUSIVE").is_some_and(|value| value == "1")
+}
+
+/// A started `--perf` command of a Mac lane on this host that has not used up
+/// [`PERF_MAX_SECONDS`]: its label, lane and minutes so far.
+pub fn perf_holder() -> Option<String> {
+    let at = now();
+    MAC_LANES.iter().find_map(|lane| {
+        entries(lane).ok()?.into_iter().find_map(|e| {
+            let started = e.started?;
+            perf_active(&e, at).then(|| {
+                format!(
+                    "{} ({lane}, {} of {} min)",
+                    e.label,
+                    ((at - started) / 60.0) as u64,
+                    (PERF_MAX_SECONDS / 60.0) as u64
+                )
+            })
+        })
+    })
+}
+
+/// A started `--perf` entry still within its limit.
+pub fn perf_active(entry: &Entry, at: f64) -> bool {
+    entry.perf
+        && entry
+            .started
+            .is_some_and(|started| at - started < PERF_MAX_SECONDS)
+}
+
+/// A heavy-lane waiter is short of disk.
+pub fn heavy_disk_waiting() -> bool {
+    entries("heavy").is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|e| e.started.is_none() && e.note.starts_with("disk headroom"))
+    })
+}
+
+/// A merge-queue or release waiter in another Mac lane that waits for the Mac
+/// lease itself (not for disk or memory): a new agent-check session does not
+/// take the lease before it (13.12: Android emulator sessions in mac-sim
+/// back to back held a release and two merge-queue runs).
+pub fn delivery_waiting(except: &str) -> Result<bool> {
+    for lane in MAC_LANES {
+        if *lane != except
+            && entries(lane)?.iter().any(|entry| {
+                entry.priority >= MERGE_QUEUE
+                    && entry.started.is_none()
+                    && (entry.note.is_empty()
+                        || entry.note == MAC_BUSY
+                        || entry.note.starts_with(LEGACY_WAIT)
+                        || entry.note.starts_with("Mac lease reserved"))
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The note of a waiter the Mac lease stops.
+const MAC_BUSY: &str = "Mac build or simulator active";
+
+/// An agent check in mac-sim holds the lane at most this long (an emulator
+/// gate takes 8–12 minutes); other priorities keep the lane's own limit.
+const SIM_AGENT_TTL: u64 = 900;
+
+fn effective_ttl(lane: &str, priority: i32, ttl: u64) -> u64 {
+    if lane == "mac-sim" && priority < OWNER_BUILD {
+        if ttl == 0 {
+            SIM_AGENT_TTL
+        } else {
+            ttl.min(SIM_AGENT_TTL)
+        }
+    } else {
+        ttl
+    }
+}
+
+fn waiting_release(entry: &Entry) -> bool {
+    entry.priority >= RELEASE && entry.started.is_none()
+}
+
+/// Keep this separate from the legacy lock. A child script may inherit
+/// responsibility for the latter and release it before the command exits.
+pub fn mac_lease() -> Option<File> {
+    let dir = root();
+    std::fs::create_dir_all(&dir).ok()?;
+    try_flock(dir.join("mac.admission").to_str()?)
+}
+
+/// Coordinate exclusive lanes with pool claims that can run beside the
+/// ordinary Mac lease. Hold a shared guard through each claim transaction.
+pub fn mac_pool_claim() -> Option<File> {
+    mac_claim_lock(libc::LOCK_SH)
+}
+
+fn mac_claim_lock(mode: libc::c_int) -> Option<File> {
+    let dir = root();
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("mac.pool-claims"))
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns.
+    (unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0).then_some(file)
+}
+
+/// The pool's turn file of the Mac lease, held exclusively: pool agents (which
+/// try it shared first) take no new lease while a high-priority waiter holds it.
+fn take_lease_turn() -> Option<File> {
+    let turn = open_pool_turn(&root().join("mac.admission")).ok()?;
+    // SAFETY: flock on a descriptor this function owns.
+    (unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(turn)
+}
+
+/// The Mac lease for the holder of its turn (it skips the shared turn check).
+fn mac_lease_in_turn() -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root().join("mac.admission"))
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
 }
 
 /// A command in a lane, started from under some directory.
@@ -654,6 +884,10 @@ pub struct Request<'a> {
     pub label: Option<&'a str>,
     pub command: &'a [String],
     pub quiet: bool,
+    /// A measurement: the pool starts no new checks while it runs.
+    pub perf: bool,
+    /// A Mac lane that reserves host capacity for its entire command.
+    pub exclusive: bool,
 }
 
 fn new_id() -> String {
@@ -675,13 +909,17 @@ fn argv(command: &[String]) -> Vec<String> {
     }
 }
 
-/// Sample only for the first eligible waiter. Missing metrics keep the gate closed.
-fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
+fn needs_cpu_headroom(github_hosted: bool, priority: i32) -> bool {
+    !github_hosted && priority < RELEASE
+}
+
+/// Sample only for the first eligible waiter. Missing safety metrics keep the gate closed.
+fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
     let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
         && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
     // A GitHub-hosted VM serves one job and has no co-located release queue.
     // Keep the lane and its lock and let the job use the VM's CPU and RAM.
-    if !github_hosted {
+    if needs_cpu_headroom(github_hosted, priority) {
         let Ok(cpus) = std::thread::available_parallelism() else {
             return Some("CPU count unavailable");
         };
@@ -690,10 +928,8 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
         {
             return Some("CPU headroom (needs two idle cores on the Mac)");
         }
-        if !crate::pool::available_memory_gib().is_some_and(|free| free >= 3) {
-            return Some("RAM headroom (needs 3 GiB available)");
-        }
     }
+
     let disk_gib = if github_hosted { 8 } else { 28 };
     if [cwd, home().as_path()]
         .into_iter()
@@ -708,9 +944,59 @@ fn heavy_headroom(cwd: &Path) -> Option<&'static str> {
     None
 }
 
+/// Whether a heavy or mac-sim command takes the Xcode lock: only Xcode builds
+/// and the iOS simulator do (by the command, `admission::class` as in heavy).
+/// Gradle, the Android emulator, Cargo, Docker and scripts of unknown class do
+/// not stop the pool's Docker checks (13.12: an Android build in heavy and an
+/// Android emulator session in mac-sim each held the lock and the pool paused
+/// 61 checks); an Xcode tool they start goes through the xcodebuild/xcrun
+/// shims and takes the lock itself.
+pub fn xcode_lock_class(class: &str) -> bool {
+    matches!(class, "swift" | "sim")
+}
+
+/// A nested Xcode or simulator command inside a lane that did not take the
+/// Xcode lock: wait for the lock, run the command holding it.
+fn run_with_xcode_lock(path: &str, argv: &[String], quiet: bool) -> Result<i32> {
+    let mut said = false;
+    let lock = loop {
+        if let Some(file) = try_flock(path) {
+            break file;
+        }
+        if !said && !quiet {
+            eprintln!("citrus lane: waiting for {path} (Xcode build or pool turn)");
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let status = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("CITRUS_XCODE_LOCK_HELD", "1")
+        .status()
+        .with_context(|| format!("run {}", argv[0]))?;
+    drop(lock);
+    Ok(status.code().unwrap_or_else(|| {
+        use std::os::unix::process::ExitStatusExt;
+        128 + status.signal().unwrap_or(0)
+    }))
+}
+
 /// Wait for the lane, run the command, return its exit code.
 pub fn run(request: &Request) -> Result<i32> {
+    let priority = lane_priority(
+        request.priority,
+        inherited_priority(),
+        std::env::var_os("CITRUS_RELEASE_ID").is_some(),
+    );
+    run_at_priority(&Request {
+        priority,
+        ..*request
+    })
+}
+
+fn run_at_priority(request: &Request) -> Result<i32> {
     use std::os::unix::process::CommandExt;
+    let priority = request.priority;
     valid_name(request.lane)?;
     if request.command.is_empty() {
         bail!("citrus lane run {} -- <command>", request.lane);
@@ -722,30 +1008,63 @@ pub fn run(request: &Request) -> Result<i32> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
-    if held.iter().any(|name| name == request.lane) {
-        // Already inside this lane: run in place.
+    let mac = cfg!(target_os = "macos") && MAC_LANES.contains(&request.lane);
+    if request.exclusive && !mac {
+        bail!("--exclusive requires a Mac lane on macOS");
+    }
+    if request.exclusive && mac_held() && !exclusive_held() {
+        bail!("start the outer Mac lane with --exclusive");
+    }
+    let class = crate::admission::class(request.lane, &argv.join(" "));
+    // heavy and mac-sim take the Xcode lock only for Xcode and simulator
+    // commands: an Android emulator session in mac-sim or a Gradle build in
+    // heavy does not stop the pool (13.12: 30 minutes, 61 checks).
+    let command_class = crate::admission::class("heavy", &argv.join(" "));
+    let takes_lock_by_class = matches!(request.lane, "heavy" | "mac-sim");
+    if mac
+        && request.lane == "mac-sim"
+        && matches!(
+            crate::admission::class("heavy", &argv.join(" ")),
+            "swift" | "docker"
+        )
+    {
+        bail!("a build cannot use mac-sim");
+    }
+    if mac
+        && ((request.lane == "mac-sim" && held.iter().any(|l| l == "mac-xcode"))
+            || (request.lane == "mac-xcode" && held.iter().any(|l| l == "mac-sim")))
+    {
+        bail!("mac-sim and mac-xcode cannot nest");
+    }
+    if held
+        .iter()
+        .any(|name| name == request.lane || (mac && MAC_LANES.contains(&name.as_str())))
+    {
+        // Already inside this lane: run in place. Xcode and the simulator
+        // still need the Xcode lock when the outer lane did not take it (a
+        // heavy command that is not an Xcode build, `xcode_lock_class`).
+        if mac
+            && matches!(request.lane, "mac-xcode" | "mac-sim")
+            && std::env::var("CITRUS_XCODE_LOCK_HELD")
+                .unwrap_or_default()
+                .is_empty()
+        {
+            let path = policies()
+                .get("mac-xcode")
+                .and_then(|lane| lane.legacy_lock.clone())
+                .unwrap_or_else(|| IOS_BUILD_LOCK.into());
+            if !ancestor_takes(&processes(), &path) {
+                return run_with_xcode_lock(&path, &argv, request.quiet);
+            }
+        }
         let error = Command::new(&argv[0]).args(&argv[1..]).exec();
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
-    let inherited = std::env::var("CITRUS_RUN_PRIORITY")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or_default();
-    let priority = match inherited {
-        _ if std::env::var_os("CITRUS_RELEASE_ID").is_some() => request.priority.max(RELEASE),
-        20 => request.priority.max(RELEASE), // release gates from older requesters
-        value if value >= MERGE_QUEUE => request.priority.max(value),
-        _ => request.priority,
-    };
-    let request = &Request {
-        priority,
-        ..*request
-    };
     // A native pool job already passed the agent's admission check. Blocking
     // it here would hold a pool slot for the work it is waiting on.
     let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
-    let gated_xcode = request.lane == "mac-xcode" && priority < MERGE_QUEUE && !in_batch;
+    let gated_xcode = request.lane == "mac-xcode" && request.priority < MERGE_QUEUE && !in_batch;
     if gated_xcode
         && let Ok(repo) = crate::repo::Repo::discover_at(&here)
         && let Ok(Some(entry)) = crate::queue::matching_lane_entry(&repo)
@@ -764,13 +1083,19 @@ pub fn run(request: &Request) -> Result<i32> {
     if !in_batch && let Some(why) = crate::slots::unheld(&here) {
         bail!("{why}");
     }
-    let policy = policy(request.lane);
+    let mut policy = policy(request.lane);
+    if mac && policy.legacy_lock.is_none() {
+        policy.legacy_lock = crate::lanes::policy("heavy").legacy_lock;
+    }
     // Inside an old script that holds the legacy lock the resource is already
     // held: run in place. Waiting for the lane here deadlocks (the lane's
     // holder waits for that same lock, 2026-11-16).
     if let Some(path) = &policy.legacy_lock
         && ancestor_takes(&processes(), path)
     {
+        if request.exclusive {
+            bail!("start the exclusive Mac lane before taking the legacy Xcode lock");
+        }
         let mut lanes = held.clone();
         lanes.push(request.lane.to_owned());
         let error = Command::new(&argv[0])
@@ -817,6 +1142,8 @@ pub fn run(request: &Request) -> Result<i32> {
             beat: enqueued,
             note: String::new(),
             check: check.clone(),
+            class: class.into(),
+            perf: request.perf,
         });
         queue.save()?;
     }
@@ -840,7 +1167,15 @@ pub fn run(request: &Request) -> Result<i32> {
     // Wait for the turn.
     let mut said = false;
     let mut legacy: Option<File> = None;
+    // An owner build, the merge queue, a release or a heavy waiter that aged
+    // past half an hour, first in its lane, holds the pool's turn on the Mac lease: the pool agent takes no new lease (its next
+    // Docker batch waits) and the lease comes here when the current holder
+    // ends (13.12: back-to-back pool Docker batches held a merge-queue run in
+    // heavy for 35 minutes).
+    let mut lease_turn: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
+    let _mac_guard;
+    let _exclusive_guard;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
     let started = loop {
@@ -855,6 +1190,18 @@ pub fn run(request: &Request) -> Result<i32> {
             };
             last_probe = Some(std::time::Instant::now());
         }
+        let release_reserved = mac
+            && ((priority < RELEASE && release_waiting(request.lane)?)
+                || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
+        // Only an Xcode waiter that could take the Mac now holds heavy back;
+        // one waiting for the delivery queue would hold it for hours (14.12).
+        let owner_waiting = gate_heavy
+            && entries("mac-xcode")?.iter().any(|e| {
+                e.priority > priority
+                    && e.started.is_none()
+                    && !e.note.starts_with("waiting for ")
+                    && !e.note.starts_with("delivery queue unavailable")
+            });
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -872,38 +1219,106 @@ pub fn run(request: &Request) -> Result<i32> {
                 beat: now(),
                 note: String::new(),
                 check: check.clone(),
+                class: class.into(),
+                perf: request.perf,
             });
         }
         let first = queue.may_start(&id, capacity);
-        let mut blocked = backlog.as_deref();
-        if first && gate_heavy {
-            blocked = heavy_headroom(&here);
-            if blocked.is_none()
-                && let Some(path) = &policy.legacy_lock
-            {
-                let owner_waiting = entries("mac-xcode")?.iter().any(|entry| {
-                    entry.priority > request.priority
-                        && (entry.started.is_none() || entry.note.starts_with(LEGACY_WAIT))
-                });
-                if !owner_waiting {
-                    legacy = try_flock(path);
-                }
-                if legacy.is_none() {
-                    blocked = Some("iOS build lock or higher-priority iOS waiter");
+        let waited = now() - enqueued;
+        let mut view = crate::sched::LaneView {
+            mac,
+            lane: request.lane.to_owned(),
+            priority,
+            class: command_class.to_owned(),
+            first,
+            release_waiting_elsewhere: release_reserved,
+            backlog: backlog.clone(),
+            memory_blocked: None,
+            cpu_short: false,
+            disk_short: false,
+            owner_waiting,
+            mac_lease_free: true,
+            legacy_lock_free: true,
+            waited,
+        };
+        let mut guard = None;
+        let mut exclusive_guard = None;
+        // Measure only what the gate reads, in its order (each measure may
+        // take a lease); the gate decides.
+        let mut gate = crate::sched::lane_gate(&view);
+        if first && mac && gate == crate::sched::Gate::Go {
+            view.memory_blocked = crate::admission::blocked(priority);
+            if gate_heavy {
+                match heavy_headroom(&here, priority) {
+                    Some(why) if why.starts_with("disk") => view.disk_short = true,
+                    Some(_) => view.cpu_short = true,
+                    None => {}
                 }
             }
+            gate = crate::sched::lane_gate(&view);
+            if gate == crate::sched::Gate::Go {
+                if lease_turn.is_none()
+                    && (request.exclusive
+                        || priority >= OWNER_BUILD
+                        || (request.lane == "heavy" && now() - enqueued >= 1800.0))
+                {
+                    lease_turn = take_lease_turn();
+                }
+                guard = if lease_turn.is_some() {
+                    mac_lease_in_turn()
+                } else {
+                    mac_lease()
+                };
+                if request.exclusive && guard.is_some() {
+                    exclusive_guard = mac_claim_lock(libc::LOCK_EX);
+                }
+                view.mac_lease_free =
+                    guard.is_some() && (!request.exclusive || exclusive_guard.is_some());
+                if view.mac_lease_free
+                    && let Some(path) = &policy.legacy_lock
+                    && (!takes_lock_by_class || xcode_lock_class(command_class))
+                {
+                    legacy = try_flock(path);
+                    view.legacy_lock_free = legacy.is_some();
+                }
+                gate = crate::sched::lane_gate(&view);
+            }
         }
+        // The pool's turn is held only while nothing but the lease (or the
+        // legacy lock) stops this waiter: waiting for disk, memory or a
+        // release, it lets the pool and the release go (13.12: a merge-queue
+        // build waiting for disk held it 20 minutes).
+        if !matches!(&gate, crate::sched::Gate::Wait(why)
+            if why == "Mac build or simulator active" || why == LEGACY_WAIT)
+        {
+            drop(lease_turn.take());
+        }
+        if gate == crate::sched::Gate::Expire {
+            drop(queue);
+            eprintln!(
+                "citrus lane {}: {label} waited {:.0} min without a turn; left the lane (queue again if still needed)",
+                request.lane,
+                waited / 60.0
+            );
+            leave("expired", None, None);
+            return Ok(75);
+        }
+        let blocked: Option<String> = match &gate {
+            crate::sched::Gate::Wait(why) if !why.is_empty() => Some(why.clone()),
+            _ => None,
+        };
+        let blocked = blocked.as_deref();
         let go = first && blocked.is_none();
         let at = now();
         let ahead: Vec<String> = queue
             .entries
             .iter()
-            .filter(|entry| entry.id != id)
-            .filter(|entry| {
-                entry.started.is_some()
-                    || entry.priority > request.priority
-                    || (entry.priority == request.priority && entry.enqueued < enqueued)
-            })
+            .filter(|entry| entry.started.is_some())
+            .chain(
+                waiting_order(request.lane, &queue.entries, at)
+                    .into_iter()
+                    .take_while(|entry| entry.id != id),
+            )
             .map(|entry| {
                 format!(
                     "{} ({}{})",
@@ -927,8 +1342,16 @@ pub fn run(request: &Request) -> Result<i32> {
         queue.save()?;
         drop(queue);
         if go {
+            _mac_guard = guard;
+            _exclusive_guard = exclusive_guard;
+            drop(lease_turn.take());
             break at;
         }
+        if !first {
+            drop(lease_turn.take());
+        }
+        drop(exclusive_guard);
+        drop(guard);
         if !said && !request.quiet {
             eprintln!(
                 "citrus lane {}: waiting ({} {}): {}",
@@ -944,7 +1367,7 @@ pub fn run(request: &Request) -> Result<i32> {
         std::thread::sleep(POLL);
     };
     // Older scripts' lock: held beside the lane until they all use lanes.
-    if !gate_heavy && let Some(path) = &policy.legacy_lock {
+    if !mac && let Some(path) = &policy.legacy_lock {
         {
             let mut said = false;
             loop {
@@ -1018,6 +1441,18 @@ pub fn run(request: &Request) -> Result<i32> {
         .args(&argv[1..])
         .env("CITRUS_LANE", lanes.join(","))
         .env("CITRUS_LANE_ID", &id)
+        .env(
+            "CITRUS_MAC_EXCLUSIVE",
+            if request.exclusive || exclusive_held() {
+                "1"
+            } else {
+                ""
+            },
+        )
+        .env(
+            "CITRUS_XCODE_LOCK_HELD",
+            if legacy.is_some() { "1" } else { "" },
+        )
         .process_group(0)
         .spawn()
     {
@@ -1041,10 +1476,11 @@ pub fn run(request: &Request) -> Result<i32> {
             unsafe { libc::kill(-(child_pid as libc::pid_t), signal) };
             forwarded = signal;
         }
-        if policy.ttl > 0 && now() - started > policy.ttl as f64 {
+        let ttl = effective_ttl(request.lane, request.priority, policy.ttl);
+        if ttl > 0 && now() - started > ttl as f64 {
             eprintln!(
                 "citrus lane {}: {label} held the lane longer than its {} s; stopped",
-                request.lane, policy.ttl
+                request.lane, ttl
             );
             stop_group(child_pid);
             let _ = child.wait();
@@ -1073,6 +1509,8 @@ pub fn run(request: &Request) -> Result<i32> {
                         beat: now(),
                         note: String::new(),
                         check: check.clone(),
+                        class: class.into(),
+                        perf: request.perf,
                     });
                 }
                 let _ = queue.save();
@@ -1144,7 +1582,10 @@ pub fn states() -> Vec<LaneState> {
                     .filter(|entry| entry.started.is_some())
                     .cloned()
                     .collect(),
-                waiting: waiting_order(&entries).into_iter().cloned().collect(),
+                waiting: waiting_order(&lane, &entries, now())
+                    .into_iter()
+                    .cloned()
+                    .collect(),
                 lane,
             })
         })
@@ -1850,9 +2291,16 @@ CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --
 
 const SHIM_XCRUN: &str = r#"#!/bin/sh
 # Citrus lane shim (citrus lane install): `xcrun xcodebuild` and `xcrun simctl
-# boot` take turns in the lane mac-xcode; everything else runs directly.
+# boot` use mutually exclusive build and simulator lanes.
 case ",$CITRUS_LANE," in *,mac-xcode,*) exec /usr/bin/xcrun "$@" ;; esac
-if [ "$1" = xcodebuild ] || { [ "$1" = simctl ] && [ "$2" = boot ]; }; then
+if [ "$1" = simctl ]; then
+  case ",$CITRUS_LANE," in *,mac-sim,*) exec /usr/bin/xcrun "$@" ;; esac
+  case "$2" in
+    boot|install|launch|io|spawn)
+      CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-sim --label "xcrun $*" -- /usr/bin/xcrun "$@" ;;
+  esac
+fi
+if [ "$1" = xcodebuild ]; then
   CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --label "xcrun $*" -- /usr/bin/xcrun "$@"
 fi
 exec /usr/bin/xcrun "$@"
@@ -1938,6 +2386,113 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that take the Mac lease share one lanes directory: one at a time.
+    static MAC_LEASE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A child forked by another test holds a copy of a just-dropped lock
+    /// until it execs: give the lease a moment to come free.
+    fn lease_soon() -> Option<File> {
+        for _ in 0..50 {
+            if let Some(lease) = mac_lease() {
+                return Some(lease);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    #[test]
+    fn mac_exclusion_lasts_until_the_owner_leaves() {
+        let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        isolate();
+        let lease = lease_soon().unwrap();
+        assert!(mac_lease().is_none());
+        drop(lease);
+        assert!(lease_soon().is_some());
+    }
+
+    #[test]
+    fn exclusive_mac_lane_and_pool_claims_cannot_overlap() {
+        let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        isolate();
+        let claim = mac_pool_claim().unwrap();
+        assert!(mac_claim_lock(libc::LOCK_EX).is_none());
+        drop(claim);
+        let release = mac_claim_lock(libc::LOCK_EX).unwrap();
+        assert!(mac_pool_claim().is_none());
+        drop(release);
+        assert!(mac_pool_claim().is_some());
+    }
+
+    #[test]
+    fn only_xcode_work_in_heavy_takes_the_xcode_lock() {
+        use crate::admission::class;
+        assert!(!xcode_lock_class(class(
+            "heavy",
+            "telenok/build-mac.sh android"
+        )));
+        assert!(!xcode_lock_class(class("heavy", "cargo test -p x")));
+        assert!(!xcode_lock_class(class("heavy", "docker buildx build .")));
+        assert!(!xcode_lock_class(class("heavy", "./gradlew assembleDebug")));
+        assert!(xcode_lock_class(class(
+            "heavy",
+            "xcodebuild -scheme Telenok build"
+        )));
+        assert!(xcode_lock_class(class(
+            "heavy",
+            "bazel build //Telegram:Telegram"
+        )));
+        assert!(xcode_lock_class(class("heavy", "xcrun simctl boot X")));
+        assert!(xcode_lock_class(class("mac-xcode", "anything")));
+        assert!(!xcode_lock_class(class(
+            "heavy",
+            "telenok/emulator-session.sh telenok36 12"
+        )));
+        assert!(xcode_lock_class(class(
+            "heavy",
+            "xcrun simctl install booted App.app"
+        )));
+    }
+
+    #[test]
+    fn a_turn_holder_keeps_the_pool_off_the_mac_lease() {
+        let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let _dir = isolate();
+        let turn = take_lease_turn().expect("turn");
+        // The pool agent's way in (shared turn, then the lease) is closed.
+        assert!(mac_lease().is_none());
+        // The turn holder takes the lease.
+        let lease = mac_lease_in_turn().expect("lease");
+        drop(turn);
+        // The lease is held: nobody else takes it.
+        assert!(mac_lease().is_none());
+        drop(lease);
+        assert!(lease_soon().is_some());
+    }
+
+    #[test]
+    fn agent_check_sim_sessions_end_at_fifteen_minutes() {
+        assert_eq!(effective_ttl("mac-sim", 0, 1800), 900);
+        assert_eq!(effective_ttl("mac-sim", 0, 600), 600);
+        assert_eq!(effective_ttl("mac-sim", OWNER_BUILD, 1800), 1800);
+        assert_eq!(effective_ttl("heavy", 0, 3600), 3600);
+    }
+
+    #[test]
+    fn releases_do_not_wait_for_idle_cpu_cores() {
+        assert!(!needs_cpu_headroom(false, RELEASE));
+        assert!(needs_cpu_headroom(false, MERGE_QUEUE));
+        assert!(needs_cpu_headroom(false, 0));
+        assert!(!needs_cpu_headroom(true, 0));
+    }
+
+    #[test]
+    fn a_release_waiter_reserves_the_next_lease() {
+        assert!(waiting_release(&entry("release", RELEASE, 1.0, false)));
+        assert!(!waiting_release(&entry("release", RELEASE, 1.0, true)));
+        assert!(!waiting_release(&entry("merge", MERGE_QUEUE, 1.0, false)));
+    }
 
     #[test]
     fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
@@ -2035,6 +2590,8 @@ mod tests {
             beat: now(),
             note: String::new(),
             check: String::new(),
+            class: String::new(),
+            perf: false,
         }
     }
 
@@ -2046,11 +2603,36 @@ mod tests {
             entry("check-b", 0, 2.0, false),
             entry("release", 20, 4.0, false),
         ];
-        let order: Vec<&str> = waiting_order(&entries)
+        let order: Vec<&str> = waiting_order("mac-xcode", &entries, 5.0)
             .iter()
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(order, ["owner", "release", "check-a", "check-b"]);
+    }
+
+    #[test]
+    fn harness_heavy_aging_is_local_and_preserves_delivery_priority() {
+        let entries = vec![
+            entry("owner", OWNER_BUILD, 1799.0, false),
+            entry("old", 0, 0.0, false),
+            entry("new", 0, 1790.0, false),
+            entry("merge", MERGE_QUEUE, 1800.0, false),
+            entry("release", RELEASE, 1800.0, false),
+        ];
+        let order = |lane: &str, at| {
+            waiting_order(lane, &entries, at)
+                .into_iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        let normal = ["release", "merge", "owner", "old", "new"];
+        assert_eq!(order("heavy", 1799.0), normal);
+        assert_eq!(order("mac-xcode", 1800.0), normal);
+        assert_eq!(
+            order("heavy", 1800.0),
+            ["release", "merge", "old", "owner", "new"]
+        );
+        assert_eq!(entries[1].priority, 0);
     }
 
     #[test]
@@ -2079,6 +2661,26 @@ mod tests {
         assert_eq!(priority_name(10), "integrate");
         assert_eq!(priority_name(0), "agent-check");
         assert_eq!(priority_name(-5), "agent-check");
+    }
+
+    #[test]
+    fn owner_build_keeps_its_place_when_a_check_enters_mac_xcode() {
+        let priority = lane_priority(0, OWNER_BUILD, false);
+        let entries = [
+            entry("ordinary", 0, 1.0, false),
+            entry("owner gate", priority, 2.0, false),
+        ];
+        assert_eq!(
+            waiting_order("mac-xcode", &entries, 3.0)[0].id,
+            "owner gate"
+        );
+        assert_eq!(lane_priority(0, RELEASE, false), RELEASE);
+        // Release only from a release or a release-priority caller.
+        assert_eq!(lane_priority(RELEASE, OWNER_BUILD, false), OWNER_BUILD);
+        assert_eq!(lane_priority(RELEASE, 0, false), OWNER_BUILD);
+        assert_eq!(lane_priority(RELEASE, MERGE_QUEUE, false), MERGE_QUEUE);
+        assert_eq!(lane_priority(RELEASE, RELEASE, false), RELEASE);
+        assert_eq!(lane_priority(0, 0, true), RELEASE);
     }
 
     #[test]
@@ -2263,21 +2865,26 @@ mod tests {
     #[test]
     fn a_lane_runs_the_command_and_records_its_times() {
         isolate();
-        let code = run(&Request {
+        // Exercise the fixed priorities even when the suite itself is queued.
+        let code = run_at_priority(&Request {
             lane: "test-run",
             priority: 0,
             label: Some("true"),
             command: &["true".to_owned()],
             quiet: true,
+            perf: false,
+            exclusive: false,
         })
         .unwrap();
         assert_eq!(code, 0);
-        let code = run(&Request {
+        let code = run_at_priority(&Request {
             lane: "test-run",
             priority: 30,
             label: Some("exit 3"),
             command: &["exit 3".to_owned()],
             quiet: true,
+            perf: false,
+            exclusive: false,
         })
         .unwrap();
         assert_eq!(code, 3);

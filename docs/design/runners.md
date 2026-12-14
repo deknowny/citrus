@@ -58,16 +58,17 @@ start.
   NAME… [--url KEY=NAME]…` moves the ports named in an env file to a free
   block picked from the run id (`NAME` gets block + its position, `NAME+` is
   added when missing, and `--url` follows the port inside another value).
-- **Checks run in slot trees.** Cargo trusts source modification times and
-  bakes absolute paths into what it builds (`env!("CARGO_MANIFEST_DIR")`). A tree
-  at a new path for every run would recompile the workspace every time, and one
-  shared build directory beside such trees would reuse artifacts that point into
-  trees long gone. So an agent keeps as many slots per repository as it has check
-  slots: each is a tree at a path that never changes, with its own Cargo target
-  directories (every `/citrus-cache/cargo-target*` an image's environment names).
-  A batch claims a free slot, `git checkout`s its commit there (unchanged files
-  keep their times, so Cargo rebuilds exactly what changed) and `git clean -fdx`es
-  what the previous run left. Slots idle for two weeks are deleted.
+- **Checks run in slot trees.** The agent checks out each batch at a stable
+  path and cleans files left by the preceding run. Native checks keep the
+  slot's Cargo target directory and source modification times. Docker checks
+  use `citrus-cargo-registry`, `citrus-cargo-git` and `citrus-build-target`.
+  The target volume has one set of target directories per repository, shared
+  by its slots. A repository lease covers the container and target cleanup.
+  The agent refreshes workspace source modification times before handing the
+  shared target to a batch so Cargo rebuilds workspace artifacts that may
+  reference another slot's absolute path. Dependency artifacts can be reused.
+  Other Docker check caches live in per-repository directories in `citrus-cache`.
+  Slots idle for two weeks are deleted.
 - **A slot is the batch's until its last check ends.** The claim is a `flock`
   on `<cache>/slots/<repo>/<index>.lock`, held from the checkout until the
   batch's executor (and its containers) are gone — waiting for a lane or for
@@ -129,7 +130,9 @@ older requesters or commands that take locks outside a declared lane.
 Set `--lock-wait-seconds SECONDS` to change the queue age threshold. After
 handing the lock back, the agent can queue again once a build holds it. The agent log,
 `citrus pool` and `citrus status` show when the agent is paused, has joined the
-lock queue, or holds the lock for a batch.
+lock queue, or holds the lock for a batch. Draining lets the current batch
+finish and discards any pending handoff. A sleeping flock waiter releases
+the file as soon as the kernel grants it.
 
 ### Keeping the disk small
 
@@ -140,8 +143,9 @@ incremental data; above the total, the least recently used slots' build director
 are emptied; Docker's build cache is kept to 30 GB and images unused for three days
 are dropped. Only caches: a check that needs one rebuilds it.
 
-Docker Desktop's per-slot Cargo volumes have a separate post-run budget,
-`--cargo-target-gib` (12 GiB per volume by default). Over budget, the agent drops
+Docker check targets have a separate post-run budget, `--cargo-target-gib`
+(12 GiB per repository by default, divided among its target directories).
+Over budget, the agent drops
 incremental caches first, then whole Cargo profiles in order of last use
 (the latest access or write to a file in the profile). Cargo rebuilds evicted
 profiles on demand. This is measured in allocated blocks, and files outside
@@ -149,8 +153,8 @@ Cargo profiles are left alone.
 
 On macOS, if the filesystem containing the agent user's home directory has less
 than `--cargo-target-min-free-gib` free (32 GiB by default, 0 to disable), each
-minute the agent tries to remove one Cargo target volume from an idle slot,
-oldest slot first. The slot stays locked during either operation. Docker Desktop
+minute the agent tries to remove one legacy Cargo target volume from an idle slot,
+oldest slot first. The slot stays locked during the operation. Docker Desktop
 may take time to reclaim those blocks on the host.
 
 ### Sharing a machine with production
@@ -189,6 +193,9 @@ citrus agent [--share N] [--labels a,b] [--name NAME]   # join the pool
              [--io-mib N]                                # write bandwidth cap, halved while syncs are slow
 citrus pool                     # agents, their load, queued and running checks
 citrus pool drain NAME          # finish current checks, take no more
+citrus lane run LANE --perf -- CMD  # a measurement: the agent on this Mac starts no
+                                # new checks while CMD runs (at most 30 min); no
+                                # drain/resume by hand
 citrus run --remote             # through the pool when one is configured
                                 # (CITRUS_REMOTE=runner: the declared runner script)
 ```
@@ -224,13 +231,28 @@ queue holding admission. Queue and release commands inherit their priority
 from the requester through the pool worker. Install the agent shims on the Mac
 so native pool checks use the host lane dispatcher alongside pinned executors.
 
+The shared Mac lease gives ready release commands priority after they enter a
+local lane. A release already running is protected by its lease. A queue entry
+still going through checks does not reserve the `heavy` lane.
+
+An ordinary `citrus lane run heavy` can hand a Cargo test or Clippy check,
+Node test, or pnpm check to a free native pool slot. The command must match
+one portable check declared in the checkout root and have no declared output
+files. The pool runs the declared check against the checkout snapshot. Use
+`citrus lane run heavy --local` when the command needs the current machine or
+shell environment. An existing `citrus run --local` stays local.
+
 For a clean checkout at a commit already in its merge queue, `citrus lane run
 mac-xcode` prints the matching `citrus queue wait <id>` command. The queue
 checks the branch in its merged context.
 
 The processor checks up to three branches at a time
 (`CITRUS_QUEUE_BATCH_SIZE`). If a combined check exceeds 30 minutes it cancels
-that run and checks both halves in order. Set `CITRUS_QUEUE_SPLIT_SECONDS` on
+that run and checks both halves in order. The processor samples the run
+every two seconds and pauses this budget while the run reports `waiting`.
+The pool reports waiting again between assignments if queued checks remain
+and no worker has a claim. A claimed check still consumes time during setup
+and any internal lock waits. Set `CITRUS_QUEUE_SPLIT_SECONDS` on
 the processor to use a different limit. A value of zero disables splitting
 on time. Projects with checks requiring `macos` default to zero because cold
 Xcode builds can exceed the limit. Single-branch checks keep their own timeouts.
@@ -253,9 +275,28 @@ directory. Docker Desktop context and Buildx files can be shared separately.
 
 Run ad hoc builds, benchmarks and end-to-end tests with
 `citrus lane run heavy -- <command> [args...]`. It works outside a Citrus
-project and shares one priority queue across worktrees. On macOS it holds the
-iOS build lock and starts with at least two idle CPUs by one-minute load,
-3 GiB of available RAM, and 28 GiB free on the working and home volumes.
+project and shares one priority queue across worktrees. After 30 minutes,
+agent checks and integrations join owner builds in arrival order within
+`heavy`. Releases and merge batches stay ahead. The original priority still
+applies across lanes when acquiring the iOS lock. On macOS it holds the
+iOS build lock and needs 28 GiB free on the working and home volumes.
+Checks also need two idle CPUs by one-minute load. A release skips the CPU
+test and defers new checks in the pool and other Mac lanes. Running commands
+finish normally.
+
+On shared Macs, heavy, mac-xcode, mac-sim and pool Docker builds share
+an exclusive host lease. Before admission, Citrus samples vm_stat,
+memory_pressure -Q and vm.swapusage. Ordinary work waits below 20% free,
+while pageouts or swapouts increase, or until a valid sample is available.
+Samples span 2–30 seconds. Swap occupancy and swapins are telemetry only.
+Releases bypass memory admission and still respect exclusive leases.
+Pool concurrency estimates use 6 GiB for Docker, 5 for Swift/Bazel/Xcode,
+4 for Cargo and 3 for simulator and other heavy work. Healthy pressure
+allows the first job even when the estimate exceeds available memory.
+
+Use `citrus pool status` for current memory and oldest waits by class.
+`citrus pool metrics` exports Prometheus gauges. An empty agent label
+denotes queued pool checks. Named agents report local lane waiters.
 `citrus lane status` shows the reason for a wait.
 
 On GitHub-hosted Actions VMs, the same lane keeps its lock and priority

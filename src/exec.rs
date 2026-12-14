@@ -22,6 +22,18 @@ pub enum Mode {
     Auto,
     Local,
     Remote,
+    /// An exact native lane check already matched to a pool agent.
+    Pool,
+    /// Delivery checks prefer the pool even when they are quick.
+    PreferPool,
+}
+
+fn missing_local_platform(label: &str) -> bool {
+    match label {
+        "linux" | "macos" | "windows" => label != std::env::consts::OS,
+        "aarch64" | "x86_64" => label != std::env::consts::ARCH,
+        _ => false,
+    }
 }
 
 #[derive(Debug)]
@@ -33,6 +45,8 @@ pub struct Request {
     pub force: bool,
     /// Checks run at once locally.
     pub jobs: usize,
+    /// Override the priority inherited by the detached worker.
+    pub priority: Option<i32>,
     /// Plan for exactly these changed paths instead of the diff with the base.
     pub paths: Option<Vec<String>>,
 }
@@ -49,7 +63,127 @@ pub struct Context {
     pub board: std::cell::OnceCell<Store>,
 }
 
+/// A board listing only needs the routing and profile declarations. Keep the
+/// database live and cache only the configuration that selects it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BoardConfig {
+    version: String,
+    sources: std::collections::BTreeMap<std::path::PathBuf, String>,
+    work_board: Option<String>,
+    profiles: Vec<String>,
+    source: String,
+}
+
+impl BoardConfig {
+    fn digest(bytes: impl AsRef<[u8]>) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn current(&self, root: &std::path::Path) -> bool {
+        self.version == crate::pool::VERSION
+            && self
+                .sources
+                .contains_key(std::path::Path::new(crate::lang::hrust_config::FILE))
+            && self.work_board.as_ref().is_none_or(|schema| {
+                schema.len() <= 63
+                    && schema.starts_with("citrus_")
+                    && schema
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+            && self.sources.iter().all(|(path, digest)| {
+                path.components()
+                    .all(|p| matches!(p, std::path::Component::Normal(_)))
+                    && fs::read(root.join(path)).is_ok_and(|bytes| Self::digest(bytes) == *digest)
+            })
+    }
+
+    fn load(repo: &Repo) -> Result<Option<Self>> {
+        let state = repo.state_dir().join("board-config");
+        let cache = state.join(Self::digest(repo.root.as_os_str().as_encoded_bytes()));
+        if let Ok(bytes) = fs::read(&cache)
+            && let Ok(config) = serde_json::from_slice::<Self>(&bytes)
+            && config.current(&repo.root)
+        {
+            return Ok(Some(config));
+        }
+        let root_file = repo.root.join(crate::lang::hrust_config::FILE);
+        let loaded = if root_file.exists() {
+            crate::lang::hrust_config::load_board(&repo.root).map(Some)
+        } else {
+            crate::model::load(&repo.root)
+        };
+        let Some((project, sources)) = loaded.map_err(anyhow::Error::msg)? else {
+            return Ok(None);
+        };
+        let config = Self {
+            version: crate::pool::VERSION.to_owned(),
+            source: sources.files.first().map_or_else(
+                || "project configuration".into(),
+                |(path, _)| path.display().to_string(),
+            ),
+            sources: sources
+                .files
+                .into_iter()
+                .map(|(path, text)| (path, Self::digest(text)))
+                .collect(),
+            work_board: project.work_board,
+            profiles: project.profiles,
+        };
+        // The cache is optional. Write through a temporary file so concurrent
+        // board readers see one complete configuration.
+        let write = || -> Result<()> {
+            crate::repo::private_dir(&state)?;
+            let mut file = tempfile::NamedTempFile::new_in(&state)?;
+            serde_json::to_writer(&mut file, &config)?;
+            file.persist(&cache)?;
+            Ok(())
+        };
+        let _ = write();
+        Ok(Some(config))
+    }
+}
+
 impl Context {
+    pub fn open_board(profile: Option<String>) -> Result<Self> {
+        let mut repo = Repo::discover()?;
+        let project = BoardConfig::load(&repo)?
+            .map(|config| {
+                let requested = profile.or_else(|| {
+                    std::env::var("CITRUS_PROFILE")
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                });
+                repo.config.plan.profile = match requested {
+                    Some(name) if config.profiles.contains(&name) => Some(name),
+                    Some(name) => bail!(
+                        "no profile `{name}` in {}; declared: {}",
+                        config.source,
+                        if config.profiles.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            config.profiles.join(", ")
+                        },
+                    ),
+                    None => config.profiles.first().cloned(),
+                };
+                Ok::<_, anyhow::Error>(crate::model::Project {
+                    work_board: config.work_board,
+                    ..Default::default()
+                })
+            })
+            .transpose()?;
+        let store = Store::open(&repo.state_dir())?;
+        Ok(Self {
+            repo,
+            store,
+            manifest: Manifest::default(),
+            project,
+            board: std::cell::OnceCell::new(),
+        })
+    }
+
     /// `profile`: `--profile`; otherwise `CITRUS_PROFILE`, otherwise the
     /// project's first profile.
     pub fn open(profile: Option<String>) -> Result<Context> {
@@ -215,10 +349,7 @@ impl Context {
         (self.repo.config.receipts.snapshot_max_age_hours * 3600) as i64
     }
 
-    /// Every check passed before within a minute: not worth a pool's queue.
-    /// A check that never passed is assumed heavy.
-    /// The pending checks no agent of the pool, as it is now, can take (`pool::unservable`).
-    fn pool_cannot_take(&self, pending: &[&RunTarget]) -> Vec<String> {
+    fn pool_run_mode(&self, pending: &[&RunTarget], mode: Mode) -> &'static str {
         let services: &[crate::model::Service] = self
             .project
             .as_ref()
@@ -235,12 +366,44 @@ impl Context {
                 (decision.target.clone(), needs)
             })
             .collect();
-        crate::pool::unservable(&checks, &crate::pool::live_agents())
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        let admission = crate::pool::admission();
+        let unavailable = admission.is_err();
+        let admission = admission.unwrap_or_default();
+        let blocked = crate::pool::unservable(&checks, &admission.accepting);
+        if blocked.is_empty() {
+            return "remote";
+        }
+        let without_draining = crate::pool::unservable(&checks, &admission.draining);
+        let draining_can_take_all = blocked.iter().all(|name| !without_draining.contains(name));
+        let targets = blocked.join(", ");
+        let reason = if unavailable {
+            format!("cannot reach the pool to admit {targets}")
+        } else if draining_can_take_all {
+            format!("all pool agents that can take {targets} are draining")
+        } else {
+            format!("no agent in the pool can take {targets}")
+        };
+        if mode == Mode::Remote && draining_can_take_all {
+            eprintln!("{reason}: waiting for the explicitly requested remote run");
+            return "remote";
+        }
+        if mode != Mode::Remote
+            && let Some((check, platform)) = checks.iter().find_map(|(name, needs)| {
+                needs
+                    .iter()
+                    .find(|label| missing_local_platform(label))
+                    .map(|label| (name, label))
+            })
+        {
+            eprintln!("{reason}: waiting for the pool because {check} needs {platform}");
+            return "remote";
+        }
+        eprintln!("{reason}: running here");
+        "local"
     }
 
+    /// Every check passed before within a minute: not worth a pool's queue.
+    /// A check that never passed is assumed heavy.
     fn all_quick(&self, pending: &[&RunTarget]) -> Result<bool> {
         for decision in pending {
             match self.store.typical_seconds(&decision.target)? {
@@ -291,22 +454,17 @@ impl Context {
             }
             // A PASS of these inputs proves them wherever it ran: this
             // checkout, another worktree, another machine sharing the state.
-            let shared = self
-                .store
-                .evidence(target, "inputs", &current.value)?
-                .filter(|evidence| {
-                    evidence.result == "passed"
-                        && now().saturating_sub(evidence.created.max(0) as u64)
-                            < self.repo.receipts().max_age
-                });
-            if self.repo.receipts().valid(target, &current.value) || shared.is_some() {
+            let proof = self.store.evidence(target, "inputs", &current.value)?;
+            let shared = proof.as_ref().is_some_and(|evidence| {
+                evidence.result == "passed"
+                    && now().saturating_sub(evidence.created.max(0) as u64)
+                        < self.repo.receipts().max_age
+            });
+            if self.repo.receipts().valid(target, &current.value) || shared {
                 decision.result = "reused".into();
                 decision.reason = "inputs_unchanged".into();
-                decision.evidence_run = shared.map(|evidence| evidence.run).or(self
-                    .store
-                    .evidence(target, "inputs", &current.value)?
-                    .map(|evidence| evidence.run));
-            } else if self.store.latest_evidence(target, "inputs")?.is_some() {
+                decision.evidence_run = proof.map(|evidence| evidence.run);
+            } else if proof.is_some() || self.store.has_evidence(target, "inputs")? {
                 decision.reason = "input_changed".into();
             }
             return Ok(decision);
@@ -321,7 +479,7 @@ impl Context {
                     && now() as i64 - evidence.created < self.snapshot_max_age() =>
             {
                 decision.result = "reused".into();
-                decision.reason = if evidence.detail.starts_with("carried") {
+                decision.reason = if evidence.carried {
                     "carried_over".into()
                 } else {
                     "same_snapshot".into()
@@ -329,7 +487,7 @@ impl Context {
                 decision.evidence_run = Some(evidence.run);
             }
             Some(_) => decision.reason = "evidence_expired".into(),
-            None if self.store.latest_evidence(target, "snapshot")?.is_some() => {
+            None if self.store.has_evidence(target, "snapshot")? => {
                 decision.reason = "input_changed".into()
             }
             None => {}
@@ -352,6 +510,9 @@ impl Context {
             return Ok(existing);
         }
         let explicit = !request.targets.is_empty();
+        if request.mode == Mode::Pool && !self.uses_pool() {
+            bail!("no agent pool is configured");
+        }
         let remote_available = !self.repo.config.run.remote.is_empty() || self.uses_pool();
         if request.mode == Mode::Remote && !remote_available {
             bail!(
@@ -422,21 +583,18 @@ impl Context {
         }
         let mut mode = match request.mode {
             Mode::Local => "local",
-            Mode::Remote => "remote",
-            Mode::Auto if explicit || !remote_available || self.all_quick(&pending)? => "local",
-            Mode::Auto => "remote",
-        };
-        // A pool run of a check no live agent can take would wait for good (the queue and a
-        // release gate ask for the pool whenever it has any agent): the run stays here.
-        if mode == "remote" && self.uses_pool() {
-            let left = self.pool_cannot_take(&pending);
-            if !left.is_empty() {
-                eprintln!(
-                    "no agent in the pool can take {}: running here",
-                    left.join(", ")
-                );
-                mode = "local";
+            Mode::Remote | Mode::Pool => "remote",
+            Mode::PreferPool if self.uses_pool() => "remote",
+            Mode::Auto | Mode::PreferPool
+                if explicit || !remote_available || self.all_quick(&pending)? =>
+            {
+                "local"
             }
+            Mode::Auto | Mode::PreferPool => "remote",
+        };
+        if mode == "remote" && request.mode != Mode::Pool && self.uses_pool() && !pending.is_empty()
+        {
+            mode = self.pool_run_mode(&pending, request.mode);
         }
         let started = now();
         let id = format!("r-{}-{:04x}", compact_utc(started), random16());
@@ -472,6 +630,9 @@ impl Context {
         if pending.is_empty() {
             return Ok(run);
         }
+        if request.mode == Mode::Pool {
+            self.store.set_fact(&format!("native-lane:{id}"), "1")?;
+        }
         if request.jobs > 1 {
             self.store
                 .set_fact(&format!("jobs:{id}"), &request.jobs.to_string())?;
@@ -482,7 +643,7 @@ impl Context {
         }
         let output = OpenOptions::new().create(true).append(true).open(&log)?;
         let pid = self
-            .spawn_detached(&["worker", &id], output)
+            .spawn_with_priority(&["worker", &id], output, request.priority)
             .context("start citrus worker")?;
         self.store.set_pid(&id, pid)?;
         run.pid = Some(pid);
@@ -491,9 +652,22 @@ impl Context {
 
     /// Start this binary with `args` in its own session: it survives the caller's terminal.
     pub fn spawn_detached(&self, args: &[&str], output: fs::File) -> Result<i64> {
+        self.spawn_with_priority(args, output, None)
+    }
+
+    fn spawn_with_priority(
+        &self,
+        args: &[&str],
+        output: fs::File,
+        priority: Option<i32>,
+    ) -> Result<i64> {
         let mut command = Command::new(std::env::current_exe()?);
+        if let Some(priority) = priority {
+            command.env("CITRUS_RUN_PRIORITY", priority.to_string());
+        }
         command
             .args(args)
+            .env_remove("CITRUS_PREFER_POOL")
             .env(
                 "CITRUS_PROFILE",
                 self.repo.config.plan.profile.clone().unwrap_or_default(),
@@ -895,6 +1069,7 @@ impl Context {
                     _ => Vec::new(),
                 };
                 extra.push(("CITRUS_CHECK".to_owned(), target.target.clone()));
+                extra.push(("CITRUS_LOCAL_CHECK".to_owned(), "1".to_owned()));
                 for step in steps {
                     println!(
                         "── {}  ({})",
@@ -1743,6 +1918,36 @@ pub fn random16() -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn board_config_cache_is_invalidated_by_an_import_edit() {
+        use super::BoardConfig;
+        use std::{fs, path::PathBuf};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entry = crate::lang::hrust_config::FILE;
+        fs::write(root.join(entry), "root config").unwrap();
+        fs::write(root.join("board.hrs"), "first board").unwrap();
+        let config = BoardConfig {
+            version: crate::pool::VERSION.into(),
+            sources: [
+                (PathBuf::from(entry), BoardConfig::digest("root config")),
+                (
+                    PathBuf::from("board.hrs"),
+                    BoardConfig::digest("first board"),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            work_board: Some("citrus_test".into()),
+            profiles: vec![],
+            source: entry.into(),
+        };
+        assert!(config.current(root));
+        fs::write(root.join("board.hrs"), "other board").unwrap();
+        assert!(!config.current(root));
+    }
+
     use super::*;
 
     #[test]

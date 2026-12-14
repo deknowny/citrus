@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub const VERSION: &str = env!("CITRUS_COMMIT");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// An agent silent this long has stopped; its checks go back to the queue.
-const STALE_SECONDS: i64 = 60;
+pub(crate) const STALE_SECONDS: i64 = 60;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// Set by SIGTERM/SIGINT: the agent hands its checks back and leaves.
@@ -71,44 +71,34 @@ pub fn url() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether the configured pool can take work now: it answers and an agent has reported in the last
-/// ninety seconds. Anything else (no pool, unreachable, certificate refused, no agents) is false, so
-/// callers fall back to running here instead of failing on a pool nobody serves.
-pub fn has_live_agent() -> bool {
-    let Some(url) = url() else {
-        return false;
-    };
-    let Ok(mut client) = connect(&url) else {
-        return false;
-    };
-    client
-        .query_one(
-            "select count(*) from citrus.agents
-             where state <> 'gone' and seen > now() - make_interval(secs => 90)",
-            &[],
-        )
-        .map(|row| row.get::<_, i64>(0) > 0)
-        .unwrap_or(false)
+/// An agent as admission sees it: labels, container labels, declined check patterns.
+type AgentLabels = (Vec<String>, Vec<String>, Vec<String>);
+
+#[derive(Default)]
+pub struct Admission {
+    pub accepting: Vec<AgentLabels>,
+    pub draining: Vec<AgentLabels>,
 }
 
-/// What each agent seen in the last ninety seconds offers: its labels (a check run natively) and
-/// its container labels (a check run in the run's image). Empty without a pool or when it does not
-/// answer.
-pub fn live_agents() -> Vec<(Vec<String>, Vec<String>)> {
-    let Some(url) = url() else {
-        return Vec::new();
-    };
-    let Ok(mut client) = connect(&url) else {
-        return Vec::new();
-    };
-    client
-        .query(
-            "select labels, container from citrus.agents
-             where state <> 'gone' and seen > now() - make_interval(secs => 90)",
-            &[],
-        )
-        .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
-        .unwrap_or_default()
+/// A busy agent still accepts new work into the queue. A draining one only finishes
+/// the jobs it has already claimed.
+pub fn admission() -> Result<Admission> {
+    let mut client = connect(&url().context("no pool configured")?)?;
+    let rows = client.query(
+        "select labels, container, state, decline from citrus.agents
+         where state in ('ready', 'draining', 'gone') and seen > now() - make_interval(secs => 90)",
+        &[],
+    )?;
+    let mut admission = Admission::default();
+    for row in rows {
+        let labels = (row.get(0), row.get(1), row.get(3));
+        if row.get::<_, &str>(2) == "draining" {
+            admission.draining.push(labels);
+        } else {
+            admission.accepting.push(labels);
+        }
+    }
+    Ok(admission)
 }
 
 /// Whether an agent offering `labels` natively or `container` in an image can take a check that
@@ -118,21 +108,79 @@ pub fn agent_fits(needs: &[String], labels: &[String], container: &[String]) -> 
     within(labels) || (!container.is_empty() && within(container))
 }
 
+/// A recent, idle native slot can run this check without an image.
+pub fn has_free_native_slot(needs: &[String]) -> bool {
+    let Some(url) = url() else { return false };
+    let Ok(mut client) = connect(&url) else {
+        return false;
+    };
+    client
+        .query_one(
+            "select exists (select 1 from citrus.agents
+             where state = 'ready' and seen > now() - make_interval(secs => 60)
+             and running < slots and labels @> $1::text[])",
+            &[&needs],
+        )
+        .is_ok_and(|row| row.get::<_, bool>(0))
+}
+
+pub fn native_check_tool(command: &[String]) -> Option<&'static str> {
+    match command {
+        [tool, sub, ..] if tool == "cargo" && matches!(sub.as_str(), "test" | "clippy") => {
+            Some("rust")
+        }
+        [tool, sub, ..] if tool == "node" && sub == "--test" => Some("node"),
+        [tool, sub, ..] if tool == "pnpm" && sub == "test" => Some("pnpm"),
+        [tool, sub, script, ..]
+            if tool == "pnpm"
+                && sub == "run"
+                && matches!(
+                    script.split(':').next(),
+                    Some("test" | "lint" | "check" | "typecheck" | "build")
+                ) =>
+        {
+            Some("pnpm")
+        }
+        _ => None,
+    }
+}
+
 /// The checks (name, requirements) no agent in `agents` can take: a pool run of them would wait
 /// for an agent that is not there (a `macos` check of a fork while the pool has only Linux).
-pub fn unservable<'a>(
-    checks: &'a [(String, Vec<String>)],
-    agents: &[(Vec<String>, Vec<String>)],
-) -> Vec<&'a str> {
+pub fn unservable<'a>(checks: &'a [(String, Vec<String>)], agents: &[AgentLabels]) -> Vec<&'a str> {
     checks
         .iter()
-        .filter(|(_, needs)| {
-            !agents
-                .iter()
-                .any(|(labels, container)| agent_fits(needs, labels, container))
+        .filter(|(name, needs)| {
+            !agents.iter().any(|(labels, container, decline)| {
+                agent_fits(needs, labels, container)
+                    && !decline.iter().any(|pattern| like_match(pattern, name))
+            })
         })
         .map(|(name, _)| name.as_str())
         .collect()
+}
+
+/// SQL `LIKE` (`%`, `_`), as the claim query applies `--decline`.
+pub fn like_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '_' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '%' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(at) = star {
+            i = at + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '%')
 }
 
 /// Checks of open runs at `min_priority` or above still waiting for a slot; 0 without a pool.
@@ -202,7 +250,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 13;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -276,6 +324,8 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
+        alter table citrus.agents add column if not exists resources jsonb;
+        alter table citrus.jobs add column if not exists resource_class text;
         alter table citrus.agents add column if not exists lock_status text not null default '';
         alter table citrus.events add column if not exists tx xid8 not null default pg_current_xact_id();
         create index if not exists events_by_run on citrus.events (run, id);
@@ -320,6 +370,9 @@ fn migrate(client: &mut Client) -> Result<()> {
                   where j.result = 'passed' and j.seconds is not null
                   group by 1, 2) m
             where d.repo = m.repo and d.check_name = m.check_name and d.longest_at is null;
+        -- Checks an agent never takes (`--decline`, SQL like patterns): a
+        -- requester treats a check every live agent declines as unservable.
+        alter table citrus.agents add column if not exists decline text[] not null default '{}';
         create table if not exists citrus.meta (version integer not null);
         delete from citrus.meta;
         insert into citrus.meta (version) values (SCHEMA_VERSION);
@@ -373,7 +426,7 @@ const HUNG_LANE_MARGIN_SECONDS: f64 = 300.0;
 /// How long a check may run before it counts as hung: `typical` its smoothed
 /// duration, `longest` its longest recent pass, `lane_ttl` the time limit of a
 /// lane it holds (0: none). `scale` shrinks the fixed margins (tests only).
-fn hung_limit(typical: f64, longest: f64, lane_ttl: u64, scale: f64) -> f64 {
+pub(crate) fn hung_limit(typical: f64, longest: f64, lane_ttl: u64, scale: f64) -> f64 {
     let mut limit = (typical * HUNG_FACTOR)
         .max(typical + HUNG_MARGIN_SECONDS * scale)
         .max(longest * HUNG_LONGEST_FACTOR)
@@ -639,12 +692,14 @@ pub fn run(
         redact(&url)
     ))?;
     let (repo, commit, refname) = snapshot(&context.repo, id)?;
+    let native_lane = context.store.fact(&format!("native-lane:{id}"))?.is_some();
     let image = context
         .repo
         .config
         .run
         .image
         .as_ref()
+        .filter(|_| !native_lane)
         .map(serde_json::to_value)
         .transpose()?;
     let profile = context.repo.config.plan.profile.clone().unwrap_or_default();
@@ -688,21 +743,38 @@ pub fn run(
             &[&id, &repo, &commit, &refname, &VERSION, &profile, &image, &crate::exec::agent(), &prepare, &priority, &build_locks],
         )?;
         for check in checks {
-            let needs = context
+            let mut needs = context
                 .manifest
                 .targets
                 .get(check)
                 .map(|target| requirements(target, services))
                 .unwrap_or_default();
+            if native_lane
+                && let Some(target) = context.manifest.targets.get(check)
+                && let [step] = target.steps.as_slice()
+                && let crate::model::Work::Process { argv, .. } = &step.work
+                && let Some(tool) = native_check_tool(argv)
+            {
+                needs.push(tool.to_owned());
+            }
             let outputs = context
                 .manifest
                 .targets
                 .get(check)
                 .map(|target| target.outputs.clone())
                 .unwrap_or_default();
+            let class = context.manifest.targets.get(check).map(|target| {
+                let mut words = target.resources.clone();
+                for step in &target.steps {
+                    if let crate::model::Work::Process { argv, .. } = &step.work {
+                        words.extend(argv.iter().cloned());
+                    }
+                }
+                crate::admission::class("heavy", &words.join(" "))
+            });
             tx.execute(
-                "insert into citrus.jobs (run, check_name, requires, outputs) values ($1, $2, $3, $4)",
-                &[&id, check, &needs, &outputs],
+                "insert into citrus.jobs (run, check_name, requires, outputs,resource_class) values ($1, $2, $3, $4,$5)",
+                &[&id, check, &needs, &outputs,&class],
             )?;
         }
         tx.execute("select pg_notify('citrus_jobs', $1)", &[&id])?;
@@ -792,6 +864,7 @@ fn follow(
     // Every transaction below the snapshot's xmin has ended: lines of
     // transactions in [cursor, xmin) are final and read once, in order.
     let mut cursor = "0".to_owned();
+    let mut assigned = false;
     let mut checked = Instant::now() - Duration::from_secs(60);
     loop {
         let horizon: String = client
@@ -802,7 +875,10 @@ fn follow(
              where run = $1 and tx >= $2::text::xid8 and tx < $3::text::xid8 order by tx, id",
             &[&id, &cursor, &horizon],
         )? {
-            on_line(row.get(0))?;
+            let line: String = row.get(0);
+            // A short assignment can start and finish between two polls.
+            assigned |= line == "CITRUS_RUNNING";
+            on_line(line)?;
         }
         cursor = horizon;
         if checked.elapsed() >= Duration::from_secs(5) {
@@ -836,12 +912,19 @@ fn follow(
                 return Ok(3);
             }
         }
-        let open: i64 = client
-            .query_one(
-                "select count(*) from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
-                &[&id],
-            )?
-            .get(0);
+        let jobs = client.query_one(
+            "select count(*), count(*) filter (where state = 'claimed')
+             from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
+            &[&id],
+        )?;
+        let open: i64 = jobs.get(0);
+        let claimed: i64 = jobs.get(1);
+        // Execute emits CITRUS_RUNNING for each batch. Restore waiting
+        // between batches only after the last concurrent worker lets go.
+        if assigned && claimed == 0 && open > 0 {
+            on_line(format!("CITRUS_WAIT pool · {open} checks queued"))?;
+        }
+        assigned = claimed > 0;
         if open == 0 {
             // Lines written after the last check settled.
             // Agents settle a check after its lines commit: nothing is in flight.
@@ -947,6 +1030,7 @@ pub struct AgentRow {
     pub budget: f32,
     pub throttle: String,
     pub lock_status: String,
+    pub resources: Option<crate::admission::Status>,
     pub version: String,
     pub seen_seconds: f64,
 }
@@ -956,6 +1040,7 @@ pub struct Overview {
     pub pool: String,
     pub agents: Vec<AgentRow>,
     pub queued: i64,
+    pub waits: crate::admission::Waits,
     pub running: Vec<(String, String, String)>,
 }
 
@@ -965,8 +1050,9 @@ pub fn overview() -> Result<Overview> {
     let agents = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
-                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status
-             from citrus.agents order by name",
+                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
+             from citrus.agents
+             where state <> 'gone' or seen > now() - interval '1 day' order by name",
             &[],
         )?
         .iter()
@@ -985,6 +1071,8 @@ pub fn overview() -> Result<Overview> {
             budget: row.get(11),
             throttle: row.get(12),
             lock_status: row.get(13),
+            resources: row.get::<_, Option<serde_json::Value>>(14)
+                .and_then(|v| serde_json::from_value(v).ok()),
         })
         .collect();
     let queued: i64 = client
@@ -1002,7 +1090,28 @@ pub fn overview() -> Result<Overview> {
         .iter()
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect();
+    let waits = client
+        .query(
+            &format!(
+                "select {JOB_CLASS},count(*),extract(epoch from now()-min(r.created))::float8
+        from citrus.jobs j join citrus.runs r on r.id=j.run
+        where j.state='queued' and r.state='open' group by 1"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|r| {
+            (
+                r.get(0),
+                crate::admission::Wait {
+                    count: r.get(1),
+                    oldest_seconds: r.get(2),
+                },
+            )
+        })
+        .collect();
     Ok(Overview {
+        waits,
         pool: redact(&url),
         agents,
         queued,
@@ -1082,6 +1191,7 @@ pub struct LockedHeadroom {
 }
 
 impl LockedHeadroom {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn allows(self, cpus: usize, load: Option<f64>, free_gib: Option<u64>) -> bool {
         load.is_some_and(|load| {
             load.is_finite() && load >= 0.0 && cpus as f64 - load >= f64::from(self.idle_cpus)
@@ -1110,8 +1220,7 @@ pub(crate) fn available_memory_gib() -> Option<u64> {
     vm_stat_available_gib(std::str::from_utf8(&output.stdout).ok()?)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn vm_stat_available_gib(stats: &str) -> Option<u64> {
+pub(crate) fn vm_stat_available_gib(stats: &str) -> Option<u64> {
     let page_size = stats
         .lines()
         .next()?
@@ -1302,10 +1411,12 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
     }
     let mut client = connect(&url)?;
     client.execute(
-        "insert into citrus.agents (name, labels, container, cpus, share, slots, version, state, running, seen, started)
-         values ($1, $2, $3, $4, $5, $6, $7, 'ready', 0, now(), now())
+        "insert into citrus.agents (name, labels, container, cpus, share, slots, version, state, running, seen, started, decline)
+         values ($1, $2, $3, $4, $5, $6, $7, 'ready', 0, now(), now(), $8)
          on conflict (name) do update set labels = $2, container = $3, cpus = $4, share = $5,
-             slots = $6, version = $7, running = 0, seen = now(), started = now(), lock_status = ''",
+             slots = $6, version = $7, running = 0, seen = now(), started = now(), lock_status = '',
+             state = case when citrus.agents.state = 'gone' then 'ready' else citrus.agents.state end,
+             decline = $8",
         &[
             &machine.name,
             &machine.labels,
@@ -1314,6 +1425,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             &(share as i32),
             &(slots as i32),
             &VERSION,
+            &machine.decline,
         ],
     )?;
     eprintln!(
@@ -1502,7 +1614,8 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             while !stop.load(Ordering::SeqCst) {
                 let rows = client.query(
                     "update citrus.agents set seen = now(), load = $2, running = $3,
-                            budget = $4, throttle = $5
+                            budget = $4, throttle = $5, resources=$6,
+                            state = case when state = 'gone' then 'ready' else state end
                      where name = $1 returning state",
                     &[
                         &name,
@@ -1510,6 +1623,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                         &(running.load(Ordering::SeqCst) as i32),
                         &(budget.load(Ordering::SeqCst) as f32 / 1000.0),
                         &throttle.lock().unwrap().to_string(),
+                        &crate::admission::status(),
                     ],
                 )?;
                 let state: String = rows.first().map(|row| row.get(0)).unwrap_or_default();
@@ -1559,12 +1673,18 @@ fn serve(
     client.batch_execute("listen citrus_jobs")?;
     let free = Arc::new(AtomicUsize::new(machine.slots));
     let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // Each batch: its thread, its name, whether it is the agent's own lock turn.
+    let mut workers: Vec<(std::thread::JoinHandle<()>, String, bool)> = Vec::new();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
+    let mut handoff_batch: Option<String> = None;
+    // A turn on the Mac lease for Docker work that waited behind lane holders.
+    let mut mac_turn = LockHandoff::default();
+    let mut mac_turn_batch: Option<String> = None;
     let mut lock_status = String::new();
     let mut disk_waiting = false;
+    let mut trimmed = Instant::now() - Duration::from_secs(3600);
     // A check that uses a lane protected by one of these locks could wait
     // for the agent itself. Older requesters can be excluded by check name.
     let mut handoff_filter = ClaimFilter {
@@ -1581,9 +1701,25 @@ fn serve(
             .cloned()
             .collect(),
         defer_macos: false,
+        classes: None,
     };
     let mut normal_filter = ClaimFilter {
         decline: machine.decline.clone(),
+        ..ClaimFilter::default()
+    };
+    // Queued work that needs the lock and waited past --lock-wait-seconds.
+    let mut lock_work_filter = ClaimFilter {
+        min_age: options.lock_wait_seconds,
+        build_locks: handoff_filter.build_locks.clone(),
+        decline: handoff_filter.decline.clone(),
+        defer_macos: false,
+        classes: Some(crate::sched::LOCK_CLASSES.to_vec()),
+    };
+    // Docker work that waited behind lane holders for a Mac lease turn.
+    let mut docker_turn_filter = ClaimFilter {
+        min_age: crate::sched::TURN_WAIT_SECONDS,
+        decline: machine.decline.clone(),
+        classes: Some(vec!["docker"]),
         ..ClaimFilter::default()
     };
     // Batch names must not repeat after a restart of the agent: the state schema
@@ -1598,7 +1734,7 @@ fn serve(
     ));
     let mut batches = 0usize;
     let result = loop {
-        workers.retain(|worker| !worker.is_finished());
+        workers.retain(|(worker, _, _)| !worker.is_finished());
         running.store(
             machine.slots - free.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -1617,27 +1753,48 @@ fn serve(
             eprintln!("citrus agent {}: stopped", machine.name);
             break Ok(0);
         }
-        // Drained: connected, taking no work until `citrus pool resume`.
-        if draining.load(Ordering::SeqCst) {
-            handoff.discard_ready();
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        }
-        if handoff.running && workers.is_empty() {
+        let alive_batch = |batch: &Option<String>| {
+            workers
+                .iter()
+                .any(|(_, name, _)| Some(name) == batch.as_ref())
+        };
+        if handoff.running && !alive_batch(&handoff_batch) {
             handoff.running = false;
+            handoff_batch = None;
             handoff.released = Some(Instant::now());
             eprintln!(
                 "citrus agent {}: released the build lock after one batch",
                 machine.name
             );
-            set_lock_status(client, machine, &mut lock_status, String::new())?;
         }
-        // Let the waiting lane take the lock before looking for the next turn.
-        // After this grace period we only queue again if a build holds the lock.
-        if handoff.running
-            || handoff
-                .released
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        if mac_turn.running && !alive_batch(&mac_turn_batch) {
+            mac_turn.running = false;
+            mac_turn_batch = None;
+            mac_turn.released = Some(Instant::now());
+            eprintln!(
+                "citrus agent {}: released the Mac lease after one Docker batch",
+                machine.name
+            );
+        }
+        // A drained agent can finish a batch but cannot use another turn.
+        // Settle a finished lease above even if resume never comes.
+        if draining.load(Ordering::SeqCst) {
+            handoff.cancel_pending();
+            mac_turn.cancel_pending();
+            if !handoff.running {
+                set_lock_status(client, machine, &mut lock_status, String::new())?;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        // Without Mac classes (any check may need the lock) the agent lets
+        // the waiting lane take the lock after its own turn, as before: no
+        // claims while its lock batch runs or within a second after it.
+        if !crate::admission::managed()
+            && (handoff.running
+                || handoff
+                    .released
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1)))
         {
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -1645,38 +1802,39 @@ fn serve(
         // A batch never starts on a disk that cannot hold it: a full disk
         // fails checks with errors that look like their own (an aborted
         // transaction), so the agent waits, trims and says why instead.
-        if let Some(short) = disk_short(&machine.cache, disk_waiting) {
+        let short = disk_short(&machine.cache, disk_waiting);
+        if let Some(short) = &short {
             handoff.discard_ready();
-            let status = if options.pause_while_locked.iter().any(|path| held(path)) {
-                "flock handoff deferred while disk is low".into()
-            } else {
-                String::new()
-            };
-            set_lock_status(client, machine, &mut lock_status, status)?;
+            mac_turn.discard_ready();
             if !disk_waiting {
                 eprintln!(
                     "citrus agent {}: {short}; trimming caches, taking no checks",
                     machine.name
-                );
-                let _ = client.execute(
-                    "update citrus.agents set throttle = $2 where name = $1",
-                    &[&machine.name, &short],
                 );
                 disk_waiting = true;
             }
             if workers.is_empty() {
                 remove_leftovers(&BTreeSet::new());
             }
-            trim_caches(machine);
-            std::thread::sleep(Duration::from_secs(10));
-            continue;
-        }
-        if disk_waiting {
+        } else if disk_waiting {
             eprintln!("citrus agent {}: disk has room again", machine.name);
             disk_waiting = false;
         }
+        let mac = crate::admission::managed();
+        // Without Mac classes any aged work may need the lock (`agent_turn`).
+        lock_work_filter.classes = mac.then(|| crate::sched::LOCK_CLASSES.to_vec());
+        let memory = crate::admission::sample();
+        let release_waiting = if mac {
+            crate::lanes::release_waiting_label()?
+        } else {
+            None
+        };
+        // A turn on the Xcode lock (work that needs it) or on the Mac lease
+        // (Docker work) came through: one batch of that work goes first.
         let mut lease = Vec::new();
-        if let Some((path, result)) = handoff.ready() {
+        if short.is_none()
+            && let Some((path, result)) = handoff.ready()
+        {
             match result
                 .and_then(|file| acquire_other_locks(&options.pause_while_locked, &path, file))
             {
@@ -1693,8 +1851,28 @@ fn serve(
                 handoff.released = Some(Instant::now());
             }
         }
+        let mut turn_file = None;
+        if short.is_none()
+            && let Some((path, result)) = mac_turn.ready()
+        {
+            match result {
+                Ok(file) => turn_file = Some(file),
+                Err(error) => eprintln!(
+                    "citrus agent {}: {}: {error:#}",
+                    machine.name,
+                    path.display()
+                ),
+            }
+            if turn_file.is_none() {
+                mac_turn.released = Some(Instant::now());
+            }
+        }
+        // While the agent's own lock batch runs, the lock is in use by it.
         let locked = if lease.is_empty() {
-            options.pause_while_locked.iter().find(|path| held(path))
+            options
+                .pause_while_locked
+                .iter()
+                .find(|path| handoff.running || held(path))
         } else {
             None
         };
@@ -1702,11 +1880,87 @@ fn serve(
             cfg!(target_os = "macos") && !matches!(crate::queue::priority_backlog(), Ok(None));
         handoff_filter.defer_macos = delivery_backlog;
         normal_filter.defer_macos = delivery_backlog;
-        if let Some(path) = locked
-            && handoff.pending.is_none()
-            && workers.is_empty()
-            && allowed.load(Ordering::SeqCst) > 0
-            && aged_work(client, machine, &handoff_filter)?
+        lock_work_filter.defer_macos = delivery_backlog;
+        docker_turn_filter.defer_macos = delivery_backlog;
+        let free_now = free.load(Ordering::SeqCst);
+        // The Docker executor builds its image outside the interactive shims.
+        // Reserve before claiming and keep the descriptor through the batch.
+        let mut mac_guard = if mac && free_now > 0 && turn_file.is_none() && short.is_none() {
+            crate::lanes::mac_lease()
+        } else {
+            None
+        };
+        let grace = |released: Option<Instant>| {
+            released.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        };
+        let handoff_busy = handoff.pending.is_some() || handoff.running || grace(handoff.released);
+        let turn_busy = mac_turn.pending.is_some() || mac_turn.running || grace(mac_turn.released);
+        let aged_lock_work = locked.is_some()
+            && !handoff_busy
+            && short.is_none()
+            && aged_work(client, machine, &lock_work_filter)?;
+        let lease_holder = if mac && mac_guard.is_none() && turn_file.is_none() {
+            crate::lanes::mac_lease_holder()
+        } else {
+            None
+        };
+        let aged_docker_work = mac
+            && mac_guard.is_none()
+            && turn_file.is_none()
+            && !turn_busy
+            && short.is_none()
+            && aged_work(client, machine, &docker_turn_filter)?;
+        let pool_claim = mac.then(crate::lanes::mac_pool_claim).flatten();
+        let exclusive_holder = (mac && pool_claim.is_none()).then(|| {
+            lease_holder
+                .clone()
+                .unwrap_or_else(|| "Mac workspace".to_owned())
+        });
+        let view = crate::sched::AgentView {
+            mac,
+            cpus: machine.cpus,
+            slots: machine.slots,
+            free: free_now,
+            allowed: allowed.load(Ordering::SeqCst),
+            disk_short: short.clone(),
+            heavy_disk_waiting: mac && crate::lanes::heavy_disk_waiting(),
+            disk_free_gib: crate::disk::free_bytes(&machine.cache).map(|bytes| bytes >> 30),
+            release_waiting,
+            memory: memory.as_ref().map(crate::sched::Memory::of),
+            lock_held: locked.map(|path| path.display().to_string()),
+            pause_paths: options
+                .pause_while_locked
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            lease: !lease.is_empty(),
+            handoff_pending: handoff_busy,
+            workers_lock_lane: workers.iter().map(|(_, _, own)| *own).collect(),
+            headroom: options
+                .locked_headroom
+                .map(|headroom| (headroom.idle_cpus, headroom.free_gib)),
+            load: load_average(),
+            free_memory_gib: available_memory_gib(),
+            mac_lease: mac_guard.is_some() || turn_file.is_some(),
+            mac_lease_holder: lease_holder,
+            mac_turn_pending: turn_busy,
+            aged_lock_work,
+            aged_docker_work,
+            perf_holder: crate::lanes::perf_holder(),
+            exclusive_holder,
+        };
+        let turn = crate::sched::agent_turn(&view);
+        if turn.cancel_turns {
+            handoff.cancel_pending();
+            mac_turn.cancel_pending();
+        }
+        if turn.trim && trimmed.elapsed() >= Duration::from_secs(60) {
+            trimmed = Instant::now();
+            trim_caches(machine);
+        }
+        if turn.queue_lock
+            && let Some(path) = locked
             && let Err(error) = handoff.enqueue(path)
         {
             eprintln!(
@@ -1716,66 +1970,72 @@ fn serve(
             );
             handoff.released = Some(Instant::now());
         }
-        if let Some((path, _)) = &handoff.pending {
-            set_lock_status(
-                client,
-                machine,
-                &mut lock_status,
-                format!(
-                    "queued for flock on {} (pool work waited {}s)",
-                    path.display(),
-                    options.lock_wait_seconds
-                ),
-            )?;
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-        if let Some(path) = locked
-            && !options.locked_headroom.is_some_and(|headroom| {
-                workers.is_empty()
-                    && headroom.allows(machine.cpus, load_average(), available_memory_gib())
-            })
+        if turn.queue_mac_turn
+            && let Err(error) = mac_turn.enqueue(&crate::lanes::root().join("mac.admission"))
         {
-            set_lock_status(
-                client,
-                machine,
-                &mut lock_status,
-                format!("paused while {} is held", path.display()),
-            )?;
-            std::thread::sleep(Duration::from_secs(5));
+            eprintln!(
+                "citrus agent {}: could not queue for the Mac lease: {error:#}",
+                machine.name
+            );
+            mac_turn.released = Some(Instant::now());
+        }
+        let status = if !lease.is_empty() {
+            format!(
+                "holding {} for one batch of the work that waited for it",
+                options
+                    .pause_while_locked
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else if turn_file.is_some() {
+            "holding the Mac lease for one Docker batch".to_owned()
+        } else {
+            turn.status.clone()
+        };
+        set_lock_status(client, machine, &mut lock_status, status)?;
+        if short.is_some() {
+            std::thread::sleep(Duration::from_secs(10));
             continue;
         }
-        if lease.is_empty() {
-            set_lock_status(client, machine, &mut lock_status, String::new())?;
+        if !turn.keep_mac_lease {
+            mac_guard = None;
         }
-        let free_now = free.load(Ordering::SeqCst);
-        // The governor lowers how many checks run at once beside production.
-        let in_use = machine.slots - free_now;
-        let mut limit = free_now.min(allowed.load(Ordering::SeqCst).saturating_sub(in_use));
-        if locked.is_some() {
-            limit = limit.min(1);
-        }
-        // Reserve the last slot for delivery, including queue runs submitted by older clients.
-        let reserved = machine.slots > 1 && free_now == 1;
-        let claimed = if limit > 0 {
+        let filter = if !lease.is_empty() {
+            &mut handoff_filter
+        } else {
+            &mut normal_filter
+        };
+        filter.classes = if turn_file.is_some() {
+            Some(vec!["docker"])
+        } else {
+            turn.classes.clone()
+        };
+        let claimed = if turn.limit > 0 {
             claim(
                 client,
                 machine,
-                limit,
-                if reserved { 10 } else { i32::MIN },
-                locked.is_some(),
-                if lease.is_empty() {
-                    &normal_filter
-                } else {
-                    &handoff_filter
-                },
+                turn.limit,
+                turn.min_priority,
+                turn.low_priority,
+                filter,
             )?
         } else {
             None
         };
+        drop(pool_claim);
         if let Some((run, checks)) = claimed {
-            if !lease.is_empty() {
+            if !run.docker_lease {
+                mac_guard = None;
+            }
+            free.fetch_sub(checks.len(), Ordering::SeqCst);
+            batches += 1;
+            let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
+            let own_lock = !lease.is_empty();
+            if own_lock {
                 handoff.running = true;
+                handoff_batch = Some(batch.clone());
                 let paths = options
                     .pause_while_locked
                     .iter()
@@ -1789,33 +2049,46 @@ fn serve(
                     format!("holding {paths} for {} ({})", run.id, checks.join(", ")),
                 )?;
             }
-            free.fetch_sub(checks.len(), Ordering::SeqCst);
-            batches += 1;
-            let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
+            if turn_file.is_some() {
+                mac_turn.running = true;
+                mac_turn_batch = Some(batch.clone());
+            }
             ACTIVE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(batch.clone());
             let (url, machine) = (url.to_owned(), machine.clone());
             let (free, fatal) = (free.clone(), fatal.clone());
-            workers.push(std::thread::spawn(move || {
-                let result = work(&url, &machine, &run, &checks, &batch, &free);
-                drop(lease);
-                ACTIVE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&batch);
-                if let Err(error) = result {
-                    *fatal.lock().unwrap() = Some(format!("{error:#}"));
-                }
-            }));
+            let name = batch.clone();
+            workers.push((
+                std::thread::spawn(move || {
+                    let result = work(&url, &machine, &run, &checks, &batch, &free);
+                    drop(lease);
+                    drop(turn_file);
+                    drop(mac_guard);
+                    ACTIVE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&batch);
+                    if let Err(error) = result {
+                        *fatal.lock().unwrap() = Some(format!("{error:#}"));
+                    }
+                }),
+                name,
+                own_lock,
+            ));
             idle_since = Instant::now();
             continue;
         }
+        drop(mac_guard);
         if !lease.is_empty() {
             handoff.released = Some(Instant::now());
             drop(lease);
         }
+        if turn_file.take().is_some() {
+            mac_turn.released = Some(Instant::now());
+        }
+        let limit = turn.limit;
         if workers.is_empty()
             && let Some(limit) = options.idle_exit
             && idle_since.elapsed() >= Duration::from_secs(limit)
@@ -1829,7 +2102,7 @@ fn serve(
         while client.notifications().iter().next()?.is_some() {}
     };
     // STOP kills the executors; their checks go back to the queue.
-    for worker in workers {
+    for (worker, _, _) in workers {
         let _ = worker.join();
     }
     running.store(0, Ordering::SeqCst);
@@ -2039,6 +2312,14 @@ impl LockHandoff {
         self.pending.take().map(|(path, _)| (path, result))
     }
 
+    fn cancel_pending(&mut self) {
+        // Drop the receiver now. If the flock thread is still asleep, its
+        // send will release the file immediately when the syscall returns.
+        if self.pending.take().is_some() {
+            self.released = Some(Instant::now());
+        }
+    }
+
     fn discard_ready(&mut self) {
         if self.ready().is_some() {
             self.released = Some(Instant::now());
@@ -2127,7 +2408,14 @@ struct RunRow {
     prepare: Vec<String>,
     priority: i32,
     low_priority: bool,
+    docker_lease: bool,
 }
+
+// Older requesters have no class. Keep their images and platform
+// requirements subject to the same admission policy.
+const JOB_CLASS: &str = "case when r.image is not null or 'docker'=any(j.requires) then 'docker'
+ when j.resource_class in ('sim','swift') then j.resource_class
+ when 'macos'=any(j.requires) then 'swift' else coalesce(j.resource_class,'heavy') end";
 
 // Keep eligibility identical when looking for aged work and claiming it.
 const CLAIM_FITS: &str = "(case when r.image is null then j.requires <@ $1::text[]
@@ -2139,6 +2427,7 @@ struct ClaimFilter {
     build_locks: Vec<String>,
     decline: Vec<String>,
     defer_macos: bool,
+    classes: Option<Vec<&'static str>>,
 }
 
 fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Result<bool> {
@@ -2147,8 +2436,9 @@ fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Re
           where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
             and not (j.check_name like any($5::text[])) and r.created <= now() - make_interval(secs => $6)
             and not (r.build_locks && $7::text[])
-            and (not $8 or r.priority >= 10 or not ('macos' = any(j.requires))))"),
-        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks, &filter.defer_macos],
+            and (not $8 or r.priority >= 10 or not ('macos' = any(j.requires)))
+            and ($9::text[] is null or ({JOB_CLASS})=any($9)))"),
+        &[&machine.labels, &machine.container, &machine.docker, &(machine.native || !machine.docker), &filter.decline, &f64::from(filter.min_age), &filter.build_locks, &filter.defer_macos, &filter.classes],
     )?.get(0))
 }
 
@@ -2161,24 +2451,30 @@ fn claim(
     low_priority: bool,
     filter: &ClaimFilter,
 ) -> Result<Option<(RunRow, Vec<String>)>> {
+    // Older clients submit release gates at 20. Match lane admission
+    // both when filtering under pressure and when sorting the backlog.
+    // Waiting work ages up to just below the merge queue (`sched::effective_priority`).
+    let priority = crate::sched::effective_priority_sql();
     let query = format!(
         "with oldest as (
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
-             where j.state = 'queued' and r.state = 'open' and r.priority >= $7 and {CLAIM_FITS}
+             where j.state = 'queued' and r.state = 'open' and ({priority}) >= $7 and {CLAIM_FITS}
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
+               and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
-             order by r.priority desc, r.created limit 1),
+             order by {priority} desc, r.created limit 1),
          picked as (
-             select j.run, j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             select j.run, j.check_name, ({JOB_CLASS}) as class from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
                and not (j.check_name like any($8::text[]))
+               and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
              order by coalesce(d.seconds, 90) desc, j.check_name limit $5 for update of j skip locked)
          update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
          from picked where j.run = picked.run and j.check_name = picked.check_name
-         returning j.run, j.check_name"
+         returning j.run, j.check_name,picked.class"
     );
     let native = machine.native || !machine.docker;
     let slots = limit as i64;
@@ -2197,6 +2493,7 @@ fn claim(
                 &f64::from(filter.min_age),
                 &filter.build_locks,
                 &filter.defer_macos,
+                &filter.classes,
             ],
         )
     })?;
@@ -2222,6 +2519,7 @@ fn claim(
         prepare: row.get(7),
         priority: row.get(8),
         low_priority,
+        docker_lease: rows.iter().any(|row| row.get::<_, String>(2) == "docker"),
     };
     Ok(Some((run, checks)))
 }
@@ -2912,11 +3210,11 @@ fn executor(
             .arg(format!("{}:/out", staging.display()))
             .args([
                 "-v",
-                "citrus-cargo-registry:/usr/local/cargo/registry",
+                &format!("{DOCKER_CARGO_REGISTRY}:/usr/local/cargo/registry"),
                 "-v",
-                "citrus-cargo-git:/usr/local/cargo/git",
+                &format!("{DOCKER_CARGO_GIT}:/usr/local/cargo/git"),
                 "-v",
-                "citrus-build-target:/citrus-target",
+                &format!("{DOCKER_CARGO_TARGET}:/citrus-target"),
                 "-e",
                 "CARGO_TARGET_DIR=/citrus-target",
                 "-e",
@@ -3177,66 +3475,138 @@ fn build_image(tree: &Path, image: &crate::model::Image) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The Cargo target directories an image's environment names (see `slots`).
-fn slot_targets(image: &str) -> Vec<String> {
+fn image_config(image: &str) -> Result<(String, String)> {
     let output = Command::new("docker")
         .args([
             "image",
             "inspect",
             "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
+            "{{println .Config.User}}{{range .Config.Env}}{{println .}}{{end}}",
             image,
         ])
         .stdin(Stdio::null())
-        .output();
-    let mut names = match output {
-        Ok(output) if output.status.success() => {
-            crate::slots::target_dirs(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
-    };
+        .output()
+        .context("inspect the Docker check image's environment")?;
+    if !output.status.success() {
+        bail!("cannot inspect the environment of Docker image {image}");
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let (user, environment) = output.split_once('\n').context("Docker image config")?;
+    Ok((user.to_owned(), environment.to_owned()))
+}
+
+fn target_names(environment: &str) -> Vec<String> {
+    let mut names = crate::slots::target_dirs(environment);
     if !names.iter().any(|name| name == "cargo-target") {
         names.insert(0, "cargo-target".to_owned());
     }
     names
 }
 
-/// A Docker target store is shared by all Desktop slots with the same
-/// dependency graph and build image. Hold its lease through container cleanup.
-fn desktop_cargo_key(repo: &str, tree: &Path, image: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let lock = std::fs::read(tree.join("Cargo.lock")).ok()?;
-    Some(short_hash(&format!(
-        "{repo}\n{image}\n{}",
-        hex::encode(Sha256::digest(lock))
-    )))
+const DOCKER_CHECK_CACHE: &str = "citrus-cache";
+const DOCKER_CARGO_TARGET: &str = "citrus-build-target";
+const DOCKER_CARGO_REGISTRY: &str = "citrus-cargo-registry";
+const DOCKER_CARGO_GIT: &str = "citrus-cargo-git";
+
+fn cargo_home(environment: &str, home: &str) -> String {
+    let absolute = |name| {
+        environment
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(key, value)| {
+                (key == name && value.starts_with('/') && !value.contains([',', ':']))
+                    .then_some(value.trim_end_matches('/'))
+            })
+    };
+    absolute("CARGO_HOME")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}/.cargo", absolute("HOME").unwrap_or(home)))
 }
 
-#[cfg(test)]
+fn check_cache_identity(image: &str, user: &str) -> Result<(String, String)> {
+    if matches!(user, "" | "0" | "root" | "0:0" | "root:root") {
+        return Ok(("0:0".into(), "/root".into()));
+    }
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-c",
+        ])
+        .arg("printf '%s:%s\\n%s\\n' \"$(id -u)\" \"$(id -g)\" \"$HOME\"")
+        .stdin(Stdio::null())
+        .output()
+        .context("resolve the Docker check user's cache permissions")?;
+    let result = String::from_utf8_lossy(&output.stdout);
+    let (owner, home) = result
+        .trim_end()
+        .split_once('\n')
+        .context("Docker check UID, GID and home")?;
+    let valid_number = |id: &str| id.parse::<u32>().is_ok();
+    if !output.status.success()
+        || !owner
+            .split_once(':')
+            .is_some_and(|(uid, gid)| valid_number(uid) && valid_number(gid))
+        || !home.starts_with('/')
+        || home.contains([',', ':', '\n'])
+    {
+        bail!("could not resolve cache permissions for image {image}");
+    }
+    Ok((owner.into(), home.trim_end_matches('/').into()))
+}
+
+fn volume_subpath(volume: &str, path: &str, destination: &str) -> String {
+    format!("type=volume,source={volume},target={destination},volume-subpath={path},volume-nocopy")
+}
+
+fn target_mount(repo: &str, name: &str, destination: &str) -> String {
+    volume_subpath(
+        DOCKER_CARGO_TARGET,
+        &format!("checks/{repo}/{name}"),
+        destination,
+    )
+}
+
 #[test]
-fn desktop_target_key_follows_lockfile_and_toolchain_not_slot() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    std::fs::write(a.path().join("Cargo.lock"), "same").unwrap();
-    std::fs::write(b.path().join("Cargo.lock"), "same").unwrap();
-    let key = desktop_cargo_key("garvis", a.path(), "image:v1").unwrap();
+fn docker_check_cache_matches_garvis_runner_environment() {
+    let env = "CARGO_HOME=/citrus-cache/cargo-home\nCARGO_TARGET_DIR=/citrus-cache/cargo-target\nCLYERBOT_CARGO_TARGET_DIR=/citrus-cache/cargo-target-clyerbot";
+    assert_eq!(cargo_home(env, "/root"), "/citrus-cache/cargo-home");
+    assert_eq!(cargo_home("HOME=/home/ci", "/root"), "/home/ci/.cargo");
+    assert_eq!(cargo_home("", "/home/runner"), "/home/runner/.cargo");
+    assert_eq!(target_names(env), ["cargo-target", "cargo-target-clyerbot"]);
     assert_eq!(
-        desktop_cargo_key("garvis", b.path(), "image:v1").as_deref(),
-        Some(key.as_str())
-    );
-    assert_ne!(
-        desktop_cargo_key("garvis", b.path(), "image:v2").as_deref(),
-        Some(key.as_str())
-    );
-    std::fs::write(b.path().join("Cargo.lock"), "different").unwrap();
-    assert_ne!(
-        desktop_cargo_key("garvis", b.path(), "image:v1").as_deref(),
-        Some(key.as_str())
+        target_mount("garvis-hash", "cargo-target", "/citrus-cache/cargo-target"),
+        "type=volume,source=citrus-build-target,target=/citrus-cache/cargo-target,volume-subpath=checks/garvis-hash/cargo-target,volume-nocopy"
     );
 }
 
-fn prepare_cargo_volume(image: &str, volume: &str, targets: &[String]) -> Result<()> {
-    let status = Command::new("docker")
+fn docker_check_cache_unused(repo: &str) -> bool {
+    Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=citrus.check-cache={repo}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().is_empty())
+}
+
+fn prepare_check_cache(
+    image: &str,
+    repo: &str,
+    owner: &str,
+    scope: Option<&str>,
+    targets: &[String],
+) -> Result<()> {
+    let mut command = Command::new("docker");
+    command
         .args([
             "run",
             "--rm",
@@ -3245,56 +3615,90 @@ fn prepare_cargo_volume(image: &str, volume: &str, targets: &[String]) -> Result
             "--user",
             "0:0",
             "--entrypoint",
-            "mkdir",
+            "/bin/sh",
         ])
         .arg("--mount")
         .arg(format!(
-            "type=volume,source={volume},target=/target,volume-nocopy"
+            "type=volume,source={DOCKER_CARGO_TARGET},target=/target,volume-nocopy"
         ))
-        .args([image, "-p", "--"])
-        .args(targets.iter().map(|name| format!("/target/{name}")))
-        .stdin(Stdio::null())
-        .status()?;
+        .arg("--mount")
+        .arg(format!(
+            "type=volume,source={DOCKER_CHECK_CACHE},target=/cache,volume-nocopy"
+        ));
+    if scope.is_some() {
+        for (volume, destination) in [
+            (DOCKER_CARGO_REGISTRY, "/registry"),
+            (DOCKER_CARGO_GIT, "/git"),
+        ] {
+            command.arg("--mount").arg(format!(
+                "type=volume,source={volume},target={destination},volume-nocopy"
+            ));
+        }
+    }
+    command
+        .args([
+            image,
+            "-c",
+            "owner=$1; shift; mkdir -p -- \"$@\" && chown -- \"$owner\" \"$@\"",
+            "citrus",
+            owner,
+        ])
+        .arg(format!("/cache/{repo}"))
+        .args(
+            targets
+                .iter()
+                .map(|name| format!("/target/checks/{repo}/{name}")),
+        )
+        .stdin(Stdio::null());
+    if let Some(scope) = scope {
+        command.args([format!("/registry/{scope}"), format!("/git/{scope}")]);
+    }
+    let status = command.status()?;
     if !status.success() {
-        bail!("cannot prepare Cargo volume {volume}");
+        bail!("cannot prepare the Docker check cache for {repo}");
     }
     Ok(())
 }
 
 /// Run after the executor and its test stacks have stopped, under the same
 /// slot lock. The helper uses only the target volume and the existing image.
-fn trim_target_volume(slot: &crate::slots::Slot, image: &str, volume: &str, limit_gib: u64) {
-    // Even if the Docker client lost its connection, its container may still
-    // be alive. Do not mount a volume another container still references.
-    if !volume
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        || !crate::slots::volume_unused(volume)
-    {
+fn trim_check_targets(
+    slot: &crate::slots::Slot,
+    lease: &std::fs::File,
+    image: &str,
+    repo: &str,
+    targets: &[String],
+    limit_gib: u64,
+) {
+    // A disconnected Docker client can leave its repository subtree in use.
+    if !docker_check_cache_unused(repo) || !crate::slots::volume_unused(DOCKER_CARGO_TARGET) {
         return;
     }
-    let mut command = Command::new("docker");
-    command
-        .args(["run", "--rm", "--network", "none", "--user", "0:0"])
-        .args(["--entrypoint", "/bin/sh", "--workdir", "/target", "--mount"])
-        .arg(format!(
-            "type=volume,source={volume},target=/target,volume-nocopy"
-        ))
-        .args([image, "-c", include_str!("trim-cargo-target.sh"), "citrus"])
-        .arg(limit_gib.saturating_mul(1 << 20).to_string())
-        .stdin(Stdio::null());
-    inherit_fd(&mut command, slot.lock_fd());
-    match command.output() {
-        Ok(output) if output.status.success() => {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                eprintln!("citrus agent: {volume}: {line}");
+    let limit_kib = limit_gib.saturating_mul(1 << 20) / targets.len().max(1) as u64;
+    for name in targets {
+        let mut command = Command::new("docker");
+        command
+            .args(["run", "--rm", "--network", "none", "--user", "0:0"])
+            .args(["--entrypoint", "/bin/sh", "--workdir", "/target", "--mount"])
+            .arg(target_mount(repo, name, "/target"))
+            .args([image, "-c", include_str!("trim-cargo-target.sh"), "citrus"])
+            .arg(limit_kib.to_string())
+            .stdin(Stdio::null());
+        inherit_fd(&mut command, slot.lock_fd());
+        use std::os::fd::AsRawFd;
+        inherit_fd(&mut command, lease.as_raw_fd());
+        match command.output() {
+            Ok(output) if output.status.success() => {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    eprintln!("citrus agent: {repo}/{name}: {line}");
+                }
             }
+            Ok(output) => eprintln!(
+                "citrus agent: trim {repo}/{name}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => eprintln!("citrus agent: trim {repo}/{name}: {error}"),
         }
-        Ok(output) => eprintln!(
-            "citrus agent: trim {volume}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
-        Err(error) => eprintln!("citrus agent: trim {volume}: {error}"),
     }
 }
 
@@ -3429,8 +3833,8 @@ fn execute(
     let desktop = in_container && std::env::consts::OS != "linux";
     let tree_volume = desktop.then(|| format!("{name}-tree"));
     let mut command;
-    let mut target_volumes = Vec::new();
-    let mut target_image = None;
+    let mut repo_cache = short_hash(&run.repo);
+    let mut check_targets = None;
     let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
     if in_container {
@@ -3441,24 +3845,32 @@ fn execute(
             &[format!("CITRUS_STAGE {} prepares the image", machine.name)],
         )?;
         let image = build_image(&tree, run.image.as_ref().context("image")?)?;
-        let cargo_key = desktop
-            .then(|| desktop_cargo_key(&run.repo, &tree, &image))
-            .flatten();
-        let target_names = slot_targets(&image);
-        let cargo_volume = if let Some(key) = cargo_key {
-            let volume = format!("citrus-cargo-{key}");
-            let lease = crate::worktree_cache::docker_lease(&volume, false)?;
-            if !crate::slots::volume_unused(&volume) {
-                bail!("Cargo volume {volume} is still mounted by an earlier batch");
-            }
-            prepare_cargo_volume(&image, &volume, &target_names)?;
-            lease.set_modified(std::time::SystemTime::now())?;
-            shared_cargo_lease = Some(lease);
-            target_volumes.push(volume.clone());
-            Some(volume)
-        } else {
-            None
-        };
+        let (user, environment) = image_config(&image)?;
+        let (owner, home) = check_cache_identity(&image, &user)?;
+        let user_key = owner.replace(':', "-");
+        let user_scope = (owner != "0:0").then(|| format!("users/{user_key}"));
+        if user_scope.is_some() {
+            repo_cache.push_str(&format!("-{user_key}"));
+        }
+        let target_names = target_names(&environment);
+        let cargo_home = cargo_home(&environment, &home);
+        let configured_target = environment
+            .lines()
+            .any(|line| line.starts_with("CARGO_TARGET_DIR="));
+        let uses_cargo = tree.join("Cargo.toml").exists() || configured_target;
+        let lease =
+            crate::worktree_cache::docker_lease(&format!("check-cache-{repo_cache}"), false)?;
+        if !docker_check_cache_unused(&repo_cache) {
+            bail!("Docker check cache {repo_cache} is still in use by an earlier batch");
+        }
+        prepare_check_cache(
+            &image,
+            &repo_cache,
+            &owner,
+            user_scope.as_deref(),
+            &target_names,
+        )?;
+        shared_cargo_lease = Some(lease);
         command = Command::new("docker");
         command.args([
             "run",
@@ -3469,6 +3881,12 @@ fn execute(
             "--network",
             "host",
         ]);
+        command
+            .arg("--label")
+            .arg(format!("citrus.check-cache={repo_cache}"));
+        if !configured_target {
+            command.args(["-e", "CARGO_TARGET_DIR=/citrus-cache/cargo-target"]);
+        }
         command.arg("--cpus").arg(machine.share.to_string());
         // All batches together stay within the share: a cgroup (systemd
         // slice) the agent's installer caps at it.
@@ -3488,11 +3906,11 @@ fn execute(
                 .arg(format!(
                     "cp -a /citrus-source/. {0}/{1}",
                     shell_quote(&tree.to_string_lossy()),
-                    if cargo_volume.is_some() {
+                    if uses_cargo {
                         // Cargo trusts source mtimes. A shared target must not
                         // reuse local crate builds from another slot's tree.
                         format!(
-                            " && find {} -type f -exec touch -m {{}} +",
+                            " && find {} -name .git -prune -o -type f -exec touch -m {{}} +",
                             shell_quote(&tree.to_string_lossy())
                         )
                     } else {
@@ -3510,43 +3928,51 @@ fn execute(
                 .arg("-v")
                 .arg(format!("{volume}:{}", tree.display()));
         } else {
+            if uses_cargo {
+                let touched = Command::new("find")
+                    .arg(&tree)
+                    .args([
+                        "-name", ".git", "-prune", "-o", "-type", "f", "-exec", "touch", "-m",
+                        "{}", "+",
+                    ])
+                    .status()
+                    .context("refresh Cargo source mtimes for the shared target")?;
+                if !touched.success() {
+                    bail!(
+                        "could not refresh Cargo source mtimes in {}",
+                        tree.display()
+                    );
+                }
+            }
             command.arg("-v").arg(format!("{0}:{0}", tree.display()));
         }
         command.arg("-v").arg(format!("{0}:{0}", mirror.display()));
-        // Caches kept between runs, at a path images can name in ENV. Docker
-        // Desktop shares host folders through a file system on which mmap
-        // (linkers, databases) fails with SIGBUS: there the cache is a volume.
-        let cache = if std::env::consts::OS == "linux" {
-            shared.to_string_lossy().into_owned()
-        } else {
-            format!("citrus-cache-{}", short_hash(&run.repo))
-        };
-        command.arg("-v").arg(format!("{cache}:/citrus-cache"));
-        // Cargo's target directories belong to the slot: what Cargo built in
-        // this tree's path is only ever used in this tree's path.
-        for name in target_names {
-            if let Some(volume) = &cargo_volume {
-                command.arg("--mount").arg(format!(
-                    "type=volume,source={volume},target=/citrus-cache/{name},volume-subpath={name},volume-nocopy"
-                ));
-                continue;
-            }
-            let source = if !desktop {
-                let dir = slot.cache(&name);
-                std::fs::create_dir_all(&dir)?;
-                dir.to_string_lossy().into_owned()
+        // Keep repository caches in directories in fixed host-wide volumes.
+        // The registry and Git caches also serve the executor bootstrap.
+        command.arg("--mount").arg(volume_subpath(
+            DOCKER_CHECK_CACHE,
+            &repo_cache,
+            "/citrus-cache",
+        ));
+        for (volume, directory) in [
+            (DOCKER_CARGO_REGISTRY, "registry"),
+            (DOCKER_CARGO_GIT, "git"),
+        ] {
+            let destination = format!("{cargo_home}/{directory}");
+            if let Some(scope) = &user_scope {
+                command
+                    .arg("--mount")
+                    .arg(volume_subpath(volume, scope, &destination));
             } else {
-                let volume = format!(
-                    "citrus-slot-{}-{}-{name}",
-                    short_hash(&run.repo),
-                    slot.index
-                );
-                target_volumes.push(volume.clone());
-                volume
-            };
-            command
-                .arg("-v")
-                .arg(format!("{source}:/citrus-cache/{name}"));
+                command.arg("-v").arg(format!("{volume}:{destination}"));
+            }
+        }
+        for name in &target_names {
+            command.arg("--mount").arg(target_mount(
+                &repo_cache,
+                name,
+                &format!("/citrus-cache/{name}"),
+            ));
         }
         command
             .arg("-v")
@@ -3583,9 +4009,7 @@ fn execute(
             "-e",
             "GIT_CONFIG_VALUE_0=*",
         ]);
-        if desktop {
-            target_image = Some(image.clone());
-        }
+        check_targets = Some((image.clone(), target_names));
         command.arg(image).args(with_prepare(
             &run.prepare,
             "/usr/local/bin/citrus-pool",
@@ -3870,10 +4294,15 @@ fn execute(
             .stderr(Stdio::null())
             .status();
     }
-    if let Some(image) = target_image {
-        for volume in target_volumes {
-            trim_target_volume(&slot, &image, &volume, machine.cargo_target_gib);
-        }
+    if let (Some((image, targets)), Some(lease)) = (check_targets, shared_cargo_lease.as_ref()) {
+        trim_check_targets(
+            &slot,
+            lease,
+            &image,
+            &repo_cache,
+            &targets,
+            machine.cargo_target_gib,
+        );
     }
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
@@ -4057,11 +4486,17 @@ fn disk_floor_gib() -> f64 {
 /// flip the agent between "low" and "has room" every few seconds.
 fn disk_short(dir: &Path, waiting: bool) -> Option<String> {
     let (free, total) = crate::disk::space(dir)?;
+    disk_short_of(free, total, disk_floor_gib(), waiting)
+}
+
+/// The share rule (95% used) guards small disks only: on a 460 GiB Mac 5% is
+/// 23 GiB and it stopped the pool at 28 GiB free, above its own floor (13.12).
+fn disk_short_of(free: u64, total: u64, floor: f64, waiting: bool) -> Option<String> {
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let floor = disk_floor_gib();
     let used = 1.0 - free as f64 / total.max(1) as f64;
     let (margin_gib, margin_used) = if waiting { (2.0, 0.02) } else { (0.0, 0.0) };
-    (gib(free) < floor + margin_gib || used > 0.95 - margin_used).then(|| {
+    let small = gib(total) < 200.0;
+    (gib(free) < floor + margin_gib || (small && used > 0.95 - margin_used)).then(|| {
         format!(
             "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used; a batch needs {floor:.0} GiB)",
             gib(free),
@@ -4069,6 +4504,16 @@ fn disk_short(dir: &Path, waiting: bool) -> Option<String> {
             used * 100.0
         )
     })
+}
+
+#[test]
+fn the_used_share_guards_only_small_disks() {
+    let gib = |n: u64| n << 30;
+    // 13.12: 28 GiB free of 460, floor 22, waiting: not short.
+    assert_eq!(disk_short_of(gib(28), gib(460), 22.0, true), None);
+    assert!(disk_short_of(gib(23), gib(460), 22.0, true).is_some());
+    // A 100 GiB disk at 96% used is short even above the floor.
+    assert!(disk_short_of(gib(4), gib(100), 2.0, false).is_some());
 }
 
 /// Idle slot trees and their caches go first when the disk is short.
@@ -4083,10 +4528,26 @@ fn trim_caches(machine: &Machine) {
 fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
     requeue_stale(client)?;
     remove_leftovers(&BTreeSet::new());
+    // A run open for 12 hours closes; its checks still queued end as
+    // `expired` with a line in its log, not silently queued in a closed run.
     client.execute(
-        "update citrus.runs set state = 'closed', closed = now()
-         where state = 'open' and created < now() - interval '12 hours'",
+        "with closing as (
+             update citrus.runs set state = 'closed', closed = now()
+             where state = 'open' and created < now() - interval '12 hours' returning id),
+         expired as (
+             update citrus.jobs j set state = 'done', result = 'expired', finished = now()
+             from closing where j.run = closing.id and j.state = 'queued'
+             returning j.run, j.check_name)
+         insert into citrus.events (run, agent, line)
+         select run, '', 'CITRUS_STAGE ' || check_name || ' expired: no agent took it within 12 hours'
+         from expired",
         &[],
+    )?;
+    // An agent that stopped answering an hour ago is gone, not ready (kept for history).
+    client.execute(
+        "update citrus.agents set state = 'gone', running = 0
+         where state = 'ready' and seen < now() - make_interval(secs => $1)",
+        &[&(crate::sched::AGENT_GONE_SECONDS as f64)],
     )?;
     client.execute(
         "delete from citrus.runs where closed < now() - interval '7 days'",
@@ -4147,6 +4608,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn harness_drain_refuses_a_late_lock_handoff() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let mut handoff = LockHandoff {
+            pending: Some((file.path().to_owned(), receiver)),
+            ..Default::default()
+        };
+        handoff.cancel_pending();
+        let lock = file.reopen().unwrap();
+        flock(&lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(sender.send(Ok(lock)).is_err());
+        // A child another test just forked holds a copy of the lock until it
+        // execs: give it a moment.
+        let free = (0..50).any(|_| {
+            let free = !held(file.path());
+            if !free {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            free
+        });
+        assert!(free);
+        assert!(handoff.ready().is_none());
+        assert!(handoff.released.is_some());
+    }
+
+    #[test]
     fn vm_stat_counts_free_and_reclaimable_pages() {
         let stats = "\
 Mach Virtual Memory Statistics: (page size of 16384 bytes)
@@ -4197,6 +4684,28 @@ Pages purgeable:                                 848.
         items.iter().map(|item| (*item).to_owned()).collect()
     }
 
+    #[test]
+    fn lane_routing_only_recognizes_native_check_commands() {
+        assert_eq!(
+            native_check_tool(&words(&["cargo", "test", "--lib"])),
+            Some("rust")
+        );
+        assert_eq!(
+            native_check_tool(&words(&["cargo", "clippy"])),
+            Some("rust")
+        );
+        assert_eq!(
+            native_check_tool(&words(&["node", "--test", "check.mjs"])),
+            Some("node")
+        );
+        assert_eq!(
+            native_check_tool(&words(&["pnpm", "run", "test:unit"])),
+            Some("pnpm")
+        );
+        assert_eq!(native_check_tool(&words(&["pnpm", "run", "deploy"])), None);
+        assert_eq!(native_check_tool(&words(&["xcodebuild", "test"])), None);
+    }
+
     /// A check goes to the pool only when some live agent can take it, natively or in the run's
     /// image; the others (a fork's macOS build beside a Linux-only pool) are named.
     #[test]
@@ -4204,6 +4713,7 @@ Pages purgeable:                                 848.
         let linux = (
             words(&["builder", "docker", "linux", "web", "x86_64"]),
             words(&["linux", "x86_64"]),
+            Vec::new(),
         );
         let checks = vec![
             ("lint".to_owned(), Vec::new()),
@@ -4215,8 +4725,28 @@ Pages purgeable:                                 848.
             unservable(&checks, std::slice::from_ref(&linux)),
             vec!["ios", "both"]
         );
-        let mac = (words(&["aarch64", "mac", "macos"]), Vec::new());
+        let mac = (words(&["aarch64", "mac", "macos"]), Vec::new(), Vec::new());
         assert_eq!(unservable(&checks, &[linux.clone(), mac]), vec!["both"]);
+        // A check every agent declines has no executor (13.12: build-linux
+        // waited 7 h behind machome's `%linux%`): it is named, not queued.
+        let declining = (
+            words(&["aarch64", "docker", "mac", "macos", "web"]),
+            Vec::new(),
+            words(&["%android%", "%linux%", "build-linux"]),
+        );
+        let linux_build = vec![
+            ("build-linux".to_owned(), Vec::new()),
+            ("lint".to_owned(), Vec::new()),
+        ];
+        assert_eq!(
+            unservable(&linux_build, std::slice::from_ref(&declining)),
+            vec!["build-linux"]
+        );
+        assert!(
+            like_match("%linux%", "build_linux")
+                && like_match("a_c", "abc")
+                && !like_match("a_c", "ac")
+        );
         // No live agent: nothing can be taken.
         assert_eq!(unservable(&checks, &[]), vec!["lint", "web", "ios", "both"]);
         // Container labels count only for an agent that runs images.

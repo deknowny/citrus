@@ -10,14 +10,14 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::swiftbuild::{CACHE_LIMIT_BYTES, FileStamp, Store, field};
+use crate::swiftbuild::{FileStamp, Store, field};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,19 +51,27 @@ struct Action {
     outputs: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     execute_bits: BTreeMap<PathBuf, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    output_modes: BTreeMap<PathBuf, u32>,
 }
 
 #[derive(Serialize)]
 pub struct ActionReport {
     pub label: String,
+    pub primary_output: PathBuf,
     pub hit: bool,
     pub seconds: f64,
     pub key_seconds: f64,
     pub kept_outputs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_transfer_seconds: Option<f64>,
 }
 
 #[derive(Serialize)]
 pub struct Report {
+    pub jobs: usize,
     pub built: usize,
     pub reused: usize,
     pub seconds: f64,
@@ -117,18 +125,20 @@ fn compile_waves(plan: &Plan) -> Result<Vec<Vec<usize>>> {
             );
         }
         ensure!(!action.outputs.is_empty(), "{}: no outputs", action.label);
-        for (output, &bits) in &action.execute_bits {
-            ensure!(
-                relative(output)
-                    && action
-                        .outputs
-                        .iter()
-                        .any(|declared| output.starts_with(declared))
-                    && bits & !0o111 == 0,
-                "{}: invalid execute bits for {}",
-                action.label,
-                output.display()
-            );
+        for (modes, mask) in [(&action.execute_bits, 0o111), (&action.output_modes, 0o777)] {
+            for (output, &bits) in modes {
+                ensure!(
+                    relative(output)
+                        && action
+                            .outputs
+                            .iter()
+                            .any(|declared| output.starts_with(declared))
+                        && bits & !mask == 0,
+                    "{}: invalid output permissions for {}",
+                    action.label,
+                    output.display()
+                );
+            }
         }
         for output in &action.outputs {
             ensure!(
@@ -219,8 +229,12 @@ struct Receipts {
 }
 
 impl Receipts {
-    fn hash_file(&self, path: PathBuf, mut hasher: Sha256) -> Result<ArtifactDigest> {
-        let stamp = FileStamp::read(&path, false)?;
+    fn hash_file(
+        &self,
+        path: PathBuf,
+        stamp: FileStamp,
+        mut hasher: Sha256,
+    ) -> Result<ArtifactDigest> {
         if let Some(current) = self
             .current
             .lock()
@@ -277,11 +291,10 @@ fn hash_artifact(
     receipts: &Receipts,
 ) -> Result<ArtifactDigest> {
     let mut hasher = Sha256::new();
-    if path
+    let metadata = path
         .symlink_metadata()
-        .with_context(|| format!("reading {}", path.display()))?
-        .is_symlink()
-    {
+        .with_context(|| format!("reading {}", path.display()))?;
+    if metadata.is_symlink() {
         // A bundler can preserve a link, so its target spelling is an input
         // in addition to the file or directory the link resolves to.
         let parent = path
@@ -304,16 +317,15 @@ fn hash_artifact(
         visiting.remove(&link);
         return Ok(hasher.finalize().into());
     }
-    let path = path
-        .canonicalize()
-        .with_context(|| format!("reading {}", path.display()))?;
-    let metadata = path.metadata()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         field(&mut hasher, &metadata.permissions().mode().to_le_bytes());
     }
     if metadata.is_dir() {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("reading {}", path.display()))?;
         ensure!(
             visiting.insert(path.clone()),
             "directory input contains a symlink cycle: {}",
@@ -337,7 +349,11 @@ fn hash_artifact(
             path.display()
         );
         field(&mut hasher, b"file");
-        return receipts.hash_file(path, hasher);
+        return receipts.hash_file(
+            path.to_owned(),
+            FileStamp::from_metadata(&metadata)?,
+            hasher,
+        );
     }
     Ok(hasher.finalize().into())
 }
@@ -389,7 +405,7 @@ fn link_artifact(output: &Path, relative_output: &Path, target: &Path) -> Result
 }
 
 #[cfg(unix)]
-fn set_execute_bits(path: &Path, bits: u32) -> Result<()> {
+fn set_output_permissions(path: &Path, bits: u32, mask: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let metadata = path.symlink_metadata()?;
     ensure!(
@@ -397,7 +413,7 @@ fn set_execute_bits(path: &Path, bits: u32) -> Result<()> {
         "not a regular output: {}",
         path.display()
     );
-    let mode = (metadata.permissions().mode() & !0o111) | bits;
+    let mode = (metadata.permissions().mode() & !mask) | bits;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(())
 }
@@ -408,8 +424,8 @@ fn link_artifact(_: &Path, _: &Path, _: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_execute_bits(_: &Path, _: u32) -> Result<()> {
-    bail!("cannot set executable permission on this host");
+fn set_output_permissions(_: &Path, _: u32, _: u32) -> Result<()> {
+    bail!("cannot set output permissions on this host");
 }
 
 struct Build<'a> {
@@ -418,9 +434,19 @@ struct Build<'a> {
     cache: &'a Store,
     receipts: &'a Receipts,
     hashes: Mutex<HashMap<PathBuf, [u8; 32]>>,
+    stored_outputs: AtomicBool,
 }
 
 impl Build<'_> {
+    fn remember_outputs(&self, key: String, paths: &[PathBuf], digests: Vec<ArtifactDigest>) {
+        // A consumer can use the digest its producer already verified.
+        self.hashes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(paths.iter().cloned().zip(digests.iter().copied()));
+        self.receipts.remember_outputs(key, digests);
+    }
+
     fn hash_input(&self, path: &Path) -> Result<[u8; 32]> {
         let previous = self
             .hashes
@@ -513,20 +539,24 @@ impl Build<'_> {
             .iter()
             .map(|path| self.output_path(path))
             .collect::<Result<Vec<_>>>()?;
-        let hit = self.cache.has(&key);
-        if hit
-            && let Some(previous) = self.receipts.previous.outputs.get(&key)
+        let cached = self.cache.has(&key);
+        if let Some(previous) = self.receipts.previous.outputs.get(&key)
             && let Ok(current) = self.receipts.output_digests(&outputs)
             && previous == &current
         {
-            self.cache.touch(&key)?;
-            self.receipts.remember_outputs(key, current);
+            if cached {
+                self.cache.touch(&key)?;
+            }
+            self.remember_outputs(key, &outputs, current);
             return Ok(ActionReport {
                 label: action.label.clone(),
-                hit,
+                primary_output: action.outputs[0].clone(),
+                hit: true,
                 seconds: started.elapsed().as_secs_f64(),
                 key_seconds,
                 kept_outputs: true,
+                execution_seconds: None,
+                artifact_transfer_seconds: None,
             });
         }
         for path in &outputs {
@@ -537,13 +567,16 @@ impl Build<'_> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if hit {
+        let (execution_seconds, artifact_transfer_seconds) = if cached {
+            let transfer = Instant::now();
             let entry = self.cache.entry(&key);
             for (i, path) in outputs.iter().enumerate() {
                 copy_artifact(&entry.join(i.to_string()), path)?;
             }
             self.cache.touch(&key)?;
+            (None, transfer.elapsed().as_secs_f64())
         } else {
+            let execution = Instant::now();
             if let Some(file) = &action.write {
                 write_artifact(&outputs[0], file)?;
             } else if let Some(target) = &action.link {
@@ -565,25 +598,34 @@ impl Build<'_> {
                     );
                 }
             }
-            for (relative, &bits) in &action.execute_bits {
-                set_execute_bits(&self.output_path(relative)?, bits)?;
+            for (modes, mask) in [(&action.execute_bits, 0o111), (&action.output_modes, 0o777)] {
+                for (relative, &bits) in modes {
+                    set_output_permissions(&self.output_path(relative)?, bits, mask)?;
+                }
             }
+            let execution = execution.elapsed().as_secs_f64();
+            let transfer = Instant::now();
             let scratch = self.cache.scratch(&key)?;
             for (i, path) in outputs.iter().enumerate() {
                 copy_artifact(path, &scratch.join(i.to_string()))
                     .with_context(|| format!("saving tool output {}", path.display()))?;
             }
             self.cache.commit(&key, &scratch)?;
-        }
+            self.stored_outputs.store(true, Ordering::Relaxed);
+            (Some(execution), transfer.elapsed().as_secs_f64())
+        };
         if let Ok(digests) = self.receipts.output_digests(&outputs) {
-            self.receipts.remember_outputs(key, digests);
+            self.remember_outputs(key, &outputs, digests);
         }
         Ok(ActionReport {
             label: action.label.clone(),
-            hit,
+            primary_output: action.outputs[0].clone(),
+            hit: cached,
             seconds: started.elapsed().as_secs_f64(),
             key_seconds,
             kept_outputs: false,
+            execution_seconds,
+            artifact_transfer_seconds: Some(artifact_transfer_seconds),
         })
     }
 
@@ -623,9 +665,48 @@ impl Build<'_> {
     }
 }
 
+/// Budget one GiB for the host and two GiB per optimized action. Allow a
+/// single action to make progress under pressure or without a memory sample.
+fn exclusive_jobs(cpus: usize, available_gib: u64, under_pressure: bool) -> usize {
+    if under_pressure {
+        return 1;
+    }
+    cpus.min((available_gib.saturating_sub(1) / 2) as usize)
+        .max(1)
+}
+
+pub fn default_jobs() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if !crate::lanes::exclusive_held() {
+        return cpus.saturating_sub(2).max(1);
+    }
+    let sample = crate::admission::sample();
+    let (available, pressured) = sample.as_ref().map_or_else(
+        || {
+            (
+                crate::pool::available_memory_gib().unwrap_or_default(),
+                false,
+            )
+        },
+        |sample| {
+            (
+                crate::sched::Memory::of(sample).effective_gib(),
+                sample.blocked().is_some(),
+            )
+        },
+    );
+    exclusive_jobs(cpus, available, pressured)
+}
+
 /// Compile within a staged execroot. The caller creates its marker once
 /// after populating the inputs. An ordinary checkout is never a stage.
-pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Report> {
+pub fn compile(
+    plan: &Path,
+    root: &Path,
+    cache: &Path,
+    jobs: usize,
+    cache_limit: u64,
+) -> Result<Report> {
     let started = Instant::now();
     let plan: Plan = serde_json::from_slice(&std::fs::read(plan)?)?;
     let waves = compile_waves(&plan)?;
@@ -662,21 +743,25 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     };
     let _lease = cache.lock()?;
     cache.clear_scratch()?;
-    let (_, mut evicted) = cache.prune(CACHE_LIMIT_BYTES)?;
+    let (mut cache_bytes, mut evicted) = cache.prune(cache_limit)?;
     let build = Build {
         root: &root,
         plan: &plan,
         cache: &cache,
         receipts: &receipts,
         hashes: Mutex::new(HashMap::new()),
+        stored_outputs: AtomicBool::new(false),
     };
     let result = waves.iter().try_fold(Vec::new(), |mut reports, wave| {
         reports.extend(build.run_wave(wave, jobs.max(1))?);
         Ok::<_, anyhow::Error>(reports)
     });
     cache.clear_scratch()?;
-    let (cache_bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
-    evicted += removed;
+    if build.stored_outputs.load(Ordering::Relaxed) {
+        let (bytes, removed) = cache.prune(cache_limit)?;
+        cache_bytes = bytes;
+        evicted += removed;
+    }
     let actions = result?;
     let state = receipts
         .current
@@ -698,6 +783,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     }
     let reused = actions.iter().filter(|report| report.hit).count();
     Ok(Report {
+        jobs: jobs.max(1),
         built: actions.len() - reused,
         reused,
         seconds: started.elapsed().as_secs_f64(),
@@ -709,8 +795,28 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::{compile as compile_with_limit, *};
+
+    fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Report> {
+        compile_with_limit(
+            plan,
+            root,
+            cache,
+            jobs,
+            crate::swiftbuild::CACHE_LIMIT_BYTES,
+        )
+    }
+
+    #[test]
+    fn exclusive_workers_are_bounded_by_cpu_and_memory() {
+        assert_eq!(exclusive_jobs(11, 6, false), 2);
+        assert_eq!(exclusive_jobs(11, 11, false), 5);
+        assert_eq!(exclusive_jobs(4, 20, false), 4);
+        assert_eq!(exclusive_jobs(11, 0, false), 1);
+        assert_eq!(exclusive_jobs(11, 11, true), 1);
+    }
 
     #[test]
     fn builds_a_compile_chain_and_reuses_the_declared_outputs() {
@@ -766,6 +872,26 @@ mod tests {
             "first"
         );
 
+        let store = Store { dir: cache.clone() };
+        {
+            let _lease = store.lock().unwrap();
+            assert_eq!(store.prune(0).unwrap(), (0, 2));
+        }
+        let retained = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!(
+            (retained.built, retained.reused, retained.cache_bytes),
+            (0, 2, 0)
+        );
+        assert!(retained.actions.iter().all(|action| action.kept_outputs));
+
+        std::fs::remove_file(root.join("out/final")).unwrap();
+        let missing = compile(&plan, root, &cache, 3).unwrap();
+        assert_eq!((missing.built, missing.reused), (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/final")).unwrap(),
+            "first"
+        );
+
         let modified = source.metadata().unwrap().modified().unwrap();
         std::fs::write(&source, "other").unwrap();
         File::open(source)
@@ -778,6 +904,42 @@ mod tests {
             std::fs::read_to_string(root.join("out/final")).unwrap(),
             "other"
         );
+    }
+
+    #[test]
+    fn refreshed_release_stage_rebuilds_only_changed_actions_and_consumers() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("artifacts");
+        let root = temp.path().join("build");
+        let plan = temp.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test tools",
+                "actions": [
+                    {"label": "changed module", "argv": ["/bin/cp", "a", "module-a"],
+                     "inputs": ["a"], "outputs": ["module-a"]},
+                    {"label": "stable module", "argv": ["/bin/cp", "b", "module-b"],
+                     "inputs": ["b"], "outputs": ["module-b"]},
+                    {"label": "link", "argv": ["/bin/sh", "-ec", "cat module-a module-b > app"],
+                     "inputs": ["module-a", "module-b"], "outputs": ["app"]},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for (contents, expected_built) in [("before", 3), ("before", 0), ("after", 2)] {
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+            std::fs::write(root.join("a"), contents).unwrap();
+            std::fs::write(root.join("b"), "stable").unwrap();
+            let report = compile_with_limit(&plan, &root, &cache, 3, 10 << 30).unwrap();
+            assert_eq!(report.built, expected_built);
+            let final_artifact = std::fs::read_to_string(root.join("app")).unwrap();
+            assert_eq!(final_artifact, format!("{contents}stable"));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -794,7 +956,7 @@ mod tests {
                 {"label": "generate", "write": {"content": "#!/bin/sh\nmkdir tree\nprintf asset > tree/result\n",
                   "executable": true}, "inputs": [], "outputs": ["generate.sh"]},
                 {"label": "tool", "argv": [root.join("generate.sh")],
-                  "inputs": ["generate.sh"], "outputs": ["tree"], "execute_bits": {"tree/result": 73}},
+                  "inputs": ["generate.sh"], "outputs": ["tree"], "output_modes": {"tree/result": 0o555}},
                 {"label": "consume", "argv": ["/bin/cp", "tree/result", "copy"],
                   "inputs": ["tree/result"], "outputs": ["copy"], "execute_bits": {"copy": 73}},
             ],
@@ -807,7 +969,7 @@ mod tests {
         let permissions = root.join("copy").metadata().unwrap().permissions();
         assert_eq!(permissions.mode() & 0o111, 0o111);
         let packed = root.join("tree/result").metadata().unwrap().permissions();
-        assert_eq!(packed.mode() & 0o111, 0o111);
+        assert_eq!(packed.mode() & 0o777, 0o555);
         assert_eq!(
             std::fs::read_to_string(root.join("tree/result")).unwrap(),
             "asset"
@@ -887,6 +1049,42 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("bundle")).unwrap(),
             "second\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repointed_input_parent_invalidates_a_file_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+        for directory in ["first", "other"] {
+            let directory_path = root.join(directory);
+            std::fs::create_dir(&directory_path).unwrap();
+            std::fs::write(directory_path.join("input"), directory).unwrap();
+        }
+        let sources = root.join("sources");
+        std::os::unix::fs::symlink("first", &sources).unwrap();
+        let plan = root.join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test compiler",
+                "actions": [{"label": "compile", "argv": ["/bin/cp", "sources/input", "output"],
+                    "inputs": ["sources/input"], "outputs": ["output"]}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().built, 1);
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().reused, 1);
+        std::fs::remove_file(&sources).unwrap();
+        std::os::unix::fs::symlink("other", &sources).unwrap();
+        assert_eq!(compile(&plan, root, &cache, 1).unwrap().built, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("output")).unwrap(),
+            "other"
         );
     }
 
