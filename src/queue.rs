@@ -26,6 +26,8 @@ use crate::exec::Context;
 use crate::manifest::now;
 use crate::state::QueueEntry;
 
+mod github;
+
 /// Branches merged into one batch at most.
 const BATCH: usize = 3;
 const SPLIT_SECONDS: u64 = 30 * 60;
@@ -388,17 +390,58 @@ pub fn add(
     let _write = lock_submission(&context.repo.state_dir())?;
     let repo = &context.repo;
     let commit = repo.git(&["rev-parse", "HEAD"])?;
+    enqueue(
+        context,
+        context.worktree(),
+        repo.branch(),
+        commit,
+        base.to_owned(),
+        releases,
+        retry,
+    )
+}
+
+/// Queue an open PR of the GitHub origin: the entry, whether it is new, and
+/// the issues its body closes (`owner/repo#N`).
+pub fn add_pr(
+    context: &Context,
+    number: u64,
+    releases: &str,
+    retry: bool,
+) -> Result<(QueueEntry, bool, Vec<String>)> {
+    let admitted = github::admission(context, number)?;
+    let (entry, inserted) = enqueue(
+        context,
+        admitted.url,
+        admitted.branch,
+        admitted.commit,
+        admitted.base,
+        releases,
+        retry,
+    )?;
+    Ok((entry, inserted, admitted.closes))
+}
+
+fn enqueue(
+    context: &Context,
+    worktree: String,
+    branch: String,
+    commit: String,
+    base: String,
+    releases: &str,
+    retry: bool,
+) -> Result<(QueueEntry, bool)> {
     let entry = QueueEntry {
         id: format!(
             "q-{}-{:04x}",
             crate::report::compact_utc(now()),
             crate::exec::random16()
         ),
-        worktree: context.worktree(),
-        branch: repo.branch(),
+        worktree,
+        branch,
         agent: crate::exec::agent(),
         commit,
-        base: base.to_owned(),
+        base,
         releases: releases.to_owned(),
         state: "queued".into(),
         note: String::new(),
@@ -413,8 +456,8 @@ pub fn add(
     // An older commit of this worktree still waiting is replaced by this one.
     for waiting in context.store.queue_in(&["queued"])? {
         if waiting.worktree == entry.worktree
-            && waiting.base == entry.base
-            && waiting.commit != entry.commit
+            && (waiting.base == entry.base || entry.base.starts_with(github::BASE_PREFIX))
+            && (waiting.commit != entry.commit || waiting.base != entry.base)
         {
             context.store.queue_move(
                 &waiting.id,
@@ -425,13 +468,23 @@ pub fn add(
                     &entry.commit[..12.min(entry.commit.len())]
                 ),
             )?;
+            publish_pr_status(context, &waiting);
         }
     }
     let (stored, inserted) = context.store.queue_add(&entry, retry)?;
+    publish_pr_status(context, &stored);
     if !stored.settled() {
         ensure_processor(context)?;
     }
     Ok((stored, inserted))
+}
+
+pub fn publish_pr_status(context: &Context, entry: &QueueEntry) {
+    if entry.base.starts_with(github::BASE_PREFIX)
+        && let Err(error) = github::publish(context, entry)
+    {
+        eprintln!("citrus: {} GitHub status: {error:#}", entry.id);
+    }
 }
 
 /// Wait until `id` lands or fails (its releases are followed when `releases`).
@@ -564,6 +617,19 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
+        if first.base.starts_with(github::BASE_PREFIX) {
+            if let Err(error) = github::land(context, first) {
+                log(&format!("{} PR queue: {error:#}", first.id));
+                context.store.queue_move(
+                    &first.id,
+                    &["queued", "checking"],
+                    "failed",
+                    &error.to_string(),
+                )?;
+            }
+            publish_pr_status(context, first);
+            continue;
+        }
         let base = first.base.clone();
         let batch: Vec<QueueEntry> = queued
             .into_iter()
