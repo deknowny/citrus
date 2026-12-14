@@ -843,6 +843,19 @@ struct SavedBatch {
 }
 
 impl SavedBatch {
+    fn new(tip: &str, head: String, entries: &[QueueEntry]) -> Self {
+        Self {
+            id: format!(
+                "b-{}-{:04x}",
+                crate::report::compact_utc(now()),
+                crate::exec::random16()
+            ),
+            tip: tip.to_owned(),
+            head,
+            entries: entries.iter().map(|entry| entry.id.clone()).collect(),
+        }
+    }
+
     fn run_key(&self) -> String {
         format!("queue-batch:{}", self.id)
     }
@@ -1005,16 +1018,7 @@ fn prepare_batch(
     if merged.is_empty() {
         return Ok(None);
     }
-    let batch = SavedBatch {
-        id: format!(
-            "b-{}-{:04x}",
-            crate::report::compact_utc(now()),
-            crate::exec::random16()
-        ),
-        tip: tip.to_owned(),
-        head: git_in(&tree, &["rev-parse", "HEAD"])?,
-        entries: merged.iter().map(|entry| entry.id.clone()).collect(),
-    };
+    let batch = SavedBatch::new(tip, git_in(&tree, &["rev-parse", "HEAD"])?, &merged);
     store.set_fact(&batch_key(&tree), &serde_json::to_string(&batch)?)?;
     Ok(Some((tree, batch, merged)))
 }
