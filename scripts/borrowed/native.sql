@@ -202,7 +202,10 @@ begin
     insert into citrus.agents(name,labels,cpus,share,budget,slots,version,running)
         values('macbook',tags,14,cpus_in,cpus_in,slots_in,ver,busy)
         on conflict(name) do update set labels=excluded.labels,cpus=excluded.cpus,share=cpus_in,
-        budget=cpus_in,slots=excluded.slots,seen=now(),running=busy,version=ver;
+        budget=cpus_in,slots=excluded.slots,seen=now(),running=busy,version=ver,
+        -- The pool's sweep marks an agent silent for an hour gone; a fresh slot request
+        -- revives it like the native heartbeat does. Draining stays draining.
+        state=case when citrus.agents.state='gone' then 'ready' else citrus.agents.state end;
     if busy>=slots_in or exists(
         select from citrus.jobs j join borrowed.inputs i using(run,check_name)
         where j.agent='macbook' and j.state='claimed' and i.worker_slot=lane

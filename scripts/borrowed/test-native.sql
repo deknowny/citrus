@@ -155,3 +155,27 @@ begin
     assert exists(select from citrus.events where run='verdict' and line like '%retry on machome%');
 end $$;
 rollback;
+
+-- The pool marks a silent agent gone after an hour; the next slot request revives it.
+begin;
+insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
+ ('revive','test','abc','test','pin');
+insert into citrus.jobs(run,check_name) values ('revive','docs.links');
+insert into borrowed.admissions values ('test','docs.links','borrowed');
+insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable');
+insert into borrowed.offers(run,check_name,pack,exe) values ('revive','docs.links','tree','pin');
+insert into citrus.agents(name,labels,cpus,share,budget,slots,version,running,state)
+    values('macbook','{borrowed}',14,0,0,0,'v',0,'gone');
+set local role citrus_borrowed;
+do $$
+begin
+    assert borrowed.take_slot(4,1,0,false,'v')->>'target'='docs.links';
+end $$;
+reset role;
+update citrus.agents set state='draining' where name='macbook';
+do $$
+begin
+    assert borrowed.take_slot(0,0,-1,false,'v') is null;
+    assert (select state from citrus.agents where name='macbook')='draining';
+end $$;
+rollback;
