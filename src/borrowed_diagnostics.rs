@@ -48,7 +48,13 @@ pub(super) fn tail(path: &Path) -> Option<String> {
 }
 
 pub(super) fn lima_code(tail: &str) -> Option<&'static str> {
-    let s = tail.to_ascii_lowercase();
+    // Lima logs some failures it ignores (the mDNS port) with a reason.
+    let s = tail
+        .lines()
+        .filter(|line| !line.contains("negligible-reason"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
     if s.contains("unix_path_max") || s.contains("socket path") && s.contains("too long") {
         Some("socket-error")
     } else if s.contains("sandbox") && s.contains("deny")
@@ -87,5 +93,17 @@ mod tests {
             Some("socket-error")
         );
         assert_eq!(lima_code("unexpected key=secret /Users/owner"), None);
+        assert_eq!(
+            lima_code(
+                r#"{"error":"listen udp 127.0.0.1:5353: bind: operation not permitted","negligible-reason":"mDNS port"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            lima_code(
+                "level=fatal msg=\"cannot evaluate symlinks\": lstat /Users: operation not permitted"
+            ),
+            Some("permission-denied")
+        );
     }
 }

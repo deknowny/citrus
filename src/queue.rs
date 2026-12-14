@@ -175,6 +175,20 @@ pub fn dir(context: &Context) -> PathBuf {
     main.with_file_name(format!("{name}.citrus-queue"))
 }
 
+pub fn lock_submission(dir: &Path) -> Result<fs::File> {
+    crate::repo::private_dir(dir)?;
+    let path = dir.join("queue-add.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
 fn lock_path(context: &Context) -> PathBuf {
     context.repo.state_dir().join("queue.lock")
 }

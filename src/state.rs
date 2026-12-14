@@ -387,11 +387,10 @@ pub struct Stats {
 
 #[derive(Debug, Clone)]
 pub struct Evidence {
-    pub key: String,
     pub result: String,
     pub run: String,
     pub created: i64,
-    pub detail: String,
+    pub carried: bool,
 }
 
 type Param<'a> = &'a (dyn postgres::types::ToSql + Sync);
@@ -511,12 +510,10 @@ fn tx_execute(
     Ok(transaction.execute(&sql(text), params)? as usize)
 }
 
-/// Evidence and pass times, read once per process: deciding a plan asks for
-/// them for every target, and each question would be a round trip.
+/// Small summaries used across a plan. Never retain evidence file lists.
 #[derive(Debug, Default)]
 struct Cache {
     facts: Option<HashMap<String, (String, i64)>>,
-    evidence: Option<HashMap<(String, String), Vec<Evidence>>>,
     typical: Option<HashMap<String, i64>>,
 }
 
@@ -1339,61 +1336,53 @@ impl Store {
              ON CONFLICT (target, kind, key) DO UPDATE SET result = ?4, run = ?5, created = ?6, detail = ?7",
             params![target, kind, key, result, run, created, detail],
         )?;
-        if let Some(all) = self.cache.borrow_mut().evidence.as_mut() {
-            let list = all.entry((target.to_owned(), kind.to_owned())).or_default();
-            list.retain(|item| item.key != key);
-            list.push(Evidence {
-                key: key.to_owned(),
-                result: result.to_owned(),
-                run: run.to_owned(),
-                created,
-                detail: detail.to_owned(),
-            });
-        }
         Ok(())
     }
 
-    /// Every evidence row by (target, kind), read in one query.
-    fn with_evidence<T>(
-        &self,
-        f: impl FnOnce(&HashMap<(String, String), Vec<Evidence>>) -> T,
-    ) -> Result<T> {
-        if self.cache.borrow().evidence.is_none() {
-            let rows = self.conn.query_map(
-                "SELECT target, kind, key, result, run, created, detail FROM evidence",
-                params![],
-                |row| {
-                    Ok((
-                        (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                        Evidence {
-                            key: row.get(2)?,
-                            result: row.get(3)?,
-                            run: row.get(4)?,
-                            created: row.get(5)?,
-                            detail: row.get(6)?,
-                        },
-                    ))
-                },
-            )?;
-            let mut all: HashMap<(String, String), Vec<Evidence>> = HashMap::new();
-            for (at, item) in rows {
-                all.entry(at).or_default().push(item);
-            }
-            self.cache.borrow_mut().evidence = Some(all);
-        }
-        Ok(f(self
-            .cache
-            .borrow()
-            .evidence
-            .as_ref()
-            .unwrap_or_else(|| unreachable!())))
+    /// The primary key identifies one proof. Input details are serialized file
+    /// lists and can total gigabytes. Only 'why' needs the full list.
+    pub fn evidence(&self, target: &str, kind: &str, key: &str) -> Result<Option<Evidence>> {
+        self.conn.query_row(
+            "SELECT result, run, created,
+                    CASE WHEN kind = 'snapshot' THEN left(detail, 7) = 'carried' ELSE false END
+             FROM evidence WHERE target = ?1 AND kind = ?2 AND key = ?3",
+            params![target, kind, key],
+            |row| {
+                Ok(Evidence {
+                    result: row.get(0)?,
+                    run: row.get(1)?,
+                    created: row.get(2)?,
+                    carried: row.get(3)?,
+                })
+            },
+        )
     }
 
-    pub fn evidence(&self, target: &str, kind: &str, key: &str) -> Result<Option<Evidence>> {
-        self.with_evidence(|all| {
-            all.get(&(target.to_owned(), kind.to_owned()))
-                .and_then(|list| list.iter().find(|item| item.key == key).cloned())
-        })
+    pub fn has_evidence(&self, target: &str, kind: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM evidence WHERE target = ?1 AND kind = ?2 LIMIT 1",
+                params![target, kind],
+                |_| Ok(()),
+            )?
+            .is_some())
+    }
+
+    /// 'targets' prefers an input proof over a snapshot, then the newest
+    /// proof of that kind. Fetch all summaries in one round trip.
+    pub fn last_passes(&self) -> Result<HashMap<String, (String, i64)>> {
+        Ok(self
+            .conn
+            .query_map(
+                "SELECT DISTINCT ON (target) target, run, created FROM evidence
+             WHERE kind IN ('inputs', 'snapshot')
+             ORDER BY target, (kind = 'inputs') DESC, created DESC, key DESC",
+                params![],
+                |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
+            )?
+            .into_iter()
+            .collect())
     }
 
     /// The longest of the last five passes of `target` in seconds, if any.
@@ -1419,11 +1408,13 @@ impl Store {
             .and_then(|all| all.get(target).copied()))
     }
 
-    pub fn latest_evidence(&self, target: &str, kind: &str) -> Result<Option<Evidence>> {
-        self.with_evidence(|all| {
-            all.get(&(target.to_owned(), kind.to_owned()))
-                .and_then(|list| list.iter().max_by_key(|item| item.created).cloned())
-        })
+    pub fn latest_evidence(&self, target: &str, kind: &str) -> Result<Option<(String, String)>> {
+        self.conn.query_row(
+            "SELECT key, detail FROM evidence WHERE target = ?1 AND kind = ?2
+             ORDER BY created DESC, key DESC LIMIT 1",
+            params![target, kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 }
 

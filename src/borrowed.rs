@@ -16,6 +16,8 @@ use crate::{model::Work, pool};
 mod diagnostics;
 #[path = "borrowed_native.rs"]
 mod native;
+#[path = "borrowed_relay.rs"]
+pub(crate) mod relay;
 #[path = "borrowed_release.rs"]
 pub(crate) mod release;
 #[path = "borrowed_render.rs"]

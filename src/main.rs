@@ -980,6 +980,17 @@ enum PoolAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Relay the owner's Docker Desktop socket to the borrowed agent user.
+    #[command(hide = true)]
+    BorrowedRelay {
+        /// Verification only: listen here for the current user instead.
+        #[arg(long, requires_all = ["port", "upstream"])]
+        listen: Option<std::path::PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        upstream: Option<std::path::PathBuf>,
+    },
     /// Offer preemptible, restricted macOS slots.
     Borrowed {
         /// Maximum Cargo jobs. The active-user limit is always at most eight.
@@ -1259,6 +1270,18 @@ fn metrics(pool: &pool::Overview) {
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
         Some(PoolAction::BorrowedTask { args }) => return borrowed::release::task(args),
+        Some(PoolAction::BorrowedRelay {
+            listen,
+            port,
+            upstream,
+        }) => {
+            return match (listen, port, upstream) {
+                (Some(listen), Some(port), Some(upstream)) => {
+                    borrowed::relay::serve_at(listen, *port, upstream)
+                }
+                _ => borrowed::relay::serve(),
+            };
+        }
         Some(PoolAction::Borrowed {
             check,
             share,
@@ -1643,6 +1666,21 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         _ => {}
     }
     let command = dashed(command);
+    // Serialize submitters across worktrees before compiling the project or
+    // opening Postgres. This lock is independent of the queue processor and
+    // closes on exec, including the handoff to await-state for --wait.
+    let _submission = if matches!(
+        command,
+        Some(Command::Queue {
+            action: Some(QueueAction::Add { .. })
+        })
+    ) {
+        Some(queue::lock_submission(
+            &repo::Repo::discover()?.state_dir(),
+        )?)
+    } else {
+        None
+    };
     let mut context = Context::open(profile)?;
     let Some(command) = command else {
         return overview(&mut context, json);
@@ -2739,9 +2777,9 @@ fn why(context: &mut Context, target: &str, base: Option<&str>, json: bool) -> R
     let mut changed: Vec<String> = Vec::new();
     if decision.reason == "input_changed" {
         if let Some(entry) = declared.filter(|entry| entry.cache) {
-            if let Some(previous) = context.store.latest_evidence(target, "inputs")? {
+            if let Some((_, detail)) = context.store.latest_evidence(target, "inputs")? {
                 let before: Vec<(String, String)> =
-                    serde_json::from_str(&previous.detail).unwrap_or_default();
+                    serde_json::from_str(&detail).unwrap_or_default();
                 let now = manifest::fingerprint(
                     &context.repo.root,
                     &files,
@@ -2761,8 +2799,8 @@ fn why(context: &mut Context, target: &str, base: Option<&str>, json: bool) -> R
                         .map(|(path, _)| format!("{path} (removed)")),
                 );
             }
-        } else if let Some(previous) = context.store.latest_evidence(target, "snapshot")? {
-            changed = context.repo.changed_between(&previous.key, &snapshot);
+        } else if let Some((key, _)) = context.store.latest_evidence(target, "snapshot")? {
+            changed = context.repo.changed_between(&key, &snapshot);
         }
     }
     let selected = plan.targets.iter().any(|name| name == target);
@@ -4727,13 +4765,10 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
     } else {
         None
     };
+    let passes = context.store.last_passes()?;
     let mut rows = Vec::new();
     for target in context.manifest.targets.values() {
-        let last = context
-            .store
-            .latest_evidence(&target.name, "inputs")?
-            .or(context.store.latest_evidence(&target.name, "snapshot")?);
-        rows.push((target, last));
+        rows.push((target, passes.get(&target.name)));
     }
     if json {
         let export = context
@@ -4746,10 +4781,21 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
             .zip(&rows)
             .map(|(check, (_, last))| {
                 let mut check = check.clone();
-                check["last_pass"] = json!(last.as_ref().map(|evidence| json!({"run": evidence.run, "seconds_ago": now() as i64 - evidence.created})));
-                if let (Some(files), Some(target)) = (&files, check["target"].as_str().and_then(|name| context.manifest.targets.get(name)))
-                    && target.cache
-                    && let Ok(found) = manifest::fingerprint(&context.repo.root, files, target, &context.repo.config.toolchain_files)
+                check["last_pass"] = json!(last.map(
+                    |(run, created)| json!({"run": run, "seconds_ago": now() as i64 - created})
+                ));
+                if let (Some(files), Some(target)) = (
+                    &files,
+                    check["target"]
+                        .as_str()
+                        .and_then(|name| context.manifest.targets.get(name)),
+                ) && target.cache
+                    && let Ok(found) = manifest::fingerprint(
+                        &context.repo.root,
+                        files,
+                        target,
+                        &context.repo.config.toolchain_files,
+                    )
                 {
                     check["fingerprint"] = json!(found.value);
                 }
@@ -4767,7 +4813,7 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
     println!("{} declared checks", rows.len());
     for (target, last) in rows {
         let when = last
-            .map(|evidence| format!("passed {} ago", age(now() as i64 - evidence.created)))
+            .map(|(_, created)| format!("passed {} ago", age(now() as i64 - created)))
             .unwrap_or_else(|| "never passed here".into());
         println!(
             "  {:<36} {}{} · {when}",
