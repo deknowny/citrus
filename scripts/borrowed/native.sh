@@ -98,6 +98,17 @@ android=
 if [ "$target" = build-android ] || [ "$target" = android-apk ]; then
     android="${CITRUS_ANDROID_CACHE:-}"
     [ -n "$android" ] && [ -d "$android" ] && [ -f "$tools/android/ready" ] || exit 1
+    # /usr/bin/git is the xcrun shim: in this sandbox it cannot write its cache under
+    # /var/folders and floods the log on every call (14.12). Call the developer git itself.
+    for real in /Library/Developer/CommandLineTools/usr/bin/git /Applications/Xcode.app/Contents/Developer/usr/bin/git; do
+        if [ -x "$real" ]; then
+            mkdir -p "$work/bin"
+            printf '#!/bin/sh\nexec %s "$@"\n' "$real" >"$work/bin/git"
+            chmod 500 "$work/bin/git"
+            export PATH="$work/bin:$PATH"
+            break
+        fi
+    done
     exec 9>"$android/.lock"
     /usr/bin/perl -e 'use Fcntl ":flock"; open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX|LOCK_NB) or exit 1'
     echo "stage Android inputs" >&2
