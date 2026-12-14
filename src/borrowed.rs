@@ -218,7 +218,8 @@ fn probe_state(result: Option<i32>, reason: &str) -> Option<String> {
 }
 
 fn probe(group: u32) -> Option<i32> {
-    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    static LAST: std::sync::Mutex<(String, String)> =
+        std::sync::Mutex::new((String::new(), String::new()));
     if STOP.load(Ordering::SeqCst) {
         return None;
     }
@@ -230,6 +231,12 @@ fn probe(group: u32) -> Option<i32> {
             .env_remove("CITRUS_BATTERY_CORE_PERCENT");
     }
     let output = guard.arg(group.to_string()).output();
+    let memory = output
+        .as_ref()
+        .ok()
+        .and_then(|out| std::str::from_utf8(&out.stderr).ok())
+        .and_then(|details| details.lines().find(|line| line.starts_with("memory ")))
+        .map(str::to_owned);
     // A replacement may tighten the trusted probe, never waive its LAN,
     // pause, power, temperature or aggregate memory checks.
     let output = match (output, release::path()) {
@@ -254,18 +261,29 @@ fn probe(group: u32) -> Option<i32> {
     let (result, state) = match output {
         Ok(out) => {
             let result = admission(out.status.code(), &out.stdout, group);
-            let reason = std::str::from_utf8(&out.stderr).unwrap_or("").trim();
+            let reason = std::str::from_utf8(&out.stderr)
+                .unwrap_or("")
+                .lines()
+                .find(|line| !line.starts_with("memory "))
+                .unwrap_or("");
             let state = probe_state(result, reason)
                 .unwrap_or_else(|| format!("probe failed status={}", out.status));
             (result, state)
         }
         Err(e) => (None, format!("probe unavailable: {}", e.kind())),
     };
+    let sample = memory
+        .as_deref()
+        .and_then(|detail| detail.split_once(" sample="))
+        .map_or("", |(_, sample)| sample);
     if let Ok(mut last) = LAST.lock()
-        && state != *last
+        && (state != last.0 || sample != last.1)
     {
         log(&state);
-        *last = state;
+        if let Some(detail) = memory.as_deref() {
+            log(detail);
+        }
+        *last = (state, sample.to_owned());
     }
     result
 }

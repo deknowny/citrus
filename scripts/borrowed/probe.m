@@ -3,7 +3,8 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
-#include <libproc.h>
+#include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -24,25 +25,40 @@ static id property(const char *service, CFStringRef name) {
     return result;
 }
 
-static bool withinMemory(int group, unsigned long long bytes) {
-    if (group <= 1) return false;
-    pid_t pids[1024];
-    // Citrus local workers call setsid(). Include their descendants too.
-    pids[0] = group;
-    int count = 1;
-    for (int i = 0; i < count; i++) {
-        int length = proc_listchildpids(pids[i], pids + count, (1024 - count) * sizeof(pid_t));
-        if (length < 0 || length >= (1024 - count)) return false;
-        count += length;
-        struct proc_taskinfo task;
-        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) != sizeof(task)) {
-            if (errno == ESRCH) continue;
-            return false;
+struct MemorySample {
+    unsigned long long kib;
+    bool partial;
+};
+
+static struct MemorySample serviceMemory(void) {
+    // Include detached workers and daemons under the dedicated service UID.
+    char command[96];
+    snprintf(command, sizeof(command), "LC_ALL=C /bin/ps -U %u -o rss=", (unsigned)getuid());
+    FILE *samples = popen(command, "r");
+    if (!samples) return (struct MemorySample){.partial = true};
+
+    struct MemorySample memory = {0};
+    char row[128];
+    while (fgets(row, sizeof(row), samples)) {
+        const char *start = row + strspn(row, " \t");
+        char *end;
+        errno = 0;
+        unsigned long long kib = strtoull(start, &end, 10);
+        if (!isdigit((unsigned char)*start) || errno || end[strspn(end, " \t\r\n")]) {
+            memory.partial = true;
+            continue;
         }
-        if (task.pti_resident_size > bytes) return false;
-        bytes -= task.pti_resident_size;
+        memory.kib += kib > ULLONG_MAX - memory.kib ? ULLONG_MAX - memory.kib : kib;
     }
-    return true;
+    if (ferror(samples)) memory.partial = true;
+    if (pclose(samples)) memory.partial = true;
+    return memory;
+}
+
+static const char *memoryHold(struct MemorySample memory, unsigned long long limit, bool leased) {
+    if (memory.kib > limit) return "memory-limit";
+    if (memory.kib == 0 && !leased) return "memory-unavailable";
+    return NULL;
 }
 
 static const char *reason = "unknown";
@@ -213,17 +229,24 @@ static int ready(int group) {
     // The fixed probe measures owner CPU for new claims. The sandboxed probe
     // tightens its result and cannot access the fixed probe's sample file.
     const char *condition = getenv("CITRUS_CONDITION_ONLY");
-    enum OwnerLoad load = group || (condition && strcmp(condition, "1") == 0)
-        ? OWNER_LIGHT : ownerLoad();
+    bool conditionOnly = condition && strcmp(condition, "1") == 0;
+    enum OwnerLoad load = group || conditionOnly ? OWNER_LIGHT : ownerLoad();
     if (load == OWNER_BUSY) return blocked("owner-busy");
     int cores = battery ? battery : acBudget(load, idle.longLongValue);
     bool full = cores == 13;
-    // All slots are children of the same Citrus process. Include every worker,
-    // even after setsid(), in one shared RSS budget, also before a new claim.
-    int cap = full ? 18 : 14;
-    int gib = setting(full ? "CITRUS_IDLE_GIB" : "CITRUS_ACTIVE_GIB");
-    if (gib > 0 && gib < cap) cap = gib;
-    if (!withinMemory(getppid(), (unsigned long long)cap << 30)) return blocked("memory-limit-or-unreadable");
+    // The fixed probe reads the signed limits from its environment and owns
+    // the RSS check. The sandboxed condition need not enumerate processes.
+    if (!conditionOnly) {
+        int cap = full ? 18 : 14;
+        int gib = setting(full ? "CITRUS_IDLE_GIB" : "CITRUS_ACTIVE_GIB");
+        if (gib > 0 && gib < cap) cap = gib;
+        unsigned long long limit = (unsigned long long)cap << 20;
+        struct MemorySample memory = serviceMemory();
+        fprintf(stderr, "memory rss_kib=%llu limit_kib=%llu sample=%s\n", memory.kib, limit,
+                memory.kib == 0 ? "unavailable" : memory.partial ? "partial" : "complete");
+        const char *hold = memoryHold(memory, limit, group != 0);
+        if (hold) return blocked(hold);
+    }
     if (battery) fprintf(stderr, "%s\n", reason);
     printf("%d\n", cores);
     return 1;
@@ -252,7 +275,11 @@ int main(int argc, char **argv) {
             if (ownerState(ownerSample(s, 501, 145, -1)) != OWNER_UNKNOWN) return 1;
             if (ownerState(ownerSample(s, 501, 160, 5)) != OWNER_HEAVY) return 1;
             if (ownerState(ownerSample(s, 502, 145, 5)) != OWNER_HEAVY) return 1;
-            if (batteryBudget(49) != 0 || !withinMemory(getppid(), 18ULL << 30)) return 1;
+            if (batteryBudget(49) != 0) return 1;
+            if (memoryHold((struct MemorySample){0}, 100, true)) return 1;
+            if (!memoryHold((struct MemorySample){0}, 100, false)) return 1;
+            if (memoryHold((struct MemorySample){.kib = 83, .partial = true}, 100, true)) return 1;
+            if (!memoryHold((struct MemorySample){.kib = 101, .partial = true}, 100, true)) return 1;
             puts("CITRUS_CONDITION_READY");
             return 0;
         }

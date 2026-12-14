@@ -50,7 +50,10 @@ During active use two slots each get four jobs. When idle the
 third gets five. Battery operation enables only the first slot. A reduction
 returns excess leases to Home. A claimed Android job runs alone and keeps its
 parallelism across owner CPU, idle and battery budget changes while the fixed
-safety checks allow it. Sample the combined RSS of the agent tree.
+safety checks allow it. The fixed probe sums RSS for the service UID, including
+detached daemons. It compares available readings with the memory cap and logs
+the measured total and cap when the guard state changes. A missing reading
+holds new claims and leaves current leases running.
 Every slot uses one TLS connection, reports its own heartbeat, and has a
 separate verified input cache. Run test-native.sql on an isolated test pool. These are parallelism and sampled
 memory budgets, not CPU affinity or a hard limit on instantaneous allocations.
