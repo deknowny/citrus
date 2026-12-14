@@ -274,6 +274,8 @@ pub type Waits = BTreeMap<String, Wait>;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub host: String,
     pub memory: Option<Memory>,
     pub lanes: Waits,
 }
@@ -297,6 +299,7 @@ pub fn status() -> Option<serde_json::Value> {
         }
     }
     serde_json::to_value(Status {
+        host: crate::lanes::host(),
         memory: sample(),
         lanes,
     })

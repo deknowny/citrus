@@ -160,6 +160,9 @@ pub struct Entry {
     /// [`PERF_MAX_SECONDS`]); checks already running finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub perf: bool,
+    /// An interactive release or a check already claimed by a pool agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release_local: bool,
 }
 
 /// The longest a `--perf` command keeps the pool from new checks (14.12:
@@ -203,7 +206,7 @@ pub(crate) fn now() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
-fn host() -> String {
+pub(crate) fn host() -> String {
     let mut buffer = [0u8; 256];
     // SAFETY: gethostname writes at most the buffer's length.
     let ok = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
@@ -452,7 +455,7 @@ impl Queue {
 
     /// Whether `id` may start now: fewer running than the capacity and no
     /// waiter ahead of it beyond the free places.
-    fn may_start(&self, id: &str, capacity: usize) -> bool {
+    fn may_start(&self, id: &str, capacity: usize, eligible: impl Fn(&Entry) -> bool) -> bool {
         let running = self
             .entries
             .iter()
@@ -460,7 +463,8 @@ impl Queue {
             .count();
         let free = capacity.max(1).saturating_sub(running);
         waiting_order(&self.lane, &self.entries, now())
-            .iter()
+            .into_iter()
+            .filter(|entry| eligible(entry))
             .take(free)
             .any(|entry| entry.id == id)
     }
@@ -521,25 +525,175 @@ pub fn mac_held() -> bool {
         .any(|name| MAC_LANES.contains(&name))
 }
 
-/// A release reserves the next Mac lease once it joins a lane. A running
-/// release already holds the lease. Consult peers without nested queue locks.
-pub fn release_waiting(except: &str) -> Result<bool> {
-    for lane in MAC_LANES {
-        if *lane != except && entries(lane)?.iter().any(waiting_release) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+const OWNER_RELEASE_WAIT: f64 = 5.0 * 60.0;
+const RELEASE_UNAVAILABLE: &str = "release has no ready compatible pool agent";
+
+#[derive(Default)]
+enum ReleasePool {
+    #[default]
+    Local,
+    Checking,
+    Agents(Vec<crate::pool::ReleaseAgent>),
+    Unavailable,
 }
 
-/// The label of a release waiting in a Mac lane, for the pool's status.
-pub fn release_waiting_label() -> Result<Option<String>> {
-    for lane in MAC_LANES {
-        if let Some(entry) = entries(lane)?.into_iter().find(waiting_release) {
-            return Ok(Some(format!("{} ({lane})", entry.label)));
-        }
+impl ReleasePool {
+    fn sample(url: &str) -> Self {
+        crate::pool::connect(url)
+            .and_then(|mut client| crate::pool::release_agents(&mut client))
+            .map_or(Self::Unavailable, Self::Agents)
     }
-    Ok(None)
+
+    fn reason(&self, lane: &str, entry: &Entry) -> Option<String> {
+        if entry.release_local || !waiting_release(entry) {
+            return None;
+        }
+        let agents = match self {
+            Self::Local => return None,
+            Self::Checking => {
+                return Some("checking for a ready pool agent for the release".into());
+            }
+            Self::Unavailable => {
+                return Some("release pool unavailable; Mac lease not reserved".into());
+            }
+            Self::Agents(agents) => agents,
+        };
+        let class = if entry.class.is_empty() {
+            crate::admission::class(lane, &entry.label)
+        } else {
+            &entry.class
+        };
+        let here = entry.host.to_ascii_lowercase();
+        let same_host = |agent: &crate::pool::ReleaseAgent| {
+            if agent.host.is_empty() {
+                // Older agents published only their name; Mac Home and MacBook
+                // include their pool names in the local hostname.
+                here.starts_with(&agent.name.to_ascii_lowercase())
+            } else {
+                agent.host.eq_ignore_ascii_case(&here)
+            }
+        };
+        let local_xcode = xcode_lock_class(class) && agents.iter().any(same_host);
+        let mut compatible = agents
+            .iter()
+            .filter(|agent| {
+                let has = |label: &str| agent.labels.iter().any(|value| value == label);
+                let fits = if xcode_lock_class(class) {
+                    has("macos") && (!local_xcode || same_host(agent))
+                } else if class == "docker" {
+                    has("docker") || agent.container.iter().any(|value| value == "docker")
+                } else {
+                    true
+                };
+                fits && (entry.check.is_empty()
+                    || !agent
+                        .decline
+                        .iter()
+                        .any(|pattern| crate::pool::like_match(pattern, &entry.check)))
+            })
+            .peekable();
+        if compatible.peek().is_none() {
+            return Some(RELEASE_UNAVAILABLE.into());
+        }
+        let mut blocked = Vec::new();
+        for agent in compatible {
+            if agent.state == "ready" {
+                return None;
+            }
+            blocked.push(format!("{} is {}", agent.name, agent.state));
+        }
+        Some(format!("{RELEASE_UNAVAILABLE} ({})", blocked.join(", ")))
+    }
+}
+
+/// Poll outside the lane locks. A slow or unreachable pool loses its
+/// reservation after two seconds, even if its connection remains pending.
+#[derive(Default)]
+struct ReleaseProbe {
+    pool: ReleasePool,
+    pending: Option<std::sync::mpsc::Receiver<ReleasePool>>,
+    at: Option<std::time::Instant>,
+}
+
+impl ReleaseProbe {
+    fn poll(&mut self, needed: bool) -> &ReleasePool {
+        let interval = Duration::from_secs(2);
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(pool) => {
+                    self.pool = pool;
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pool = ReleasePool::Unavailable;
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if self.at.is_some_and(|at| at.elapsed() >= interval) {
+                        self.pool = ReleasePool::Unavailable;
+                    }
+                    return &self.pool;
+                }
+            }
+        }
+        if needed
+            && self.at.is_none_or(|at| at.elapsed() >= interval)
+            && let Some(url) = crate::pool::url()
+        {
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(ReleasePool::sample(&url));
+            });
+            if self.at.is_none() {
+                self.pool = ReleasePool::Checking;
+            }
+            self.pending = Some(receive);
+            self.at = Some(std::time::Instant::now());
+        }
+        &self.pool
+    }
+}
+
+fn release_yields(pool: &ReleasePool, lane: &str, entry: &Entry, priority: i32, at: f64) -> bool {
+    pool.reason(lane, entry).is_some() && !matches!(pool, ReleasePool::Checking)
+        || release_bypassed(entry, priority, at)
+}
+
+fn release_bypassed(entry: &Entry, priority: i32, at: f64) -> bool {
+    priority == OWNER_BUILD
+        && !entry.release_local
+        && waiting_release(entry)
+        && at - entry.enqueued >= OWNER_RELEASE_WAIT
+}
+
+fn mac_waiters() -> Result<Vec<(&'static str, Entry)>> {
+    let mut waiting = Vec::new();
+    for &lane in MAC_LANES {
+        waiting.extend(
+            entries(lane)?
+                .into_iter()
+                .filter(|entry| entry.started.is_none())
+                .map(|entry| (lane, entry)),
+        );
+    }
+    Ok(waiting)
+}
+
+/// Only releases that can use the next lease reserve it against pool claims.
+pub fn release_waiting_label(client: &mut postgres::Client) -> Result<Option<String>> {
+    let releases: Vec<_> = mac_waiters()?
+        .into_iter()
+        .filter(|(_, entry)| waiting_release(entry))
+        .collect();
+    if releases.is_empty() {
+        return Ok(None);
+    }
+    let pool =
+        crate::pool::release_agents(client).map_or(ReleasePool::Unavailable, ReleasePool::Agents);
+    Ok(releases
+        .into_iter()
+        .find(|(lane, entry)| pool.reason(lane, entry).is_none())
+        .map(|(lane, entry)| format!("{} ({lane})", entry.label)))
 }
 
 /// Who holds the Mac lease now: a started entry of a Mac lane.
@@ -594,26 +748,13 @@ pub fn heavy_disk_waiting() -> bool {
     })
 }
 
-/// A merge-queue or release waiter in another Mac lane that waits for the Mac
-/// lease itself (not for disk or memory): a new agent-check session does not
-/// take the lease before it (13.12: Android emulator sessions in mac-sim
-/// back to back held a release and two merge-queue runs).
-pub fn delivery_waiting(except: &str) -> Result<bool> {
-    for lane in MAC_LANES {
-        if *lane != except
-            && entries(lane)?.iter().any(|entry| {
-                entry.priority >= MERGE_QUEUE
-                    && entry.started.is_none()
-                    && (entry.note.is_empty()
-                        || entry.note == MAC_BUSY
-                        || entry.note.starts_with(LEGACY_WAIT)
-                        || entry.note.starts_with("Mac lease reserved"))
-            })
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Delivery work waiting on a lease gets a turn ahead of regular checks.
+fn waiting_delivery(entry: &Entry) -> bool {
+    entry.priority >= MERGE_QUEUE
+        && (entry.note.is_empty()
+            || entry.note == MAC_BUSY
+            || entry.note.starts_with(LEGACY_WAIT)
+            || entry.note.starts_with("Mac lease reserved"))
 }
 
 /// The note of a waiter the Mac lease stops.
@@ -1111,6 +1252,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // A native pool job already passed the agent's admission check. Blocking
     // it here would hold a pool slot for the work it is waiting on.
     let in_batch = std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty());
+    let release_local = in_batch
+        || (std::env::var_os("CITRUS_RELEASE_ID").is_some()
+            && std::env::var_os("CITRUS_QUEUE_RELEASE").is_none());
     let gated_xcode = request.lane == "mac-xcode" && request.priority < MERGE_QUEUE && !in_batch;
     if gated_xcode
         && let Ok(repo) = crate::repo::Repo::discover_at(&here)
@@ -1202,6 +1346,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             check: check.clone(),
             class: class.into(),
             perf: request.perf,
+            release_local,
         });
         queue.save()?;
     }
@@ -1239,33 +1384,54 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut reservation;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
+    let mut pool_probe = ReleaseProbe::default();
+    let mut backlog_includes_releases = true;
     let started = loop {
         if SIGNAL.load(Ordering::SeqCst) != 0 {
             leave("cancelled", None, None, None);
             return Ok(130);
         }
-        if gated_xcode && last_probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
-            backlog = match crate::queue::priority_backlog() {
+        let peers = if mac { mac_waiters()? } else { Vec::new() };
+        let pool = pool_probe.poll(
+            peers
+                .iter()
+                .any(|(_, entry)| waiting_release(entry) && !entry.release_local),
+        );
+        let at = now();
+        let skip_release =
+            |lane: &str, entry: &Entry| release_yields(pool, lane, entry, priority, at);
+        let owner_bypass = priority == OWNER_BUILD
+            && peers
+                .iter()
+                .any(|(lane, entry)| waiting_release(entry) && skip_release(lane, entry));
+        let include_releases = !owner_bypass;
+        if gated_xcode
+            && (backlog_includes_releases != include_releases
+                || last_probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)))
+        {
+            backlog = match crate::queue::priority_backlog(include_releases) {
                 Ok(backlog) => backlog.map(|queue| format!("waiting for {queue}")),
                 Err(error) => Some(format!("delivery queue unavailable: {error:#}")),
             };
             last_probe = Some(std::time::Instant::now());
+            backlog_includes_releases = include_releases;
         }
-        let release_reserved = mac
-            && !inherited_budget
-            && (!budgeted || heavy)
-            && ((priority < RELEASE && release_waiting(request.lane)?)
-                || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
-        // Only an Xcode waiter that could take the Mac now holds heavy back;
-        // one waiting for the delivery queue would hold it for hours (14.12).
-        let owner_waiting = gate_heavy
-            && !inherited_budget
-            && (!budgeted || heavy)
-            && entries("mac-xcode")?.iter().any(|e| {
-                e.priority > priority
-                    && e.started.is_none()
-                    && !e.note.starts_with("waiting for ")
-                    && !e.note.starts_with("delivery queue unavailable")
+        let competes = mac && !inherited_budget && (!budgeted || heavy);
+        let release_reserved = competes
+            && peers.iter().any(|(lane, entry)| {
+                *lane != request.lane
+                    && !skip_release(lane, entry)
+                    && ((priority < RELEASE && waiting_release(entry))
+                        || (priority < MERGE_QUEUE && waiting_delivery(entry)))
+            });
+        let owner_waiting = competes
+            && gate_heavy
+            && peers.iter().any(|(lane, entry)| {
+                *lane == "mac-xcode"
+                    && entry.priority > priority
+                    && !skip_release(lane, entry)
+                    && !entry.note.starts_with("waiting for ")
+                    && !entry.note.starts_with("delivery queue unavailable")
             });
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
@@ -1286,17 +1452,27 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 check: check.clone(),
                 class: class.into(),
                 perf: request.perf,
+                release_local,
             });
         }
+        let release_block = if mac {
+            queue
+                .find(&id)
+                .and_then(|entry| pool.reason(request.lane, entry))
+        } else {
+            None
+        };
+        let eligible = |entry: &Entry| !mac || !skip_release(request.lane, entry);
         let first = if inherited_budget {
             true
         } else if budgeted && (!heavy || request.lane == "heavy") {
             waiting_order(request.lane, &queue.entries, now())
                 .into_iter()
+                .filter(|entry| eligible(entry))
                 .find(|entry| crate::resource_budget::heavy(&entry.class) == heavy)
                 .is_some_and(|entry| entry.id == id)
         } else {
-            queue.may_start(&id, capacity)
+            queue.may_start(&id, capacity, eligible)
         };
         let waited = now() - enqueued;
         let mut view = crate::sched::LaneView {
@@ -1306,7 +1482,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             class: command_class.to_owned(),
             first,
             release_waiting_elsewhere: release_reserved,
-            backlog: backlog.clone(),
+            backlog: release_block.or_else(|| backlog.clone()),
             memory_blocked: None,
             cpu_short: false,
             disk_short: false,
@@ -1344,7 +1520,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     lease_turn = take_lease_turn();
                 }
                 if !budgeted || heavy && !inherited_budget {
-                    guard = if lease_turn.is_some() {
+                    guard = if lease_turn.is_some() || owner_bypass {
                         mac_lease_in_turn()
                     } else {
                         mac_lease()
@@ -1654,6 +1830,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                         check: check.clone(),
                         class: class.into(),
                         perf: request.perf,
+                        release_local,
                     });
                 }
                 let _ = queue.save();
@@ -1802,11 +1979,13 @@ pub fn describe_entry(entry: &Entry) -> String {
             entry.note
         ),
         None => format!(
-            "{} · {} · {} · waiting {}",
+            "{} · {} · {} · waiting {}{}{}",
             entry.label,
             priority_name(entry.priority),
             place,
-            age(at - entry.enqueued)
+            age(at - entry.enqueued),
+            if entry.note.is_empty() { "" } else { " · " },
+            entry.note
         ),
     }
 }
@@ -2644,6 +2823,87 @@ mod tests {
     }
 
     #[test]
+    fn drained_or_gone_mac_does_not_reserve_a_release() {
+        let make_pool = |state: &str| {
+            ReleasePool::Agents(vec![
+                crate::pool::ReleaseAgent {
+                    name: "machome".into(),
+                    state: state.into(),
+                    host: host(),
+                    labels: vec!["macos".into()],
+                    container: Vec::new(),
+                    decline: Vec::new(),
+                },
+                crate::pool::ReleaseAgent {
+                    name: "macbook".into(),
+                    state: "ready".into(),
+                    host: "different-mac".into(),
+                    labels: vec!["macos".into()],
+                    container: Vec::new(),
+                    decline: Vec::new(),
+                },
+            ])
+        };
+        let mut release = entry("queued-release", RELEASE, 10.0, false);
+        release.class = "swift".into();
+        for state in ["draining", "gone"] {
+            let pool = make_pool(state);
+            release.note = pool.reason("mac-xcode", &release).unwrap();
+            assert!(describe_entry(&release).contains(&format!("machome is {state}")));
+            assert!(release_yields(&pool, "mac-xcode", &release, 0, 11.0));
+            assert!(release_yields(
+                &pool,
+                "mac-xcode",
+                &release,
+                OWNER_BUILD,
+                11.0
+            ));
+        }
+        let pool = make_pool("ready");
+        assert!(pool.reason("mac-xcode", &release).is_none());
+        assert!(!release_yields(
+            &pool,
+            "mac-xcode",
+            &release,
+            OWNER_BUILD,
+            11.0
+        ));
+        release.release_local = true;
+        assert!(
+            make_pool("draining")
+                .reason("mac-xcode", &release)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn owner_can_pass_an_aged_release_but_not_a_running_holder() {
+        isolate();
+        let pool = ReleasePool::Local;
+        let release = entry("queued-release", RELEASE, 10.0, false);
+        let owner = entry("owner", OWNER_BUILD, 20.0, false);
+        let mut queue = Queue::open("test-queued-release").unwrap();
+        queue.entries = vec![release, owner];
+        let first = |at| {
+            queue.may_start("owner", 1, |entry| {
+                !release_yields(&pool, "mac-xcode", entry, OWNER_BUILD, at)
+            })
+        };
+        let threshold = 10.0 + OWNER_RELEASE_WAIT;
+        assert!(!first(threshold - 1.0));
+        assert!(first(threshold));
+        assert!(!release_yields(
+            &pool,
+            "mac-xcode",
+            &queue.entries[0],
+            0,
+            threshold
+        ));
+        queue.entries[0].started = Some(threshold);
+        assert!(!queue.may_start("owner", 1, |_| true));
+    }
+
+    #[test]
     fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
         let root = tempfile::tempdir().unwrap();
         let create_server = |base: &str, pid: i64, endpoint: &str| {
@@ -2741,6 +3001,7 @@ mod tests {
             check: String::new(),
             class: String::new(),
             perf: false,
+            release_local: false,
         }
     }
 
@@ -2796,10 +3057,10 @@ mod tests {
             entries: vec![entry("check", 0, 1.0, true), entry("owner", 30, 2.0, false)],
         };
         assert!(
-            !queue.may_start("owner", 1),
+            !queue.may_start("owner", 1, |_| true),
             "a running check is never interrupted"
         );
-        assert!(queue.may_start("owner", 2));
+        assert!(queue.may_start("owner", 2, |_| true));
     }
 
     #[test]
@@ -3015,26 +3276,32 @@ mod tests {
     fn a_lane_runs_the_command_and_records_its_times() {
         isolate();
         // Exercise the fixed priorities even when the suite itself is queued.
-        let code = run(&Request {
-            lane: "test-run",
-            priority: 0,
-            label: Some("true"),
-            command: &["true".to_owned()],
-            quiet: true,
-            perf: false,
-            exclusive: false,
-        })
+        let code = run_at_priority(
+            &Request {
+                lane: "test-run",
+                priority: 0,
+                label: Some("true"),
+                command: &["true".to_owned()],
+                quiet: true,
+                perf: false,
+                exclusive: false,
+            },
+            None,
+        )
         .unwrap();
         assert_eq!(code, 0);
-        let code = run(&Request {
-            lane: "test-run",
-            priority: 30,
-            label: Some("exit 3"),
-            command: &["exit 3".to_owned()],
-            quiet: true,
-            perf: false,
-            exclusive: false,
-        })
+        let code = run_at_priority(
+            &Request {
+                lane: "test-run",
+                priority: 30,
+                label: Some("exit 3"),
+                command: &["exit 3".to_owned()],
+                quiet: true,
+                perf: false,
+                exclusive: false,
+            },
+            None,
+        )
         .unwrap();
         assert_eq!(code, 3);
         assert!(

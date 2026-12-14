@@ -218,3 +218,12 @@ For the comparison, run the same mixed set of checks during a fixed-size iOS
 compile before and after the switch. Compare the host CPU busy fraction over
 the compile window and median and 95th-percentile queue wait by workload.
 Keep both the cache state and the compile worker count comparable.
+
+A queued release reserves the Mac lease only while its pool has a ready,
+compatible agent. A drain or an expired heartbeat leaves that release waiting
+outside the lease. `citrus lane status` shows the reason. A local interactive
+release or a job the pool has already claimed can still finish.
+
+After five minutes, an `owner-build` waiter can pass an unstarted queue
+release in the same lane or another Mac lane. It still needs the actual Mac
+lease and, for Xcode or simulator work, the shared runtime lock.

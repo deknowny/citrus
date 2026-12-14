@@ -84,21 +84,42 @@ pub struct Admission {
 /// the jobs it has already claimed.
 pub fn admission() -> Result<Admission> {
     let mut client = connect(&url().context("no pool configured")?)?;
-    let rows = client.query(
-        "select labels, container, state, decline from citrus.agents
-         where state in ('ready', 'draining', 'gone') and seen > now() - make_interval(secs => 90)",
-        &[],
-    )?;
     let mut admission = Admission::default();
-    for row in rows {
-        let labels = (row.get(0), row.get(1), row.get(3));
-        if row.get::<_, &str>(2) == "draining" {
-            admission.draining.push(labels);
-        } else {
-            admission.accepting.push(labels);
+    for agent in release_agents(&mut client)? {
+        let labels = (agent.labels, agent.container, agent.decline);
+        match agent.state.as_str() {
+            "ready" => admission.accepting.push(labels),
+            "draining" => admission.draining.push(labels),
+            _ => {}
         }
     }
     Ok(admission)
+}
+
+#[derive(Debug)]
+pub(crate) struct ReleaseAgent {
+    pub name: String,
+    pub state: String,
+    pub host: String,
+    pub labels: Vec<String>,
+    pub container: Vec<String>,
+    pub decline: Vec<String>,
+}
+
+pub(crate) fn release_agents(client: &mut Client) -> Result<Vec<ReleaseAgent>> {
+    Ok(client.query(
+        "select name, case when seen <= now() - interval '90 seconds' then 'gone' else state end,
+                coalesce(resources->>'host', ''), labels, container, decline
+         from citrus.agents order by name",
+        &[],
+    )?.into_iter().map(|row| ReleaseAgent {
+        name: row.get(0),
+        state: row.get(1),
+        host: row.get(2),
+        labels: row.get(3),
+        container: row.get(4),
+        decline: row.get(5),
+    }).collect())
 }
 
 /// Whether an agent offering `labels` natively or `container` in an image can take a check that
@@ -1842,7 +1863,7 @@ fn serve(
         lock_work_filter.classes = mac.then(|| crate::sched::LOCK_CLASSES.to_vec());
         let memory = crate::admission::sample();
         let release_waiting = if mac {
-            crate::lanes::release_waiting_label()?
+            crate::lanes::release_waiting_label(client)?
         } else {
             None
         };
@@ -1894,7 +1915,7 @@ fn serve(
             None
         };
         let delivery_backlog =
-            cfg!(target_os = "macos") && !matches!(crate::queue::priority_backlog(), Ok(None));
+            cfg!(target_os = "macos") && !matches!(crate::queue::priority_backlog(true), Ok(None));
         handoff_filter.defer_macos = delivery_backlog;
         normal_filter.defer_macos = delivery_backlog;
         lock_work_filter.defer_macos = delivery_backlog;
