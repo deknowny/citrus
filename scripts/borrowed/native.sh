@@ -130,7 +130,11 @@ if [ "$target" = build-android ] || [ "$target" = android-apk ]; then
     gradle_home="$android/android-gradle"
     export TELENOK_ANDROID_HOST=macbook TELENOK_SUBMODULES=staged TELENOK_SYNC=checksum
     export TELENOK_GRADLE_OFFLINE=1 TELENOK_GRADLE_DAEMON=off TELENOK_GRADLE_WORKERS="$CARGO_BUILD_JOBS"
-    export TELENOK_GRADLE_CACHE_LIMIT_GB=8 TELENOK_GRADLE_XMX=5g GRADLE_OPTS="-Duser.home=$work -Xmx5g -XX:MaxMetaspaceSize=1g"
+    # Java's own temp dir is outside the sandbox's writable paths. Client and build JVM get the same options,
+    # so Gradle builds in this process (nothing may listen on a TCP socket here).
+    export TELENOK_GRADLE_CACHE_LIMIT_GB=8 TELENOK_GRADLE_XMX=5g
+    export TELENOK_GRADLE_JVMARGS="-Djava.io.tmpdir=$TMPDIR -Duser.home=$work"
+    export GRADLE_OPTS="-Xmx5g -XX:MaxMetaspaceSize=1g $TELENOK_GRADLE_JVMARGS"
     mkdir -p "$ANDROID_USER_HOME" "$gradle_home"
     # The toolchain's Gradle distribution and dependencies, once per installed seed.
     seed=$(cat "$a/gradle-seed.sha256")
