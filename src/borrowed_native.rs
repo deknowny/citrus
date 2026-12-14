@@ -157,7 +157,7 @@ pub(super) fn blob(
     job: &Job,
     digest: &str,
     dest: &Path,
-    cpus: i32,
+    eligible: impl Fn() -> bool,
     start: Instant,
     lane: Slot,
 ) -> Result<()> {
@@ -199,10 +199,7 @@ pub(super) fn blob(
     let mut beat = Instant::now();
     for n in 0..1024i32 {
         if beat.elapsed().as_millis() > 750 {
-            ensure!(
-                lane.sample(0).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
-                "lease lost"
-            );
+            ensure!(eligible() && report(c, job, "beat", start)?, "lease lost");
             beat = Instant::now();
         }
         let row = c.query_one(
@@ -228,7 +225,7 @@ fn execute_native(
     start: Instant,
     lane: Slot,
     tools: &Path,
-) -> Result<&'static str> {
+) -> Result<(&'static str, String)> {
     for id in [&n.head, &n.pin] {
         ensure!(
             id.len() == 40 && id.bytes().all(|x| x.is_ascii_hexdigit()),
@@ -247,21 +244,32 @@ fn execute_native(
     ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
     let input = tempfile::tempdir_in(&cache)?;
     let work = tempfile::tempdir_in(&cache)?;
+    let android = android::target(&n.target);
+    let lease_budget = |group: u32| {
+        if android {
+            // Admission budgets govern new claims. A claimed Android job runs
+            // alone and keeps its parallelism while the trusted guards allow it.
+            probe(group.max(1)).map(|_| cpus)
+        } else {
+            lane.sample(group)
+        }
+    };
+    let eligible = || lease_budget(1).is_some_and(|p| p >= cpus);
     let exe = input.path().join("citrus");
-    blob(c, job, &n.exe, &exe, cpus, start, lane)?;
+    blob(c, job, &n.exe, &exe, eligible, start, lane)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o500))?;
     blob(
         c,
         job,
         &n.pack,
         &input.path().join("tree.pack"),
-        cpus,
+        eligible,
         start,
         lane,
     )?;
     let root = root()?;
     // The sandbox only writes its own transcript. Bound what we copy to
-    // the local rotated agent log. Never send it over the pool connection.
+    // the local rotated agent log and send to the pool on a failed job.
     // Hold the original descriptor. The task can rename files in its
     // workspace but cannot make the broker follow a link out of it.
     let mut output = fs::OpenOptions::new()
@@ -273,7 +281,7 @@ fn execute_native(
         .then(|| render::create(work.path()))
         .transpose()?;
     // An Android build gets its persistent tree and an exclusive APK descriptor.
-    let android_build = if android::target(&n.target) {
+    let android_build = if android {
         ensure!(android::ready(tools), "android toolchain not installed");
         Some((android::cache(&home)?, android::create(work.path())?))
     } else {
@@ -326,7 +334,7 @@ fn execute_native(
         .arg(input.path())
         .arg(work.path())
         .args([&n.head, &n.pin, &n.target, &n.profile]);
-    let status = guarded(c, job, cpus, start, cmd, |group| lane.sample(group))?;
+    let status = guarded(c, job, cpus, start, cmd, lease_budget)?;
     let action = match status.and_then(|status| status.code()) {
         Some(0) if render_files.is_some() => {
             render::finish(
@@ -335,40 +343,51 @@ fn execute_native(
                 start,
                 render_files.context("missing render outputs")?,
             )?;
-            return Ok("uploaded");
+            return Ok(("uploaded", String::new()));
         }
         Some(0) if android_build.is_some() => {
             let (_, apk) = android_build.context("missing android output")?;
             android::finish(c, job, start, apk)?;
-            return Ok("uploaded");
+            return Ok(("uploaded", String::new()));
         }
         Some(0) => "pass",
         Some(78) => "fail",
         _ => "return",
     };
+    let mut tail = String::new();
     if action != "pass" {
         log(&format!("slot {} {}: {action}", lane.index, n.target));
-        if let Err(error) = log_tail(&mut output) {
-            log(&format!(
+        match log_tail(&mut output) {
+            Ok(text) => tail = text,
+            Err(error) => log(&format!(
                 "executor transcript unavailable: {}",
                 error.kind()
-            ));
+            )),
+        }
+        if tail.is_empty() {
+            tail = format!("broker: executor {action} before producing output\n");
         }
     }
-    Ok(action)
+    Ok((action, tail))
 }
 
-pub(super) fn log_tail(output: &mut fs::File) -> std::io::Result<()> {
-    const LIMIT: u64 = 8192;
+/// The end of the job's own transcript (about 200 lines): logged locally and, for a
+/// failed or returned job, sent with the verdict (borrowed.job_log). The sandbox holds no
+/// credentials, so the transcript carries none.
+pub(super) fn log_tail(output: &mut fs::File) -> std::io::Result<String> {
+    const LIMIT: u64 = 16384;
     let size = output.metadata()?.len();
     output.seek(std::io::SeekFrom::Start(size.saturating_sub(LIMIT)))?;
     let mut tail = Vec::new();
     output.take(LIMIT).read_to_end(&mut tail)?;
+    let mut text = String::new();
     for line in String::from_utf8_lossy(&tail).lines() {
         let printable: String = line.chars().filter(|c| !c.is_control()).collect();
         log(&format!("executor: {printable}"));
+        text.push_str(&printable);
+        text.push('\n');
     }
-    Ok(())
+    Ok(text)
 }
 
 fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
@@ -432,21 +451,30 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
             "slot {}: native lease received jobs={cpus}",
             lane.index
         ));
-        let action = execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
-            let category = if e.is::<postgres::Error>() {
-                "database-error"
-            } else if e.is::<std::io::Error>() {
-                "local-io"
-            } else {
-                "input-error"
-            };
-            log(&format!("native execution failed: {category}"));
-            diagnostics::job(c, &job, "prepare", category);
-            "return"
-        });
+        let (action, tail) =
+            execute_native(c, &job, &n, cpus, start, lane, tools).unwrap_or_else(|e| {
+                let category = if e.is::<postgres::Error>() {
+                    "database-error"
+                } else if e.is::<std::io::Error>() {
+                    "local-io"
+                } else {
+                    "input-error"
+                };
+                log(&format!("native execution failed: {category}"));
+                diagnostics::job(c, &job, "prepare", category);
+                ("return", format!("broker: {e:#}"))
+            });
         log(&format!("{}: {action}", n.target));
         if action != "uploaded" {
             diagnostics::job(c, &job, "executor", action);
+            // While the lease is still ours: the requester's `citrus log` shows why.
+            if action != "pass"
+                && !tail.is_empty()
+                && c.query_one("select borrowed.job_log($1,$2)", &[&job.ticket, &tail])
+                    .is_err()
+            {
+                log("pool rejected the executor transcript");
+            }
             report(c, &job, action, start)?;
         }
     }

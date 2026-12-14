@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -28,7 +29,10 @@ pub(super) const SOCKET: &str = "/Library/CitrusDocker/run/docker.sock";
 pub(super) const PORT: u16 = 59228;
 /// `<work directory name>.<token>`; the token file lives in that directory.
 pub(super) const HEADER: &str = "X-Citrus-Job";
+#[cfg(any(not(test), target_os = "macos"))]
 pub(super) const WORK_PREFIX: &str = "/private/tmp/citrus-docker.";
+#[cfg(all(test, not(target_os = "macos")))]
+pub(super) const WORK_PREFIX: &str = "/tmp/citrus-docker.";
 pub(super) const TOKEN_FILE: &str = "relay-token";
 const AGENT: &str = "citrus";
 const MAX_HEAD: usize = 64 << 10;
@@ -54,6 +58,10 @@ fn uid_of(name: &str) -> Option<libc::uid_t> {
 }
 
 pub(crate) fn serve() -> Result<i32> {
+    ensure!(
+        cfg!(target_os = "macos"),
+        "Docker Desktop relay requires macOS"
+    );
     let owner = owner().context("missing Docker Desktop owner")?;
     // The LaunchAgent is loaded for every GUI session; only the owner relays.
     // SAFETY: getuid cannot fail.
@@ -86,6 +94,10 @@ pub(crate) fn serve() -> Result<i32> {
 /// Verification on Mac Home: the same relay on given paths, for the current
 /// user, in front of this machine's Docker Desktop.
 pub(crate) fn serve_at(socket: &Path, port: u16, upstream: &Path) -> Result<i32> {
+    ensure!(
+        cfg!(target_os = "macos"),
+        "Docker Desktop relay requires macOS"
+    );
     let _ = fs::remove_file(socket);
     let unix = UnixListener::bind(socket)?;
     let tcp = TcpListener::bind(("127.0.0.1", port))?;
@@ -119,10 +131,16 @@ fn listen(unix: UnixListener, tcp: TcpListener, upstream: PathBuf, policy: Polic
     Ok(0)
 }
 
+#[cfg(target_os = "macos")]
 fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: the descriptor is a connected Unix socket owned by `stream`.
     (unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0).then_some(uid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_uid(_: &UnixStream) -> Option<libc::uid_t> {
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -479,10 +497,13 @@ fn bind_allowed(source: &str, work: &Path) -> bool {
         // A named volume lives inside Docker Desktop's VM.
         return !source.is_empty();
     }
-    let source = source.strip_prefix("/tmp/").map_or_else(
-        || PathBuf::from(source),
-        |rest| PathBuf::from("/private/tmp").join(rest),
-    );
+    let source = if cfg!(target_os = "macos")
+        && let Some(rest) = source.strip_prefix("/tmp/")
+    {
+        PathBuf::from("/private/tmp").join(rest)
+    } else {
+        PathBuf::from(source)
+    };
     if source
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -612,10 +633,7 @@ mod tests {
 
     #[test]
     fn create_is_limited_to_the_job() {
-        let work = tempfile::Builder::new()
-            .prefix("citrus-docker.")
-            .tempdir_in("/private/tmp")
-            .unwrap();
+        let work = tempfile::tempdir().unwrap();
         let work = work.path().canonicalize().unwrap();
         let inside = work.join("tree");
         fs::create_dir(&inside).unwrap();
@@ -652,7 +670,7 @@ mod tests {
     fn requests_need_the_job_token_and_hijack_switches_to_raw() {
         let work = tempfile::Builder::new()
             .prefix("citrus-docker.")
-            .tempdir_in("/private/tmp")
+            .tempdir_in(Path::new(WORK_PREFIX).parent().unwrap())
             .unwrap();
         let name = work
             .path()
@@ -718,8 +736,7 @@ mod tests {
         let server = UnixListener::bind(&upstream).unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = server.accept().unwrap();
-            let mut request = [0u8; 256];
-            let _ = stream.read(&mut request).unwrap();
+            assert!(read_head(&mut BufReader::new(&stream)).unwrap().is_some());
             stream.write_all(b"HTTP/1.0 200 OK\r\n\r\nOK").unwrap();
         });
         let (mut client, relayed) = UnixStream::pair().unwrap();
@@ -761,8 +778,7 @@ mod tests {
         std::thread::spawn(move || {
             for stream in server.incoming() {
                 let mut stream = stream.unwrap();
-                let mut request = [0u8; 64];
-                let _ = stream.read(&mut request).unwrap();
+                assert!(read_head(&mut BufReader::new(&stream)).unwrap().is_some());
                 stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nOK").unwrap();
             }
         });
@@ -778,7 +794,10 @@ mod tests {
         assert!(ping(&front));
         assert!(!ping(&dir.path().join("missing.sock")));
         let stream = UnixStream::connect(&front).unwrap();
+        #[cfg(target_os = "macos")]
         // SAFETY: getuid cannot fail.
         assert_eq!(peer_uid(&stream), Some(unsafe { libc::getuid() }));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(peer_uid(&stream), None);
     }
 }

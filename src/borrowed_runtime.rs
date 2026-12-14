@@ -848,7 +848,16 @@ fn execute_desktop(
         ("citrus", &lease.exe),
         ("assets.tar", &lease.assets),
     ] {
-        native::blob(c, job, digest, &input.path().join(name), cpus, start, slot)?;
+        let eligible = || slot.sample(1).is_some_and(|p| p >= cpus);
+        native::blob(
+            c,
+            job,
+            digest,
+            &input.path().join(name),
+            eligible,
+            start,
+            slot,
+        )?;
     }
     let (work, header) = desktop_work(owner, slot.index)?;
     let exe = work.path().join("citrus");
@@ -994,7 +1003,16 @@ fn execute_job(
         ("citrus", &lease.exe),
         ("assets.tar", &lease.assets),
     ] {
-        native::blob(c, job, digest, &work.path().join(name), cpus, start, slot)?;
+        let eligible = || slot.sample(1).is_some_and(|p| p >= cpus);
+        native::blob(
+            c,
+            job,
+            digest,
+            &work.path().join(name),
+            eligible,
+            start,
+            slot,
+        )?;
     }
     ensure!(runtime_eligible(raw), "VM eligibility changed");
     let archive_path = work.path().join("input.tar");
