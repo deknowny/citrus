@@ -14,7 +14,8 @@
 ;; The persistent Android build directory (borrowed_android.rs); otherwise as native.sb.
 (allow file-read* file-write* (subpath (param "ANDROID")))
 ;; Loopback sockets (14.12): Gradle's daemon and file-lock handler, test servers in Rust
-;; unit tests. Binding is allowed on any local address; connections only from and to loopback.
+;; unit tests. Binding on any local address and port; connections only on loopback (SBPL takes
+;; only "localhost" or "*" as a host, so this is the widest loopback-only form).
 (allow network-bind (local ip "*:*"))
-(allow network-inbound (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*") (remote ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
