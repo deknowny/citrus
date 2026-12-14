@@ -4002,6 +4002,9 @@ fn main() -> Result<(), String> {
         "verify-links.hrs",
         r#"
 fn main() -> Result<(), String> {
+    let commit = ci::var("CITRUS_RELEASE_COMMIT")?;
+    assert_eq!(commit, ci::arg("commit")?);
+    assert!(!ci::var("CITRUS_BIN")?.is_empty());
     let text = ci::read("README.md")?;
     if text.contains("src/missing.txt") {
         ci::read("src/missing.txt")?;
