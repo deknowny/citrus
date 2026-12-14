@@ -1809,6 +1809,8 @@ fn serve(
             disk_waiting = false;
         }
         let mac = crate::admission::managed();
+        // Without Mac classes any aged work may need the lock (`agent_turn`).
+        lock_work_filter.classes = mac.then(|| crate::sched::LOCK_CLASSES.to_vec());
         let memory = crate::admission::sample();
         let release_waiting = if mac {
             crate::lanes::release_waiting_label()?

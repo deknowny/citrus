@@ -591,15 +591,17 @@ impl Store {
         let mut client = crate::pool::connect(url)?;
         let current: bool = client
             .query_one(
-                // The latest schema addition: a schema without it is set up
-                // again (every statement there is idempotent).
+                // The newest objects (the queue's solo column, the held-task
+                // index): a schema without either is set up again (every
+                // statement there is idempotent).
                 "select exists (
                      select 1 from pg_attribute a
                      join pg_class c on c.oid = a.attrelid
                      join pg_namespace n on n.oid = c.relnamespace
                      where n.nspname = $1 and c.relname = 'queue'
                        and a.attname = 'solo' and not a.attisdropped
-                 )",
+                 ) and exists (select 1 from pg_indexes
+                     where schemaname = $1 and indexname = 'work_tasks_held')",
                 &[&schema],
             )?
             .get(0);

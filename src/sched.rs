@@ -210,7 +210,35 @@ pub fn agent_turn(v: &AgentView) -> Turn {
     }
     let locked = v.lock_held.as_deref().filter(|_| !v.lease);
     let mut classes = if v.mac { all_classes() } else { Vec::new() };
-    if let Some(path) = locked {
+    if let Some(path) = locked
+        && !v.mac
+    {
+        // Without check classes (no Mac admission) any check may need the
+        // lock: pause, and give work that waited its threshold a turn, as
+        // before. One more check may still go beside the agent's own build.
+        turn.low_priority = true;
+        if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
+            turn.queue_lock = true;
+        }
+        if v.handoff_pending || turn.queue_lock {
+            turn.limit = 0;
+            turn.status = format!("queued for flock on {path}");
+            return turn;
+        }
+        let allows = v.headroom.is_some_and(|(idle, free_gib)| {
+            v.workers_lock_lane.iter().all(|own| *own)
+                && v.load.is_some_and(|load| {
+                    load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
+                })
+                && v.free_memory_gib.is_some_and(|free| free >= free_gib)
+        });
+        if !allows {
+            turn.limit = 0;
+            turn.status = format!("paused while {path} is held");
+            return turn;
+        }
+        limit = limit.min(1);
+    } else if let Some(path) = locked {
         turn.low_priority = true;
         classes.retain(|c| !LOCK_CLASSES.contains(c));
         // Work that needs the lock gets a turn; the rest does not wait for it.
@@ -291,7 +319,10 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         why.push("last slot kept for integrate and above".into());
     }
     if v.handoff_pending {
-        why.push("queued for the Xcode lock".into());
+        why.push(format!(
+            "queued for flock on {}",
+            v.lock_held.as_deref().unwrap_or("the Xcode lock")
+        ));
     }
     turn.limit = limit;
     turn.status = why.join("; ");
