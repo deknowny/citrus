@@ -497,10 +497,13 @@ fn bind_allowed(source: &str, work: &Path) -> bool {
         // A named volume lives inside Docker Desktop's VM.
         return !source.is_empty();
     }
-    let source = source.strip_prefix("/tmp/").map_or_else(
-        || PathBuf::from(source),
-        |rest| PathBuf::from("/private/tmp").join(rest),
-    );
+    let source = if cfg!(target_os = "macos")
+        && let Some(rest) = source.strip_prefix("/tmp/")
+    {
+        PathBuf::from("/private/tmp").join(rest)
+    } else {
+        PathBuf::from(source)
+    };
     if source
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
