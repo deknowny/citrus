@@ -41,10 +41,13 @@ def is_mach_o(path):
 
 
 def find_mach_o(roots):
+    def unreadable(error):
+        raise error
+
     for root in roots:
         if not root.is_dir():
             raise SystemExit(f'Missing tool directory {root}')
-        for directory, _, files in os.walk(root):
+        for directory, _, files in os.walk(root, onerror=unreadable):
             for name in files:
                 path = Path(directory) / name
                 if path.is_file() and not path.is_symlink() and is_mach_o(path):
