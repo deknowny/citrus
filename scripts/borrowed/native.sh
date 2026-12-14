@@ -144,7 +144,11 @@ if [ "$target" = build-android ] || [ "$target" = android-apk ]; then
     # Java's own temp dir is outside the sandbox's writable paths. Client and build JVM get the same options,
     # so Gradle builds in this process (nothing may listen on a TCP socket here).
     export TELENOK_GRADLE_CACHE_LIMIT_GB=8 TELENOK_GRADLE_XMX=5g
-    export TELENOK_GRADLE_JVMARGS="-Djava.io.tmpdir=$TMPDIR -Duser.home=$work"
+    # IPv4 sockets: a dual-stack JVM listens on ::ffff:127.0.0.1, which the sandbox's loopback rule
+    # does not match on macOS 15 (Gradle daemon listen: Operation not permitted, 14.12).
+    # JAVA_TOOL_OPTIONS reaches every JVM: gradlew, its daemon, Kotlin and workers.
+    export JAVA_TOOL_OPTIONS="-Djava.net.preferIPv4Stack=true"
+    export TELENOK_GRADLE_JVMARGS="-Djava.io.tmpdir=$TMPDIR -Duser.home=$work -Djava.net.preferIPv4Stack=true"
     export GRADLE_OPTS="-Xmx5g -XX:MaxMetaspaceSize=1g $TELENOK_GRADLE_JVMARGS"
     mkdir -p "$ANDROID_USER_HOME" "$gradle_home"
     # The toolchain's Gradle distribution and dependencies, once per installed seed.
