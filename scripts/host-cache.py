@@ -1,5 +1,6 @@
 #!/opt/homebrew/bin/python3 -I
 """Host-only cargo and pnpm adapters, installed behind Citrus lane admission."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -55,6 +56,14 @@ if (tool != "cargo" or not args or os.getenv("CARGO_TARGET_DIR") or os.getenv("C
         or any(x.startswith("--target-dir") for x in args)
         or next((x for x in args if not x.startswith(("+", "-"))), "") not in commands):
     direct()
+# Resolve the toolchain in the caller's checkout, including a +toolchain override.
+selector = [args[0]] if args[0].startswith("+") else []
+version = subprocess.check_output([real, *selector, "--version", "--verbose"])
+identity_dir = home / ".local/lib/citrus/space-reclaim/toolchains"
+identity_dir.mkdir(mode=0o700, exist_ok=True)
+identity = identity_dir / hashlib.sha256(version).hexdigest()
+identity.touch(exist_ok=True)
+
 # Lease using the primary checkout as a stable key. The command still runs
 # in the original worktree, so relative manifests and Cargo config resolve there.
 old_pin = os.environ.get("CITRUS_NO_PIN")
@@ -65,6 +74,6 @@ os.environ.setdefault("SCCACHE_DIR", str(home / ".cache/sccache"))
 os.environ.setdefault("CARGO_INCREMENTAL", "0")
 restore = ["-u", "CITRUS_NO_PIN"] if old_pin is None else ["CITRUS_NO_PIN=" + old_pin]
 citrus = str(lane / "citrus")
-os.execv(citrus, [citrus, "cache", "run", "cargo", "--", "/usr/bin/env", *restore,
+os.execv(citrus, [citrus, "cache", "run", "cargo", "--input", str(identity), "--", "/usr/bin/env", *restore,
                   "/bin/sh", "-c", 'cd "$1" || exit 1; shift; exec "$@"', "cargo-cache",
                   str(here), real, *args])
