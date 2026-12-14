@@ -941,6 +941,10 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
     let units = Releases::load(context)?;
     let unit = units.unit(&release.unit)?;
     let mut version = release.version.clone();
+    let executable = std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}"))?;
     let steps: Vec<Step> = if release.kind == "rollback" {
         vec![Step {
             name: "rollback".into(),
@@ -1041,12 +1045,7 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
                 if let crate::model::Work::Process { argv, .. } = &mut step.work
                     && argv.first().is_some_and(|program| program == "citrus")
                 {
-                    argv[0] = std::env::current_exe()?
-                        .into_os_string()
-                        .into_string()
-                        .map_err(|path| {
-                            anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}")
-                        })?;
+                    argv[0] = executable.clone();
                 }
                 // A step may run `citrus apply`: it releases under this
                 // release's lock and records this version.
@@ -1057,6 +1056,8 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
                     &[
                         ("CITRUS_RELEASE_ID".to_owned(), release.id.clone()),
                         ("CITRUS_RELEASE_VERSION".to_owned(), version.clone()),
+                        ("CITRUS_RELEASE_COMMIT".to_owned(), release.commit.clone()),
+                        ("CITRUS_BIN".to_owned(), executable.clone()),
                     ],
                 )?);
                 if code != 0 {

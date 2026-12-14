@@ -1910,6 +1910,12 @@ fn serve(
             && !turn_busy
             && short.is_none()
             && aged_work(client, machine, &docker_turn_filter)?;
+        let pool_claim = mac.then(crate::lanes::mac_pool_claim).flatten();
+        let exclusive_holder = (mac && pool_claim.is_none()).then(|| {
+            lease_holder
+                .clone()
+                .unwrap_or_else(|| "Mac workspace".to_owned())
+        });
         let view = crate::sched::AgentView {
             mac,
             cpus: machine.cpus,
@@ -1942,6 +1948,7 @@ fn serve(
             aged_lock_work,
             aged_docker_work,
             perf_holder: crate::lanes::perf_holder(),
+            exclusive_holder,
         };
         let turn = crate::sched::agent_turn(&view);
         if turn.cancel_turns {
@@ -2017,6 +2024,7 @@ fn serve(
         } else {
             None
         };
+        drop(pool_claim);
         if let Some((run, checks)) = claimed {
             if !run.docker_lease {
                 mac_guard = None;
