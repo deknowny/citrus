@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn names(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+fn names<'a>(dir: &'a Path, prefix: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     (0..1000).map(move |_| {
         let nanos = SystemTime::now()
@@ -19,12 +19,16 @@ fn names(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        dir.join(format!(".tmp{}-{nanos:x}-{n}", std::process::id()))
+        dir.join(format!("{prefix}{}-{nanos:x}-{n}", std::process::id()))
     })
 }
 
-fn create<T>(dir: &Path, mut make: impl FnMut(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
-    for path in names(dir) {
+fn create<T>(
+    dir: &Path,
+    prefix: &str,
+    mut make: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    for path in names(dir, prefix) {
         match make(&path) {
             Ok(value) => return Ok((path, value)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -47,10 +51,19 @@ impl TempDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Remove the directory now, reporting a failure drop would hide.
+    pub fn close(mut self) -> io::Result<()> {
+        let path = std::mem::take(&mut self.path);
+        fs::remove_dir_all(path)
+    }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -63,10 +76,33 @@ pub fn tempdir() -> io::Result<TempDir> {
 
 /// A new directory (mode 0700) inside `dir`.
 pub fn tempdir_in(dir: impl AsRef<Path>) -> io::Result<TempDir> {
-    let (path, ()) = create(dir.as_ref(), |path| {
-        fs::DirBuilder::new().mode(0o700).create(path)
-    })?;
-    Ok(TempDir { path })
+    Builder::new().tempdir_in(dir)
+}
+
+/// Names with a chosen prefix (`.tmp` by default), so a sweeper can find
+/// leftovers of killed runs.
+#[derive(Debug)]
+pub struct Builder<'a> {
+    prefix: &'a str,
+}
+
+impl<'a> Builder<'a> {
+    pub fn new() -> Self {
+        Builder { prefix: ".tmp" }
+    }
+
+    pub fn prefix(&mut self, prefix: &'a str) -> &mut Self {
+        self.prefix = prefix;
+        self
+    }
+
+    /// A new directory (mode 0700) inside `dir`.
+    pub fn tempdir_in(&self, dir: impl AsRef<Path>) -> io::Result<TempDir> {
+        let (path, ()) = create(dir.as_ref(), self.prefix, |path| {
+            fs::DirBuilder::new().mode(0o700).create(path)
+        })?;
+        Ok(TempDir { path })
+    }
 }
 
 /// A file (mode 0600) removed on drop unless persisted.
@@ -82,7 +118,7 @@ impl NamedTempFile {
     }
 
     pub fn new_in(dir: impl AsRef<Path>) -> io::Result<Self> {
-        let (path, file) = create(dir.as_ref(), |path| {
+        let (path, file) = create(dir.as_ref(), ".tmp", |path| {
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -169,6 +205,13 @@ mod tests {
         assert_ne!(other.path(), path);
         assert!(path.is_dir());
         drop(other);
+        let named = Builder::new()
+            .prefix("citrus-pg-")
+            .tempdir_in(&path)
+            .unwrap();
+        let name = named.path().file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("citrus-pg-"), "{name}");
+        drop(named);
         drop(dir);
         assert!(!path.exists());
     }

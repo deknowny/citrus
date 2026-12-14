@@ -1,6 +1,6 @@
 //! Single-PR batches landed through GitHub, with statuses on the queued head.
 
-use anyhow::{Context as _, Result, bail, ensure};
+use crate::error::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::{check, finish_landed, git_in, log, tree_at};
