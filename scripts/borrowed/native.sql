@@ -21,20 +21,17 @@ begin
     if job.state <> 'open' then
         update citrus.jobs set state='done',result='cancelled',finished=now()
           where run=job.run and check_name=job.check_name;
-    elsif action in ('pass','fail') and elapsed between 0 and 900 and exists
+    elsif action in ('pass','fail') and elapsed between 0 and (case when exists(select from
+        borrowed.inputs vi where vi.ticket=token::uuid and vi.vm) then 3600 else 900 end) and exists
         (select from citrus.agents where name=a and seen>now()-interval '45 seconds') then
         if action='fail' then
             insert into borrowed.unreliable(run,check_name,ticket,agent,seconds,retry_on_home)
                 values(job.run,job.check_name,token::uuid,a,elapsed,job.repo not like 'local:%')
                 on conflict (run,check_name) do nothing;
         end if;
+        -- The admission stays until machome passes the same job: a failure
+        -- there too is the check's own (trust.sql, revoke_on_home_pass).
         if action='fail' and job.repo not like 'local:%' then
-            delete from borrowed.admissions where repo=job.repo and check_name=job.check_name;
-            update citrus.jobs j set requires=p.original from borrowed.preference p
-                join citrus.runs r on r.id=p.run
-                where j.run=p.run and j.check_name=p.check_name and r.repo=job.repo
-                  and j.check_name=job.check_name and j.state='queued'
-                  and j.requires=array_append(p.original,'borrowed');
             update citrus.jobs set state='queued',agent=null,claimed=null,finished=null,
                 result=null,seconds=null,output=null,requires=array_remove(requires,'borrowed')
                 where run=job.run and check_name=job.check_name;

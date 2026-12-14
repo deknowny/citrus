@@ -31,7 +31,8 @@ begin
             from citrus.jobs where run='retry' and check_name='docs.links');
     assert exists(select from borrowed.unreliable where run='retry' and check_name='docs.links'
         and seconds=4.5 and retry_on_home);
-    assert not exists(select from borrowed.admissions where repo='garvis-fixture' and check_name='docs.links');
+    -- A MacBook failure alone keeps the admission until machome decides.
+    assert exists(select from borrowed.admissions where repo='garvis-fixture' and check_name='docs.links');
     assert not exists(select from citrus.events where run='retry' and line like '%status=FAIL%');
     update citrus.jobs set state='claimed',agent='different-agent'
         where run='retry' and check_name='docs.links';
@@ -42,5 +43,32 @@ begin
     update citrus.jobs set state='done',result='passed'
         where run='retry' and check_name='docs.links' and agent='machome';
     assert found;
+    -- machome passed the job the MacBook failed: the failure was the MacBook's.
+    assert not exists(select from borrowed.admissions where repo='garvis-fixture' and check_name='docs.links');
+    assert exists(select from citrus.events where run='retry' and agent='machome'
+        and line like '%docs.links: machome passed after a MacBook failure%');
+end $$;
+-- misc.clippy fails on the MacBook and then on machome: the check's own failure.
+select set_config('fixture.ticket',(select i.ticket::text from borrowed.inputs i
+    join citrus.jobs j using(run,check_name)
+    where j.run='retry' and j.check_name='misc.clippy' and j.state='claimed'),true) is not null;
+set local role citrus_borrowed;
+do $$
+begin
+    assert borrowed.report_slot(current_setting('fixture.ticket'),'fail',3,8,2);
+end $$;
+reset role;
+do $$
+begin
+    assert (select state='queued' and agent is null from citrus.jobs
+            where run='retry' and check_name='misc.clippy');
+    update citrus.jobs set state='claimed',agent='machome'
+        where run='retry' and check_name='misc.clippy';
+    update citrus.jobs set state='done',result='failed'
+        where run='retry' and check_name='misc.clippy' and agent='machome';
+    assert found;
+    assert exists(select from borrowed.admissions where repo='garvis-fixture' and check_name='misc.clippy');
+    -- A cancelled or local result never revokes.
+    assert (select count(*) from borrowed.admissions where repo='garvis-fixture')=1;
 end $$;
 rollback;

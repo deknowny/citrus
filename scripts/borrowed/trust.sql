@@ -35,5 +35,35 @@ revoke all on function borrowed.fence_home_retry() from public,citrus_borrowed;
 drop trigger if exists borrowed_fence_home_retry on citrus.jobs;
 create trigger borrowed_fence_home_retry before update of state on citrus.jobs
     for each row execute function borrowed.fence_home_retry();
+
+-- A MacBook failure alone does not revoke its admission: the job retries on
+-- machome first. Only a machome PASS of the same run and check proves the
+-- failure was the MacBook's; a machome FAIL is the check's own.
+create or replace function borrowed.revoke_on_home_pass()
+returns trigger language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare
+    origin text;
+begin
+    if not exists(select from borrowed.unreliable u where u.run=new.run
+                  and u.check_name=new.check_name and u.retry_on_home) then
+        return null;
+    end if;
+    select repo into origin from citrus.runs where id=new.run;
+    delete from borrowed.admissions where repo=origin and check_name=new.check_name;
+    update citrus.jobs j set requires=p.original from borrowed.preference p
+        join citrus.runs r on r.id=p.run
+        where j.run=p.run and j.check_name=p.check_name and r.repo=origin
+          and j.check_name=new.check_name and j.state='queued'
+          and j.requires=array_append(p.original,'borrowed');
+    insert into citrus.events(run,agent,line) values(new.run,'machome',
+        'CITRUS_STAGE '||new.check_name||': machome passed after a MacBook failure; MacBook admission revoked');
+    return null;
+end $$;
+revoke all on function borrowed.revoke_on_home_pass() from public,citrus_borrowed;
+drop trigger if exists borrowed_revoke_on_home_pass on citrus.jobs;
+create trigger borrowed_revoke_on_home_pass after update of state on citrus.jobs
+    for each row when (new.state='done' and new.result='passed' and new.agent='machome'
+        and old.state is distinct from 'done')
+    execute function borrowed.revoke_on_home_pass();
 revoke execute on function borrowed.take_job(int,boolean,text) from public,citrus_borrowed;
 commit;
