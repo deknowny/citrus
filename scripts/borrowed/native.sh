@@ -14,7 +14,7 @@ export GOMAXPROCS="$CARGO_BUILD_JOBS" UV_THREADPOOL_SIZE="$CARGO_BUILD_JOBS"
 echo "stage workspace for $target" >&2
 mkdir -p "$TMPDIR" "$CITRUS_POOL_CACHE" "$work/tree"
 case "$target" in
-    docs.*|ci.*|citrus.plan-tests|game.godot-headless) ;;
+    docs.*|ci.*|citrus.plan-tests|game.godot-headless|build-android|android-apk) ;;
     *) echo "stage offline Rust dependencies" >&2; tar -xf "$tools/cargo.tar" -C "$work" ;;
 esac
 mkdir -p "$HOME/.cache/garvis"
@@ -90,6 +90,56 @@ if git cat-file -e 27f049397c135880626b339dfa715d172388b4f2 2>/dev/null; then
     chmod 500 "$PROTOC"
 fi
 "$CITRUS_BIN" --version | grep -F "$pin" >/dev/null
+# Telenok Android (borrowed_android.rs). The broker passes the persistent build
+# directory only for these checks and only with native/android/ready installed.
+# Home binds one annotated tag to this snapshot: its tree lists the submodule
+# trees, the build config and, for an integrator build, the mthell library.
+android=
+if [ "$target" = build-android ] || [ "$target" = android-apk ]; then
+    android="${CITRUS_ANDROID_CACHE:-}"
+    [ -n "$android" ] && [ -d "$android" ] && [ -f "$tools/android/ready" ] || exit 1
+    exec 9>"$android/.lock"
+    /usr/bin/perl -e 'use Fcntl ":flock"; open(my $f, ">&=", 9) or exit 1; flock($f, LOCK_EX|LOCK_NB) or exit 1'
+    echo "stage Android inputs" >&2
+    tag=$(git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' | awk '$1=="tag" {print $2}')
+    [ "$(printf '%s\n' "$tag" | grep -c .)" = 1 ] || exit 1
+    git cat-file tag "$tag" >"$work/android.tag"
+    test "$(sed -n 's/^tag //p' "$work/android.tag")" = citrus-android-inputs
+    test "$(sed -n 's/^type //p' "$work/android.tag")" = tree
+    grep -Fxq "snapshot $head" "$work/android.tag"
+    inputs=$(sed -n 's/^object //p' "$work/android.tag")
+    git cat-file -p "$inputs:telenok-config.properties" >telenok-config.properties
+    # Submodule trees, parents before nested ones. Each path is a gitlink of the
+    # snapshot or of an already staged submodule.
+    git cat-file -p "$inputs:submodules" >"$work/submodules"
+    while read -r tree path; do
+        [[ "$tree" =~ ^[0-9a-f]{40}$ && "$path" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && "$path" != *..* ]] || exit 1
+        mkdir -p "$path"
+        test -z "$(ls -A "$path")"
+        git archive --format=tar "$tree" | tar -xf - -C "$path"
+    done <"$work/submodules"
+    if git cat-file -e "$inputs:mthell" 2>/dev/null; then
+        mkdir "$work/mthell"
+        git archive --format=tar "$inputs:mthell" | tar -xf - -C "$work/mthell"
+        export TELENOK_MTHELL_PREBUILT="$work/mthell"
+    fi
+    a="$tools/android"
+    export JAVA_HOME="$a/jdk" ANDROID_HOME="$a/sdk" ANDROID_SDK_ROOT="$a/sdk"
+    # build-mac.sh keeps its tree in $android/android-build and Gradle in $android/android-gradle.
+    export ANDROID_USER_HOME="$android/user" TELENOK_ANDROID_CACHE="$android"
+    gradle_home="$android/android-gradle"
+    export TELENOK_ANDROID_HOST=macbook TELENOK_SUBMODULES=staged TELENOK_SYNC=checksum
+    export TELENOK_GRADLE_OFFLINE=1 TELENOK_GRADLE_DAEMON=off TELENOK_GRADLE_WORKERS="$CARGO_BUILD_JOBS"
+    export TELENOK_GRADLE_CACHE_LIMIT_GB=8 TELENOK_GRADLE_XMX=5g GRADLE_OPTS="-Duser.home=$work -Xmx5g -XX:MaxMetaspaceSize=1g"
+    mkdir -p "$ANDROID_USER_HOME" "$gradle_home"
+    # The toolchain's Gradle distribution and dependencies, once per installed seed.
+    seed=$(cat "$a/gradle-seed.sha256")
+    if [ "$(cat "$gradle_home/.seed" 2>/dev/null || true)" != "$seed" ]; then
+        echo "stage Gradle seed" >&2
+        tar -xf "$a/gradle-seed.tar" -C "$gradle_home"
+        printf '%s\n' "$seed" >"$gradle_home/.seed"
+    fi
+fi
 if [ -f vendor/teloxide-core.patch ] && [ -d "$CARGO_HOME" ]; then
     tar -xzf "$tools/vendor.gz"
 fi
@@ -156,7 +206,15 @@ result=$(awk -v target="$target" '
     }
     END { print result }
 ' "$work/protocol")
-if [ "$status" = 0 ] && [ "$result" = status=PASS ]; then exit 0; fi
+if [ "$status" = 0 ] && [ "$result" = status=PASS ]; then
+    if [ -n "$android" ]; then
+        # The broker holds this file open and uploads exactly its bytes.
+        apks=(telenok/out/citrus/*.apk)
+        [ "${#apks[@]}" = 1 ] && [ -f "${apks[0]}" ] || exit 1
+        cat "${apks[0]}" >"$work/android.apk"
+    fi
+    exit 0
+fi
 if [ "$status" -gt 0 ] && [ "$status" -lt 126 ] && [ "$result" = status=FAIL ] &&
    grep -Fxq "CITRUS_BEGIN target=$target" "$work/protocol"; then
     tail -40 "$work/protocol" >&2

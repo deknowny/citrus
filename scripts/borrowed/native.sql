@@ -21,7 +21,9 @@ begin
     if job.state <> 'open' then
         update citrus.jobs set state='done',result='cancelled',finished=now()
           where run=job.run and check_name=job.check_name;
-    elsif action in ('pass','fail') and elapsed between 0 and (case when exists(select from
+    -- A VM job and an Android build (android.sql) may take an hour.
+    elsif action in ('pass','fail') and elapsed between 0 and (case when job.check_name in
+        ('build-android','android-apk') or exists(select from
         borrowed.inputs vi where vi.ticket=token::uuid and vi.vm) then 3600 else 900 end) and exists
         (select from citrus.agents where name=a and seen>now()-interval '45 seconds') then
         if action='fail' then
@@ -100,7 +102,8 @@ begin
         join citrus.agents a on a.name='macbook'
         join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name
         where o.vm_assets is null and r.state='open' and j.state='queued'
-          and (j.resource_class='cargo' or (j.resource_class='heavy' and 'web'=any(j.requires)))
+          and (j.resource_class='cargo' or (j.resource_class='heavy'
+               and ('web'=any(j.requires) or 'android'=any(j.requires))))
           and r.priority<50 and r.priority<>20 and j.outputs='{}' and j.requires <@ a.labels
           and x.label=any(a.labels)
           and not exists(select from borrowed.unreliable u where u.run=j.run and u.check_name=j.check_name)
@@ -170,7 +173,7 @@ begin
 end $$;
 
 create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean,
-        ver text, render_outputs boolean)
+        ver text, render_outputs boolean, android boolean)
 returns jsonb language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
     tags text[] := '{aarch64,mac,macos,builder,borrowed,rust}';
@@ -184,6 +187,10 @@ begin
        or lane < -1 or (lane=-1 and slots_in>1) or lane >= greatest(1,slots_in) then return null; end if;
     if web and exists(select from borrowed.admissions where label='web') then
         tags:=tags || '{web,node,pnpm}'::text[];
+    end if;
+    -- The broker reports an installed toolchain (native/android/ready).
+    if android and exists(select from borrowed.admissions where label='android') then
+        tags:=tags || '{android}'::text[];
     end if;
     if lane>=0 then
         select tags || coalesce(array_agg(distinct label), '{}') into tags
@@ -221,6 +228,10 @@ begin
             and j.outputs='{c-woodcut-cast.png,c-woodcut-impact.png,c-woodcut.mp4}'))
         and not exists(select from borrowed.inputs i
             where i.run=j.run and i.check_name=j.check_name)
+        -- One Android build at a time: they share the persistent build tree.
+        and (j.check_name not in ('build-android','android-apk') or not exists(
+            select from citrus.jobs a where a.agent='macbook' and a.state='claimed'
+              and a.check_name in ('build-android','android-apk')))
       order by r.priority desc, ('borrowed'=any(j.requires)) desc,
         (j.resource_class='cargo') desc nulls last,r.created,j.check_name limit 1 for update of j skip locked;
     if not found then return null; end if;
@@ -237,6 +248,11 @@ begin
     return jsonb_build_object('ticket',lease,'pack',job.pack,'exe',job.exe,
         'head',job.commit_sha,'pin',job.version,'profile',job.profile,'target',job.check_name);
 end $$;
+create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean,
+        ver text, render_outputs boolean)
+returns jsonb language sql security definer set search_path=pg_catalog,pg_temp as $$
+    select borrowed.take_slot(cpus_in,slots_in,lane,web,ver,render_outputs,false)
+$$;
 create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean, ver text)
 returns jsonb language sql security definer set search_path=pg_catalog,pg_temp as $$
     select borrowed.take_slot(cpus_in,slots_in,lane,web,ver,false)
@@ -247,9 +263,11 @@ returns jsonb language sql security definer set search_path=pg_catalog,pg_temp a
 $$;
 revoke all on function borrowed.take_slot(int,int,int,boolean,text),
     borrowed.take_slot(int,int,int,boolean,text,boolean),
+    borrowed.take_slot(int,int,int,boolean,text,boolean,boolean),
     borrowed.report_slot(text,text,real,int,int) from public;
 grant execute on function borrowed.take_slot(int,int,int,boolean,text),
     borrowed.take_slot(int,int,int,boolean,text,boolean),
+    borrowed.take_slot(int,int,int,boolean,text,boolean,boolean),
     borrowed.report_slot(text,text,real,int,int) to citrus_borrowed;
 create or replace function borrowed.part(token text, digest_in text, n int)
 returns bytea language sql security definer set search_path=pg_catalog,pg_temp as $$

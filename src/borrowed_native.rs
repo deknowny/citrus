@@ -272,6 +272,13 @@ fn execute_native(
     let render_files = (n.target == render::TARGET)
         .then(|| render::create(work.path()))
         .transpose()?;
+    // An Android build gets its persistent tree and an exclusive APK descriptor.
+    let android_build = if android::target(&n.target) {
+        ensure!(android::ready(tools), "android toolchain not installed");
+        Some((android::cache(&home)?, android::create(work.path())?))
+    } else {
+        None
+    };
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -295,7 +302,14 @@ fn execute_native(
         "WORKER={}",
         worker.as_deref().unwrap_or(tools).display()
     ));
-    cmd.args(["-p", include_str!("../scripts/borrowed/native.sb")]);
+    if let Some((dir, _)) = &android_build {
+        cmd.env("CITRUS_ANDROID_CACHE", dir)
+            .arg("-D")
+            .arg(format!("ANDROID={}", dir.display()))
+            .args(["-p", include_str!("../scripts/borrowed/android.sb")]);
+    } else {
+        cmd.args(["-p", include_str!("../scripts/borrowed/native.sb")]);
+    }
     if let Some(dir) = worker {
         cmd.env("CITRUS_NO_PIN", "1")
             .arg(dir.join("citrus"))
@@ -321,6 +335,11 @@ fn execute_native(
                 start,
                 render_files.context("missing render outputs")?,
             )?;
+            return Ok("uploaded");
+        }
+        Some(0) if android_build.is_some() => {
+            let (_, apk) = android_build.context("missing android output")?;
+            android::finish(c, job, start, apk)?;
             return Ok("uploaded");
         }
         Some(0) => "pass",
@@ -374,9 +393,18 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
     let web = tools.join("bin/node").is_file()
         && tools.join("pnpm/pnpm").is_file()
         && tools.join("web.tar.gz").is_file();
+    let android = android::ready(tools);
     let version =
         std::env::var("CITRUS_WORKER_VERSION").unwrap_or_else(|_| pool::VERSION.to_owned());
     let row = if c.query_one(
+        "select to_regprocedure('borrowed.take_slot(int,int,int,boolean,text,boolean,boolean)') is not null",
+        &[],
+    )?.get::<_, bool>(0) {
+        c.query_one(
+            "select borrowed.take_slot($1,$2,$3,$4,$5,true,$6)",
+            &[&total, &slots, &lane.index, &web, &version, &android],
+        )?
+    } else if c.query_one(
         "select to_regprocedure('borrowed.finish_render(text,real,bytea,bytea,bytea)') is not null",
         &[],
     )?.get::<_, bool>(0) {
