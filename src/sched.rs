@@ -237,13 +237,15 @@ pub fn agent_turn(v: &AgentView) -> Turn {
             classes.retain(|c| *c != "docker");
             let holder = if let Some(release) = &v.release_waiting {
                 format!("Mac lease reserved for release {release}")
+            } else if let Some(lane) = &v.mac_lease_holder {
+                format!("Mac lease held by {lane}")
             } else {
-                format!(
-                    "Mac lease held by {}",
-                    v.mac_lease_holder.as_deref().unwrap_or("a lane")
-                )
+                "Mac lease held by this agent's Docker batch".to_owned()
             };
+            // A turn is taken only from a lane holder: queued behind its own
+            // batch, the agent kept the turn and every lane out (14.12).
             if v.aged_docker_work
+                && v.mac_lease_holder.is_some()
                 && v.release_waiting.is_none()
                 && pressure.is_none()
                 && !v.mac_turn_pending
