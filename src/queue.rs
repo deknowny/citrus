@@ -641,6 +641,14 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
+        // The next batch goes with the Citrus its base pins, whoever started
+        // this processor: a waiter on an older build (14.12: three times in
+        // one night) or a processor that just landed a new pin.
+        if let Some((pin, binary)) = base_pinned_build(context, &first.base) {
+            drop(_lock);
+            prebuild_cancel(None);
+            return hand_over(&pin, &binary);
+        }
         if first.base.starts_with(github::BASE_PREFIX) {
             if let Err(error) = github::land(context, first) {
                 log(&format!("{} PR queue: {error:#}", first.id));
@@ -705,6 +713,65 @@ pub fn work(context: &Context) -> Result<()> {
         ensure_processor(context)?;
     }
     Ok(())
+}
+
+/// The build `base` pins (`.citrus/pin` at its fetched tip) when this
+/// processor is another build, prepared on this machine. `None`: run on
+/// (same build, no pin, `CITRUS_NO_PIN`, a GitHub PR base, a handover to
+/// this pin already tried, or the build could not be prepared).
+fn base_pinned_build(context: &Context, base: &str) -> Option<(String, PathBuf)> {
+    if base.starts_with(github::BASE_PREFIX)
+        || std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty())
+    {
+        return None;
+    }
+    let (remote, branch) = crate::integrate::split_base(context, base);
+    if let Some(remote) = remote {
+        let _ = git_in(&context.repo.root, &["fetch", "--quiet", &remote, &branch]);
+    }
+    let pin = git_in(
+        &context.repo.root,
+        &["show", &format!("{base}:.citrus/pin")],
+    )
+    .ok()?;
+    let pin = pin.trim();
+    if !crate::pin::is_commit(pin) || pin == crate::pool::VERSION {
+        return None;
+    }
+    // One handover per pin: a build that reports another version than its
+    // pin must not bounce the processor forever.
+    if std::env::var("CITRUS_QUEUE_HANDOVER").is_ok_and(|tried| tried == pin) {
+        return None;
+    }
+    match crate::pin::prepare(&context.repo.root, pin) {
+        Ok(binary) => {
+            log(&format!(
+                "{base} pins Citrus {}; this processor is {}: handing the queue to the pinned build",
+                &pin[..12],
+                &crate::pool::VERSION[..12.min(crate::pool::VERSION.len())]
+            ));
+            Some((pin.to_owned(), binary))
+        }
+        Err(error) => {
+            log(&format!(
+                "{base} pins Citrus {}, which could not be prepared ({error:#}); going on with {}",
+                &pin[..12],
+                crate::pool::VERSION
+            ));
+            None
+        }
+    }
+}
+
+/// Replace this processor with `binary queue work` (same log, same clone).
+fn hand_over(pin: &str, binary: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let error = Command::new(binary)
+        .args(["queue", "work"])
+        .env("CITRUS_BIN", binary)
+        .env("CITRUS_QUEUE_HANDOVER", pin)
+        .exec();
+    Err(error).with_context(|| format!("hand the queue to {}", binary.display()))
 }
 
 /// The merge queue's view of an entry: its base and product (release units).

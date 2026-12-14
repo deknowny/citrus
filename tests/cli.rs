@@ -6589,6 +6589,63 @@ fn urgent_entry_lands_alone_before_waiting_regular_entries() {
 }
 
 #[test]
+fn the_queue_processor_hands_over_to_the_build_its_base_pins() {
+    // 14.12: waiters on older builds started the processor three times in a
+    // night, and batches ran with an older Citrus than main pinned.
+    let project = Project::new("");
+    let origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let a = branch_with(&project, "qa", "src/qa.txt", "a\n");
+    let (added, code) = citrus_at(&a, queue_dir.path(), &["queue", "add"]);
+    assert_eq!(code, 0, "{added}");
+    drop(lock);
+
+    let pin = "0123456789abcdef0123456789abcdef01234567";
+    commit_upstream(&origin, ".citrus/pin", &format!("{pin}\n"));
+    let cache = tempfile::tempdir().unwrap();
+    let marker = cache.path().join("ran");
+    let fake = cache.path().join(format!("citrus-{pin}"));
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$* $CITRUS_QUEUE_HANDOVER\" > {}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(&a)
+        .env("CITRUS_AGENT", "test")
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .env("CITRUS_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{log}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("handing the queue to the pinned build"),
+        "{log}"
+    );
+    let ran = fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(ran.trim(), format!("queue work {pin}"), "{log}");
+    // Nothing landed with the old build.
+    let (entry, _) = citrus_at(&a, queue_dir.path(), &["queue", "list"]);
+    assert_eq!(entry["queue"][0]["state"], "queued", "{entry}");
+}
+
+#[test]
 fn the_queue_cancels_a_slow_combined_check_and_checks_both_halves() {
     let project = Project::new(
         r#"

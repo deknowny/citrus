@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
-fn is_commit(text: &str) -> bool {
+pub(crate) fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -100,7 +100,7 @@ pub fn follow() -> Result<()> {
 
 /// The pinned build on this machine: cached, fetched from the pool, or
 /// compiled once.
-fn prepare(root: &Path, commit: &str) -> Result<PathBuf> {
+pub(crate) fn prepare(root: &Path, commit: &str) -> Result<PathBuf> {
     let common = Command::new("git")
         .arg("-C")
         .arg(root)
