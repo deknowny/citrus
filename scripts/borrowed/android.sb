@@ -13,7 +13,8 @@
 (allow file-read-metadata (literal (string-append (param "DATA") "/cache")))
 ;; The persistent Android build directory (borrowed_android.rs); otherwise as native.sb.
 (allow file-read* file-write* (subpath (param "ANDROID")))
-;; Gradle needs loopback sockets: UDP for its file-lock contention handler and TCP to its
-;; single-use build daemon (14.12). Loopback only; every other address stays denied.
-(allow network-bind network-inbound (local ip "localhost:*"))
+;; Loopback sockets (14.12): Gradle's daemon and file-lock handler, test servers in Rust
+;; unit tests. Binding is allowed on any local address; connections only from and to loopback.
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))

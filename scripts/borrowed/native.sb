@@ -11,3 +11,8 @@
 (deny mach-lookup (global-name "com.apple.securityd"))
 (allow file-read-metadata (literal (param "ROOT")) (literal (param "DATA")))
 (allow file-read-metadata (literal (string-append (param "DATA") "/cache")))
+;; Loopback sockets (14.12): Gradle's daemon and file-lock handler, test servers in Rust
+;; unit tests. Binding is allowed on any local address; connections only from and to loopback.
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
