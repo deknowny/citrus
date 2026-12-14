@@ -1873,7 +1873,7 @@ impl Store {
     }
 
     /// A full id (`t-` may be left out), a card (`Q-123`: its newest open
-    /// task) or a unique prefix.
+    /// task), a linked GitHub issue (`owner/repo#12`) or a unique prefix.
     pub fn work_resolve(&self, reference: &str) -> Result<WorkTask> {
         let reference = reference.trim();
         anyhow::ensure!(
@@ -1898,6 +1898,20 @@ impl Store {
         if let Some(task) = by_card {
             return Ok(task);
         }
+        // `owner/repo#12`: the newest open task linked to that issue, else the newest one.
+        if crate::work::check_issue(reference).is_ok() {
+            let by_issue = self.conn.query_row(
+                &format!(
+                    "{WORK_SELECT} WHERE id IN (SELECT task FROM work_links WHERE kind = 'issue' AND value = ?1)
+                     ORDER BY closed IS NULL DESC, created DESC LIMIT 1"
+                ),
+                params![reference],
+                work_row,
+            )?;
+            if let Some(task) = by_issue {
+                return Ok(task);
+            }
+        }
         // `weekly` finds `t-weekly-left` as `t-weekly` does.
         let bare = like_prefix(reference);
         let prefixed = like_prefix(&format!("t-{reference}"));
@@ -1921,6 +1935,15 @@ impl Store {
             "INSERT INTO work_links (task, kind, value, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
             params![task, kind, value, now() as i64],
         )? == 1)
+    }
+
+    /// Every link of `kind` as (task, value), oldest first: one read for a listing.
+    pub fn work_link_values(&self, kind: &str) -> Result<Vec<(String, String)>> {
+        self.conn.query_map(
+            "SELECT task, value FROM work_links WHERE kind = ?1 ORDER BY added, value",
+            params![kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     pub fn work_links(&self, task: &str) -> Result<Vec<WorkLink>> {
