@@ -8,6 +8,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -47,28 +48,55 @@ static bool withinMemory(int group, unsigned long long bytes) {
 static const char *reason = "unknown";
 static int blocked(const char *why) { reason = why; return 0; }
 
-// The owner's CPU, not the load average (14.12): the agent and its jobs run at Nice 20,
-// so the kernel books their time as nice ticks. User and system ticks are everyone else.
-// Two snapshots 400 ms apart; the result is in cores.
-static bool cpuTicks(unsigned long long ticks[CPU_STATE_MAX]) {
+// The owner's CPU, not the load average (14.12): everything busy on the machine minus the
+// processes of this service account (the agent, its jobs and their builds). Two snapshots
+// 400 ms apart; the result is in cores. macOS books niced time as user time, so the
+// account's own share is measured per process.
+static bool cpuTicks(unsigned long long *busy, unsigned long long *total) {
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
     if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS)
         return false;
-    for (int i = 0; i < CPU_STATE_MAX; i++) ticks[i] = info.cpu_ticks[i];
+    *busy = (unsigned long long)info.cpu_ticks[CPU_STATE_USER] + info.cpu_ticks[CPU_STATE_SYSTEM] +
+            info.cpu_ticks[CPU_STATE_NICE];
+    *total = *busy + info.cpu_ticks[CPU_STATE_IDLE];
     return true;
 }
 
+// CPU nanoseconds of this account's processes; an exited one drops out (a brief over-count of
+// the owner, covered by the hold below).
+static unsigned long long accountNanos(void) {
+    static pid_t pids[4096];
+    int bytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids));
+    if (bytes <= 0) return 0;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    unsigned long long sum = 0;
+    for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
+        struct proc_taskinfo task;
+        if (pids[i] > 0 && proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) == sizeof(task))
+            sum += (task.pti_total_user + task.pti_total_system) * base.numer / base.denom;
+    }
+    return sum;
+}
+
 static double ownerCores(void) {
-    unsigned long long a[CPU_STATE_MAX], b[CPU_STATE_MAX];
-    if (!cpuTicks(a)) return -1;
+    unsigned long long busy0, total0, busy1, total1;
+    if (!cpuTicks(&busy0, &total0)) return -1;
+    unsigned long long own0 = accountNanos();
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     usleep(400000);
-    if (!cpuTicks(b)) return -1;
-    unsigned long long total = 0;
-    for (int i = 0; i < CPU_STATE_MAX; i++) total += b[i] - a[i];
-    if (!total) return -1;
-    unsigned long long owner = (b[CPU_STATE_USER] - a[CPU_STATE_USER]) + (b[CPU_STATE_SYSTEM] - a[CPU_STATE_SYSTEM]);
-    return (double)owner / total * NSProcessInfo.processInfo.activeProcessorCount;
+    if (!cpuTicks(&busy1, &total1)) return -1;
+    unsigned long long own1 = accountNanos();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (total1 <= total0) return -1;
+    double cpus = NSProcessInfo.processInfo.activeProcessorCount;
+    double busyCores = (double)(busy1 - busy0) / (total1 - total0) * cpus;
+    double wall = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double ownCores = own1 > own0 && wall > 0 ? (own1 - own0) / 1e9 / wall : 0;
+    double owner = busyCores - ownCores;
+    return owner > 0 ? owner : 0;
 }
 
 // A busy owner holds new claims for 45 s after the last busy sample (hysteresis). The stamp
