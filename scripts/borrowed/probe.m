@@ -4,11 +4,11 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #include <libproc.h>
+#include <math.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
-#include <mach/mach.h>
-#include <mach/mach_time.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -48,77 +48,80 @@ static bool withinMemory(int group, unsigned long long bytes) {
 static const char *reason = "unknown";
 static int blocked(const char *why) { reason = why; return 0; }
 
-// The owner's CPU, not the load average (14.12): everything busy on the machine minus the
-// processes of this service account (the agent, its jobs and their builds). Two snapshots
-// 400 ms apart; the result is in cores. macOS books niced time as user time, so the
-// account's own share is measured per process.
-static bool cpuTicks(unsigned long long *busy, unsigned long long *total) {
-    host_cpu_load_info_data_t info;
-    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS)
-        return false;
-    *busy = (unsigned long long)info.cpu_ticks[CPU_STATE_USER] + info.cpu_ticks[CPU_STATE_SYSTEM] +
-            info.cpu_ticks[CPU_STATE_NICE];
-    *total = *busy + info.cpu_ticks[CPU_STATE_IDLE];
-    return true;
-}
-
-// CPU nanoseconds of this account's processes; an exited one drops out (a brief over-count of
-// the owner, covered by the hold below).
-static unsigned long long accountNanos(void) {
-    static pid_t pids[4096];
-    int bytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids));
-    if (bytes <= 0) return 0;
-    mach_timebase_info_data_t base;
-    mach_timebase_info(&base);
-    unsigned long long sum = 0;
-    for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
-        struct proc_taskinfo task;
-        if (pids[i] > 0 && proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) == sizeof(task))
-            sum += (task.pti_total_user + task.pti_total_system) * base.numer / base.denom;
-    }
-    return sum;
-}
-
-static double ownerCores(void) {
-    unsigned long long busy0, total0, busy1, total1;
-    if (!cpuTicks(&busy0, &total0)) return -1;
-    unsigned long long own0 = accountNanos();
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    usleep(400000);
-    if (!cpuTicks(&busy1, &total1)) return -1;
-    unsigned long long own1 = accountNanos();
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    if (total1 <= total0) return -1;
-    double cpus = NSProcessInfo.processInfo.activeProcessorCount;
-    double busyCores = (double)(busy1 - busy0) / (total1 - total0) * cpus;
-    double wall = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-    double ownCores = own1 > own0 && wall > 0 ? (own1 - own0) / 1e9 / wall : 0;
-    double owner = busyCores - ownCores;
-    return owner > 0 ? owner : 0;
-}
-
-// A busy owner holds new claims for 45 s after the last busy sample (hysteresis). The stamp
-// lives in the service account's home; without it the hold covers only the current sample.
-#define OWNER_BUSY_CORES 4.0
-#define OWNER_HOLD_SECONDS 45
-static bool ownerBusy(time_t now) {
-    const char *home = getenv("HOME");
-    char stamp[1024] = "";
-    if (home && *home == '/' && strlen(home) < 900) snprintf(stamp, sizeof(stamp), "%s/.owner-busy", home);
-    struct stat last;
-    bool held = *stamp && stat(stamp, &last) == 0 && now - last.st_mtime < OWNER_HOLD_SECONDS && now >= last.st_mtime;
-    double cores = ownerCores();
-    if (cores < 0) return true;
-    if (cores > OWNER_BUSY_CORES) {
-        if (*stamp) {
-            int fd = open(stamp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-            if (fd >= 0) close(fd);
+// The console user owns /dev/console. Apple's ps can read its task counters from
+// the Citrus service account. Only the numeric CPU column is collected.
+static double ownerCores(uid_t uid) {
+    if (uid == 0 || uid == getuid()) return 0;
+    char command[96];
+    snprintf(command, sizeof(command), "LC_ALL=C /bin/ps -U %u -o pcpu=", (unsigned)uid);
+    FILE *samples = popen(command, "r");
+    if (!samples) return -1;
+    double percent = 0, sample;
+    int result;
+    while ((result = fscanf(samples, "%lf", &sample)) == 1) {
+        if (!isfinite(sample) || sample < 0) {
+            percent = -1;
+            break;
         }
-        return true;
+        percent += sample;
     }
-    return held;
+    if (pclose(samples) != 0 || result != EOF || !isfinite(percent)) return -1;
+    return percent < 0 ? -1 : percent / 100;
+}
+
+enum OwnerLoad { OWNER_UNKNOWN, OWNER_LIGHT, OWNER_HEAVY, OWNER_BUSY };
+#define OWNER_BUSY_CORES 4.5
+#define OWNER_BUSY_SECONDS 45
+#define OWNER_SAMPLE_SECONDS 5
+#define OWNER_MAX_GAP_SECONDS 20
+struct OwnerSample {
+    uid_t uid;
+    time_t at;
+    time_t heavySince;
+    bool measured;
+};
+
+static enum OwnerLoad ownerState(struct OwnerSample sample) {
+    if (!sample.measured) return OWNER_UNKNOWN;
+    if (!sample.heavySince) return OWNER_LIGHT;
+    return sample.at - sample.heavySince >= OWNER_BUSY_SECONDS ? OWNER_BUSY : OWNER_HEAVY;
+}
+
+static struct OwnerSample ownerSample(struct OwnerSample previous, uid_t uid, time_t now, double cores) {
+    struct OwnerSample next = {.uid = uid, .at = now, .measured = cores >= 0};
+    if (cores > OWNER_BUSY_CORES) {
+        bool continuous = previous.uid == uid && previous.heavySince > 0
+            && previous.heavySince <= previous.at && now >= previous.at
+            && now - previous.at <= OWNER_MAX_GAP_SECONDS;
+        next.heavySince = continuous ? previous.heavySince : now;
+    }
+    return next;
+}
+
+// Slot probes share a sample so concurrent claims cannot create a busy window.
+static enum OwnerLoad ownerLoad(void) {
+    struct stat console, state;
+    struct timespec now;
+    if (stat("/dev/console", &console) || clock_gettime(CLOCK_MONOTONIC, &now)) return OWNER_UNKNOWN;
+    const char *home = getenv("HOME");
+    if (!home || *home != '/' || strlen(home) >= 900) return OWNER_UNKNOWN;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/.owner-cpu-v2", home);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return OWNER_UNKNOWN;
+    if (fstat(fd, &state) || !S_ISREG(state.st_mode) || state.st_uid != getuid() || flock(fd, LOCK_EX)) {
+        close(fd);
+        return OWNER_UNKNOWN;
+    }
+    struct OwnerSample sample = {0};
+    if (pread(fd, &sample, sizeof(sample), 0) != sizeof(sample)) sample = (struct OwnerSample){0};
+    if (!sample.at || sample.uid != console.st_uid || now.tv_sec < sample.at ||
+        now.tv_sec - sample.at >= OWNER_SAMPLE_SECONDS) {
+        sample = ownerSample(sample, console.st_uid, now.tv_sec, ownerCores(console.st_uid));
+        if (pwrite(fd, &sample, sizeof(sample), 0) != sizeof(sample)) sample = (struct OwnerSample){0};
+    }
+    close(fd);
+    return ownerState(sample);
 }
 
 static bool registered(void) {
@@ -186,11 +189,10 @@ static int batteryBudget(int percent) {
         return blocked("battery-settings");
     snprintf(detail, sizeof(detail), "battery=%d", percent);
     reason = detail;
-    return percent > minimum ? 8 * share / 100 : 0;
+    return percent >= minimum ? 8 * share / 100 : 0;
 }
 
 static int ready(int group) {
-    time_t now = time(NULL);
     int power = powerSource();
     if (power == POWER_UNKNOWN) return blocked("power-unavailable");
     int battery = power == AC ? 0 : batteryBudget(power);
@@ -203,14 +205,12 @@ static int ready(int group) {
     if (closed.boolValue) return blocked("lid-closed");
     NSNumber *idle = property("IOHIDSystem", CFSTR("HIDIdleTime"));
     if (![idle isKindOfClass:NSNumber.class]) return blocked("hid-unavailable");
-    struct tm local;
-    if (!localtime_r(&now, &local)) return blocked("time-unavailable");
-    bool full = !battery && (idle.longLongValue > 600000000000LL || local.tm_hour < 7);
+    // Only a new claim considers owner CPU. Without a usable sample, cap new
+    // claims at the active budget and retain the independent safety checks.
+    enum OwnerLoad load = group ? OWNER_LIGHT : ownerLoad();
+    if (load == OWNER_BUSY) return blocked("owner-busy");
+    bool full = !battery && idle.longLongValue > 600000000000LL && load == OWNER_LIGHT;
     int cores = battery ? battery : (full ? 13 : 8);
-    // Only a new claim waits for a busy owner. A running job keeps its budget whatever the
-    // load: it is the job's own work (Nice 20, low-priority IO), and stopping it wastes the
-    // transfer and the build. Power, lid, heat, pause and memory still stop it.
-    if (!group && ownerBusy(now)) return blocked("owner-busy");
     // All slots are children of the same Citrus process. Include every worker,
     // even after setsid(), in one shared RSS budget, also before a new claim.
     int cap = full ? 18 : 14;
@@ -226,7 +226,18 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 2) return 1;
         if (!strcmp(argv[1], "self-test")) {
-            if (batteryBudget(50) != 0 || !withinMemory(getppid(), 18ULL << 30)) return 1;
+            struct OwnerSample s = {0};
+            s = ownerSample(s, 501, 100, 5);
+            if (ownerState(s) != OWNER_HEAVY) return 1;
+            s = ownerSample(s, 501, 115, 5);
+            s = ownerSample(s, 501, 130, 5);
+            if (ownerState(ownerSample(s, 501, 144, 5)) != OWNER_HEAVY) return 1;
+            if (ownerState(ownerSample(s, 501, 145, 5)) != OWNER_BUSY) return 1;
+            if (ownerState(ownerSample(s, 501, 145, 0.7)) != OWNER_LIGHT) return 1;
+            if (ownerState(ownerSample(s, 501, 145, -1)) != OWNER_UNKNOWN) return 1;
+            if (ownerState(ownerSample(s, 501, 160, 5)) != OWNER_HEAVY) return 1;
+            if (ownerState(ownerSample(s, 502, 145, 5)) != OWNER_HEAVY) return 1;
+            if (batteryBudget(49) != 0 || !withinMemory(getppid(), 18ULL << 30)) return 1;
             puts("CITRUS_CONDITION_READY");
             return 0;
         }
