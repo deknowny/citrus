@@ -318,12 +318,14 @@ def github_repo(repo):
 def pull_requests(project, daily):
     if not project:
         return []
-    fields = "[.[] | {branch:.head.ref,sha:.head.sha,repo:.head.repo.full_name,closed:.closed_at}]"
     args = ["--paginate", "--slurp"] if daily else []
-    if daily:
-        fields = "flatten | " + fields
-    return json.loads(run("gh", "api", *args, "--jq", fields,
-                          f"repos/{project}/pulls?state=all&sort=updated&direction=desc&per_page=100").stdout)
+    response = json.loads(run("gh", "api", *args,
+                              f"repos/{project}/pulls?state=all&sort=updated&direction=desc&per_page=100").stdout)
+    pages = response if daily else [response]
+    return [dict(branch=pull["head"]["ref"], sha=pull["head"]["sha"],
+                 repo=(pull["head"]["repo"] or {}).get("full_name"), closed=pull["closed_at"])
+            for page in pages for pull in page]
+
 
 
 def eligible(tree, state, entries, pulls, old_ref, since, daily):
