@@ -54,20 +54,30 @@ def candidates(entries):
         if len(relative) < 2:
             continue
         child = relative[-2]
+        root = ancestor / category / child
         if category == "incremental":
             key = (ancestor, category, child)
         else:
-            match = re.search(r"-([0-9a-f]{16})(?:[.-]|$)", child)
-            if not match:
-                continue
-            artifact = match[1]
+            if category == "build" and len(relative) >= 3 and re.fullmatch(r"[0-9a-f]{16}", relative[-3]):
+                # Newer Cargo keeps each unit's output and fingerprint in
+                # build/<package>/<hash>, including regular library builds.
+                artifact = relative[-3]
+                root /= artifact
+                fingerprint = root / "fingerprint"
+                if fingerprint in entries:
+                    fingerprints.setdefault((ancestor, artifact), set()).add(fingerprint)
+            else:
+                hashes = re.findall(r"-([0-9a-f]{16})(?=[.-]|$)", child)
+                if not hashes:
+                    continue
+                artifact = hashes[-1]
             if category == ".fingerprint":
-                fingerprints.setdefault((ancestor, artifact), set()).add(ancestor / category / child)
+                fingerprints.setdefault((ancestor, artifact), set()).add(root)
                 continue
             if category not in ("deps", "build", "examples"):
                 continue
             key = (ancestor, "artifact", artifact)
-        groups.setdefault(key, []).append((path, info, ancestor / category / child))
+        groups.setdefault(key, []).append((path, info, root))
 
     ordered = []
     for (profile, category, key), files in groups.items():

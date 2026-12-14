@@ -40,6 +40,22 @@ class SweepTest(unittest.TestCase):
         for path in (fresh, other, protected):
             self.assertTrue(path.is_file(), path)
 
+    def test_sweeps_old_cargo_build_units_individually(self):
+        old = self.file("checks/a/cargo-target/debug/build/crate/1111111111111111/out/lib.rlib", 100)
+        fresh = self.file("checks/a/cargo-target/debug/build/crate/2222222222222222/out/lib.rlib")
+        fingerprint = self.file("checks/a/cargo-target/debug/build/crate/1111111111111111/fingerprint/lib-crate", 100)
+        alias = old.parents[3] / "libcrate.rlib"
+        alias.hardlink_to(old)
+        self.file("checks/a/cargo-target/debug/deps/.keep")
+
+        before, after, cap = trim(self.root, 2 << 20, 0)
+        self.assertGreater(before, cap)
+        self.assertLessEqual(after, cap)
+        self.assertFalse(old.exists())
+        self.assertFalse(fingerprint.exists())
+        self.assertFalse(alias.exists())
+        self.assertTrue(fresh.is_file())
+
     def test_pressure_can_reclaim_below_the_normal_cap_and_skips_symlinks(self):
         old = self.file("checks/a/cargo-target/nested/debug/deps/libold-1111111111111111.rlib", 100)
         fresh = self.file("checks/b/cargo-target/debug/deps/libnew-2222222222222222.rlib")
