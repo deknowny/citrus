@@ -44,7 +44,7 @@ class SweepTest(unittest.TestCase):
         old = self.file("checks/a/cargo-target/debug/build/crate/1111111111111111/out/lib.rlib", 100)
         fresh = self.file("checks/a/cargo-target/debug/build/crate/2222222222222222/out/lib.rlib")
         fingerprint = self.file("checks/a/cargo-target/debug/build/crate/1111111111111111/fingerprint/lib-crate", 100)
-        alias = old.parents[3] / "libcrate.rlib"
+        alias = old.parents[4] / "libcrate.rlib"
         alias.hardlink_to(old)
         self.file("checks/a/cargo-target/debug/deps/.keep")
 
