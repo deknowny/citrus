@@ -175,22 +175,6 @@ pub fn dir(context: &Context) -> PathBuf {
     main.with_file_name(format!("{name}.citrus-queue"))
 }
 
-/// The submission lock `main` takes before loading the project. It bounds
-/// memory (one submitter compiles the project at a time), but must not be
-/// held while the quick checks wait: on 13.12 one `queue add` waited 5 h 44 min
-/// for its checks holding it and nine others could not queue at all.
-static SUBMISSION: Mutex<Option<fs::File>> = Mutex::new(None);
-
-/// Keep the submission lock taken before loading until the checks start.
-pub fn hold_submission(file: fs::File) {
-    *SUBMISSION.lock().unwrap_or_else(|p| p.into_inner()) = Some(file);
-}
-
-/// Let other submitters load while this one waits for its checks.
-pub fn release_submission() {
-    SUBMISSION.lock().unwrap_or_else(|p| p.into_inner()).take();
-}
-
 pub fn lock_submission(dir: &Path) -> Result<fs::File> {
     crate::repo::private_dir(dir)?;
     let path = dir.join("queue-add.lock");
@@ -289,7 +273,7 @@ fn run_priority() -> i32 {
 /// (formatting, documentation lint, budgets) fails in seconds here instead of
 /// minutes later in a batch that then has to be split. Slower checks stay the
 /// batch's. `CITRUS_QUEUE_GATE=0` skips it.
-fn gate(context: &mut Context, base: &str) -> Result<()> {
+fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) -> Result<()> {
     if std::env::var("CITRUS_QUEUE_GATE").is_ok_and(|value| value == "0") {
         return Ok(());
     }
@@ -311,7 +295,6 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
         return Ok(());
     }
     eprintln!("citrus: quick checks before queueing: {}", quick.join(", "));
-    release_submission();
     let run = context.start(&crate::exec::Request {
         targets: quick,
         base: Some(base.to_owned()),
@@ -322,6 +305,9 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
         priority: Some(run_priority()),
         paths: None,
     })?;
+    // The worker is detached. Queueing another branch must not depend on
+    // when this worker gets a lane or a result from another run.
+    drop(submission.take());
     let run = loop {
         let run = context.reconcile(context.store.run(&run.id)?.context("unknown run")?)?;
         if run.finished() {
@@ -358,21 +344,30 @@ fn gate(context: &mut Context, base: &str) -> Result<()> {
     )
 }
 
-/// Queue the current commit for `base`. The tree must be committed: the
-/// queue lands commits, not working trees. Quick checks run first (`gate`).
-pub fn add(
-    context: &mut Context,
-    base: &str,
-    releases: &str,
-    retry: bool,
-) -> Result<(QueueEntry, bool)> {
-    let repo = &context.repo;
+pub struct SubmissionSource {
+    branch: String,
+    commit: String,
+    base: String,
+}
+
+fn clean_submission_tree(repo: &crate::repo::Repo) -> Result<()> {
     if !repo
         .git(&["status", "--porcelain", "--untracked-files=no"])?
         .is_empty()
     {
         bail!("commit the changes first: the queue lands commits");
     }
+    Ok(())
+}
+
+/// Check the exact source that the caller will record under the submission lock.
+pub fn prepare_add(
+    context: &mut Context,
+    base: &str,
+    submission: &mut Option<fs::File>,
+) -> Result<SubmissionSource> {
+    let repo = &context.repo;
+    clean_submission_tree(repo)?;
     // A local base name lands on that branch of origin.
     let base = match crate::integrate::split_base(context, base) {
         (Some(_), _) => base.to_owned(),
@@ -381,13 +376,36 @@ pub fn add(
         }
         _ => bail!("the queue lands on a remote base such as origin/main, not {base}"),
     };
-    let base = base.as_str();
-    gate(context, base)?;
-    // Only the write itself is serialized (seconds), not the checks before it.
-    release_submission();
-    let _write = lock_submission(&context.repo.state_dir())?;
-    let repo = &context.repo;
+    let branch = repo.branch();
     let commit = repo.git(&["rev-parse", "HEAD"])?;
+    gate(context, &base, submission)?;
+    let repo = &context.repo;
+    if submission.is_none() {
+        *submission = Some(lock_submission(&repo.state_dir())?);
+        clean_submission_tree(repo)?;
+        if repo.git(&["rev-parse", "HEAD"])? != commit || repo.branch() != branch {
+            bail!("worktree changed during queue preflight; run citrus queue add again");
+        }
+    }
+    Ok(SubmissionSource {
+        branch,
+        commit,
+        base,
+    })
+}
+
+pub fn add(
+    context: &mut Context,
+    source: SubmissionSource,
+    releases: &str,
+    retry: bool,
+    solo: bool,
+) -> Result<(QueueEntry, bool)> {
+    let SubmissionSource {
+        branch,
+        commit,
+        base,
+    } = source;
     let entry = QueueEntry {
         id: format!(
             "q-{}-{:04x}",
@@ -395,11 +413,12 @@ pub fn add(
             crate::exec::random16()
         ),
         worktree: context.worktree(),
-        branch: repo.branch(),
+        branch,
         agent: crate::exec::agent(),
         commit,
-        base: base.to_owned(),
+        base,
         releases: releases.to_owned(),
+        solo,
         state: "queued".into(),
         note: String::new(),
         batch: String::new(),
@@ -428,6 +447,13 @@ pub fn add(
         }
     }
     let (stored, inserted) = context.store.queue_add(&entry, retry)?;
+    if solo && !stored.solo {
+        bail!(
+            "{} already exists as a regular entry ({}); cancel it if queued, then use queue add --retry --solo",
+            stored.id,
+            stored.state
+        );
+    }
     if !stored.settled() {
         ensure_processor(context)?;
     }
@@ -564,15 +590,22 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
-        let base = first.base.clone();
-        let keys: Vec<crate::sched::Queued> = queued
-            .iter()
-            .map(|entry| queued_key(context, entry))
-            .collect();
-        let batch: Vec<QueueEntry> = crate::sched::pick_batch(&keys, batch_size())
-            .into_iter()
-            .map(|index| queued[index].clone())
-            .collect();
+        // A solo entry (`queue add --solo`) takes the next batch alone;
+        // otherwise the batch rule of `sched::pick_batch`.
+        let (base, batch) = if let Some(solo) = queued.iter().find(|entry| entry.solo) {
+            (solo.base.clone(), vec![solo.clone()])
+        } else {
+            let base = first.base.clone();
+            let keys: Vec<crate::sched::Queued> = queued
+                .iter()
+                .map(|entry| queued_key(context, entry))
+                .collect();
+            let batch: Vec<QueueEntry> = crate::sched::pick_batch(&keys, batch_size())
+                .into_iter()
+                .map(|index| queued[index].clone())
+                .collect();
+            (base, batch)
+        };
         if let Err(error) = land(context, &base, batch.clone()) {
             let text = format!("{error:#}");
             if crate::sched::transient_store_error(&text) {
@@ -1469,11 +1502,12 @@ pub fn describe(entry: &QueueEntry) -> String {
     };
     let took = entry.ended.unwrap_or(now() as i64) - entry.added;
     format!(
-        "{} {:<14} {} {}{} · {}{}",
+        "{} {:<14} {} {}{}{} · {}{}",
         entry.id,
         entry.state,
         entry.branch,
         &entry.commit[..10.min(entry.commit.len())],
+        if entry.solo { " [solo]" } else { "" },
         releases,
         crate::report::age(took),
         if entry.note.is_empty() {

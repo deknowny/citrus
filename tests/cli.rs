@@ -6548,6 +6548,47 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
 }
 
 #[test]
+fn urgent_entry_lands_alone_before_waiting_regular_entries() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let a = branch_with(&project, "qa", "src/qa.txt", "a\n");
+    let b = branch_with(&project, "qb", "src/qb.txt", "b\n");
+    let urgent = branch_with(&project, "urgent", "src/urgent.txt", "urgent\n");
+    for dir in [&a, &b] {
+        let (added, code) = citrus_at(dir, queue_dir.path(), &["queue", "add"]);
+        assert_eq!(code, 0, "{added}");
+        assert_eq!(added["queue"]["solo"], false);
+    }
+    let (added, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "add", "--solo"]);
+    assert_eq!(code, 0, "{added}");
+    assert_eq!(added["queue"]["solo"], true);
+    drop(lock);
+
+    let (urgent, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{urgent}");
+    let (a, code) = citrus_at(&a, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{a}");
+    let (b, code) = citrus_at(&b, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{b}");
+    assert_eq!(a["queue"]["batch"], b["queue"]["batch"]);
+    assert_ne!(urgent["queue"]["batch"], a["queue"]["batch"]);
+    let merged = urgent["queue"]["merged"].as_str().unwrap();
+    let commit = a["queue"]["commit"].as_str().unwrap();
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", commit, merged])
+        .current_dir(project.root())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "regular entry landed before urgent");
+}
+
+#[test]
 fn the_queue_cancels_a_slow_combined_check_and_checks_both_halves() {
     let project = Project::new(
         r#"
@@ -6668,6 +6709,7 @@ fi
     let order = lanes.path().join("order");
     let unblock = lanes.path().join("unblock");
     let red = branch_with(&project, "preflight-red", "lint/red", "red");
+    let other = branch_with(&project, "preflight-independent", "src/other.txt", "ok");
     let (seed, code) = citrus_at(
         project.root(),
         queue_dir.path(),
@@ -6762,6 +6804,32 @@ fi
         .spawn()
         .unwrap();
     wait_for_lane("preflight", "waiting");
+
+    let mut independent = command()
+        .current_dir(&other)
+        .args(["queue", "add", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while independent.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            fs::write(&unblock, "").unwrap();
+            let _ = independent.kill();
+            let _ = independent.wait();
+            let _ = blocker.wait();
+            let _ = add.wait_with_output();
+            let _ = release.wait();
+            let _ = agent.wait();
+            panic!("an unrelated submission waited behind preflight");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let independent = independent.wait_with_output().unwrap();
+    let accepted: Value = serde_json::from_slice(&independent.stdout).unwrap();
+    assert!(independent.status.success(), "{accepted}");
+    assert!(accepted["queue"]["id"].is_string(), "{accepted}");
+
     fs::write(unblock, "").unwrap();
     assert!(blocker.wait().unwrap().success());
     assert!(release.wait().unwrap().success());

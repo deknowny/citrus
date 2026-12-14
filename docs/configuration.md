@@ -88,6 +88,11 @@ one serves; proven checks are reused) and fast-forwards the base. A red batch
 is halved until the branch that breaks it is found; the others land. A branch
 that conflicts with the base is set aside as `conflict`.
 
+`citrus queue add --solo` reserves the next batch for an urgent entry alone.
+It lets the active batch finish and runs the same merge checks. Multiple
+solo entries run in submission order, ahead of regular batches. To change
+an existing waiting entry, cancel it and submit it with `--retry --solo`.
+
 Each entry is one row in the state and moves only through Citrus:
 `queued → checking → merged → releasing → released`, or `failed`,
 `conflict`, `cancelled`, `release_failed`. Asking again with the same commit
