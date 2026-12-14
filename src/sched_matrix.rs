@@ -487,6 +487,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
         let available = c.mem_total.saturating_sub(used);
         let memory = Memory {
             available_gib: available,
+            total_gib: c.mem_total,
             free_percent: (available * 100 / c.mem_total.max(1)) as u8,
             paging: available < 3 || c.light_paging,
             // Before: the agent that ran on 13.12 (a9ca5224) blocked on any

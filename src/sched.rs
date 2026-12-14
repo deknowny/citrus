@@ -49,6 +49,8 @@ pub const AGENT_GONE_SECONDS: i64 = 3600;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Memory {
     pub available_gib: u64,
+    /// Physical memory (GiB; 0 when unknown).
+    pub total_gib: u64,
     pub free_percent: u8,
     pub paging: bool,
     /// `admission::Memory::blocked`: no ordinary work starts.
@@ -59,10 +61,18 @@ impl Memory {
     pub fn of(m: &crate::admission::Memory) -> Memory {
         Memory {
             available_gib: m.available_gib,
+            total_gib: m.total_gib,
             free_percent: m.pressure_free_percent,
             paging: m.paging(),
             blocked: m.blocked(),
         }
+    }
+
+    /// Free memory as macOS counts it: vm_stat's free and inactive pages
+    /// understate it (compressed memory), the pressure share does not.
+    pub fn effective_gib(&self) -> u64 {
+        self.available_gib
+            .max(self.total_gib * u64::from(self.free_percent) / 100)
     }
 
     /// A Docker check may run beside a lane holder without the Mac lease.
@@ -248,19 +258,21 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         if let Some(m) = v.memory {
             let max = classes.iter().map(|c| weight(c)).max();
             if let Some(max) = max {
-                let capacity = if m.paging {
-                    1
-                } else {
-                    (m.available_gib / max).max(1) as usize
-                };
-                if capacity <= in_use && limit > 0 {
+                // The sample already leaves out what running checks use: the
+                // checks that fit are those the free memory holds now, without
+                // taking the running ones off again (13.12: one check at a time
+                // on the 18 GiB Mac). One check always goes when none runs.
+                let fits = (m.effective_gib() / max) as usize;
+                let fits = if in_use == 0 { fits.max(1) } else { fits };
+                if fits == 0 && limit > 0 {
                     limit = 1;
                     turn.min_priority = RELEASE;
                     why.push(format!(
-                        "memory for {in_use} running checks only: release checks only"
+                        "memory: {} GiB free, a check needs {max}: release checks only",
+                        m.effective_gib()
                     ));
                 } else {
-                    limit = limit.min(capacity.saturating_sub(in_use));
+                    limit = limit.min(fits);
                 }
             }
         }

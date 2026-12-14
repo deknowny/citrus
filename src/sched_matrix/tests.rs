@@ -933,9 +933,8 @@ fn c14_a_roomy_mac_uses_all_slots() {
 
 #[test]
 fn c15_the_memory_estimate_on_the_18_gib_mac() {
-    // Open (decision): available memory already excludes running checks, and
-    // the estimate subtracts them again, so beside one Xcode build on the
-    // 18 GiB Mac only release checks start.
+    // 14.12 02:16: the sample already left out the running checks and the
+    // estimate took them off again: one check at a time on the 18 GiB Mac.
     let mut c = case(
         "C15",
         "18 GiB Mac: swift pool check runs, a cargo check arrives",
@@ -947,8 +946,8 @@ fn c15_the_memory_estimate_on_the_18_gib_mac() {
     ];
     check(
         c,
-        |o| fmt(o.job("cargo")),
-        |o| o.job("cargo").is_some() && o.said("release checks only"),
+        |o| format!("{} peak {} GiB", fmt(o.job("cargo")), o.peak_memory_used),
+        |o| o.job("cargo").is_some_and(|w| w <= MIN) && o.peak_memory_used <= 18,
     );
 }
 

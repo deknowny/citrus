@@ -72,6 +72,9 @@ pub struct Memory {
     /// How long paging has stayed above the limits (seconds).
     #[serde(default)]
     pub hot_seconds: f64,
+    /// Physical memory (GiB).
+    #[serde(default)]
+    pub total_gib: u64,
 }
 
 impl Memory {
@@ -200,6 +203,9 @@ pub fn sample() -> Option<Memory> {
         swapouts_per_second: 0.,
         window_seconds: 0.,
         hot_seconds: 0.,
+        total_gib: output("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map_or(0, |bytes| bytes >> 30),
     };
     memory.observe(previous.as_ref());
     let tmp = dir.join("memory.tmp");
@@ -282,6 +288,7 @@ mod tests {
             swapouts_per_second: 0.,
             window_seconds: 0.,
             hot_seconds: 0.,
+            total_gib: 18,
         };
         assert_eq!(
             counter("Pageouts:    123.\nSwapins: 25.", "Pageouts:"),
