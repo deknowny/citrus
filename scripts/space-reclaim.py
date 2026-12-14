@@ -484,7 +484,9 @@ def main():
     if os.environ.get("CITRUS_LANE") != "space-reclaim" or os.getpriority(os.PRIO_PROCESS, 0) < 10:
         parser.error("use citrus lane run space-reclaim --priority owner-build -- nice -n 15 python3 -I ...")
     if args.worktree_events or args.worktree_daily:
-        runtime = Path(__file__).resolve().parent
+        runtime = HOME / ".local/lib/citrus/space-reclaim"
+        if args.apply:
+            runtime.mkdir(parents=True, exist_ok=True)
         epoch = runtime / "worktree-events-start"
         since = epoch.stat().st_mtime if epoch.exists() else time.time()
         if args.apply and not epoch.exists():
