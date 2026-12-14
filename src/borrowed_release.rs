@@ -71,6 +71,7 @@ pub(crate) fn task(args: &[String]) -> Result<i32> {
 
 pub(super) fn condition(dir: &Path, group: u32) -> Result<std::process::Output> {
     Ok(Command::new("/usr/bin/sandbox-exec")
+        .env("CITRUS_CONDITION_ONLY", "1")
         .args([
             "-D",
             &format!("DATA={}", std::env::var("HOME")?),

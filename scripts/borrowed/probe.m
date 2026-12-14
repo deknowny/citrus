@@ -205,9 +205,11 @@ static int ready(int group) {
     if (closed.boolValue) return blocked("lid-closed");
     NSNumber *idle = property("IOHIDSystem", CFSTR("HIDIdleTime"));
     if (![idle isKindOfClass:NSNumber.class]) return blocked("hid-unavailable");
-    // Only a new claim considers owner CPU. Without a usable sample, cap new
-    // claims at the active budget and retain the independent safety checks.
-    enum OwnerLoad load = group ? OWNER_LIGHT : ownerLoad();
+    // The fixed probe measures owner CPU for new claims. The sandboxed probe
+    // tightens its result and cannot access the fixed probe's sample file.
+    const char *condition = getenv("CITRUS_CONDITION_ONLY");
+    enum OwnerLoad load = group || (condition && strcmp(condition, "1") == 0)
+        ? OWNER_LIGHT : ownerLoad();
     if (load == OWNER_BUSY) return blocked("owner-busy");
     bool full = !battery && idle.longLongValue > 600000000000LL && load == OWNER_LIGHT;
     int cores = battery ? battery : (full ? 13 : 8);

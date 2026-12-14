@@ -223,6 +223,7 @@ fn probe(group: u32) -> Option<i32> {
         return None;
     }
     let mut guard = Command::new(root().ok()?.join("probe"));
+    guard.env_remove("CITRUS_CONDITION_ONLY");
     if release::path().is_some() {
         guard
             .env_remove("CITRUS_BATTERY_MIN_PERCENT")
