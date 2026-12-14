@@ -200,7 +200,8 @@ pub(super) fn blob(
     for n in 0..1024i32 {
         if beat.elapsed().as_millis() > 750 {
             ensure!(
-                lane.sample(0).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
+                // Group 1: the job is already ours; only a new claim waits for a busy owner.
+                lane.sample(1).is_some_and(|p| p >= cpus) && report(c, job, "beat", start)?,
                 "lease lost"
             );
             beat = Instant::now();

@@ -7,6 +7,9 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <mach/mach.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define CONTROL "/Library/CitrusBorrowed/control/"
 
@@ -43,6 +46,52 @@ static bool withinMemory(int group, unsigned long long bytes) {
 
 static const char *reason = "unknown";
 static int blocked(const char *why) { reason = why; return 0; }
+
+// The owner's CPU, not the load average (14.12): the agent and its jobs run at Nice 20,
+// so the kernel books their time as nice ticks. User and system ticks are everyone else.
+// Two snapshots 400 ms apart; the result is in cores.
+static bool cpuTicks(unsigned long long ticks[CPU_STATE_MAX]) {
+    host_cpu_load_info_data_t info;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS)
+        return false;
+    for (int i = 0; i < CPU_STATE_MAX; i++) ticks[i] = info.cpu_ticks[i];
+    return true;
+}
+
+static double ownerCores(void) {
+    unsigned long long a[CPU_STATE_MAX], b[CPU_STATE_MAX];
+    if (!cpuTicks(a)) return -1;
+    usleep(400000);
+    if (!cpuTicks(b)) return -1;
+    unsigned long long total = 0;
+    for (int i = 0; i < CPU_STATE_MAX; i++) total += b[i] - a[i];
+    if (!total) return -1;
+    unsigned long long owner = (b[CPU_STATE_USER] - a[CPU_STATE_USER]) + (b[CPU_STATE_SYSTEM] - a[CPU_STATE_SYSTEM]);
+    return (double)owner / total * NSProcessInfo.processInfo.activeProcessorCount;
+}
+
+// A busy owner holds new claims for 45 s after the last busy sample (hysteresis). The stamp
+// lives in the service account's home; without it the hold covers only the current sample.
+#define OWNER_BUSY_CORES 4.0
+#define OWNER_HOLD_SECONDS 45
+static bool ownerBusy(time_t now) {
+    const char *home = getenv("HOME");
+    char stamp[1024] = "";
+    if (home && *home == '/' && strlen(home) < 900) snprintf(stamp, sizeof(stamp), "%s/.owner-busy", home);
+    struct stat last;
+    bool held = *stamp && stat(stamp, &last) == 0 && now - last.st_mtime < OWNER_HOLD_SECONDS && now >= last.st_mtime;
+    double cores = ownerCores();
+    if (cores < 0) return true;
+    if (cores > OWNER_BUSY_CORES) {
+        if (*stamp) {
+            int fd = open(stamp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+            if (fd >= 0) close(fd);
+        }
+        return true;
+    }
+    return held;
+}
 
 static bool registered(void) {
     struct stat flag;
@@ -130,9 +179,10 @@ static int ready(int group) {
     if (!localtime_r(&now, &local)) return blocked("time-unavailable");
     bool full = !battery && (idle.longLongValue > 600000000000LL || local.tm_hour < 7);
     int cores = battery ? battery : (full ? 13 : 8);
-    double load = 0;
-    if (getloadavg(&load, 1) != 1) return blocked("load-unavailable");
-    if (load > 12 + (group ? cores : 0)) return blocked("high-load");
+    // Only a new claim waits for a busy owner. A running job keeps its budget whatever the
+    // load: it is the job's own work (Nice 20, low-priority IO), and stopping it wastes the
+    // transfer and the build. Power, lid, heat, pause and memory still stop it.
+    if (!group && ownerBusy(now)) return blocked("owner-busy");
     // All slots are children of the same Citrus process. Include every worker,
     // even after setsid(), in one shared RSS budget, also before a new claim.
     int cap = full ? 18 : 14;
