@@ -5,7 +5,10 @@ import runpy
 import tempfile
 import unittest
 
-trim = runpy.run_path(Path(__file__).resolve().parents[1] / "src/trim-cargo-target.py")["trim"]
+module = runpy.run_path(Path(__file__).resolve().parents[1] / "src/trim-cargo-target.py")
+trim = module["trim"]
+inventory = module["inventory"]
+usage = module["usage"]
 GIB = 1 << 30
 
 
@@ -48,7 +51,12 @@ class SweepTest(unittest.TestCase):
         alias.hardlink_to(old)
         self.file("checks/a/cargo-target/debug/deps/.keep")
 
-        before, after, cap = trim(self.root, 2 << 20, 0)
+        # Include the directory blocks left after deleting the old unit. On
+        # ext4 directories allocate space, unlike the usual APFS fixture.
+        removed = old.parents[1]
+        kept = {path: info for path, info in inventory(self.root).items()
+                if path != alias and path != removed and removed not in path.parents}
+        before, after, cap = trim(self.root, usage(kept), 0)
         self.assertGreater(before, cap)
         self.assertLessEqual(after, cap)
         self.assertFalse(old.exists())
