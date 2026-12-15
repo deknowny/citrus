@@ -5132,7 +5132,7 @@ fn orders() { verify("orders"); }
     let run = |selection: &[&str], expected: &str, tests: &str, succeeds: bool| {
         let trace = project.root().join(".scratch/test-names");
         fs::write(&trace, "").unwrap();
-        let args = [&["run", "--local", "--force"][..], selection].concat();
+        let args = [&["run", "--force"][..], selection].concat();
         let (result, code) = project.json(&args);
         assert_eq!(code == 0, succeeds, "{result}");
         assert_eq!(
