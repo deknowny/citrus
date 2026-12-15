@@ -280,10 +280,13 @@ fn execute_native(
     let render_files = (n.target == render::TARGET)
         .then(|| render::create(work.path()))
         .transpose()?;
-    // An Android build gets its persistent tree and an exclusive APK descriptor.
+    // An Android build gets its persistent tree and an exclusive artifact descriptor.
     let android_build = if android {
         ensure!(android::ready(tools), "android toolchain not installed");
-        Some((android::cache(&home)?, android::create(work.path())?))
+        Some((
+            android::cache(&home, &n.target)?,
+            android::create(work.path(), &n.target)?,
+        ))
     } else {
         None
     };
@@ -318,7 +321,14 @@ fn execute_native(
     } else {
         cmd.args(["-p", include_str!("../scripts/borrowed/native.sb")]);
     }
-    if let Some(dir) = worker {
+    if n.target == android::ENGINE {
+        cmd.args([
+            "/bin/bash",
+            "-c",
+            include_str!("../scripts/borrowed/android-engine.sh"),
+            "citrus-android-engine",
+        ]);
+    } else if let Some(dir) = worker {
         cmd.env("CITRUS_NO_PIN", "1")
             .arg(dir.join("citrus"))
             .args(["pool", "borrowed-task"]);
@@ -346,8 +356,8 @@ fn execute_native(
             return Ok(("uploaded", String::new()));
         }
         Some(0) if android_build.is_some() => {
-            let (_, apk) = android_build.context("missing android output")?;
-            android::finish(c, job, start, apk)?;
+            let (_, artifact) = android_build.context("missing android output")?;
+            android::finish(c, job, start, artifact, &n.target)?;
             return Ok(("uploaded", String::new()));
         }
         Some(0) => "pass",
@@ -414,6 +424,14 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
     let version =
         std::env::var("CITRUS_WORKER_VERSION").unwrap_or_else(|_| pool::VERSION.to_owned());
     let row = if c.query_one(
+        "select to_regprocedure('borrowed.take_slot(int,int,int,boolean,text,boolean,boolean,boolean)') is not null",
+        &[],
+    )?.get::<_, bool>(0) {
+        c.query_one(
+            "select borrowed.take_slot($1,$2,$3,$4,$5,true,$6,true)",
+            &[&total, &slots, &lane.index, &web, &version, &android],
+        )?
+    } else if c.query_one(
         "select to_regprocedure('borrowed.take_slot(int,int,int,boolean,text,boolean,boolean)') is not null",
         &[],
     )?.get::<_, bool>(0) {

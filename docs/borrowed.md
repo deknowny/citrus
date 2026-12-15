@@ -121,6 +121,33 @@ hashes of both binaries before signing. Keep the candidate build time, the
 replay time, the published generation and its first successful MacBook run to
 measure the update cycle.
 
+### Android engine library on the MacBook
+
+`android-engine` uses the installed NDK 27.2 and Telenok's
+`build-mthell-mac.sh` to produce the Android arm64-v8a `libmthell_engine.so`.
+The offline job gets the committed Garvis tree, patched and vendored Cargo
+sources, and the Android standard library for the exact installed Rust
+compiler. The broker pre-opens the output and checks that it is an AArch64
+ELF shared object before returning it to Home.
+
+From Home, prepare the patched sources with `scripts/vendor-patches.sh` in
+Garvis. Use `cargo vendor --locked --offline cargo-offline-vendor` and store
+its source configuration in `.cargo/config.toml` with a relative vendor
+path. Archive `.cargo/config.toml`, `cargo-offline-vendor`, and the three
+patched directories `vendor/{aquamarine,teloxide,ton}`. Use the same Rust
+installation as the MacBook with `aarch64-linux-android` installed. Pass a
+locally cached, published macos-aarch64 Citrus pin.
+
+```sh
+python3 scripts/borrowed/stage-android-engine.py --garvis /path/to/garvis --android /path/to/telenok-android --rust /path/to/rust --vendor /path/to/vendor.tar.gz --pin /path/to/pinned-citrus-commit /path/to/libmthell_engine.so
+```
+
+The command prints the run ID immediately after submission. If the terminal
+closes before download, use `--fetch RUN` with the same output path. The file
+is written only after verifying its SHA-256 from the pool. The Android engine
+contract requires an updated, signed broker and the matching pool SQL.
+Brokers using the earlier claim signature cannot claim these jobs.
+
 ## Availability and measurements
 
 Home calls `borrowed.prefer_native()` periodically before and after staging.
