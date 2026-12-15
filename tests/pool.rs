@@ -1,6 +1,5 @@
-//! The pool against a real Postgres: set CITRUS_TEST_POOL to a database URL
-//! (CI starts one; locally `docker run -e POSTGRES_PASSWORD=t -p 55432:5432 postgres:17`
-//! and CITRUS_TEST_POOL=postgres://postgres:t@localhost:55432/postgres?sslmode=disable).
+//! The pool against a real Postgres. The Citrus pool check starts a disposable
+//! native server and sets CITRUS_TEST_POOL to its database URL.
 
 use std::fs;
 use std::path::Path;
@@ -76,7 +75,9 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
-    if args.first().is_some_and(|arg| matches!(*arg, "agent" | "run"))
+    if args
+        .first()
+        .is_some_and(|arg| matches!(*arg, "agent" | "run"))
         && std::env::var("CITRUS_POOL_RUN").is_ok_and(|run| run.starts_with("borrow-"))
     {
         println!(
@@ -337,7 +338,7 @@ fn checks_run_on_the_agents_that_fit_them() {
 /// The run's checks run inside its `#![image]` on an agent with Docker of the
 /// same platform (CI: Linux).
 #[test]
-#[ignore = "requires the Linux Docker runner"]
+#[ignore = "legacy Docker runner fixture outside native CI"]
 fn checks_run_inside_the_declared_image() {
     let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
         eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");

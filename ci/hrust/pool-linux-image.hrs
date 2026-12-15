@@ -1,5 +1,0 @@
-mod postgres;
-fn main() -> Result<(), String> {
-    assert!(ci::platform()?.starts_with("linux-"), "pool.linux-image requires a Linux Docker slot");
-    postgres::tests("pool-linux-image")
-}

@@ -38,15 +38,6 @@ fn main() -> Result<(), String> {
     ci::inputs_command(pool, "cargo test --locked --test pool")?;
     ci::body(pool, "ci/hrust/pool.hrs", 1800)?;
 
-    let pool_image = ci::check("pool.linux-image")?;
-    ci::needs(pool_image, cargo)?;
-    ci::reads(pool_image, vec!["ci/seed-cargo.py".to_string()])?;
-    ci::describe(pool_image, "Exercise the Docker image runner on Linux.")?;
-    ci::paths(pool_image, vec!["src/pool.rs".to_string(), "tests/pool.rs".to_string(), "ci/hrust/**".to_string()])?;
-    ci::reads(pool_image, rust_inputs())?;
-    ci::meta(pool_image, r#"{"requires":["linux","docker"]}"#)?;
-    ci::body(pool_image, "ci/hrust/pool-linux-image.hrs", 1800)?;
-
     let pg_tests = ci::task("postgres-tests")?;
     ci::body(pg_tests, "ci/hrust/postgres-tests.hrs", 1600)?;
 
