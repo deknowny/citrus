@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+mode=${1:-install}
+[ "$#" -le 1 ] && { [ "$mode" = --verify ] || [ "$mode" = install ]; } || die 'Использование: bash update-citrus-relay.sh --verify или sudo bash update-citrus-relay.sh'
+tmp=$(/usr/bin/mktemp -d /private/tmp/citrus-relay-install.XXXXXXXX)
+trap '/bin/rm -rf "$tmp"' EXIT
+
+/usr/bin/tail -n +PAYLOAD_LINE "$0" | /usr/bin/base64 -D > "$tmp/payload.tar"
+echo "PAYLOAD_HASH  $tmp/payload.tar" | /usr/bin/shasum -a 256 -c -
+/usr/bin/tar -xf "$tmp/payload.tar" -C "$tmp"
+/usr/bin/plutil -lint "$tmp/relay.plist" "$tmp/updater.plist" >/dev/null
+/usr/bin/perl -c "$tmp/managed-relay.pl"
+if [ -e /Library/CitrusBorrowed/release.pem ]; then
+    /usr/bin/cmp -s "$tmp/release.pem" /Library/CitrusBorrowed/release.pem ||
+        die 'Ключ пакета отличается от установленного ключа Citrus.'
+fi
+/usr/bin/perl "$tmp/managed-relay.pl" --verify "$tmp/seed" "$tmp/release.pem"
+if [ "$mode" = --verify ]; then
+    echo 'Citrus relay: подпись, SHA-256 и компоненты пакета проверены.'
+    exit 0
+fi
+
+uid=$(/usr/bin/id -u)
+[ "$uid" = 0 ] || die 'Для установки требуется sudo.'
+[ -f /Library/CitrusBorrowed/release.pem ] && [ ! -L /Library/CitrusBorrowed/release.pem ] ||
+    die 'Штатный ключ Citrus отсутствует.'
+base=/Library/CitrusDocker
+service=local.citrus.borrowed.docker-relay
+updater=local.citrus.borrowed.docker-relay-update
+relay_plist=/Library/LaunchAgents/$service.plist
+updater_plist=/Library/LaunchDaemons/$updater.plist
+[ -d "$base" ] && [ ! -L "$base" ] && [ -f "$base/owner" ] && [ ! -L "$base/owner" ] ||
+    die 'Штатная установка Citrus Docker relay отсутствует.'
+read -r owner < "$base/owner"
+[ "${SUDO_USER:-}" = "$owner" ] || die 'Запустите установку из GUI-сеанса владельца Docker Desktop.'
+owner_uid=$(/usr/bin/id -u "$owner")
+worker_uid=$(/usr/bin/id -u citrus)
+[ "$owner_uid" != 0 ] && [ "$worker_uid" != 0 ] && [ "$owner_uid" != "$worker_uid" ] ||
+    die 'Ожидались две отдельные непривилегированные учётные записи.'
+gui=gui/$owner_uid
+/bin/launchctl print "$gui" >/dev/null
+[ -f "$relay_plist" ] && [ ! -L "$relay_plist" ] || die 'Штатный LaunchAgent отсутствует.'
+current_program=$(/usr/bin/plutil -extract ProgramArguments.1 raw "$relay_plist" 2>/dev/null || true)
+if [ "$current_program" = "$base/managed/managed-relay.pl" ]; then
+    /bin/launchctl print "$gui/$service" | /usr/bin/grep -Eq '^[[:space:]]*state = running$'
+    echo 'Citrus relay: самообновление уже установлено.'
+    exit 0
+fi
+[ ! -e "$base/managed" ] && [ ! -L "$base/managed" ] &&
+    [ ! -e "$base/inbox" ] && [ ! -L "$base/inbox" ] &&
+    [ ! -e "$base/active" ] && [ ! -L "$base/active" ] &&
+    [ ! -e "$updater_plist" ] && [ ! -L "$updater_plist" ] ||
+    die 'Обнаружены файлы предыдущей установки. Сохраните вывод для лида.'
+/bin/cp -p "$relay_plist" "$tmp/previous.plist"
+[ ! -e "$base/original-relay.plist" ] && [ ! -L "$base/original-relay.plist" ] ||
+    die 'Копия старого LaunchAgent уже есть. Сохраните вывод для лида.'
+
+stop_job() {
+    /bin/launchctl bootout "$1" 2>/dev/null || true
+    /usr/bin/perl -e '
+        for (1..30) {
+            system("/bin/launchctl", "print", $ARGV[0]) and exit 0;
+            sleep 1;
+        }
+        exit 1;
+    ' "$1" >/dev/null 2>&1
+}
+
+rollback() {
+    trap - ERR
+    set +e
+    echo 'Citrus relay: установка не завершилась, возвращаю прежний LaunchAgent.' >&2
+    stop_job "system/$updater"
+    stop_job "$gui/$service"
+    /bin/cp -p "$tmp/previous.plist" "$relay_plist"
+    /bin/launchctl bootstrap "$gui" "$relay_plist"
+    /bin/rm -f "$updater_plist" "$base/original-relay.plist"
+    /bin/rm -rf "$base/managed" "$base/inbox" "$base/active"
+    exit 1
+}
+
+trap rollback ERR
+/usr/bin/install -d -o root -g wheel -m 755 "$base/managed"
+/usr/bin/install -d -o citrus -g staff -m 755 "$base/inbox"
+/usr/bin/install -d -o "$owner" -g staff -m 700 "$base/active"
+/usr/bin/install -o root -g wheel -m 644 "$tmp/seed" "$base/managed/seed"
+/usr/bin/install -o root -g wheel -m 755 "$tmp/managed-relay.pl" "$base/managed/managed-relay.pl"
+/usr/bin/install -o root -g wheel -m 644 "$tmp/previous.plist" "$base/original-relay.plist"
+stop_job "$gui/$service"
+/usr/bin/install -o root -g wheel -m 644 "$tmp/relay.plist" "$relay_plist"
+/bin/launchctl bootstrap "$gui" "$relay_plist"
+/usr/bin/perl -MIO::Socket::UNIX -MIO::Socket::INET -MSocket=SOCK_STREAM -e '
+    for (1..15) {
+        my $relay=IO::Socket::UNIX->new(Type=>SOCK_STREAM, Peer=>$ARGV[0]);
+        my $tcp=IO::Socket::INET->new(PeerAddr=>"127.0.0.1", PeerPort=>59228, Timeout=>1);
+        exit 0 if $relay && $tcp;
+        sleep 1;
+    }
+    exit 1;
+' "$base/run/docker.sock"
+/bin/launchctl print "$gui/$service" | /usr/bin/grep -E '^[[:space:]]*state = running$'
+/usr/bin/install -o root -g wheel -m 644 "$tmp/updater.plist" "$updater_plist"
+/bin/launchctl bootstrap system "$updater_plist"
+trap - ERR
+printf '%s\n' 'Citrus relay: RELAY_COMMIT запущен. Подписанные обновления включены.'
+exit 0
