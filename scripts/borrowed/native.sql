@@ -124,6 +124,7 @@ revoke all on function borrowed.prefer_native() from public,citrus_borrowed;
 -- an abandoned ticket alive. Legacy workers still use the one-lease API.
 alter table borrowed.inputs add column if not exists worker_slot int;
 alter table borrowed.inputs add column if not exists last_beat timestamptz;
+alter table borrowed.inputs add column if not exists vm boolean not null default false;
 
 create or replace function borrowed.expire_slots() returns void
 language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
@@ -273,7 +274,7 @@ create or replace function borrowed.part(token text, digest_in text, n int)
 returns bytea language sql security definer set search_path=pg_catalog,pg_temp as $$
     select p.data from borrowed.inputs i join borrowed.offers o using(run,check_name)
       join citrus.jobs j using(run,check_name) join citrus.runs r on r.id=j.run
-      join borrowed.packs p on p.digest in(o.pack,o.exe)
+      join borrowed.packs p on p.digest in(o.pack,o.exe,case when i.vm then o.vm_assets end)
       where i.ticket=token::uuid and j.agent='macbook' and j.state='claimed'
         and r.state='open' and p.digest=digest_in and p.part=n
 $$;
