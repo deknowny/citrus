@@ -74,7 +74,7 @@ fn main() -> Result<(), String> {
     let build = ci::check("build")?;
     ci::needs(build, cargo)?;
     ci::reads(build, vec!["ci/seed-cargo.py".to_string()])?;
-    ci::describe(build, "Build and verify Citrus for the current platform; publish on the trusted builder.")?;
+    ci::describe(build, "Build and verify Citrus for the current platform. The trusted builder publishes it.")?;
     ci::paths(build, rust_inputs())?;
     ci::env(build, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
     ci::inputs_command(build, "cargo build --quiet --locked --profile fast")?;
