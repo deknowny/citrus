@@ -328,6 +328,7 @@ fn checks_run_on_the_agents_that_fit_them() {
 /// The run's checks run inside its `#![image]` on an agent with Docker of the
 /// same platform (CI: Linux).
 #[test]
+#[ignore = "requires the Linux Docker runner"]
 fn checks_run_inside_the_declared_image() {
     let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
         eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");

@@ -1,0 +1,25 @@
+fn main() -> Result<(), String> {
+    let suite = ci::var("CITRUS_SELF_TEST_SUITE")?;
+    let url = ci::var("CITRUS_POSTGRES_URL")?;
+    assert!(!url.is_empty(), "start this suite with citrus postgres");
+    let (state_var, flags) = if suite == "test" {
+        ("CITRUS_TEST_STATE", vec!["--bins", "--test", "cli", "--test", "agent_shims"])
+    } else if suite == "pool" {
+        ("CITRUS_TEST_POOL", vec!["--test", "pool"])
+    } else {
+        assert!(suite == "pool-linux-image", "unknown suite: {}", suite);
+        ("CITRUS_TEST_POOL", vec!["--test", "pool", "--", "checks_run_inside_the_declared_image", "--ignored", "--exact"])
+    };
+    let mut argv = vec![
+        "env".to_string(), format!("{state_var}={url}"),
+        "CITRUS_BIN=".to_string(), "CITRUS_NO_PIN=1".to_string(),
+    ];
+    if suite != "pool-linux-image" {
+        argv.push("DOCKER_HOST=unix:///nonexistent".to_string());
+    }
+    argv.extend(vec!["cargo".to_string(), "test".to_string(), "--locked".to_string()]);
+    for flag in flags {
+        argv.push(flag.to_string());
+    }
+    ci::run_logged(argv, 1500)
+}
