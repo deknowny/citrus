@@ -347,15 +347,9 @@ fn checks_run_inside_the_declared_image() {
         "x86_64" => "linux/x86_64",
         _ => "linux/aarch64",
     };
-    if std::env::consts::OS != "linux"
-        || platform
-            .as_deref()
-            .map(|p| p.replace("amd64", "x86_64").replace("arm64", "aarch64"))
-            != Some(host.to_owned())
-    {
-        eprintln!("needs Docker of this machine's platform: image test skipped");
-        return;
-    }
+    assert_eq!(std::env::consts::OS, "linux");
+    let platform = platform.map(|p| p.replace("amd64", "x86_64").replace("arm64", "aarch64"));
+    assert_eq!(platform.as_deref(), Some(host), "requires native Linux Docker");
     let work = tempfile::tempdir().unwrap();
     let project = work.path().join("project");
     let origin = work.path().join("origin.git");
