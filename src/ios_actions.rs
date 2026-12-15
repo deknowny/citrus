@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::swiftbuild::{CACHE_LIMIT_BYTES, FileStamp, Store, field};
+use crate::swiftbuild::{FileStamp, Store, field};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +71,7 @@ pub struct ActionReport {
 
 #[derive(Serialize)]
 pub struct Report {
+    pub jobs: usize,
     pub built: usize,
     pub reused: usize,
     pub seconds: f64,
@@ -664,9 +665,48 @@ impl Build<'_> {
     }
 }
 
+/// Budget one GiB for the host and two GiB per optimized action. Allow a
+/// single action to make progress under pressure or without a memory sample.
+fn exclusive_jobs(cpus: usize, available_gib: u64, under_pressure: bool) -> usize {
+    if under_pressure {
+        return 1;
+    }
+    cpus.min((available_gib.saturating_sub(1) / 2) as usize)
+        .max(1)
+}
+
+pub fn default_jobs() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if !crate::lanes::exclusive_held() {
+        return cpus.saturating_sub(2).max(1);
+    }
+    let sample = crate::admission::sample();
+    let (available, pressured) = sample.as_ref().map_or_else(
+        || {
+            (
+                crate::pool::available_memory_gib().unwrap_or_default(),
+                false,
+            )
+        },
+        |sample| {
+            (
+                crate::sched::Memory::of(sample).effective_gib(),
+                sample.blocked().is_some(),
+            )
+        },
+    );
+    exclusive_jobs(cpus, available, pressured)
+}
+
 /// Compile within a staged execroot. The caller creates its marker once
 /// after populating the inputs. An ordinary checkout is never a stage.
-pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Report> {
+pub fn compile(
+    plan: &Path,
+    root: &Path,
+    cache: &Path,
+    jobs: usize,
+    cache_limit: u64,
+) -> Result<Report> {
     let started = Instant::now();
     let plan: Plan = serde_json::from_slice(&std::fs::read(plan)?)?;
     let waves = compile_waves(&plan)?;
@@ -703,7 +743,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     };
     let _lease = cache.lock()?;
     cache.clear_scratch()?;
-    let (mut cache_bytes, mut evicted) = cache.prune(CACHE_LIMIT_BYTES)?;
+    let (mut cache_bytes, mut evicted) = cache.prune(cache_limit)?;
     let build = Build {
         root: &root,
         plan: &plan,
@@ -718,7 +758,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     });
     cache.clear_scratch()?;
     if build.stored_outputs.load(Ordering::Relaxed) {
-        let (bytes, removed) = cache.prune(CACHE_LIMIT_BYTES)?;
+        let (bytes, removed) = cache.prune(cache_limit)?;
         cache_bytes = bytes;
         evicted += removed;
     }
@@ -743,6 +783,7 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
     }
     let reused = actions.iter().filter(|report| report.hit).count();
     Ok(Report {
+        jobs: jobs.max(1),
         built: actions.len() - reused,
         reused,
         seconds: started.elapsed().as_secs_f64(),
@@ -754,8 +795,28 @@ pub fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Re
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::{compile as compile_with_limit, *};
+
+    fn compile(plan: &Path, root: &Path, cache: &Path, jobs: usize) -> Result<Report> {
+        compile_with_limit(
+            plan,
+            root,
+            cache,
+            jobs,
+            crate::swiftbuild::CACHE_LIMIT_BYTES,
+        )
+    }
+
+    #[test]
+    fn exclusive_workers_are_bounded_by_cpu_and_memory() {
+        assert_eq!(exclusive_jobs(11, 6, false), 2);
+        assert_eq!(exclusive_jobs(11, 11, false), 5);
+        assert_eq!(exclusive_jobs(4, 20, false), 4);
+        assert_eq!(exclusive_jobs(11, 0, false), 1);
+        assert_eq!(exclusive_jobs(11, 11, true), 1);
+    }
 
     #[test]
     fn builds_a_compile_chain_and_reuses_the_declared_outputs() {
@@ -843,6 +904,42 @@ mod tests {
             std::fs::read_to_string(root.join("out/final")).unwrap(),
             "other"
         );
+    }
+
+    #[test]
+    fn refreshed_release_stage_rebuilds_only_changed_actions_and_consumers() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("artifacts");
+        let root = temp.path().join("build");
+        let plan = temp.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::to_vec(&json!({
+                "toolchain": "test tools",
+                "actions": [
+                    {"label": "changed module", "argv": ["/bin/cp", "a", "module-a"],
+                     "inputs": ["a"], "outputs": ["module-a"]},
+                    {"label": "stable module", "argv": ["/bin/cp", "b", "module-b"],
+                     "inputs": ["b"], "outputs": ["module-b"]},
+                    {"label": "link", "argv": ["/bin/sh", "-ec", "cat module-a module-b > app"],
+                     "inputs": ["module-a", "module-b"], "outputs": ["app"]},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for (contents, expected_built) in [("before", 3), ("before", 0), ("after", 2)] {
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
+            std::fs::write(root.join("a"), contents).unwrap();
+            std::fs::write(root.join("b"), "stable").unwrap();
+            let report = compile_with_limit(&plan, &root, &cache, 3, 10 << 30).unwrap();
+            assert_eq!(report.built, expected_built);
+            let final_artifact = std::fs::read_to_string(root.join("app")).unwrap();
+            assert_eq!(final_artifact, format!("{contents}stable"));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[cfg(unix)]

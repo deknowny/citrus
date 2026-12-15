@@ -1,11 +1,13 @@
 fn main() -> Result<(), String> {
+    let target = ci::var("CARGO_TARGET_DIR")?;
+    let target = if target.is_empty() { "target".to_string() } else { target };
+    // Host Cargo wrappers may otherwise select a cache directory the check cannot see.
+    let binary = format!("{target}/fast/citrus");
     ci::run(vec![
         "cargo".to_string(), "build".to_string(), "--quiet".to_string(),
         "--locked".to_string(), "--profile".to_string(), "fast".to_string(),
+        "--target-dir".to_string(), target,
     ], 1500)?;
-    let target = ci::var("CARGO_TARGET_DIR")?;
-    let target = if target.is_empty() { "target".to_string() } else { target };
-    let binary = format!("{target}/fast/citrus");
     let overrides = vec!["CITRUS_BIN=".to_string(), "CITRUS_NO_PIN=1".to_string()];
     let version = ci::exec_env(vec![binary.clone(), "--version".to_string()], overrides.clone(), 10)?;
     let head = ci::run(vec!["git".to_string(), "rev-parse".to_string(), "HEAD".to_string()], 10)?;
