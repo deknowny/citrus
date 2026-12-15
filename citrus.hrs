@@ -13,7 +13,12 @@ fn main() -> Result<(), String> {
     ci::toolchain(vec!["Cargo.lock".to_string()])?;
     ci::plan_test("agent_changes_select_pool_tests", "ci/hrust/plan.hrs")?;
 
+    let cargo = ci::service("rust")?;
+    ci::start_body(cargo, "ci/hrust/seed-cargo.hrs", 60)?;
+
     let test = ci::check("test")?;
+    ci::needs(test, cargo)?;
+    ci::reads(test, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(test, "Unit and integration tests on throwaway Git repositories with state in throwaway Postgres.")?;
     ci::paths(test, vec!["examples/**".to_string(), "scripts/agent-*".to_string()])?;
     ci::env(test, "RUST_TEST_THREADS", "32")?;
@@ -23,6 +28,8 @@ fn main() -> Result<(), String> {
     ci::body(test, "ci/hrust/test.hrs", 1800)?;
 
     let pool = ci::check("pool")?;
+    ci::needs(pool, cargo)?;
+    ci::reads(pool, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(pool, "The pool against a throwaway Postgres.")?;
     ci::paths(pool, vec!["src/pool.rs".to_string(), "src/state.rs".to_string(), "tests/pool.rs".to_string()])?;
     ci::reads(pool, rust_inputs())?;
@@ -32,6 +39,8 @@ fn main() -> Result<(), String> {
     ci::body(pool, "ci/hrust/pool.hrs", 1800)?;
 
     let pool_image = ci::check("pool.linux-image")?;
+    ci::needs(pool_image, cargo)?;
+    ci::reads(pool_image, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(pool_image, "Exercise the Docker image runner on Linux.")?;
     ci::paths(pool_image, vec!["src/pool.rs".to_string(), "tests/pool.rs".to_string(), "ci/hrust/**".to_string()])?;
     ci::reads(pool_image, rust_inputs())?;
@@ -42,6 +51,8 @@ fn main() -> Result<(), String> {
     ci::body(pg_tests, "ci/hrust/postgres-tests.hrs", 1600)?;
 
     let lint = ci::check("lint")?;
+    ci::needs(lint, cargo)?;
+    ci::reads(lint, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(lint, "rustfmt and clippy with warnings as errors.")?;
     ci::command(lint, "cargo fmt --all --check")?;
     ci::command(lint, "cargo clippy --locked --all-targets -- -D warnings")?;
@@ -53,12 +64,16 @@ fn main() -> Result<(), String> {
     ci::body(docs, "ci/hrust/docs.hrs", 120)?;
 
     let doctor = ci::check("doctor")?;
+    ci::needs(doctor, cargo)?;
+    ci::reads(doctor, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(doctor, "This repository's own configuration is valid.")?;
     ci::paths(doctor, vec!["citrus.hrs".to_string(), "ci/hrust/**".to_string()])?;
     ci::reads(doctor, rust_inputs())?;
     ci::command(doctor, "cargo run --quiet -- doctor --text")?;
 
     let build = ci::check("build")?;
+    ci::needs(build, cargo)?;
+    ci::reads(build, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(build, "Build and verify Citrus for the current platform; publish on the trusted builder.")?;
     ci::paths(build, rust_inputs())?;
     ci::env(build, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
