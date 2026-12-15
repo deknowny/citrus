@@ -245,6 +245,18 @@ impl Head {
             key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
     }
+
+    fn single_header(&self, name: &str) -> Result<Option<&str>, Denied> {
+        let mut values = self.lines.iter().skip(1).filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        });
+        let value = values.next();
+        if values.next().is_some() {
+            return deny(format!("repeated {name} header"));
+        }
+        Ok(value)
+    }
 }
 
 fn read_head(reader: &mut impl BufRead) -> Result<Option<Head>, Denied> {
@@ -270,6 +282,13 @@ fn read_head(reader: &mut impl BufRead) -> Result<Option<Head>, Denied> {
                 continue;
             }
             break;
+        }
+        if !lines.is_empty()
+            && !line.split_once(':').is_some_and(|(key, _)| {
+                !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return deny("malformed request header");
         }
         lines.push(line);
     }
@@ -330,18 +349,30 @@ fn forward(
                 return deny(format!("{prefix} is not available to borrowed jobs"));
             }
         }
-        let chunked = head
-            .header("Transfer-Encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let length = match head.header("Content-Length") {
+        let chunked = match head.single_header("Transfer-Encoding")? {
+            None => false,
+            Some(value) if value.eq_ignore_ascii_case("chunked") => true,
+            Some(_) => return deny("unsupported Transfer-Encoding"),
+        };
+        let length = match head.single_header("Content-Length")? {
             Some(v) => Some(
                 v.parse::<u64>()
                     .map_err(|_| Denied("bad Content-Length".into()))?,
             ),
             None => None,
         };
+        if chunked && length.is_some() {
+            return deny("ambiguous request body framing");
+        }
+        let hijack = head.method == "POST"
+            && ((path.starts_with("/containers/") && path.ends_with("/attach"))
+                || (path.starts_with("/exec/") && path.ends_with("/start")));
+        if head.header("Upgrade").is_some() && !hijack {
+            return deny("unexpected HTTP upgrade");
+        }
         let inspect = head.method == "POST"
             && (path == "/containers/create"
+                || path == "/volumes/create"
                 || (path.starts_with("/containers/") && path.ends_with("/exec")));
         if inspect {
             let body = read_body(reader, chunked, length)?;
@@ -352,9 +383,16 @@ fn forward(
             };
             if path == "/containers/create" {
                 check_create(&value, work.as_deref().unwrap_or(Path::new("/nonexistent")))?;
-            } else if value.get("Privileged").and_then(Value::as_bool) == Some(true) {
-                return deny("privileged exec is not allowed");
+            } else if path == "/volumes/create" {
+                check_volume_create(&value)?;
+            } else {
+                require_field_spelling(&value, &["Privileged"])?;
+                if value.get("Privileged").and_then(Value::as_bool) == Some(true) {
+                    return deny("privileged exec is not allowed");
+                }
             }
+            let body =
+                serde_json::to_vec(&value).map_err(|_| Denied("invalid JSON body".into()))?;
             for line in &head.lines {
                 let key = line.split(':').next().unwrap_or_default().trim();
                 if key.eq_ignore_ascii_case("Content-Length")
@@ -374,10 +412,6 @@ fn forward(
             copy_body(reader, out, chunked, length)?;
         }
         out.flush()?;
-        let hijack = head.header("Upgrade").is_some()
-            || (head.method == "POST"
-                && ((path.starts_with("/containers/") && path.ends_with("/attach"))
-                    || (path.starts_with("/exec/") && path.ends_with("/start"))));
         if hijack {
             return Ok(true);
         }
@@ -471,6 +505,10 @@ fn job_work(header: Option<&str>, policy: Policy) -> Result<PathBuf, Denied> {
         return deny("unknown job");
     }
     let work = PathBuf::from(format!("{WORK_PREFIX}{suffix}"));
+    let root = fs::symlink_metadata(&work).map_err(|_| Denied("unknown job".into()))?;
+    if !root.is_dir() || root.uid() != policy.agent {
+        return deny("unknown job");
+    }
     let file = work.join(TOKEN_FILE);
     let meta = fs::symlink_metadata(&file).map_err(|_| Denied("unknown job".into()))?;
     if !meta.is_file() || meta.uid() != policy.agent {
@@ -494,8 +532,14 @@ fn job_work(header: Option<&str>, policy: Policy) -> Result<PathBuf, Denied> {
 /// A bind source must resolve inside the job's work directory.
 fn bind_allowed(source: &str, work: &Path) -> bool {
     if !source.starts_with('/') {
-        // A named volume lives inside Docker Desktop's VM.
-        return !source.is_empty();
+        // A volume name is not a relative host path.
+        return source
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && source
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
     }
     let source = if cfg!(target_os = "macos")
         && let Some(rest) = source.strip_prefix("/tmp/")
@@ -510,13 +554,50 @@ fn bind_allowed(source: &str, work: &Path) -> bool {
     {
         return false;
     }
-    // Resolve symlinks a job could plant inside its own tree.
-    let resolved = fs::canonicalize(&source).unwrap_or(source);
-    resolved.starts_with(work)
+    // Docker must never create or resolve a host path that the relay could not check.
+    fs::canonicalize(&source).is_ok_and(|resolved| resolved == source && resolved.starts_with(work))
+}
+
+fn check_volume_create(value: &Value) -> Result<(), Denied> {
+    let Some(fields) = value.as_object() else {
+        return deny("invalid volume request");
+    };
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("Driver") && !matches!(value.as_str(), Some("" | "local")) {
+            return deny("custom volume drivers are not allowed");
+        }
+        if name.eq_ignore_ascii_case("DriverOpts")
+            && !value.is_null()
+            && !value.as_object().is_some_and(|options| options.is_empty())
+        {
+            return deny("volume driver options are not allowed");
+        }
+    }
+    Ok(())
 }
 
 fn check_create(value: &Value, work: &Path) -> Result<(), Denied> {
+    require_field_spelling(value, &["HostConfig"])?;
     let host = value.get("HostConfig").unwrap_or(&Value::Null);
+    require_field_spelling(
+        host,
+        &[
+            "Privileged",
+            "PidMode",
+            "IpcMode",
+            "UTSMode",
+            "UsernsMode",
+            "CgroupnsMode",
+            "Devices",
+            "DeviceRequests",
+            "CapAdd",
+            "VolumesFrom",
+            "DeviceCgroupRules",
+            "SecurityOpt",
+            "Binds",
+            "Mounts",
+        ],
+    )?;
     if host.get("Privileged").and_then(Value::as_bool) == Some(true) {
         return deny("privileged containers are not allowed");
     }
@@ -558,30 +639,34 @@ fn check_create(value: &Value, work: &Path) -> Result<(), Denied> {
     }
     if let Some(binds) = host.get("Binds").and_then(Value::as_array) {
         for bind in binds {
-            let source = bind
-                .as_str()
-                .unwrap_or_default()
-                .split(':')
-                .next()
-                .unwrap_or_default();
+            let source = bind.as_str().unwrap_or_default().split(':');
+            let mut fields = source;
+            let source = fields.next().unwrap_or_default();
             if !bind_allowed(source, work) {
                 return deny(format!("bind {source} is outside the job"));
+            }
+            if fields.nth(1).is_some_and(|options| {
+                options
+                    .split(',')
+                    .any(|value| matches!(value, "shared" | "rshared" | "slave" | "rslave"))
+            }) {
+                return deny("shared bind propagation is not allowed");
             }
         }
     }
     if let Some(mounts) = host.get("Mounts").and_then(Value::as_array) {
         for mount in mounts {
+            require_field_spelling(mount, &["Type", "Source", "VolumeOptions", "BindOptions"])?;
             match mount
                 .get("Type")
                 .and_then(Value::as_str)
                 .unwrap_or("volume")
             {
                 "volume" | "tmpfs" => {
+                    let options = mount.get("VolumeOptions").unwrap_or(&Value::Null);
+                    require_field_spelling(options, &["DriverConfig"])?;
                     if mount.get("Type").and_then(Value::as_str) == Some("volume")
-                        && mount
-                            .get("VolumeOptions")
-                            .and_then(|o| o.get("DriverConfig"))
-                            .is_some_and(|d| !d.is_null())
+                        && options.get("DriverConfig").is_some_and(|d| !d.is_null())
                     {
                         return deny("volume driver options are not allowed");
                     }
@@ -594,8 +679,32 @@ fn check_create(value: &Value, work: &Path) -> Result<(), Denied> {
                     if !source.starts_with('/') || !bind_allowed(source, work) {
                         return deny(format!("bind {source} is outside the job"));
                     }
+                    let options = mount.get("BindOptions").unwrap_or(&Value::Null);
+                    require_field_spelling(options, &["CreateMountpoint", "Propagation"])?;
+                    if options.get("CreateMountpoint").and_then(Value::as_bool) == Some(true)
+                        || options
+                            .get("Propagation")
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| !matches!(value, "" | "private" | "rprivate"))
+                    {
+                        return deny("bind creation and shared propagation are not allowed");
+                    }
                 }
                 other => return deny(format!("mount type {other} is not allowed")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_field_spelling(value: &Value, protected: &[&str]) -> Result<(), Denied> {
+    if let Some(fields) = value.as_object() {
+        for field in fields.keys() {
+            if protected
+                .iter()
+                .any(|key| field.eq_ignore_ascii_case(key) && field.as_str() != *key)
+            {
+                return deny("noncanonical Docker request field");
             }
         }
     }
@@ -642,6 +751,14 @@ mod tests {
             "Mounts": [{"Type": "bind", "Source": inside.display().to_string(), "Target": "/x"},
                        {"Type": "tmpfs", "Target": "/t"}], "NetworkMode": "host"}});
         assert!(check_create(&ok, &work).is_ok());
+        assert!(bind_allowed("job-cache", &work));
+        assert!(!bind_allowed("tree/missing", &work));
+        assert!(!bind_allowed(
+            &inside.join("missing").to_string_lossy(),
+            &work
+        ));
+        assert!(check_volume_create(&json!({"Driver": "local"})).is_ok());
+        assert!(check_volume_create(&json!({"DriverOpts": {"option": "value"}})).is_err());
         for bad in [
             json!({"HostConfig": {"Binds": ["/private/var:/v"]}}),
             json!({"HostConfig": {"Binds": ["/private/tmp:/v"]}}),
@@ -661,6 +778,8 @@ mod tests {
             json!({"HostConfig": {"CapAdd": ["SYS_ADMIN"]}}),
             json!({"HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}}),
             json!({"HostConfig": {"VolumesFrom": ["owner-container"]}}),
+            json!({"HostConfig": {"Binds": [format!("{}:/v:rshared", inside.display())]}}),
+            json!({"HostConfig": {"Mounts": [{"Type": "bind", "Source": inside.display().to_string(), "Target": "/v", "BindOptions": {"CreateMountpoint": true}}]}}),
         ] {
             assert!(check_create(&bad, &work).is_err(), "{bad}");
         }
