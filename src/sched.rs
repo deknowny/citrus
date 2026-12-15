@@ -94,6 +94,7 @@ impl Memory {
 /// What the pool agent sees at the top of its loop.
 #[derive(Clone, Debug, Default)]
 pub struct AgentView {
+    pub resource_budget: bool,
     /// A Mac with memory admission (`admission::managed`).
     pub mac: bool,
     pub cpus: usize,
@@ -233,11 +234,21 @@ pub fn agent_turn(v: &AgentView) -> Turn {
     }
     if let Some(p) = pressure {
         turn.cancel_turns = true;
+        if v.resource_budget {
+            turn.status = p.into();
+            return turn;
+        }
         turn.min_priority = RELEASE;
         why.push(format!("{p}: release checks only"));
     }
     let locked = v.lock_held.as_deref().filter(|_| !v.lease);
-    let mut classes = if v.mac { all_classes() } else { Vec::new() };
+    let mut classes = if v.resource_budget {
+        crate::resource_budget::CLASSES.to_vec()
+    } else if v.mac {
+        all_classes()
+    } else {
+        Vec::new()
+    };
     // Without Mac classes the agent waits out its own lock turn entirely, as
     // before: a turn queued, running or just released stops other claims.
     if !v.mac && v.handoff_pending && !v.lease && !v.pause_paths.is_empty() {
@@ -281,11 +292,12 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
             turn.queue_lock = true;
         }
-        let cpu_ok = v.headroom.is_none_or(|(idle, free_gib)| {
-            v.load.is_some_and(|load| {
-                load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
-            }) && v.free_memory_gib.is_some_and(|free| free >= free_gib)
-        });
+        let cpu_ok = v.resource_budget
+            || v.headroom.is_none_or(|(idle, free_gib)| {
+                v.load.is_some_and(|load| {
+                    load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
+                }) && v.free_memory_gib.is_some_and(|free| free >= free_gib)
+            });
         if !cpu_ok {
             // One check always goes on beside the lock; more need idle CPUs.
             let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
@@ -297,7 +309,13 @@ pub fn agent_turn(v: &AgentView) -> Turn {
             why.push(format!("{path} is held: Xcode checks wait, others run"));
         }
     }
-    if v.mac {
+    if v.resource_budget {
+        turn.keep_mac_lease = v.mac_lease && v.release_waiting.is_none();
+        if !turn.keep_mac_lease {
+            classes.retain(|class| !crate::resource_budget::heavy(class));
+        }
+        turn.classes = Some(classes);
+    } else if v.mac {
         // Docker: with the Mac lease, or beside a lane holder on healthy memory.
         let beside = v.memory.is_some_and(|m| m.room_beside());
         let lease = v.mac_lease && v.release_waiting.is_none();
@@ -350,7 +368,7 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         turn.classes = Some(classes);
     }
     // The last slot stays for delivery (aged agent checks count as integrate).
-    if v.slots > 1 && v.free == 1 && turn.min_priority < 10 {
+    if !v.resource_budget && v.slots > 1 && v.free == 1 && turn.min_priority < 10 {
         turn.min_priority = 10;
         why.push("last slot kept for integrate and above".into());
     }
