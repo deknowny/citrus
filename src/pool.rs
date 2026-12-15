@@ -1618,6 +1618,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
         let total = options.cache_gib.unwrap_or(200).max(10);
         let limits = crate::hygiene::Limits::gib((total / 3).max(5), total);
         let name = machine.name.clone();
+        let machine_docker = machine.docker;
         std::thread::spawn(move || {
             let mut wait = Duration::from_secs(120);
             while !stop.load(Ordering::SeqCst) {
@@ -1629,7 +1630,9 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                     break;
                 }
                 let freed = crate::hygiene::prune(&cache, limits);
-                crate::hygiene::docker();
+                if machine_docker {
+                    crate::hygiene::docker();
+                }
                 if cfg!(target_os = "macos")
                     && let Err(error) = crate::worktree_cache::gc(24, 35)
                 {
