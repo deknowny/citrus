@@ -39,6 +39,7 @@ mod queue;
 mod release;
 mod repo;
 mod report;
+mod resource_budget;
 mod resources;
 mod sched;
 #[cfg(test)]
@@ -1349,6 +1350,9 @@ fn metrics(pool: &pool::Overview) {
             .replace('\n', "\\n");
         report_waits(&resources.lanes, &name, true);
         if let Some(m) = &resources.memory {
+            if let Some(cpu) = m.cpu_busy_fraction {
+                println!("citrus_host_cpu_busy_fraction{{agent=\"{name}\"}} {cpu}");
+            }
             for (key, value) in [
                 ("pageouts_per_second", m.pageouts_per_second),
                 ("swapins_per_second", m.swapins_per_second),
@@ -1697,7 +1701,24 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     jobs,
                 },
         }) => {
-            let jobs = jobs.unwrap_or_else(ios_actions::default_jobs);
+            if resource_budget::enabled()
+                && std::env::var_os("CITRUS_XCODE_LOCK_HELD").is_none_or(|value| value.is_empty())
+            {
+                let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
+                command.extend(std::env::args().skip(1));
+                return lanes::run(&lanes::Request {
+                    lane: "mac-xcode",
+                    priority: 0,
+                    label: Some("ios compile"),
+                    command: &command,
+                    quiet: json,
+                    perf: false,
+                    exclusive: false,
+                });
+            }
+            let jobs = jobs
+                .unwrap_or_else(ios_actions::default_jobs)
+                .min(resource_budget::inherited_ios_jobs().unwrap_or(usize::MAX));
             let cache_limit =
                 cache_limit_gib.map_or(swiftbuild::CACHE_LIMIT_BYTES, |gib| gib << 30);
             let compile = |cache: &std::path::Path| {
@@ -5697,6 +5718,23 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
                 None => format!("no task {name}; tasks: {}", known.join(", ")),
             }
         })?;
+    if resource_budget::local() {
+        let mut command = vec![std::env::current_exe()?.to_string_lossy().into_owned()];
+        command.extend(std::env::args().skip(1));
+        let workload: Vec<_> = task.steps.iter().map(|step| step.work.label()).collect();
+        return lanes::run_local(
+            &lanes::Request {
+                lane: "local",
+                priority: 0,
+                label: Some(&name),
+                command: &command,
+                quiet: json,
+                perf: false,
+                exclusive: false,
+            },
+            &workload,
+        );
+    }
     let (_, sources) = model::load(&context.repo.root)
         .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
         .context("Citrus configuration disappeared")?;

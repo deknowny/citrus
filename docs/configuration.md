@@ -172,3 +172,58 @@ is tied to both implementation digests and the hrust time budget. Comparison
 still checks the step's position, environment and arguments. Any unused entry
 fails the comparison. The evidence file has no effect on ordinary plans,
 execution or receipt reuse.
+
+## Mac resource admission
+
+After the iOS 1.2 submission, switch the Mac pool agents and interactive
+lane binaries to this version, let earlier batches and lane holders finish,
+then create `budget.enabled` in the shared lanes directory
+(`~/.local/state/citrus/lanes` or `CITRUS_LANES_DIR`). Each Mac has its own
+budget. Removing the marker restores the lane admission rules for new work.
+Wait for active work to finish before changing modes.
+
+The pool and interactive commands reserve peak CPU and RSS together under a
+host lock. A busy task keeps its CPU reservation through idle phases. The
+budget leaves 2 GiB for the host, accounts for memory that current tasks can
+still grow into, and respects the existing paging and disk gates. Cargo
+receives its reserved concurrency via `CARGO_BUILD_JOBS`. Explicit worker
+counts on commands such as `cargo -jN`, Bazel `--jobs=N` and Gradle
+`--max-workers=N` are included at admission.
+
+Lightweight checks can use available capacity alongside a build. Cold
+defaults include 512 MiB/1 core for formatting and docs and 1.5 GiB/2 cores
+for light lint, Python tests, Cargo checks and typechecks. Unknown workloads
+reserve all cores until a successful sample provides a profile. Heavy work
+keeps one shared turn and the Xcode/simulator lock still protects the shared
+runtime. Explicit `--exclusive` and `--perf` still pause new pool checks.
+Mac Home gives an eligible, ready `macbook` agent up to 20 seconds to claim
+native docs, lint, Python, pnpm and Cargo work. The preferred agent must
+advertise the required labels and have a free slot.
+
+A direct `citrus ios compile` reserves 1 GiB plus 2 GiB per worker, with the
+worker count chosen from the available memory and CPU. An explicit
+`--jobs 2` reserves two cores for that compile. A compile inside a larger
+command uses the parent reservation. Put the compile directly in its lane
+when its worker count describes the entire command.
+
+`history.jsonl` records queue wait, duration and the maximum sampled process
+tree RSS and CPU cores for completed runs. The scheduler uses peaks from
+successful runs in the last 30 days and adds 25% to observed RSS. Short-lived
+processes between samples may be missed. Docker Desktop containers retain
+the conservative VM profile. `citrus pool metrics` exports
+`citrus_host_cpu_busy_fraction`, `citrus_waiting` and
+`citrus_oldest_wait_seconds`. Check logs include `CITRUS_RESOURCE` lines.
+
+For the comparison, run the same mixed set of checks during a fixed-size iOS
+compile before and after the switch. Compare the host CPU busy fraction over
+the compile window and median and 95th-percentile queue wait by workload.
+Keep both the cache state and the compile worker count comparable.
+
+A queued release reserves the Mac lease only while its pool has a ready,
+compatible agent. A drain or an expired heartbeat leaves that release waiting
+outside the lease. `citrus lane status` shows the reason. A local interactive
+release or a job the pool has already claimed can still finish.
+
+After five minutes, an `owner-build` waiter can pass an unstarted queue
+release in the same lane or another Mac lane. It still needs the actual Mac
+lease and, for Xcode or simulator work, the shared runtime lock.
