@@ -1070,15 +1070,37 @@ impl Context {
                 };
                 extra.push(("CITRUS_CHECK".to_owned(), target.target.clone()));
                 extra.push(("CITRUS_LOCAL_CHECK".to_owned(), "1".to_owned()));
-                for step in steps {
-                    println!(
-                        "── {}  ({})",
-                        step.label,
-                        entry.source.as_deref().unwrap_or("citrus.ci")
+                if !steps.is_empty() && crate::resource_budget::local() {
+                    let spec = tempfile::NamedTempFile::new()?;
+                    serde_json::to_writer(
+                        spec.as_file(),
+                        &serde_json::json!({
+                            "root": self.repo.root,
+                            "source": entry.source.as_deref().unwrap_or("citrus.ci"),
+                            "steps": steps,
+                            "env": extra,
+                        }),
+                    )?;
+                    code = i64::from(
+                        Command::new(std::env::current_exe()?)
+                            .arg("exec-steps")
+                            .arg(spec.path())
+                            .current_dir(&self.repo.root)
+                            .status()?
+                            .code()
+                            .unwrap_or(-1),
                     );
-                    code = i64::from(guarded_step(step, &self.repo.root, &extra)?);
-                    if code != 0 {
-                        break;
+                } else {
+                    for step in steps {
+                        println!(
+                            "── {}  ({})",
+                            step.label,
+                            entry.source.as_deref().unwrap_or("citrus.ci")
+                        );
+                        code = i64::from(guarded_step(step, &self.repo.root, &extra)?);
+                        if code != 0 {
+                            break;
+                        }
                     }
                 }
                 let mut outside = Vec::new();
@@ -1798,6 +1820,31 @@ pub fn exec_steps(file: &std::path::Path) -> Result<i32> {
         env: Vec<(String, String)>,
     }
     let spec: Spec = serde_json::from_str(&fs::read_to_string(file)?)?;
+    if crate::resource_budget::local() {
+        let target = spec
+            .env
+            .iter()
+            .find(|(key, _)| key == "CITRUS_CHECK")
+            .map_or("check", |(_, name)| name.as_str());
+        let command = vec![
+            std::env::current_exe()?.to_string_lossy().into_owned(),
+            "exec-steps".into(),
+            file.to_string_lossy().into_owned(),
+        ];
+        let workload: Vec<_> = spec.steps.iter().map(|step| step.work.label()).collect();
+        return crate::lanes::run_local(
+            &crate::lanes::Request {
+                lane: "local",
+                priority: 0,
+                label: Some(target),
+                command: &command,
+                quiet: false,
+                perf: false,
+                exclusive: false,
+            },
+            &workload,
+        );
+    }
     for step in &spec.steps {
         println!("── {}  ({})", step.label, spec.source);
         let code = guarded_step(step, &spec.root, &spec.env)?;

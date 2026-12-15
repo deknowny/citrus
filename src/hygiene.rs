@@ -382,7 +382,7 @@ mod tests {
         };
         prune(dir.path(), limits);
         assert!(!a.join("debug/incremental").exists(), "over its own cap");
-        // The older target is emptied first. The newer target stays intact.
+        // The older build directory is emptied and the newer one stays.
         assert!(!a.join("debug/deps/liba.rlib").exists());
         assert!(a.exists(), "the directory itself stays for the next build");
         assert!(b.join("debug/deps/libb.rlib").exists());
