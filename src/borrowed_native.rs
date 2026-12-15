@@ -128,11 +128,12 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                     limit,
                     share,
                 };
+                let mut disk_waiting = false;
                 while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
                     if let Ok(_shared) = admission.try_read()
                         && let Some(raw) = probe(0)
                         && (index == 0 || slot.budget(raw) > 0)
-                        && poll(url, raw, tools, cache, slot).is_err()
+                        && poll(url, raw, tools, cache, slot, &mut disk_waiting).is_err()
                     {
                         log(&format!(
                             "slot {index}: pool connection, poll or report failed; retrying"
@@ -407,7 +408,14 @@ pub(super) fn log_tail(output: &mut fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-fn poll(url: &str, raw: i32, tools: &Path, cache: &Path, lane: Slot) -> Result<()> {
+fn poll(
+    url: &str,
+    raw: i32,
+    tools: &Path,
+    cache: &Path,
+    lane: Slot,
+    disk_waiting: &mut bool,
+) -> Result<()> {
     let c = &mut pool::borrowed_connection(url)?;
     if probe(0) != Some(raw) {
         return Ok(());
@@ -424,10 +432,16 @@ fn poll(url: &str, raw: i32, tools: &Path, cache: &Path, lane: Slot) -> Result<(
     if DRAIN.load(Ordering::SeqCst) {
         return Ok(());
     }
-    if !disk_has_room(cache, POOL_MIN_FREE_GIB) {
-        if lane.index == 0 {
+    let disk_short = !disk_has_room(cache, POOL_MIN_FREE_GIB);
+    if lane.index == 0 && *disk_waiting != disk_short {
+        if disk_short {
             log("hold disk-low: the pool needs 16 GiB on the cache volume");
+        } else {
+            log("cache disk has room again");
         }
+    }
+    *disk_waiting = disk_short;
+    if disk_short {
         return Ok(());
     }
     let (total, slots) = lane.capacity(raw);
