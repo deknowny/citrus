@@ -233,18 +233,62 @@ pub fn prune(cache: &Path, limits: Limits) -> u64 {
     freed
 }
 
-/// Docker: the build cache and images nothing has used for three days.
+/// Remove dangling Docker images and release unused Docker Desktop VM blocks.
 pub fn docker() {
-    for args in [
-        &["builder", "prune", "-f", "--keep-storage", "30gb"][..],
-        &["image", "prune", "-f", "--filter", "until=72h"][..],
-    ] {
-        let _ = Command::new("docker")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    let context = std::env::var("DOCKER_CONTEXT").unwrap_or_default();
+    let host = std::env::var("DOCKER_HOST").unwrap_or_default();
+    let local = if context.is_empty() && !host.is_empty() {
+        host.starts_with("unix://")
+    } else {
+        Command::new("docker")
+            .args([
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"unix://"))
+    };
+    if !local {
+        return;
+    }
+    let Ok(_lease) = crate::worktree_cache::docker_lease("docker-cache-prune", true) else {
+        return;
+    };
+    docker_maintenance(&["image", "prune", "--force", "--filter", "until=24h"]);
+    if cfg!(target_os = "macos")
+        && Command::new("docker")
+            .args(["info", "--format", "{{.OperatingSystem}}"])
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"Docker Desktop")
+    {
+        docker_maintenance(&[
+            "run",
+            "--rm",
+            "--privileged",
+            "--pid=host",
+            "alpine:3",
+            "nsenter",
+            "-t",
+            "1",
+            "-m",
+            "--",
+            "fstrim",
+            "/var/lib",
+        ]);
+    }
+}
+
+fn docker_maintenance(args: &[&str]) {
+    match Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("docker {} exited with {status}", args.join(" ")),
+        Err(error) => eprintln!("docker {}: {error}", args.join(" ")),
     }
 }
 
