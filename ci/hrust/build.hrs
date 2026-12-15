@@ -15,6 +15,10 @@ fn main() -> Result<(), String> {
     assert_eq!(version[0], "0");
     assert!(!version[1].trim().ends_with("-dirty)"), "commit the working tree before publishing the build");
     assert!(version[1].trim().ends_with(&format!("({head})")), "the build is not for HEAD");
+    if ci::var("CITRUS_POOL_RUN")?.starts_with("borrow-") {
+        println!("Built and verified {head} in the borrowed slot");
+        return Ok(());
+    }
     let published = ci::exec_env(vec![
         binary.clone(), "pool".to_string(), "publish".to_string(), binary,
     ], overrides, 180)?;

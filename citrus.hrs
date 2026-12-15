@@ -59,7 +59,7 @@ fn main() -> Result<(), String> {
     ci::command(doctor, "cargo run --quiet -- doctor --text")?;
 
     let build = ci::check("build")?;
-    ci::describe(build, "Build and publish Citrus for the current platform.")?;
+    ci::describe(build, "Build and verify Citrus for the current platform; publish on the trusted builder.")?;
     ci::paths(build, rust_inputs())?;
     ci::env(build, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
     ci::inputs_command(build, "cargo build --quiet --locked --profile fast")?;
