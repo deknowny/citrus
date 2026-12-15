@@ -1,5 +1,9 @@
 # A borrowed Mac
 
+On MacBook, the broker stops taking leases below 16 GiB available on its
+cache volume. Native batches already claimed need 11 GiB to start. Existing
+leases keep their normal execution and reporting lifecycle.
+
 A borrowed Mac pulls approved checks from a Home pool. It never accepts
 connections. Install scripts/borrowed/pool.sql once as the administrator of an
 existing v12 pool, set a unique SCRAM password out of band and require TLS in

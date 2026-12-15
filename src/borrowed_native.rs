@@ -67,6 +67,13 @@ fn setting(name: &str, maximum: i32) -> i32 {
         .unwrap_or(maximum)
 }
 
+const POOL_MIN_FREE_GIB: u64 = 16;
+const BATCH_MIN_FREE_GIB: u64 = 11;
+
+fn disk_has_room(cache: &Path, floor_gib: u64) -> bool {
+    crate::disk::free_bytes(cache).is_some_and(|free| free >= floor_gib << 30)
+}
+
 static DRAIN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn draining() -> bool {
@@ -74,6 +81,7 @@ pub(super) fn draining() -> bool {
 }
 
 pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i32> {
+    let cache = std::path::PathBuf::from(std::env::var("HOME")?).join("cache");
     let runtime_enabled = root()?.join("runtime-enabled").is_file();
     // Docker Desktop lent by the owner replaces the Lima VM when its relay is installed.
     let desktop = Path::new(super::relay::DIR).join("owner").is_file();
@@ -86,7 +94,8 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                 let mut next_stage = Instant::now();
                 let mut next_job = Instant::now();
                 while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
-                    if let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
+                    if disk_has_room(&cache, POOL_MIN_FREE_GIB)
+                        && let Some(raw @ (4 | 6 | 8 | 13)) = probe(0)
                         && let Ok(_exclusive) = admission.try_write()
                     {
                         let lent = desktop && Path::new(super::relay::SOCKET).exists();
@@ -111,6 +120,7 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
             });
         }
         let admission = &admission;
+        let cache = &cache;
         for index in 0..limit {
             scope.spawn(move || {
                 let slot = Slot {
@@ -122,7 +132,7 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                     if let Ok(_shared) = admission.try_read()
                         && let Some(raw) = probe(0)
                         && (index == 0 || slot.budget(raw) > 0)
-                        && poll(url, raw, tools, slot).is_err()
+                        && poll(url, raw, tools, cache, slot).is_err()
                     {
                         log(&format!(
                             "slot {index}: pool connection, poll or report failed; retrying"
@@ -130,6 +140,7 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
                     }
                     // The same slot also takes a Docker Desktop job when it is lent.
                     if desktop
+                        && disk_has_room(cache, POOL_MIN_FREE_GIB)
                         && Path::new(super::relay::SOCKET).exists()
                         && let Ok(_shared) = admission.try_read()
                         && let Some(raw) = probe(0)
@@ -242,6 +253,12 @@ fn execute_native(
     let home = std::path::PathBuf::from(std::env::var("HOME")?);
     let cache = home.join("cache");
     ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
+    if !disk_has_room(&cache, BATCH_MIN_FREE_GIB) {
+        return Ok((
+            "return",
+            "disk low: a batch needs 11 GiB on the cache volume".into(),
+        ));
+    }
     let input = tempfile::tempdir_in(&cache)?;
     let work = tempfile::tempdir_in(&cache)?;
     let android = android::target(&n.target);
@@ -390,7 +407,7 @@ pub(super) fn log_tail(output: &mut fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
+fn poll(url: &str, raw: i32, tools: &Path, cache: &Path, lane: Slot) -> Result<()> {
     let c = &mut pool::borrowed_connection(url)?;
     if probe(0) != Some(raw) {
         return Ok(());
@@ -405,6 +422,12 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
         }
     }
     if DRAIN.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if !disk_has_room(cache, POOL_MIN_FREE_GIB) {
+        if lane.index == 0 {
+            log("hold disk-low: the pool needs 16 GiB on the cache volume");
+        }
         return Ok(());
     }
     let (total, slots) = lane.capacity(raw);
