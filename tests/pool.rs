@@ -76,6 +76,15 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
+    if args.first().is_some_and(|arg| matches!(*arg, "agent" | "run"))
+        && std::env::var("CITRUS_POOL_RUN").is_ok_and(|run| run.starts_with("borrow-"))
+    {
+        println!(
+            "CITRUS_STAGE pool fixture {}: {}",
+            std::thread::current().name().unwrap_or("unnamed"),
+            args[0]
+        );
+    }
     let mut command = citrus_command();
     command
         .args(args)

@@ -2,7 +2,8 @@ mod postgres;
 
 fn main() -> Result<(), String> {
     let suite = postgres::env("CITRUS_SELF_TEST_SUITE")?;
-    let url = if postgres::env("CITRUS_POOL_RUN")?.starts_with("borrow-") {
+    let borrowed = postgres::env("CITRUS_POOL_RUN")?.starts_with("borrow-");
+    let url = if borrowed {
         postgres::env("CITRUS_TEST_STATE")?
     } else {
         postgres::env("CITRUS_POSTGRES_URL")?
@@ -26,6 +27,9 @@ fn main() -> Result<(), String> {
     argv.extend(vec!["cargo".to_string(), "test".to_string(), "--locked".to_string()]);
     for flag in flags {
         argv.push(flag.to_string());
+    }
+    if suite == "pool" && borrowed {
+        argv.extend(vec!["--".to_string(), "--nocapture".to_string()]);
     }
     ci::run_logged(argv, 1500)
 }
