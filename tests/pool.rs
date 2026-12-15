@@ -368,14 +368,13 @@ fn checks_run_inside_the_declared_image() {
 #[paths("src/**")]
 check inside {
     run!("test -f /made-by-the-image")?;
-    run!("printenv CARGO_INCREMENTAL")?;
 }
 "#,
     )
     .unwrap();
     fs::write(
         project.join("ci/Dockerfile"),
-        "FROM ubuntu:24.04\nENV CARGO_INCREMENTAL=1\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null && touch /made-by-the-image\n",
+        "FROM ubuntu:24.04\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null && touch /made-by-the-image\n",
     )
     .unwrap();
     fs::create_dir_all(project.join("src")).unwrap();
@@ -416,7 +415,6 @@ check inside {
     let log = String::from_utf8_lossy(&log.stdout);
     assert_eq!(output.status.code(), Some(0), "{run}\n{log}");
     assert_eq!(result(&run, "inside")["result"], "passed", "{run}\n{log}");
-    assert!(log.lines().any(|line| line.trim() == "0"), "{log}");
     assert!(worker.wait().unwrap().success());
 }
 

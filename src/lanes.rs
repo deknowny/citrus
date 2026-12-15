@@ -547,6 +547,11 @@ pub fn mac_lease_holder() -> Option<String> {
     })
 }
 
+/// Whether this command inherited an exclusive slot from its Mac lane.
+pub fn exclusive_held() -> bool {
+    mac_held() && std::env::var_os("CITRUS_MAC_EXCLUSIVE").is_some_and(|value| value == "1")
+}
+
 /// A started `--perf` command of a Mac lane on this host that has not used up
 /// [`PERF_MAX_SECONDS`]: its label, lane and minutes so far.
 pub fn perf_holder() -> Option<String> {
@@ -634,6 +639,25 @@ pub fn mac_lease() -> Option<File> {
     let dir = root();
     std::fs::create_dir_all(&dir).ok()?;
     try_flock(dir.join("mac.admission").to_str()?)
+}
+
+/// Coordinate exclusive lanes with pool claims that can run beside the
+/// ordinary Mac lease. Hold a shared guard through each claim transaction.
+pub fn mac_pool_claim() -> Option<File> {
+    mac_claim_lock(libc::LOCK_SH)
+}
+
+fn mac_claim_lock(mode: libc::c_int) -> Option<File> {
+    let dir = root();
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("mac.pool-claims"))
+        .ok()?;
+    // SAFETY: flock on a descriptor this function owns.
+    (unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0).then_some(file)
 }
 
 /// The pool's turn file of the Mac lease, held exclusively: pool agents (which
@@ -862,6 +886,8 @@ pub struct Request<'a> {
     pub quiet: bool,
     /// A measurement: the pool starts no new checks while it runs.
     pub perf: bool,
+    /// A Mac lane that reserves host capacity for its entire command.
+    pub exclusive: bool,
 }
 
 fn new_id() -> String {
@@ -945,7 +971,6 @@ fn run_with_xcode_lock(path: &str, argv: &[String], quiet: bool) -> Result<i32> 
     };
     let status = Command::new(&argv[0])
         .args(&argv[1..])
-        .env("CARGO_INCREMENTAL", "0")
         .env("CITRUS_XCODE_LOCK_HELD", "1")
         .status()
         .with_context(|| format!("run {}", argv[0]))?;
@@ -984,6 +1009,12 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         .map(str::to_owned)
         .collect();
     let mac = cfg!(target_os = "macos") && MAC_LANES.contains(&request.lane);
+    if request.exclusive && !mac {
+        bail!("--exclusive requires a Mac lane on macOS");
+    }
+    if request.exclusive && mac_held() && !exclusive_held() {
+        bail!("start the outer Mac lane with --exclusive");
+    }
     let class = crate::admission::class(request.lane, &argv.join(" "));
     // heavy and mac-sim take the Xcode lock only for Xcode and simulator
     // commands: an Android emulator session in mac-sim or a Gradle build in
@@ -1026,10 +1057,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 return run_with_xcode_lock(&path, &argv, request.quiet);
             }
         }
-        let error = Command::new(&argv[0])
-            .args(&argv[1..])
-            .env("CARGO_INCREMENTAL", "0")
-            .exec();
+        let error = Command::new(&argv[0]).args(&argv[1..]).exec();
         bail!("run {}: {error}", argv[0]);
     }
     let here = std::env::current_dir().unwrap_or_default();
@@ -1065,11 +1093,13 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     if let Some(path) = &policy.legacy_lock
         && ancestor_takes(&processes(), path)
     {
+        if request.exclusive {
+            bail!("start the exclusive Mac lane before taking the legacy Xcode lock");
+        }
         let mut lanes = held.clone();
         lanes.push(request.lane.to_owned());
         let error = Command::new(&argv[0])
             .args(&argv[1..])
-            .env("CARGO_INCREMENTAL", "0")
             .env("CITRUS_LANE", lanes.join(","))
             .exec();
         bail!("run {}: {error}", argv[0]);
@@ -1145,6 +1175,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     let mut lease_turn: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
     let _mac_guard;
+    let _exclusive_guard;
     let mut backlog = None;
     let mut last_probe = None::<std::time::Instant>;
     let started = loop {
@@ -1211,6 +1242,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             waited,
         };
         let mut guard = None;
+        let mut exclusive_guard = None;
         // Measure only what the gate reads, in its order (each measure may
         // take a lease); the gate decides.
         let mut gate = crate::sched::lane_gate(&view);
@@ -1226,7 +1258,8 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             gate = crate::sched::lane_gate(&view);
             if gate == crate::sched::Gate::Go {
                 if lease_turn.is_none()
-                    && (priority >= OWNER_BUILD
+                    && (request.exclusive
+                        || priority >= OWNER_BUILD
                         || (request.lane == "heavy" && now() - enqueued >= 1800.0))
                 {
                     lease_turn = take_lease_turn();
@@ -1236,8 +1269,12 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 } else {
                     mac_lease()
                 };
-                view.mac_lease_free = guard.is_some();
-                if guard.is_some()
+                if request.exclusive && guard.is_some() {
+                    exclusive_guard = mac_claim_lock(libc::LOCK_EX);
+                }
+                view.mac_lease_free =
+                    guard.is_some() && (!request.exclusive || exclusive_guard.is_some());
+                if view.mac_lease_free
                     && let Some(path) = &policy.legacy_lock
                     && (!takes_lock_by_class || xcode_lock_class(command_class))
                 {
@@ -1306,12 +1343,14 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         drop(queue);
         if go {
             _mac_guard = guard;
+            _exclusive_guard = exclusive_guard;
             drop(lease_turn.take());
             break at;
         }
         if !first {
             drop(lease_turn.take());
         }
+        drop(exclusive_guard);
         drop(guard);
         if !said && !request.quiet {
             eprintln!(
@@ -1400,9 +1439,16 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     // lease ends (done, cancelled, TTL, holder gone) the whole group ends.
     let mut child = match Command::new(&argv[0])
         .args(&argv[1..])
-        .env("CARGO_INCREMENTAL", "0")
         .env("CITRUS_LANE", lanes.join(","))
         .env("CITRUS_LANE_ID", &id)
+        .env(
+            "CITRUS_MAC_EXCLUSIVE",
+            if request.exclusive || exclusive_held() {
+                "1"
+            } else {
+                ""
+            },
+        )
         .env(
             "CITRUS_XCODE_LOCK_HELD",
             if legacy.is_some() { "1" } else { "" },
@@ -2367,6 +2413,19 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_mac_lane_and_pool_claims_cannot_overlap() {
+        let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        isolate();
+        let claim = mac_pool_claim().unwrap();
+        assert!(mac_claim_lock(libc::LOCK_EX).is_none());
+        drop(claim);
+        let release = mac_claim_lock(libc::LOCK_EX).unwrap();
+        assert!(mac_pool_claim().is_none());
+        drop(release);
+        assert!(mac_pool_claim().is_some());
+    }
+
+    #[test]
     fn only_xcode_work_in_heavy_takes_the_xcode_lock() {
         use crate::admission::class;
         assert!(!xcode_lock_class(class(
@@ -2814,6 +2873,7 @@ mod tests {
             command: &["true".to_owned()],
             quiet: true,
             perf: false,
+            exclusive: false,
         })
         .unwrap();
         assert_eq!(code, 0);
@@ -2824,6 +2884,7 @@ mod tests {
             command: &["exit 3".to_owned()],
             quiet: true,
             perf: false,
+            exclusive: false,
         })
         .unwrap();
         assert_eq!(code, 3);

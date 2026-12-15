@@ -518,19 +518,17 @@ fn cargo_volume_slot(volume: &str) -> Option<(&str, usize)> {
 
 /// Reclaim one idle Cargo volume each maintenance pass, giving Docker
 /// Desktop time to return the blocks to the host before deleting another.
-pub fn evict_volume_under_pressure(root: &Path, host_disk: &Path, min_free: u64) -> bool {
+pub fn evict_volume_under_pressure(root: &Path, host_disk: &Path, min_free: u64) {
     let low = || crate::disk::free_bytes(host_disk).is_some_and(|free| free < min_free);
     if min_free == 0 || !low() {
-        return false;
+        return;
     }
     if let Some(volume) = evict_idle_volume(root, &volume_listing(), low, remove_volume) {
         eprintln!(
             "citrus agent: removed idle {volume} (host below {} GiB free)",
             min_free >> 30
         );
-        return true;
     }
-    false
 }
 
 fn evict_idle_volume<'a>(
@@ -644,6 +642,67 @@ mod tests {
         let second = git(&tree, &["rev-parse", "HEAD"]);
         git(&tree, &["checkout", "-q", "--detach", &first]);
         (tree, first, second)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trims_incremental_then_profiles_by_last_access_or_write() {
+        use std::fs::{File, FileTimes, create_dir_all, write};
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = vec![1; 128 * 1024];
+        let now = SystemTime::now();
+        let past = now - Duration::from_secs(86_400);
+        for (file, accessed, modified) in [
+            ("debug/deps/unread", past, past),
+            ("aarch64-unknown-linux-gnu/ci/deps/reused", now, past),
+            ("aarch64-unknown-linux-gnu/ci/incremental/session", now, now),
+        ] {
+            let path = dir.path().join(file);
+            create_dir_all(path.parent().unwrap()).unwrap();
+            write(&path, &data).unwrap();
+            File::open(path)
+                .unwrap()
+                .set_times(
+                    FileTimes::new()
+                        .set_accessed(accessed)
+                        .set_modified(modified),
+                )
+                .unwrap();
+        }
+        let external = tempfile::tempdir().unwrap();
+        create_dir_all(external.path().join("deps")).unwrap();
+        symlink(external.path(), dir.path().join("linked")).unwrap();
+        let trim = |limit| {
+            let output = Command::new("sh")
+                .current_dir(dir.path())
+                .args(["-c", include_str!("trim-cargo-target.sh"), "citrus", limit])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        trim("1024");
+        assert!(dir.path().join("debug/deps/unread").is_file());
+        trim("200");
+        assert!(!dir.path().join("debug").exists());
+        assert!(
+            !dir.path()
+                .join("aarch64-unknown-linux-gnu/ci/incremental")
+                .exists()
+        );
+        assert!(
+            dir.path()
+                .join("aarch64-unknown-linux-gnu/ci/deps/reused")
+                .is_file()
+        );
+        assert!(external.path().join("deps").is_dir());
     }
 
     #[test]

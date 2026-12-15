@@ -4002,6 +4002,9 @@ fn main() -> Result<(), String> {
         "verify-links.hrs",
         r#"
 fn main() -> Result<(), String> {
+    let commit = ci::var("CITRUS_RELEASE_COMMIT")?;
+    assert_eq!(commit, ci::arg("commit")?);
+    assert!(!ci::var("CITRUS_BIN")?.is_empty());
     let text = ci::read("README.md")?;
     if text.contains("src/missing.txt") {
         ci::read("src/missing.txt")?;
@@ -8098,89 +8101,4 @@ fn postgres_runs_a_command_beside_a_throwaway_server() {
         .map(|entry| entry.file_name())
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
-}
-
-#[test]
-fn a_lane_disables_inherited_cargo_incremental() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_citrus"))
-        .current_dir(dir.path())
-        .env("CITRUS_NO_PIN", "1")
-        .env("CITRUS_LANES_DIR", dir.path())
-        .env_remove("CITRUS_LANE")
-        .env("CARGO_INCREMENTAL", "1")
-        .args([
-            "lane",
-            "run",
-            "cargo-env-test",
-            "--",
-            "printenv",
-            "CARGO_INCREMENTAL",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
-}
-
-#[test]
-fn disk_trim_prunes_only_old_docker_caches_before_discard() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let project = Project::new("");
-    project.write(
-        "bin/docker",
-        r#"#!/usr/bin/env python3
-import os
-import sys
-args = sys.argv[1:]
-if args[:2] == ["context", "show"]:
-    print("desktop-linux")
-elif args[:1] == ["info"]:
-    print("Docker Desktop" if args[-1] == "{{.OperatingSystem}}" else "29")
-elif args[:2] == ["volume", "inspect"]:
-    sys.exit(1)
-else:
-    with open(os.environ["DOCKER_TEST_LOG"], "a") as log:
-        print(" ".join(args), file=log)
-    if args[:2] == ["builder", "prune"]:
-        with open(os.environ["DOCKER_TEST_LOG"], "a") as log:
-            print("builder=" + os.environ["BUILDX_BUILDER"], file=log)
-    if args[:2] == ["image", "prune"]:
-        sys.exit(1)
-"#,
-    );
-    let bin = project.root().join("bin");
-    fs::set_permissions(bin.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
-    let log = project.root().join("docker.log");
-    let output = citrus_command()
-        .current_dir(project.root())
-        .env("PATH", path)
-        .env_remove("DOCKER_CONTEXT")
-        .env("DOCKER_HOST", "unix:///fake.sock")
-        .env("BUILDX_BUILDER", "publishing-builder")
-        .env("DOCKER_TEST_LOG", &log)
-        .env("CITRUS_WORKTREE_CACHE", project.root().join("cache"))
-        .args(["disk", "--trim"])
-        .output()
-        .unwrap();
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(error.contains("docker image prune"), "{output:?}");
-    let mut expected = vec![
-        "image prune --force --filter until=30m",
-        "builder prune --all --force --filter until=1h",
-        "builder=desktop-linux",
-    ];
-    if cfg!(target_os = "macos") {
-        expected.push(
-            "run --rm --privileged --pid=host alpine nsenter -t 1 -m -u -i -n fstrim -v /var/lib",
-        );
-    }
-    let commands = fs::read_to_string(log).unwrap();
-    assert_eq!(commands.lines().collect::<Vec<_>>(), expected);
 }

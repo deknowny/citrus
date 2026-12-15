@@ -1580,8 +1580,8 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
         let cache = machine.cache.clone();
         let total = options.cache_gib.unwrap_or(200).max(10);
         let limits = crate::hygiene::Limits::gib((total / 3).max(5), total);
-        let docker_cap = machine.docker.then_some(machine.cargo_target_gib);
         let name = machine.name.clone();
+        let machine_docker = machine.docker;
         std::thread::spawn(move || {
             let mut wait = Duration::from_secs(120);
             while !stop.load(Ordering::SeqCst) {
@@ -1593,10 +1593,8 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                     break;
                 }
                 let freed = crate::hygiene::prune(&cache, limits);
-                if let Some(cap) = docker_cap {
-                    prune_docker_cache();
-                    sweep_docker_target(cap, 0);
-                    fstrim_desktop();
+                if machine_docker {
+                    crate::hygiene::docker();
                 }
                 if cfg!(target_os = "macos")
                     && let Err(error) = crate::worktree_cache::gc(24, 35)
@@ -1915,6 +1913,12 @@ fn serve(
             && !turn_busy
             && short.is_none()
             && aged_work(client, machine, &docker_turn_filter)?;
+        let pool_claim = mac.then(crate::lanes::mac_pool_claim).flatten();
+        let exclusive_holder = (mac && pool_claim.is_none()).then(|| {
+            lease_holder
+                .clone()
+                .unwrap_or_else(|| "Mac workspace".to_owned())
+        });
         let view = crate::sched::AgentView {
             mac,
             cpus: machine.cpus,
@@ -1947,6 +1951,7 @@ fn serve(
             aged_lock_work,
             aged_docker_work,
             perf_holder: crate::lanes::perf_holder(),
+            exclusive_holder,
         };
         let turn = crate::sched::agent_turn(&view);
         if turn.cancel_turns {
@@ -1955,7 +1960,7 @@ fn serve(
         }
         if turn.trim && trimmed.elapsed() >= Duration::from_secs(60) {
             trimmed = Instant::now();
-            trim_caches(machine, short.is_some());
+            trim_caches(machine);
         }
         if turn.queue_lock
             && let Some(path) = locked
@@ -2022,6 +2027,7 @@ fn serve(
         } else {
             None
         };
+        drop(pool_claim);
         if let Some((run, checks)) = claimed {
             if !run.docker_lease {
                 mac_guard = None;
@@ -3059,7 +3065,7 @@ impl Drop for Executor {
 
 /// Lets the child keep `fd` open across exec (Rust opens everything
 /// `O_CLOEXEC`). Only the child's copy changes.
-pub(crate) fn inherit_fd(command: &mut Command, fd: std::os::fd::RawFd) {
+fn inherit_fd(command: &mut Command, fd: std::os::fd::RawFd) {
     use std::os::unix::process::CommandExt as _;
     // SAFETY: fcntl is async-signal-safe; it runs in the forked child on a
     // descriptor the parent keeps open until the child has started.
@@ -3189,65 +3195,51 @@ fn executor(
         "builds Citrus {} for {platform} (once per version)",
         &version[..12.min(version.len())]
     ))?;
-    // Reuse dependencies across versions via the machine or Docker target.
-    let volume_lease = container
-        .map(|_| crate::worktree_cache::docker_shared_lease(DOCKER_CARGO_TARGET))
-        .transpose()?;
+    // Incremental: one target directory per machine (or Docker volume) kept
+    // between versions, profile `fast`; the next commit rebuilds in seconds.
     let status = match container {
         None => Command::new("cargo")
             .args(["install", "--quiet", "--locked", "--git", REPOSITORY])
             .args(["--rev", version, "--profile", "fast", "--root"])
             .arg(&staging)
-            .env("CARGO_INCREMENTAL", "0")
             .env("CITRUS_BUILD_COMMIT", version)
             .env("CARGO_TARGET_DIR", machine.cache.join("citrus-target"))
             .stdin(Stdio::null())
             .status()
             .context("cargo builds Citrus for this machine")?,
-        Some(platform) => {
-            use std::os::fd::AsRawFd;
-            let mut command = Command::new("docker");
-            inherit_fd(
-                &mut command,
-                volume_lease.as_ref().context("target lease")?.as_raw_fd(),
-            );
-            command
-                .args(["run", "--rm", "--platform", platform])
-                .arg("-v")
-                .arg(format!("{}:/out", staging.display()))
-                .args([
-                    "-v",
-                    &format!("{DOCKER_CARGO_REGISTRY}:/usr/local/cargo/registry"),
-                    "-v",
-                    &format!("{DOCKER_CARGO_GIT}:/usr/local/cargo/git"),
-                    "-v",
-                    &format!("{DOCKER_CARGO_TARGET}:/citrus-target"),
-                    "-e",
-                    "CARGO_TARGET_DIR=/citrus-target",
-                    "-e",
-                    "CARGO_INCREMENTAL=0",
-                    "-e",
-                    &format!("CITRUS_BUILD_COMMIT={version}"),
-                    "rust:1-bookworm",
-                    "cargo",
-                    "install",
-                    "--quiet",
-                    "--locked",
-                    "--git",
-                    REPOSITORY,
-                    "--rev",
-                    version,
-                    "--profile",
-                    "fast",
-                    "--root",
-                    "/out",
-                ])
-                .stdin(Stdio::null())
-                .status()
-                .context("docker builds Citrus for the containers")?
-        }
+        Some(platform) => Command::new("docker")
+            .args(["run", "--rm", "--platform", platform])
+            .arg("-v")
+            .arg(format!("{}:/out", staging.display()))
+            .args([
+                "-v",
+                &format!("{DOCKER_CARGO_REGISTRY}:/usr/local/cargo/registry"),
+                "-v",
+                &format!("{DOCKER_CARGO_GIT}:/usr/local/cargo/git"),
+                "-v",
+                &format!("{DOCKER_CARGO_TARGET}:/citrus-target"),
+                "-e",
+                "CARGO_TARGET_DIR=/citrus-target",
+                "-e",
+                &format!("CITRUS_BUILD_COMMIT={version}"),
+                "rust:1-bookworm",
+                "cargo",
+                "install",
+                "--quiet",
+                "--locked",
+                "--git",
+                REPOSITORY,
+                "--rev",
+                version,
+                "--profile",
+                "fast",
+                "--root",
+                "/out",
+            ])
+            .stdin(Stdio::null())
+            .status()
+            .context("docker builds Citrus for the containers")?,
     };
-    drop(volume_lease);
     if !status.success() || !staging.join("bin/citrus").exists() {
         let _ = std::fs::remove_dir_all(&staging);
         bail!("could not build Citrus {version} for {platform}");
@@ -3515,7 +3507,7 @@ fn target_names(environment: &str) -> Vec<String> {
 }
 
 const DOCKER_CHECK_CACHE: &str = "citrus-cache";
-use crate::disk::DOCKER_CARGO_TARGET;
+const DOCKER_CARGO_TARGET: &str = "citrus-build-target";
 const DOCKER_CARGO_REGISTRY: &str = "citrus-cargo-registry";
 const DOCKER_CARGO_GIT: &str = "citrus-cargo-git";
 
@@ -3671,6 +3663,48 @@ fn prepare_check_cache(
     Ok(())
 }
 
+/// Run after the executor and its test stacks have stopped, under the same
+/// slot lock. The helper uses only the target volume and the existing image.
+fn trim_check_targets(
+    slot: &crate::slots::Slot,
+    lease: &std::fs::File,
+    image: &str,
+    repo: &str,
+    targets: &[String],
+    limit_gib: u64,
+) {
+    // A disconnected Docker client can leave its repository subtree in use.
+    if !docker_check_cache_unused(repo) || !crate::slots::volume_unused(DOCKER_CARGO_TARGET) {
+        return;
+    }
+    let limit_kib = limit_gib.saturating_mul(1 << 20) / targets.len().max(1) as u64;
+    for name in targets {
+        let mut command = Command::new("docker");
+        command
+            .args(["run", "--rm", "--network", "none", "--user", "0:0"])
+            .args(["--entrypoint", "/bin/sh", "--workdir", "/target", "--mount"])
+            .arg(target_mount(repo, name, "/target"))
+            .args([image, "-c", include_str!("trim-cargo-target.sh"), "citrus"])
+            .arg(limit_kib.to_string())
+            .stdin(Stdio::null());
+        inherit_fd(&mut command, slot.lock_fd());
+        use std::os::fd::AsRawFd;
+        inherit_fd(&mut command, lease.as_raw_fd());
+        match command.output() {
+            Ok(output) if output.status.success() => {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    eprintln!("citrus agent: {repo}/{name}: {line}");
+                }
+            }
+            Ok(output) => eprintln!(
+                "citrus agent: trim {repo}/{name}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => eprintln!("citrus agent: trim {repo}/{name}: {error}"),
+        }
+    }
+}
+
 fn execute(
     client: &mut Client,
     machine: &Machine,
@@ -3761,7 +3795,6 @@ fn execute(
     let shared = machine.cache.join("shared").join(short_hash(&run.repo));
     std::fs::create_dir_all(&shared)?;
     let env: Vec<(String, String)> = vec![
-        ("CARGO_INCREMENTAL".into(), "0".into()),
         ("CITRUS_PROTOCOL".into(), "1".into()),
         ("CITRUS_AGENT".into(), format!("pool:{}", machine.name)),
         ("CITRUS_POOL".into(), String::new()),
@@ -3804,10 +3837,9 @@ fn execute(
     let tree_volume = desktop.then(|| format!("{name}-tree"));
     let mut command;
     let mut repo_cache = short_hash(&run.repo);
-    let mut volume_lease = None;
+    let mut check_targets = None;
     let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
-    let mut image_lease = None;
     if in_container {
         emit(
             client,
@@ -3815,9 +3847,6 @@ fn execute(
             &machine.name,
             &[format!("CITRUS_STAGE {} prepares the image", machine.name)],
         )?;
-        image_lease = Some(crate::worktree_cache::docker_shared_lease(
-            crate::disk::DOCKER_CHECK_IMAGES,
-        )?);
         let image = build_image(&tree, run.image.as_ref().context("image")?)?;
         let (user, environment) = image_config(&image)?;
         let (owner, home) = check_cache_identity(&image, &user)?;
@@ -3837,9 +3866,6 @@ fn execute(
         if !docker_check_cache_unused(&repo_cache) {
             bail!("Docker check cache {repo_cache} is still in use by an earlier batch");
         }
-        volume_lease = Some(crate::worktree_cache::docker_shared_lease(
-            DOCKER_CARGO_TARGET,
-        )?);
         prepare_check_cache(
             &image,
             &repo_cache,
@@ -3986,6 +4012,7 @@ fn execute(
             "-e",
             "GIT_CONFIG_VALUE_0=*",
         ]);
+        check_targets = Some((image.clone(), target_names));
         command.arg(image).args(with_prepare(
             &run.prepare,
             "/usr/local/bin/citrus-pool",
@@ -4048,8 +4075,8 @@ fn execute(
     // (sccache) would keep it, and the slot, forever.
     if in_container {
         inherit_fd(&mut wrapper, slot.lock_fd());
-        use std::os::fd::AsRawFd;
-        for lease in [&shared_cargo_lease, &volume_lease].into_iter().flatten() {
+        if let Some(lease) = &shared_cargo_lease {
+            use std::os::fd::AsRawFd;
             inherit_fd(&mut wrapper, lease.as_raw_fd());
         }
     }
@@ -4095,7 +4122,6 @@ fn execute(
         // The client has read the environment once the container exists.
         if envfile.as_ref().is_some_and(EnvFile::read) {
             envfile = None;
-            drop(image_lease.take());
         }
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
@@ -4271,13 +4297,18 @@ fn execute(
             .stderr(Stdio::null())
             .status();
     }
+    if let (Some((image, targets)), Some(lease)) = (check_targets, shared_cargo_lease.as_ref()) {
+        trim_check_targets(
+            &slot,
+            lease,
+            &image,
+            &repo_cache,
+            &targets,
+            machine.cargo_target_gib,
+        );
+    }
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
-    }
-    drop(image_lease);
-    drop(volume_lease);
-    if in_container && sweep_docker_target(machine.cargo_target_gib, 0) {
-        fstrim_desktop();
     }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
@@ -4488,50 +4519,11 @@ fn the_used_share_guards_only_small_disks() {
     assert!(disk_short_of(gib(4), gib(100), 2.0, false).is_some());
 }
 
-fn fstrim_desktop() {
-    if let Err(error) = crate::disk::trim_desktop() {
-        eprintln!("citrus agent: {error:#}");
-    }
-}
-
-fn prune_docker_cache() {
-    if let Err(error) = crate::disk::prune_docker() {
-        eprintln!("citrus agent: {error:#}");
-    }
-}
-
-fn sweep_docker_target(cap: u64, reclaim: u64) -> bool {
-    match crate::disk::trim_docker_target(cap, reclaim, false) {
-        Ok(freed) => freed > 0,
-        Err(error) => {
-            eprintln!("citrus agent: {error:#}");
-            false
-        }
-    }
-}
-
 /// Idle slot trees and their caches go first when the disk is short.
-fn trim_caches(machine: &Machine, disk_low: bool) {
+fn trim_caches(machine: &Machine) {
     if let Ok(repos) = std::fs::read_dir(machine.cache.join("slots")) {
         for repo in repos.flatten() {
             crate::slots::remove_idle_with_volumes(&repo.path(), 1);
-        }
-    }
-    if machine.docker {
-        if disk_low {
-            prune_docker_cache();
-        }
-        // Return freed VM blocks before deciding how much Cargo cache to
-        // evict below its normal cap.
-        fstrim_desktop();
-        let reclaim = if disk_low {
-            let floor = ((disk_floor_gib() + 2.0) * (1u64 << 30) as f64) as u64;
-            floor.saturating_sub(crate::disk::free_bytes(&machine.cache).unwrap_or(floor))
-        } else {
-            0
-        };
-        if sweep_docker_target(machine.cargo_target_gib, reclaim) {
-            fstrim_desktop();
         }
     }
 }
@@ -4564,23 +4556,18 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
         "delete from citrus.runs where closed < now() - interval '7 days'",
         &[],
     )?;
-    let mut removed_volumes = machine.docker
-        && cfg!(target_os = "macos")
-        && crate::slots::evict_volume_under_pressure(
+    if machine.docker && cfg!(target_os = "macos") {
+        crate::slots::evict_volume_under_pressure(
             &machine.cache.join("slots"),
             &home(),
             machine.cargo_target_min_free_gib.saturating_mul(1 << 30),
         );
+    }
     // Slots nobody used for two weeks go with their build directories.
     if let Ok(repos) = std::fs::read_dir(machine.cache.join("slots")) {
         for repo in repos.flatten() {
-            removed_volumes |=
-                !crate::slots::remove_idle_with_volumes(&repo.path(), crate::slots::IDLE_DAYS)
-                    .is_empty();
+            crate::slots::remove_idle_with_volumes(&repo.path(), crate::slots::IDLE_DAYS);
         }
-    }
-    if machine.docker && removed_volumes {
-        fstrim_desktop();
     }
     let work = machine.cache.join("work");
     let Ok(entries) = std::fs::read_dir(&work) else {

@@ -33,9 +33,7 @@ fn main() -> Result<(), String> {
     ci::body(pool, "ci/hrust/pool.hrs", 1800)?;
 
     let lint = ci::check("lint")?;
-    ci::describe(lint, "Rust lint and Cargo cache sweep tests.")?;
-    ci::paths(lint, vec!["ci/pool.Dockerfile".to_string(), "scripts/test-trim-cargo-target.py".to_string(), "src/trim-cargo-target.py".to_string()])?;
-    ci::command(lint, "python3 -I -B scripts/test-trim-cargo-target.py")?;
+    ci::describe(lint, "rustfmt and clippy with warnings as errors.")?;
     ci::command(lint, "cargo fmt --all --check")?;
     ci::command(lint, "cargo clippy --locked --all-targets -- -D warnings")?;
     ci::command(lint, "cargo run --quiet --locked -- fmt --check")?;

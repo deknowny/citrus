@@ -364,7 +364,7 @@ enum Command {
     Doctor,
     /// Free disk space and the Cargo target of every worktree; clean build caches.
     Disk {
-        /// Trim host build caches and cap the shared Docker target, then discard Docker Desktop VM blocks.
+        /// Drop incremental data idle for hours and artifacts idle for days, in every worktree.
         #[arg(long)]
         trim: bool,
         /// Also remove the whole target of other worktrees idle for this many days.
@@ -425,8 +425,8 @@ enum Command {
         /// Disk the slots' host Cargo target directories may use together (GiB)
         #[arg(long, value_name = "GIB", default_value_t = 200)]
         cache_gib: u64,
-        /// Total budget for the shared Docker Cargo target volume (GiB)
-        #[arg(long, value_name = "GIB", default_value_t = disk::DOCKER_CARGO_TARGET_GIB, value_parser = clap::value_parser!(u64).range(1..))]
+        /// Post-run budget for a repository's shared Docker Cargo targets (GiB)
+        #[arg(long, value_name = "GIB", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
         cargo_target_gib: u64,
         /// Host free space below which to evict idle legacy Docker Desktop Cargo volumes (GiB, 0 disables)
         #[arg(long, value_name = "GIB", default_value_t = 32)]
@@ -693,6 +693,9 @@ enum IosAction {
         root: std::path::PathBuf,
         #[arg(long)]
         cache: Option<std::path::PathBuf>,
+        /// Size of an explicit artifact cache in GiB.
+        #[arg(long, requires = "cache", value_parser = clap::value_parser!(u64).range(1..=1024))]
+        cache_limit_gib: Option<u64>,
         #[arg(long)]
         jobs: Option<usize>,
     },
@@ -721,6 +724,9 @@ enum LaneAction {
         /// Use it instead of `pool drain` / `pool resume` by hand.
         #[arg(long)]
         perf: bool,
+        /// Hold the Mac lease and pause new pool checks until the command exits.
+        #[arg(long, conflicts_with = "perf")]
+        exclusive: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1071,6 +1077,7 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
                     command: &command,
                     quiet: json,
                     perf: false,
+                    exclusive: false,
                 });
             }
             let jobs = jobs.unwrap_or_else(|| {
@@ -1176,6 +1183,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             quiet,
             local,
             perf,
+            exclusive,
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
@@ -1183,6 +1191,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 && priority == 0
                 && !local
                 && !perf
+                && !exclusive
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);
@@ -1194,6 +1203,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 command,
                 quiet: *quiet,
                 perf: *perf,
+                exclusive: *exclusive,
             })
         }
         LaneAction::Status { days } => {
@@ -1683,15 +1693,16 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     plan,
                     root,
                     cache,
+                    cache_limit_gib,
                     jobs,
                 },
         }) => {
-            let jobs = jobs.unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().saturating_sub(2).max(1))
-                    .unwrap_or(1)
-            });
-            let compile = |cache: &std::path::Path| ios_actions::compile(plan, root, cache, jobs);
+            let jobs = jobs.unwrap_or_else(ios_actions::default_jobs);
+            let cache_limit =
+                cache_limit_gib.map_or(swiftbuild::CACHE_LIMIT_BYTES, |gib| gib << 30);
+            let compile = |cache: &std::path::Path| {
+                ios_actions::compile(plan, root, cache, jobs, cache_limit)
+            };
             let cache = cache.clone().or_else(|| {
                 std::env::var_os("CITRUS_IOS_ARTIFACT_CACHE").map(std::path::PathBuf::from)
             });
