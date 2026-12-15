@@ -38,8 +38,8 @@ pub const HEAVY_TTL_SECONDS: u64 = 3600;
 /// The free space the heavy lane needs (GiB). The agent trims caches from
 /// [`TRIM_BELOW_GIB`] down, above its own floor, so heavy never waits for space
 /// nobody frees (13.12: 24 GiB free, heavy waiting, agent floor 22).
-pub const HEAVY_DISK_GIB: u64 = 28;
-pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
+pub const HEAVY_DISK_GIB: u64 = 14;
+pub const TRIM_BELOW_GIB: u64 = 16;
 /// Branches merged into one batch at most.
 pub const BATCH_CAP: usize = 8;
 /// Pool agents unseen this long are shown as gone (seconds).

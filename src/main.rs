@@ -430,7 +430,7 @@ enum Command {
         #[arg(long, value_name = "GIB", default_value_t = 12, value_parser = clap::value_parser!(u64).range(1..))]
         cargo_target_gib: u64,
         /// Host free space below which to evict idle legacy Docker Desktop Cargo volumes (GiB, 0 disables)
-        #[arg(long, value_name = "GIB", default_value_t = 32)]
+        #[arg(long, value_name = "GIB", default_value_t = 16)]
         cargo_target_min_free_gib: u64,
         /// Write bandwidth the pool's checks may use on the cache disk (MiB/s);
         /// the agent halves it while the disk syncs slowly. 0 = no limit

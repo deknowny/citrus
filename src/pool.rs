@@ -1634,7 +1634,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                     crate::hygiene::docker();
                 }
                 if cfg!(target_os = "macos")
-                    && let Err(error) = crate::worktree_cache::gc(24, 35)
+                    && let Err(error) = crate::worktree_cache::gc(24, 18)
                 {
                     eprintln!("citrus agent {name}: host cache maintenance: {error:#}");
                 }
@@ -1842,7 +1842,13 @@ fn serve(
         // A batch never starts on a disk that cannot hold it: a full disk
         // fails checks with errors that look like their own (an aborted
         // transaction), so the agent waits, trims and says why instead.
-        let short = disk_short(&machine.cache, disk_waiting);
+        let floor = batch_disk_floor_gib();
+        let pool_floor = if cfg!(target_os = "macos") {
+            floor.max(crate::sched::TRIM_BELOW_GIB as f64)
+        } else {
+            floor
+        };
+        let short = disk_short(&machine.cache, disk_waiting, pool_floor, "the pool");
         if let Some(short) = &short {
             handoff.discard_ready();
             mac_turn.discard_ready();
@@ -2194,7 +2200,7 @@ fn work(
         let _ = crate::state::Store::drop_schema(url, &batch_schema(batch));
         // A disk that filled up during the batch is the machine's failure,
         // not the checks': say so where the run's log shows it.
-        if let Some(short) = disk_short(&machine.cache, false) {
+        if let Some(short) = disk_short(&machine.cache, false, batch_disk_floor_gib(), "a batch") {
             let _ = emit(
                 &mut client,
                 &run.id,
@@ -4731,20 +4737,26 @@ fn remove_containers(leftover: impl Fn(&str, &str, Option<&str>) -> bool) -> Vec
 }
 
 /// Free space the cache disk must keep before a batch starts.
-fn disk_floor_gib() -> f64 {
-    std::env::var("CITRUS_AGENT_MIN_FREE_GIB")
+fn batch_disk_floor_gib() -> f64 {
+    let configured = std::env::var("CITRUS_AGENT_MIN_FREE_GIB")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(10.0)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite());
+    if cfg!(target_os = "macos") {
+        configured.unwrap_or(11.0).max(8.0)
+    } else {
+        configured.unwrap_or(10.0)
+    }
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.
 /// Once the disk is short it counts as short until it has a margin again
 /// (2 GiB and 2% beyond the limits), so a trim that frees a little does not
 /// flip the agent between "low" and "has room" every few seconds.
-fn disk_short(dir: &Path, waiting: bool) -> Option<String> {
+fn disk_short(dir: &Path, waiting: bool, floor: f64, workload: &str) -> Option<String> {
     let (free, total) = crate::disk::space(dir)?;
-    disk_short_of(free, total, disk_floor_gib(), waiting)
+    disk_short_of(free, total, floor, waiting)
+        .map(|short| format!("{short}; {workload} needs {floor:.0} GiB"))
 }
 
 /// The share rule (95% used) guards small disks only: on a 460 GiB Mac 5% is
@@ -4756,7 +4768,7 @@ fn disk_short_of(free: u64, total: u64, floor: f64, waiting: bool) -> Option<Str
     let small = gib(total) < 200.0;
     (gib(free) < floor + margin_gib || (small && used > 0.95 - margin_used)).then(|| {
         format!(
-            "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used; a batch needs {floor:.0} GiB)",
+            "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used)",
             gib(free),
             gib(total),
             used * 100.0
@@ -4767,9 +4779,13 @@ fn disk_short_of(free: u64, total: u64, floor: f64, waiting: bool) -> Option<Str
 #[test]
 fn the_used_share_guards_only_small_disks() {
     let gib = |n: u64| n << 30;
-    // 13.12: 28 GiB free of 460, floor 22, waiting: not short.
-    assert_eq!(disk_short_of(gib(28), gib(460), 22.0, true), None);
-    assert!(disk_short_of(gib(23), gib(460), 22.0, true).is_some());
+    // On a Mac-sized disk, resume with the existing 2 GiB hysteresis.
+    assert_eq!(disk_short_of(gib(18), gib(460), 16.0, true), None);
+    assert!(disk_short_of(gib(17), gib(460), 16.0, true).is_some());
+    assert_eq!(disk_short_of(gib(16), gib(460), 16.0, false), None);
+    assert!(disk_short_of(gib(15), gib(460), 16.0, false).is_some());
+    assert_eq!(disk_short_of(gib(11), gib(460), 11.0, false), None);
+    assert!(disk_short_of(gib(10), gib(460), 11.0, false).is_some());
     // A 100 GiB disk at 96% used is short even above the floor.
     assert!(disk_short_of(gib(4), gib(100), 2.0, false).is_some());
 }

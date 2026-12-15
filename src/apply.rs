@@ -1831,12 +1831,17 @@ fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Free space below which a build leaves this machine (`CITRUS_BUILD_MIN_FREE_GIB`, default 20).
+/// Free space below which a build leaves this machine (`CITRUS_BUILD_MIN_FREE_GIB`, default 10 on macOS, 20 elsewhere).
 fn build_min_free() -> u64 {
     let gib = std::env::var("CITRUS_BUILD_MIN_FREE_GIB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(20);
+        .unwrap_or(if cfg!(target_os = "macos") { 10 } else { 20 });
+    let gib = if cfg!(target_os = "macos") {
+        gib.max(8)
+    } else {
+        gib
+    };
     gib << 30
 }
 
@@ -1855,12 +1860,18 @@ mod build_disk_tests {
     use super::*;
 
     #[test]
-    fn a_build_leaves_the_machine_below_twenty_gib_unless_told_otherwise() {
+    fn local_build_disk_floor_preserves_mac_headroom() {
         // SAFETY: tests of this module are the only ones reading the variable.
         unsafe { std::env::remove_var("CITRUS_BUILD_MIN_FREE_GIB") };
-        assert_eq!(build_min_free(), 20 << 30);
+        assert_eq!(
+            build_min_free(),
+            (if cfg!(target_os = "macos") { 10 } else { 20 }) << 30
+        );
         unsafe { std::env::set_var("CITRUS_BUILD_MIN_FREE_GIB", "5") };
-        assert_eq!(build_min_free(), 5 << 30);
+        assert_eq!(
+            build_min_free(),
+            (if cfg!(target_os = "macos") { 8 } else { 5 }) << 30
+        );
         unsafe { std::env::remove_var("CITRUS_BUILD_MIN_FREE_GIB") };
     }
 

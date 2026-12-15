@@ -110,7 +110,7 @@ pub struct Case {
     pub base_used: u64,
     pub base_load: f64,
     pub disk_free: u64,
-    /// The agent's own disk floor (`CITRUS_AGENT_MIN_FREE_GIB`).
+    /// The pool admission floor on the agent’s disk.
     pub agent_floor: u64,
     pub jobs: Vec<Job>,
     pub waiters: Vec<Waiter>,
@@ -138,7 +138,7 @@ pub fn case(id: &'static str, title: &'static str) -> Case {
         base_used: 6,
         base_load: 2.0,
         disk_free: 60,
-        agent_floor: 22,
+        agent_floor: sched::TRIM_BELOW_GIB,
         jobs: Vec::new(),
         waiters: Vec::new(),
         outside_lock_until: 0,

@@ -136,6 +136,11 @@ the file as soon as the kernel grants it.
 
 ### Keeping the disk small
 
+On macOS, pool admission pauses below 16 GiB free and resumes at 18 GiB.
+The batch disk floor is 11 GiB (`CITRUS_AGENT_MIN_FREE_GIB`, minimum 8).
+A higher configured batch floor also raises the pool admission floor.
+Local image builds prefer a remote builder below 10 GiB by default.
+
 An agent trims its own caches once an hour (no timer or script on the machine):
 incremental sessions idle for six hours and dependency artifacts unused for three
 days go; a target directory above a third of `--cache-gib` (default 200) loses its
@@ -152,7 +157,7 @@ profiles on demand. This is measured in allocated blocks, and files outside
 Cargo profiles are left alone.
 
 On macOS, if the filesystem containing the agent user's home directory has less
-than `--cargo-target-min-free-gib` free (32 GiB by default, 0 to disable), each
+than `--cargo-target-min-free-gib` free (16 GiB by default, 0 to disable), each
 minute the agent tries to remove one legacy Cargo target volume from an idle slot,
 oldest slot first. The slot stays locked during the operation. Docker Desktop
 may take time to reclaim those blocks on the host.
@@ -279,7 +284,7 @@ project and shares one priority queue across worktrees. After 30 minutes,
 agent checks and integrations join owner builds in arrival order within
 `heavy`. Releases and merge batches stay ahead. The original priority still
 applies across lanes when acquiring the iOS lock. On macOS it holds the
-iOS build lock and needs 28 GiB free on the working and home volumes.
+iOS build lock and needs 14 GiB free on the working and home volumes.
 Checks also need two idle CPUs by one-minute load. A release skips the CPU
 test and defers new checks in the pool and other Mac lanes. Running commands
 finish normally.

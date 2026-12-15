@@ -452,17 +452,18 @@ fn b08_an_owner_build_never_expires() {
 fn b09_heavy_short_of_disk_trims_and_says_so() {
     let mut c = case(
         "B09",
-        "25 GiB free: above the agent floor (22), below heavy's 28",
+        "13 GiB on a lane disk below the heavy floor, with space on the agent disk",
     );
     c.horizon = 10 * MIN;
-    c.disk_free = 25;
+    c.disk_free = 13;
+    c.agent_floor = 11;
     c.waiters
         .push(waiter("build", "heavy", 0, "cargo", 0, 5 * MIN));
     c.jobs.push(job("cargo", "cargo", 10, 0, 2 * MIN));
     check(
         c,
         |o| o.statuses.first().cloned().unwrap_or("—".into()),
-        |o| o.said("heavy lane needs 28 GiB"),
+        |o| o.said("heavy lane needs 14 GiB"),
     );
 }
 
@@ -1030,7 +1031,7 @@ fn c16_light_paging_with_free_memory_does_not_stop_the_pool() {
 
 #[test]
 fn d01_a_full_disk_stops_checks_and_says_so() {
-    let mut c = case("D01", "15 GiB free, agent floor 22");
+    let mut c = case("D01", "15 GiB free, pool floor 16");
     c.disk_free = 15;
     c.horizon = 10 * MIN;
     c.jobs = vec![job("cargo", "cargo", 10, 0, 5 * MIN)];
@@ -1057,8 +1058,8 @@ fn d02_a_full_disk_with_the_lock_held_says_so() {
 
 #[test]
 fn d03_enough_disk_runs() {
-    let mut c = case("D03", "23 GiB free, floor 22");
-    c.disk_free = 23;
+    let mut c = case("D03", "16 GiB free, pool floor 16");
+    c.disk_free = 16;
     c.jobs = vec![job("cargo", "cargo", 10, 0, 5 * MIN)];
     check(c, |o| fmt(o.job("cargo")), |o| o.job("cargo") == Some(0));
 }
@@ -1067,9 +1068,9 @@ fn d03_enough_disk_runs() {
 fn d04_heavy_short_of_disk_while_the_pool_runs() {
     let mut c = case(
         "D04",
-        "26 GiB: heavy waits, the pool trims and keeps running",
+        "15 GiB: heavy is eligible while the pool pauses and trims",
     );
-    c.disk_free = 26;
+    c.disk_free = 15;
     c.horizon = 20 * MIN;
     c.waiters
         .push(waiter("heavy", "heavy", 0, "cargo", 0, 5 * MIN));
@@ -1083,24 +1084,23 @@ fn d04_heavy_short_of_disk_while_the_pool_runs() {
                 o.statuses.first().cloned().unwrap_or_default()
             )
         },
-        |o| o.job("cargo") == Some(0) && o.said("trimming"),
+        |o| o.job("cargo").is_none() && o.said("trimming") && o.lane("heavy") == Some(0),
     );
 }
 
 #[test]
 fn d05_cleanup_starts_above_the_heavy_threshold() {
-    // 13.12: 24 GiB free, heavy (28) waiting, the agent (floor 22) did nothing.
     let mut c = case(
         "D05",
-        "30 GiB free, no heavy waiter yet: the agent trims ahead",
+        "15 GiB free, no heavy waiter yet: the agent trims and pauses",
     );
-    c.disk_free = 30;
+    c.disk_free = 15;
     c.horizon = 5 * MIN;
     c.jobs = vec![job("cargo", "cargo", 10, 0, 2 * MIN)];
     check(
         c,
         |o| o.statuses.first().cloned().unwrap_or("— (silent)".into()),
-        |o| o.said("trimming") && o.job("cargo") == Some(0),
+        |o| o.said("trimming") && o.job("cargo").is_none(),
     );
 }
 

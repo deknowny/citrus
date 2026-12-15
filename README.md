@@ -157,7 +157,7 @@ legacy per-slot Docker volumes. The volume duplicate count groups by repository
 and target. It does not imply identical bytes on disk; host block counts also
 include APFS shared extents.
 
-`citrus cache gc --limit-gib 24 --min-free-gib 35` applies a shared budget to the
+`citrus cache gc --limit-gib 24 --min-free-gib 18` applies a shared budget to the
 host and managed Docker stores. Override per-kind budgets with
 `CITRUS_CACHE_DEPS_GIB`, `CITRUS_CACHE_CARGO_GIB`, `CITRUS_CACHE_NEXT_GIB`,
 `CITRUS_CACHE_BAZEL_GIB`, or `CITRUS_CACHE_DOCKER_GIB`. The free-space floor

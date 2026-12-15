@@ -327,7 +327,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--reclaim-bazel-orphans", action="store_true")
-    parser.add_argument("--warn-gib", type=int, default=100)
+    parser.add_argument("--warn-gib", type=int, default=50)
     args = parser.parse_args()
     if os.environ.get("CITRUS_LANE") != "space-reclaim" or os.getpriority(os.PRIO_PROCESS, 0) < 10:
         parser.error("use citrus lane run space-reclaim --priority owner-build -- nice -n 15 python3 -I ...")

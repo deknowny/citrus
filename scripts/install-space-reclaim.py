@@ -43,7 +43,7 @@ job = dict(Label=label, StartInterval=3600, WorkingDirectory=str(home / "Code"),
                                      CITRUS_NO_PIN="1"),
            ProgramArguments=[str(citrus), "lane", "run", "space-reclaim", "--priority", "owner-build",
                              "--", "/usr/bin/nice", "-n", "15", python, "-I", str(dest / "space-reclaim.py"),
-                             "--apply", "--warn-gib", "100"],
+                             "--apply", "--warn-gib", "50"],
            StandardOutPath=str(log), StandardErrorPath=str(log))
 write(plist, plistlib.dumps(job))
 subprocess.run(["plutil", "-lint", plist], check=True)
