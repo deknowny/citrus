@@ -1,9 +1,11 @@
+mod postgres;
+
 fn main() -> Result<(), String> {
-    let suite = ci::var("CITRUS_SELF_TEST_SUITE")?;
-    let url = if ci::var("CITRUS_POOL_RUN")?.starts_with("borrow-") {
-        ci::var("CITRUS_TEST_STATE")?
+    let suite = postgres::env("CITRUS_SELF_TEST_SUITE")?;
+    let url = if postgres::env("CITRUS_POOL_RUN")?.starts_with("borrow-") {
+        postgres::env("CITRUS_TEST_STATE")?
     } else {
-        ci::var("CITRUS_POSTGRES_URL")?
+        postgres::env("CITRUS_POSTGRES_URL")?
     };
     assert!(!url.is_empty(), "start this suite with citrus postgres");
     let (state_var, flags) = if suite == "test" {

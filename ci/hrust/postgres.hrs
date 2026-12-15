@@ -1,6 +1,15 @@
+pub fn env(name: &str) -> Result<String, String> {
+    let output = ci::exec(vec!["printenv".to_string(), name.to_string()], 5)?;
+    if output[0] == "1" {
+        return Ok("".to_string());
+    }
+    assert!(output[0] == "0", "printenv failed: {}", output[2]);
+    Ok(output[1].trim_end().to_string())
+}
+
 pub fn tests(suite: &str) -> Result<(), String> {
-    if ci::var("CITRUS_POOL_RUN")?.starts_with("borrow-") {
-        assert!(!ci::var("CITRUS_TEST_STATE")?.is_empty(), "borrowed slot needs its disposable PostgreSQL");
+    if env("CITRUS_POOL_RUN")?.starts_with("borrow-") {
+        assert!(!env("CITRUS_TEST_STATE")?.is_empty(), "borrowed slot needs its disposable PostgreSQL");
         return ci::run_logged(vec![
             "env".to_string(), format!("CITRUS_SELF_TEST_SUITE={suite}"),
             "citrus".to_string(), "do".to_string(), "postgres-tests".to_string(),
