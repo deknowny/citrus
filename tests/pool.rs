@@ -349,7 +349,11 @@ fn checks_run_inside_the_declared_image() {
     };
     assert_eq!(std::env::consts::OS, "linux");
     let platform = platform.map(|p| p.replace("amd64", "x86_64").replace("arm64", "aarch64"));
-    assert_eq!(platform.as_deref(), Some(host), "requires native Linux Docker");
+    assert_eq!(
+        platform.as_deref(),
+        Some(host),
+        "requires native Linux Docker"
+    );
     let work = tempfile::tempdir().unwrap();
     let project = work.path().join("project");
     let origin = work.path().join("origin.git");
