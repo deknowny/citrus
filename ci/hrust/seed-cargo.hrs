@@ -1,0 +1,9 @@
+mod postgres;
+fn main() -> Result<(), String> {
+    if postgres::env("CITRUS_POOL_RUN")?.starts_with("borrow-") {
+        ci::run_logged(vec![
+            "python3".to_string(), "-I".to_string(), "ci/seed-cargo.py".to_string(),
+        ], 60)?;
+    }
+    Ok(())
+}

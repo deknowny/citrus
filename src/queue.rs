@@ -86,7 +86,7 @@ pub fn oldest(entries: &[QueueEntry], at: i64) -> Option<(&QueueEntry, i64)> {
 }
 
 /// The checkouts whose delivery queues share this host with ad hoc builds.
-pub fn priority_backlog() -> Result<Option<String>> {
+pub fn priority_backlog(include_releases: bool) -> Result<Option<String>> {
     let path = crate::lanes::root().join("priority-queues");
     let list = match fs::read_to_string(&path) {
         Ok(list) => list,
@@ -101,7 +101,12 @@ pub fn priority_backlog() -> Result<Option<String>> {
         let repo = crate::repo::Repo::discover_at(Path::new(checkout))
             .with_context(|| format!("delivery queue {checkout}"))?;
         let store = crate::state::Store::open(&repo.state_dir())?;
-        if let Some(entry) = store.queue_in(READY_STATES)?.first() {
+        let states = if include_releases {
+            READY_STATES
+        } else {
+            &["queued", "checking"]
+        };
+        if let Some(entry) = store.queue_in(states)?.first() {
             return Ok(Some(format!(
                 "{} queue ({} {})",
                 repo.root.display(),
@@ -1645,6 +1650,7 @@ fn advance_releases(context: &Context) -> Result<bool> {
 fn start_release(context: &Context, unit: &str, commit: &str, bump: &str) -> Result<String> {
     let tree = prepared_tree(context, &format!("release-{unit}"), commit)?;
     let mut command = citrus_in(&tree)?;
+    command.env("CITRUS_QUEUE_RELEASE", "1");
     if let Some(path) = crate::release::docker_config() {
         command.env("DOCKER_CONFIG", path);
     }
