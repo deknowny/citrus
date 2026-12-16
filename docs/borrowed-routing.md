@@ -64,4 +64,7 @@ MacBook was ready at load 0.1. Causes and fixes:
   failed offline on the MacBook ("can't checkout … offline mode"), Home passed it, and the
   admission was revoked. Home now packs each such commit from its own Cargo git database
   under the tag `citrus-git-overlay`; `native.sh` (generation 1797441791941) loads it into
-  `$CARGO_HOME/git/db` after checking that `Cargo.lock` pins that commit.
+  `$CARGO_HOME/git/db` after checking that `Cargo.lock` pins that commit. Cargo also checks
+  out every submodule of a Git dependency (rock: 1.2–3.3 GB under `vendor/`), so a commit
+  with `.gitmodules` gets no offer and runs on Home, without a MacBook failure or a revoked
+  admission; zray/rock of `claude-browser-tls` stay on Home for that reason.
