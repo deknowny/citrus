@@ -62,6 +62,28 @@ if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
         mkdir -p "$CARGO_HOME/registry"
         tar -xzf "$work/overlay.tgz" -C "$CARGO_HOME/registry"
     fi
+    # The registry crates of this Cargo.lock that cargo.tar lacks (stage-native.py,
+    # 16.12 day): an annotated tag citrus-cargo-overlay names the .tar.gz blob. Each
+    # crate's sha256 equals its Cargo.lock checksum on Home; only crates.io cache and
+    # index-cache paths are accepted.
+    git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' >"$work/objects.txt"
+    for tag in $(sed -n 's/^tag //p' "$work/objects.txt"); do
+        git cat-file tag "$tag" >"$work/tag.txt"
+        grep -qx 'tag citrus-cargo-overlay' "$work/tag.txt" || continue
+        grep -qx 'type blob' "$work/tag.txt" || continue
+        blob=$(sed -n 's/^object \([0-9a-f]\{40\}\)$/\1/p' "$work/tag.txt" | head -1)
+        [ -n "$blob" ] || continue
+        echo "stage Cargo.lock registry overlay" >&2
+        git cat-file blob "$blob" >"$work/lock-overlay.tgz"
+        tar -tzf "$work/lock-overlay.tgz" >"$work/lock-overlay.txt"
+        if grep -q '\.\.' "$work/lock-overlay.txt" \
+            || grep -Evq '^(cache/index\.crates\.io-1949cf8c6b5b557f/[A-Za-z0-9_.+-]+\.crate|index/index\.crates\.io-1949cf8c6b5b557f/\.cache/[a-z0-9_/-]+)$' "$work/lock-overlay.txt"; then
+            echo "Cargo.lock overlay has unexpected paths" >&2
+            exit 78
+        fi
+        mkdir -p "$CARGO_HOME/registry"
+        tar -xzf "$work/lock-overlay.tgz" -C "$CARGO_HOME/registry"
+    done
 fi
 # Exact, read-only host-tool probes. No build flags, credentials, signing
 # or device access are inherited from the project or the invoking account.
