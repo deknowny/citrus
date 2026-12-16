@@ -16,6 +16,9 @@ fn main() -> Result<(), String> {
         ("CITRUS_TEST_POOL", vec!["--test", "pool"])
     };
     let mut argv = vec![
+        "sh".to_string(), "-c".to_string(),
+        "if [ \"$(ulimit -Sn)\" != unlimited ] && [ \"$(ulimit -Sn)\" -lt 4096 ]; then ulimit -Sn 4096 || exit; fi; exec \"$@\"".to_string(),
+        "citrus-test-limit".to_string(),
         "env".to_string(), format!("{state_var}={url}"),
         "CITRUS_BIN=".to_string(), "CITRUS_NO_PIN=1".to_string(),
         "DOCKER_HOST=unix:///nonexistent".to_string(),
