@@ -6664,7 +6664,10 @@ check combined {
     let first = branch_with(&project, "first", "src/first.txt", "first");
     let second = branch_with(&project, "second", "src/second.txt", "second");
     // The processor the first add starts gathers until the second one joins its batch.
-    let settings = [("CITRUS_QUEUE_SPLIT_SECONDS", "1"), ("CITRUS_QUEUE_GATHER_SECONDS", "5")];
+    let settings = [
+        ("CITRUS_QUEUE_SPLIT_SECONDS", "1"),
+        ("CITRUS_QUEUE_GATHER_SECONDS", "5"),
+    ];
     let (a, code) = citrus_at_env(&first, queue_dir.path(), &["queue", "add"], &settings);
     assert_eq!(code, 0, "{a}");
     let (b, code) = citrus_at_env(&second, queue_dir.path(), &["queue", "add"], &settings);
