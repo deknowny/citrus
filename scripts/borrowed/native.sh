@@ -69,10 +69,31 @@ if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
     git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' >"$work/objects.txt"
     for tag in $(sed -n 's/^tag //p' "$work/objects.txt"); do
         git cat-file tag "$tag" >"$work/tag.txt"
-        grep -qx 'tag citrus-cargo-overlay' "$work/tag.txt" || continue
         grep -qx 'type blob' "$work/tag.txt" || continue
         blob=$(sed -n 's/^object \([0-9a-f]\{40\}\)$/\1/p' "$work/tag.txt" | head -1)
         [ -n "$blob" ] || continue
+        # Git sources of Cargo.lock beyond hRust (16.12 evening: zray/rock branches):
+        # tag citrus-git-overlay carries "db <name>-<16 hex> <rev>" and a Git pack of
+        # the rev's history from Home's own Cargo git database. Accepted only when the
+        # pack really holds that commit and Cargo.lock pins it.
+        if grep -qx 'tag citrus-git-overlay' "$work/tag.txt"; then
+            line=$(grep -E '^db [a-z0-9_-]+-[0-9a-f]{16} [0-9a-f]{40}$' "$work/tag.txt" | head -1)
+            [ -n "$line" ] || { echo "git overlay tag malformed" >&2; exit 78; }
+            gdb=$(echo "$line" | cut -d' ' -f2)
+            grev=$(echo "$line" | cut -d' ' -f3)
+            grep -q "#$grev\"\$" Cargo.lock || { echo "git overlay $grev not in Cargo.lock" >&2; exit 78; }
+            echo "stage offline Git dependency $gdb $grev" >&2
+            db="$CARGO_HOME/git/db/$gdb"
+            [ -d "$db" ] || git init -q --bare "$db"
+            if ! git -C "$db" cat-file -e "$grev^{commit}" 2>/dev/null; then
+                git cat-file blob "$blob" >"$work/git-overlay.pack"
+                git -C "$db" index-pack --stdin <"$work/git-overlay.pack" >/dev/null
+                git -C "$db" update-ref "refs/heads/citrus-offline-$grev" "$grev"
+                git -C "$db" cat-file -e "$grev^{commit}" || exit 78
+            fi
+            continue
+        fi
+        grep -qx 'tag citrus-cargo-overlay' "$work/tag.txt" || continue
         echo "stage Cargo.lock registry overlay" >&2
         git cat-file blob "$blob" >"$work/lock-overlay.tgz"
         tar -tzf "$work/lock-overlay.tgz" >"$work/lock-overlay.txt"
