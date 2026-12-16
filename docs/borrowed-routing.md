@@ -47,3 +47,7 @@ checks needing Python 3.11 (`tomllib`; the sandbox has only the system 3.9).
   reason, since no pool host runs Docker or Linux (OD-418), instead of waiting 30 minutes.
 - `take_slot` gives the MacBook's slots to Rust, database and Android work before light
   `borrowed` checks of the same priority; four Python-3.9-safe checks are admitted.
+- Home's `stage-native.py` deleted unreferenced packs inside its lock-74658 transaction; after
+  an 800 MB APK pack the delete took 8 s, every MacBook `report_slot` waiting on that lock hit
+  the 5 s statement timeout of `citrus_borrowed`, and the running checks were returned to the
+  queue (`prepare database-error`, `executor return`). The pack delete now runs outside the lock.
