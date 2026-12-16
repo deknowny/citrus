@@ -380,7 +380,7 @@ mod tests {
             per_target: single_target,
             total: single_target,
         };
-        prune_until_removed(dir.path(), limits, &a.join("debug/deps/liba.rlib"));
+        prune(dir.path(), limits);
         assert!(!a.join("debug/incremental").exists(), "over its own cap");
         // The older build directory is emptied and the newer one stays.
         assert!(!a.join("debug/deps/liba.rlib").exists());
