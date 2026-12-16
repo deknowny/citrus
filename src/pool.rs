@@ -4247,6 +4247,12 @@ fn execute(
         let target = slot.cache("cargo-target");
         std::fs::create_dir_all(&target)?;
         command.env("CARGO_TARGET_DIR", target);
+        // A pool check builds each commit once: incremental sessions only grow
+        // the slot's target (a third of a 15 GiB debug target, 16.12). A check
+        // that wants them sets CARGO_INCREMENTAL itself.
+        if std::env::var_os("CARGO_INCREMENTAL").is_none() {
+            command.env("CARGO_INCREMENTAL", "0");
+        }
         for (key, value) in &env {
             command.env(key, value);
         }
