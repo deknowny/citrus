@@ -1636,7 +1636,7 @@ fn held_work_leaves_the_open_work_and_comes_back() {
         "later",
         "after the release",
         "--until",
-        "5s",
+        "20s",
     ]);
     assert_eq!(code, 0, "{later}");
     assert!(later["task"]["deferred_until"].is_i64(), "{later}");
@@ -1706,10 +1706,10 @@ fn held_work_leaves_the_open_work_and_comes_back() {
         ["t-base", "t-free", "t-other"],
         "{dry}"
     );
-    std::thread::sleep(Duration::from_millis(5200).saturating_sub(deferred_at.elapsed()));
+    std::thread::sleep(Duration::from_millis(20200).saturating_sub(deferred_at.elapsed()));
     let (stuck, code) = project.json(&["works", "--stuck", "--idle-after", "1"]);
     assert_eq!(code, 0, "{stuck}");
-    // `later`'s date came (5 s): it counts as open before anyone wakes it.
+    // `later`'s date came (20 s): it counts as open before anyone wakes it.
     assert_eq!(
         ids(&stuck, "stuck"),
         ["t-base", "t-free", "t-later", "t-other"],
@@ -6812,7 +6812,11 @@ check combined {
     let queue_dir = tempfile::tempdir().unwrap();
     let first = branch_with(&project, "first", "src/first.txt", "first");
     let second = branch_with(&project, "second", "src/second.txt", "second");
-    let settings = [("CITRUS_QUEUE_SPLIT_SECONDS", "1")];
+    // The processor the first add starts gathers until the second one joins its batch.
+    let settings = [
+        ("CITRUS_QUEUE_SPLIT_SECONDS", "1"),
+        ("CITRUS_QUEUE_GATHER_SECONDS", "5"),
+    ];
     let (a, code) = citrus_at_env(&first, queue_dir.path(), &["queue", "add"], &settings);
     assert_eq!(code, 0, "{a}");
     let (b, code) = citrus_at_env(&second, queue_dir.path(), &["queue", "add"], &settings);

@@ -125,7 +125,18 @@ begin
         and (j.check_name not in ('build-android','android-apk') or busy=0)
         and not exists(select from citrus.jobs a where a.agent='macbook' and a.state='claimed'
               and a.check_name in ('build-android','android-apk'))
-      order by r.priority desc, (j.check_name in ('build-android','android-apk')) desc, ('borrowed'=any(j.requires)) desc,
+        -- 16.12 day (lead): an Android build of a higher priority drains the MacBook — nothing
+        -- else starts while it waits for the idle MacBook it needs.
+        and (j.check_name in ('build-android','android-apk') or not exists(
+              select from borrowed.offers ao join citrus.jobs aj using(run,check_name)
+              join citrus.runs ar on ar.id=aj.run
+              where aj.state='queued' and ar.state='open' and ar.priority>r.priority
+                and aj.check_name in ('build-android','android-apk')))
+      -- 16.12 day: within a priority the MacBook's few slots go to Rust, database and Android
+      -- work first; a light docs/contract check (label borrowed) returns to Home after the
+      -- 90 s reservation instead of holding a MacBook slot while Home compiles.
+      order by r.priority desc, (j.check_name in ('build-android','android-apk')) desc, (x.label<>'borrowed') desc,
+        ('borrowed'=any(j.requires)) desc,
         (j.resource_class='cargo') desc nulls last,r.created,j.check_name limit 1 for update of j skip locked;
     if not found then return null; end if;
     insert into borrowed.inputs(run,check_name,files,argv,ticket,worker_slot,last_beat)
@@ -227,6 +238,59 @@ select repo, check_name, label from
     ('telenok.server','postgres-native'),('backend.db-native','postgres-native'),
     ('userbot.db-native','postgres-native'),('migrations.indexes-db','postgres-native'),
     ('userbot.release-db','postgres-native'),('mt3s.campaign-progress-native','postgres-native'),
-    ('docs.lint','borrowed'),('docs.links','borrowed')
+    ('docs.lint','borrowed'),('docs.links','borrowed'),
+    -- 16.12 day: pass under the sandbox's system Python 3.9 or run only Citrus itself.
+    ('docs.features','borrowed'),('citrus.plan-tests','borrowed'),('citrus.config','borrowed'),
+    ('ci.test-db-service-limit','borrowed')
   ) v(check_name,label)
 on conflict do nothing;
+
+-- Hold at creation (16.12 evening): Mac Home claimed every new Rust job within
+-- 0.1-0.3 s of its insert, while the stager offers a MacBook pack only on its next
+-- 30 s pass, so prefer_native never saw a queued job (mthell.unit, mthell.relay-unit
+-- went to Home at load 11 with the MacBook ready at load 0.1). An admitted
+-- cargo/heavy job is now reserved for a free MacBook slot the moment it is queued,
+-- for 150 s; prefer_native releases it to Home when the time runs out, the MacBook
+-- leaves or the admission is revoked, as for its own reservations.
+CREATE OR REPLACE FUNCTION borrowed.hold_new_for_macbook()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+declare free integer;
+begin
+    if new.state<>'queued' or coalesce(new.resource_class,'') not in ('cargo','heavy') or new.outputs<>'{}'
+       or 'borrowed'=any(new.requires) then
+        return null;
+    end if;
+    select greatest(0,a.slots-a.running) into free from citrus.agents a
+     where a.name='macbook' and a.state='ready' and a.seen>now()-interval '20 seconds'
+       and new.requires <@ a.labels;
+    free:=coalesce(free,0)-(select count(*) from borrowed.preference p
+        join citrus.jobs j using(run,check_name)
+        where j.state='queued' and j.requires=array_append(p.original,'borrowed'));
+    if free<=0 then return null; end if;
+    if not exists(select from citrus.runs r
+        join borrowed.admissions x on x.repo=r.repo and x.check_name=new.check_name
+        join citrus.agents a on a.name='macbook' and x.label=any(a.labels)
+        where r.id=new.run and r.state='open' and r.priority<>20 and x.label<>'docker'
+          and (new.check_name not like '%.db' or (x.label='postgres-native' and r.image is null))
+          and (r.image is null or new.check_name not in (
+              'pipeline.syntax','backend.db','userbot.db','userbot.release-db','migrations.indexes-db',
+              'clyer.db','telenok.server','test','pool','lint','docs','doctor','build')))
+       or exists(select from borrowed.unreliable u where u.run=new.run and u.check_name=new.check_name) then
+        return null;
+    end if;
+    insert into borrowed.preference values (new.run,new.check_name,new.requires,now()+interval '150 seconds')
+    on conflict do nothing;
+    update citrus.jobs set requires=array_append(requires,'borrowed')
+     where run=new.run and check_name=new.check_name and state='queued';
+    return null;
+exception when others then
+    -- Routing is an optimisation: never fail the run's insert.
+    return null;
+end$function$;
+drop trigger if exists borrowed_hold_new on citrus.jobs;
+create trigger borrowed_hold_new after insert on citrus.jobs
+    for each row execute function borrowed.hold_new_for_macbook();
