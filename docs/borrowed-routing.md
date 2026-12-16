@@ -28,3 +28,43 @@ re-ran them and the admissions were revoked one by one. The signed recipe
 overlay itself; routing.sql restores the admissions and lifts the priority limits.
 Web checks stay on Home (the offline pnpm store lacks registry metadata), as do
 checks needing Python 3.11 (`tomllib`; the sandbox has only the system 3.9).
+
+16.12 day: the MacBook idled again beside 15 queued checks. Causes and fixes:
+
+- A branch bumped `libsqlite3-sys`/`sqlx`; every Garvis Rust check failed offline on the
+  MacBook ("failed to download … --offline"), Home passed them and five admissions were
+  revoked. Home's `stage-native.py` now packs the registry crates of the run's own
+  `Cargo.lock` that the toolchain's `cargo.tar` lacks (sha256 equal to the lock's checksum)
+  under the annotated tag `citrus-cargo-overlay`; `native.sh` (branch
+  `codex/borrowed-macbook`, generation 1797422977991) unpacks it after checking every path.
+  When Home lacks a crate too, the run gets no offer, so it never fails on the MacBook.
+- Citrus runs pinned to the build Home's agent runs (c2fde41) had no macOS binary in
+  `citrus.binaries`, so `stage()` skipped them silently. Home now publishes its own
+  installed build of the pin (`~/.local/lib/citrus/<pin>/citrus`, version checked).
+- `confvpn.unit` needs `kubectl` like `lattevpn.unit`; Home stages it for both.
+- Checks that need the docker service or a linux agent (Docker-era definitions on main:
+  `mt3s.deploy`, `backuper.dockerfile`, `clyer.db`) are closed at once as failed with the
+  reason, since no pool host runs Docker or Linux (OD-418), instead of waiting 30 minutes.
+- `take_slot` gives the MacBook's slots to Rust, database and Android work before light
+  `borrowed` checks of the same priority; four Python-3.9-safe checks are admitted.
+- Home's `stage-native.py` deleted unreferenced packs inside its lock-74658 transaction; after
+  an 800 MB APK pack the delete took 8 s, every MacBook `report_slot` waiting on that lock hit
+  the 5 s statement timeout of `citrus_borrowed`, and the running checks were returned to the
+  queue (`prepare database-error`, `executor return`). The pack delete now runs outside the lock.
+
+16.12 evening: `mthell.unit` and `mthell.relay-unit` went to Mac Home (load 11) while the
+MacBook was ready at load 0.1. Causes and fixes:
+
+- Home claims a new job 0.1–0.3 s after its insert; the stager offers a MacBook pack only on
+  its next 30 s pass, so `prefer_native` never saw these jobs queued. The trigger
+  `borrowed_hold_new` (`routing.sql`) now reserves an admitted cargo/heavy job for a free
+  MacBook slot at insert, for 150 s; `prefer_native` releases it as before, and the stager
+  releases it at once when it cannot build the pack.
+- A branch pinned Git dependencies (`zray`, `rock`, `claude-browser-tls`); `mthell.unit`
+  failed offline on the MacBook ("can't checkout … offline mode"), Home passed it, and the
+  admission was revoked. Home now packs each such commit from its own Cargo git database
+  under the tag `citrus-git-overlay`; `native.sh` (generation 1797441791941) loads it into
+  `$CARGO_HOME/git/db` after checking that `Cargo.lock` pins that commit. Cargo also checks
+  out every submodule of a Git dependency (rock: 1.2–3.3 GB under `vendor/`), so a commit
+  with `.gitmodules` gets no offer and runs on Home, without a MacBook failure or a revoked
+  admission; zray/rock of `claude-browser-tls` stay on Home for that reason.
