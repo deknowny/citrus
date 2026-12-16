@@ -1,4 +1,4 @@
-"""Install cache-caps.py as an hourly Mac Home job, independently of this checkout."""
+"""Install cache-caps.py as a Mac Home job every 15 minutes (a busy slot is skipped; short runs catch it free)."""
 import os
 from pathlib import Path
 import plistlib
@@ -28,7 +28,7 @@ def write(path, data, mode=0o644):
 
 dest.mkdir(parents=True, exist_ok=True)
 write(dest / "cache-caps.py", (src / "cache-caps.py").read_bytes())
-job = dict(Label=label, StartInterval=3600, RunAtLoad=True, WorkingDirectory=str(home / "Code"),
+job = dict(Label=label, StartInterval=900, RunAtLoad=True, WorkingDirectory=str(home / "Code"),
            EnvironmentVariables=dict(PATH=f"{home}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                                      CITRUS_NO_PIN="1"),
            ProgramArguments=[str(citrus), "lane", "run", "space-reclaim", "--priority", "owner-build",
