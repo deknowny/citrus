@@ -31,12 +31,14 @@ impl Slot {
         let slots = match total {
             0 => 0,
             1..=6 => 1,
-            8 => 2,
-            _ => 3,
+            // 16.12 evening: a check spends its first minutes downloading its pack over
+            // Tailscale with its CPUs idle, so more slots overlap downloads and builds.
+            8 => 4,
+            _ => 5,
         };
         let configured = match total {
-            13 => setting("CITRUS_IDLE_SLOTS", 3),
-            8 => setting("CITRUS_ACTIVE_SLOTS", 2),
+            13 => setting("CITRUS_IDLE_SLOTS", 5),
+            8 => setting("CITRUS_ACTIVE_SLOTS", 4),
             _ => slots,
         };
         (total, slots.min(self.limit).min(configured))
@@ -57,6 +59,24 @@ impl Slot {
     pub(super) fn sample(self, group: u32) -> Option<i32> {
         probe(group).map(|p| self.budget(p))
     }
+}
+
+pub(super) const MAX_LANES: i32 = 5;
+
+fn same_digest(path: &Path, digest: &str) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hex::encode(hash.finalize()) == digest
 }
 
 fn setting(name: &str, maximum: i32) -> i32 {
@@ -177,7 +197,20 @@ pub(super) fn blob(
     );
     // A different slot can be downloading another commit. Keep its verified
     // inode separate from ours until all hard links in that workspace are gone.
-    let slot = slot.with_extension(lane.index.to_string());
+    let own = slot.with_extension(lane.index.to_string());
+    // A sibling slot may already hold the same verified input (same commit, other check):
+    // link it instead of downloading it again.
+    for index in std::iter::once(lane.index).chain((0..MAX_LANES).filter(|&i| i != lane.index)) {
+        let candidate = slot.with_extension(index.to_string());
+        if index != lane.index && same_digest(&candidate, digest) {
+            if fs::hard_link(&candidate, dest).is_ok() {
+                let _ = fs::remove_file(&own);
+                let _ = fs::hard_link(dest, &own);
+                return Ok(());
+            }
+        }
+    }
+    let slot = own;
     if let Ok(mut old) = fs::File::open(&slot) {
         let mut hash = Sha256::new();
         let mut buf = [0u8; 65536];
@@ -497,10 +530,15 @@ mod tests {
             })
         };
         assert_eq!(shares(13), [4, 4, 5]);
-        assert_eq!(shares(8), [4, 4, 0]);
+        assert_eq!(shares(8), [2, 3, 3]);
         assert_eq!(shares(4), [4, 0, 0]);
         assert_eq!(shares(0), [0, 0, 0]);
-        for limit in 1..=3 {
+        let five = |raw| {
+            [0, 1, 2, 3, 4].map(|index| Slot { index, limit: 5, share: 13 }.budget(raw))
+        };
+        assert_eq!(five(13), [2, 2, 3, 3, 3]);
+        assert_eq!(five(8), [2, 2, 2, 2, 0]);
+        for limit in 1..=5 {
             for raw in [0, 2, 4, 6, 8, 13] {
                 let sum: i32 = (0..limit)
                     .map(|index| {

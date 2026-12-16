@@ -472,7 +472,9 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
     ));
     let tools = root()?.join("native");
     if tools.is_dir() {
-        return native::serve(&url, share, slots, &tools);
+        // The installed launcher passes --slots 3; the native bundle runs up to
+        // MAX_LANES lanes, each still gated by the signed limits and the CPU probe.
+        return native::serve(&url, share, native::MAX_LANES, &tools);
     }
     ensure!(slots == 1, "multiple slots require the native bundle");
     while !STOP.load(Ordering::SeqCst) {
