@@ -4,7 +4,7 @@ Run `citrus do space-reclaim` to preview cleanup and `citrus do test-space-recla
 
 ## Installation on Mac Home
 
-Run `python3 -I scripts/install-space-reclaim.py` from the Citrus checkout. This requires Homebrew Python and the installed Citrus lane binary. The installer copies scripts into `~/.local/lib/citrus/space-reclaim` so they survive branch removal. It adds a source line to .zshenv and .zprofile, installs the user LaunchAgent `local.machome.citrus-space-reclaim`, and disables the earlier merged-worktree-cleanup and worktree-gc jobs. Reinstall after updating the scripts.
+Run `python3 -I scripts/install-space-reclaim.py` from the Citrus checkout. This requires Homebrew Python and the installed Citrus lane binary. The installer copies scripts into `~/.local/lib/citrus/space-reclaim` so they survive branch removal. It adds a source line to .zshenv and .zprofile, installs the user LaunchAgent `local.machome.citrus-space-reclaim`, and disables the earlier merged-worktree-cleanup and worktree-gc jobs. Reinstall after updating the scripts. The merge queue also requests a sweep after landing a branch from one of the managed repositories on Mac Home. Worktrees still in use or within the idle window are reconsidered by the hourly sweep.
 
 The job runs hourly, with one job at a time in the space-reclaim lane at owner-build priority and nice 15. It logs JSON lines to `~/Library/Logs/citrus-space-reclaim.log`. Below 100 GiB free it records a low-space event and requests a macOS notification at most once per hour. This threshold never relaxes deletion rules.
 

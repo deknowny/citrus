@@ -1,6 +1,5 @@
-//! The pool against a real Postgres: set CITRUS_TEST_POOL to a database URL
-//! (CI starts one; locally `docker run -e POSTGRES_PASSWORD=t -p 55432:5432 postgres:17`
-//! and CITRUS_TEST_POOL=postgres://postgres:t@localhost:55432/postgres?sslmode=disable).
+//! The pool against a real Postgres. The Citrus pool check starts a disposable
+//! native server and sets CITRUS_TEST_POOL to its database URL.
 
 use std::fs;
 use std::path::Path;
@@ -76,6 +75,17 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
+    if args
+        .first()
+        .is_some_and(|arg| matches!(*arg, "agent" | "run"))
+        && std::env::var("CITRUS_POOL_RUN").is_ok_and(|run| run.starts_with("borrow-"))
+    {
+        eprintln!(
+            "CITRUS_STAGE pool fixture {}: {}",
+            std::thread::current().name().unwrap_or("unnamed"),
+            args[0]
+        );
+    }
     let mut command = citrus_command();
     command
         .args(args)
@@ -328,6 +338,7 @@ fn checks_run_on_the_agents_that_fit_them() {
 /// The run's checks run inside its `#![image]` on an agent with Docker of the
 /// same platform (CI: Linux).
 #[test]
+#[ignore = "legacy Docker runner fixture outside native CI"]
 fn checks_run_inside_the_declared_image() {
     let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
         eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
@@ -346,15 +357,13 @@ fn checks_run_inside_the_declared_image() {
         "x86_64" => "linux/x86_64",
         _ => "linux/aarch64",
     };
-    if std::env::consts::OS != "linux"
-        || platform
-            .as_deref()
-            .map(|p| p.replace("amd64", "x86_64").replace("arm64", "aarch64"))
-            != Some(host.to_owned())
-    {
-        eprintln!("needs Docker of this machine's platform: image test skipped");
-        return;
-    }
+    assert_eq!(std::env::consts::OS, "linux");
+    let platform = platform.map(|p| p.replace("amd64", "x86_64").replace("arm64", "aarch64"));
+    assert_eq!(
+        platform.as_deref(),
+        Some(host),
+        "requires native Linux Docker"
+    );
     let work = tempfile::tempdir().unwrap();
     let project = work.path().join("project");
     let origin = work.path().join("origin.git");
@@ -1198,6 +1207,9 @@ check second {{ run!("sleep 3")?; }}
         ],
     )
     .env("CITRUS_LANES_DIR", work.path().join("lanes"))
+    // This fixture exercises the unclassified lock handoff used on hosted runners.
+    .env("GITHUB_ACTIONS", "true")
+    .env("RUNNER_ENVIRONMENT", "github-hosted")
     .spawn()
     .unwrap();
     let outcome = std::panic::catch_unwind(|| {

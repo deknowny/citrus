@@ -163,6 +163,9 @@ host and managed Docker stores. Override per-kind budgets with
 `CITRUS_CACHE_BAZEL_GIB`, or `CITRUS_CACHE_DOCKER_GIB`. The free-space floor
 also lets the Mac agent archive and retire idle orphaned iOS output bases.
 Mounted volumes and held slot caches stay available until their owners finish.
+The agent’s hourly Docker maintenance prunes dangling images older than 24
+hours. On Docker Desktop it also runs `fstrim` to return unused VM blocks to
+macOS.
 
 On macOS, use `citrus cache ios-run -- citrus lane run mac-xcode -- <command>`
 to run from a stable pool slot. Keep artifact installation and publishing

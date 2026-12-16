@@ -675,6 +675,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
             w.lane == "heavy" && w.started.is_none() && w.ended.is_none() && w.enqueued <= t
         }) && c.disk_free < sched::HEAVY_DISK_GIB;
         let view = AgentView {
+            resource_budget: false,
             mac: true,
             cpus: c.cpus,
             slots: c.slots,
