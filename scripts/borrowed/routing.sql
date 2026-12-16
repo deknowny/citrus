@@ -125,7 +125,11 @@ begin
         and (j.check_name not in ('build-android','android-apk') or busy=0)
         and not exists(select from citrus.jobs a where a.agent='macbook' and a.state='claimed'
               and a.check_name in ('build-android','android-apk'))
-      order by r.priority desc, (j.check_name in ('build-android','android-apk')) desc, ('borrowed'=any(j.requires)) desc,
+      -- 16.12 day: within a priority the MacBook's few slots go to Rust, database and Android
+      -- work first; a light docs/contract check (label borrowed) returns to Home after the
+      -- 90 s reservation instead of holding a MacBook slot while Home compiles.
+      order by r.priority desc, (j.check_name in ('build-android','android-apk')) desc, (x.label<>'borrowed') desc,
+        ('borrowed'=any(j.requires)) desc,
         (j.resource_class='cargo') desc nulls last,r.created,j.check_name limit 1 for update of j skip locked;
     if not found then return null; end if;
     insert into borrowed.inputs(run,check_name,files,argv,ticket,worker_slot,last_beat)
@@ -227,6 +231,9 @@ select repo, check_name, label from
     ('telenok.server','postgres-native'),('backend.db-native','postgres-native'),
     ('userbot.db-native','postgres-native'),('migrations.indexes-db','postgres-native'),
     ('userbot.release-db','postgres-native'),('mt3s.campaign-progress-native','postgres-native'),
-    ('docs.lint','borrowed'),('docs.links','borrowed')
+    ('docs.lint','borrowed'),('docs.links','borrowed'),
+    -- 16.12 day: pass under the sandbox's system Python 3.9 or run only Citrus itself.
+    ('docs.features','borrowed'),('citrus.plan-tests','borrowed'),('citrus.config','borrowed'),
+    ('ci.test-db-service-limit','borrowed')
   ) v(check_name,label)
 on conflict do nothing;
