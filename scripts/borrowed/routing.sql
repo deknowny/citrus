@@ -125,6 +125,13 @@ begin
         and (j.check_name not in ('build-android','android-apk') or busy=0)
         and not exists(select from citrus.jobs a where a.agent='macbook' and a.state='claimed'
               and a.check_name in ('build-android','android-apk'))
+        -- 16.12 day (lead): an Android build of a higher priority drains the MacBook — nothing
+        -- else starts while it waits for the idle MacBook it needs.
+        and (j.check_name in ('build-android','android-apk') or not exists(
+              select from borrowed.offers ao join citrus.jobs aj using(run,check_name)
+              join citrus.runs ar on ar.id=aj.run
+              where aj.state='queued' and ar.state='open' and ar.priority>r.priority
+                and aj.check_name in ('build-android','android-apk')))
       -- 16.12 day: within a priority the MacBook's few slots go to Rust, database and Android
       -- work first; a light docs/contract check (label borrowed) returns to Home after the
       -- 90 s reservation instead of holding a MacBook slot while Home compiles.
