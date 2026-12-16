@@ -27,6 +27,42 @@ echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
+# Offline Cargo inputs Home stages beside a Garvis snapshot (stage-native.py, 16.12):
+# the hRust Git dependency of Cargo.lock and two registry crates newer than the
+# toolchain's cargo.tar. Each blob is bound to its checksum here; without them every
+# Garvis Rust check failed with "can't checkout hrust.git: offline mode".
+if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
+    hrust=$(sed -n 's|^source = "git+https://github.com/deknowny/hrust.git?rev=\([0-9a-f]\{40\}\)#\1"$|\1|p' Cargo.lock | head -1)
+    case "$hrust" in
+        1b2d0fed8f29961e336babfa302d887c35560f77)
+            seed=355ab56434319b033a29509f833a5f7279c04cff
+            sum=4baac7c952933c7d450dc575ae485616b2c11ef0a610c770091890da68c03045 ;;
+        8392dc311776ea435f080b1a0e1cc0aa48d99952)
+            seed=055f60c6d0b926953f0fbb9167f8d0d73b77e55d
+            sum=419e7c6b72da7b913102542a3d0cd7b45872304dfaeb24317025f430d230d48d ;;
+        *) seed= ;;
+    esac
+    if [ -n "$seed" ] && git cat-file -e "$seed" 2>/dev/null; then
+        echo "stage offline hRust $hrust" >&2
+        db="$CARGO_HOME/git/db/hrust-99ec3f89f559a0b5"
+        [ -d "$db" ] || git init -q --bare "$db"
+        if ! git -C "$db" cat-file -e "$hrust^{commit}" 2>/dev/null; then
+            git cat-file blob "$seed" >"$work/hrust.pack"
+            (cd "$work"; echo "$sum  hrust.pack" | shasum -a 256 -c - >/dev/null)
+            git -C "$db" index-pack --stdin <"$work/hrust.pack" >/dev/null
+            echo "$hrust" >>"$db/shallow"
+            git -C "$db" update-ref refs/heads/citrus-offline "$hrust"
+        fi
+    fi
+    overlay=60bce7c152bad911fa399a36556a86cef975374a
+    if git cat-file -e "$overlay" 2>/dev/null; then
+        echo "stage offline registry overlay" >&2
+        git cat-file blob "$overlay" >"$work/overlay.tgz"
+        (cd "$work"; echo 'ba183455cdee8b9422d8663a5e3646ea420a7f3998f415cedd4ac38fbb828bf2  overlay.tgz' | shasum -a 256 -c - >/dev/null)
+        mkdir -p "$CARGO_HOME/registry"
+        tar -xzf "$work/overlay.tgz" -C "$CARGO_HOME/registry"
+    fi
+fi
 # Exact, read-only host-tool probes. No build flags, credentials, signing
 # or device access are inherited from the project or the invoking account.
 if [[ "$target" == docs.macbook-xcode-* ]]; then
