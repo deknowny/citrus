@@ -35,10 +35,8 @@ pub const AGED_CAP: i32 = MERGE_QUEUE - 1;
 pub const LANE_WAIT_LIMIT_SECONDS: f64 = 4.0 * 3600.0;
 /// The heavy lane's time limit when the project sets none (seconds).
 pub const HEAVY_TTL_SECONDS: u64 = 3600;
-/// The free space the heavy lane needs (GiB). The agent trims caches from
-/// [`TRIM_BELOW_GIB`] down, above its own floor, so heavy never waits for space
-/// nobody frees (13.12: 24 GiB free, heavy waiting, agent floor 22).
-pub const HEAVY_DISK_GIB: u64 = 28;
+/// Free space the heavy lane needs on local volumes (GiB).
+pub const HEAVY_DISK_GIB: u64 = 16;
 pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
 /// Branches merged into one batch at most.
 pub const BATCH_CAP: usize = 8;

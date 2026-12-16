@@ -452,17 +452,18 @@ fn b08_an_owner_build_never_expires() {
 fn b09_heavy_short_of_disk_trims_and_says_so() {
     let mut c = case(
         "B09",
-        "25 GiB free: above the agent floor (22), below heavy's 28",
+        "15 GiB free: above a custom agent floor (14), below heavy's 16",
     );
     c.horizon = 10 * MIN;
-    c.disk_free = 25;
+    c.disk_free = 15;
+    c.agent_floor = 14;
     c.waiters
         .push(waiter("build", "heavy", 0, "cargo", 0, 5 * MIN));
     c.jobs.push(job("cargo", "cargo", 10, 0, 2 * MIN));
     check(
         c,
         |o| o.statuses.first().cloned().unwrap_or("—".into()),
-        |o| o.said("heavy lane needs 28 GiB"),
+        |o| o.said("heavy lane needs 16 GiB"),
     );
 }
 
@@ -1013,9 +1014,10 @@ fn d03_enough_disk_runs() {
 fn d04_heavy_short_of_disk_while_the_pool_runs() {
     let mut c = case(
         "D04",
-        "26 GiB: heavy waits, the pool trims and keeps running",
+        "15 GiB: heavy waits, the pool trims and keeps running",
     );
-    c.disk_free = 26;
+    c.disk_free = 15;
+    c.agent_floor = 14;
     c.horizon = 20 * MIN;
     c.waiters
         .push(waiter("heavy", "heavy", 0, "cargo", 0, 5 * MIN));
@@ -1035,12 +1037,13 @@ fn d04_heavy_short_of_disk_while_the_pool_runs() {
 
 #[test]
 fn d05_cleanup_starts_above_the_heavy_threshold() {
-    // 13.12: 24 GiB free, heavy (28) waiting, the agent (floor 22) did nothing.
+    // Start trimming before heavy work hits the disk floor.
     let mut c = case(
         "D05",
-        "30 GiB free, no heavy waiter yet: the agent trims ahead",
+        "18 GiB free, no heavy waiter yet: the agent trims ahead",
     );
-    c.disk_free = 30;
+    c.disk_free = 18;
+    c.agent_floor = 16;
     c.horizon = 5 * MIN;
     c.jobs = vec![job("cargo", "cargo", 10, 0, 2 * MIN)];
     check(

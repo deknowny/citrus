@@ -276,7 +276,7 @@ project and shares one priority queue across worktrees. After 30 minutes,
 agent checks and integrations join owner builds in arrival order within
 `heavy`. Releases and merge batches stay ahead. The original priority still
 applies across lanes when acquiring the iOS lock. On macOS it holds the
-iOS build lock and needs 28 GiB free on the working and home volumes.
+iOS build lock and needs 16 GiB free on the working and home volumes.
 Checks also need two idle CPUs by one-minute load. A release skips the CPU
 test and defers new checks in the pool and other Mac lanes. Running commands
 finish normally.

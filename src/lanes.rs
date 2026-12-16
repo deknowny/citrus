@@ -865,7 +865,11 @@ fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
         }
     }
 
-    let disk_gib = if github_hosted { 8 } else { 28 };
+    let disk_gib = if github_hosted {
+        8
+    } else {
+        crate::sched::HEAVY_DISK_GIB
+    };
     if [cwd, home().as_path()]
         .into_iter()
         .any(|path| !crate::disk::free_bytes(path).is_some_and(|free| free >= (disk_gib << 30)))
@@ -873,7 +877,7 @@ fn heavy_headroom(cwd: &Path, priority: i32) -> Option<&'static str> {
         return Some(if github_hosted {
             "disk headroom (needs 8 GiB free on the GitHub-hosted runner)"
         } else {
-            "disk headroom (needs 28 GiB free on the worktree and home volumes)"
+            "disk headroom (needs 16 GiB free on the worktree and home volumes)"
         });
     }
     None
