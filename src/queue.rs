@@ -1064,9 +1064,47 @@ fn finish_landed(context: &Context, entry: &QueueEntry, commit: &str, note: &str
     } else {
         "releasing"
     };
-    store.queue_move(&entry.id, &["queued", "checking"], state, note)?;
+    if store.queue_move(&entry.id, &["queued", "checking"], state, note)? {
+        wake_worktree_cleanup(&context.repo.common);
+    }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+fn wake_worktree_cleanup(common: &Path) {
+    const JOB: &str = "local.machome.citrus-space-reclaim";
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let code = home.join("Code");
+    let managed = ["garvis", "telenok", "telenok-fork", "citrus"]
+        .iter()
+        .any(|repo| common == code.join(repo).join(".git"));
+    if !managed
+        || !home
+            .join(format!("Library/LaunchAgents/{JOB}.plist"))
+            .is_file()
+    {
+        return;
+    }
+    let uid = unsafe { libc::getuid() };
+    // launchd coalesces requests while the sweeper is running. Leave its own
+    // lane, age checks and hourly retry in charge of all removals.
+    let result = Command::new("/bin/launchctl")
+        .args(["kickstart", &format!("gui/{uid}/{JOB}")])
+        .output();
+    match result {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => log(&format!(
+            "worktree cleanup wake: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => log(&format!("worktree cleanup wake: {error}")),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wake_worktree_cleanup(_: &Path) {}
 
 /// Check the merged batch in `tree` against `tip`, reusing what is proven; the images of
 /// `units` at `head` build beside the checks (`prebuild_poll`).

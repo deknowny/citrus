@@ -1,0 +1,34 @@
+mod postgres;
+
+fn main() -> Result<(), String> {
+    let suite = postgres::env("CITRUS_SELF_TEST_SUITE")?;
+    let borrowed = postgres::env("CITRUS_POOL_RUN")?.starts_with("borrow-");
+    let url = if borrowed {
+        postgres::env("CITRUS_TEST_STATE")?
+    } else {
+        postgres::env("CITRUS_POSTGRES_URL")?
+    };
+    assert!(!url.is_empty(), "start this suite with citrus postgres");
+    let (state_var, flags) = if suite == "test" {
+        ("CITRUS_TEST_STATE", vec!["--bins", "--test", "cli", "--test", "agent_shims"])
+    } else {
+        assert!(suite == "pool", "unknown suite: {}", suite);
+        ("CITRUS_TEST_POOL", vec!["--test", "pool"])
+    };
+    let mut argv = vec![
+        "sh".to_string(), "-c".to_string(),
+        "if [ \"$(ulimit -Sn)\" != unlimited ] && [ \"$(ulimit -Sn)\" -lt 4096 ]; then ulimit -Sn 4096 || exit; fi; exec \"$@\"".to_string(),
+        "citrus-test-limit".to_string(),
+        "env".to_string(), format!("{state_var}={url}"),
+        "CITRUS_BIN=".to_string(), "CITRUS_NO_PIN=1".to_string(),
+        "DOCKER_HOST=unix:///nonexistent".to_string(),
+    ];
+    argv.extend(vec!["cargo".to_string(), "test".to_string(), "--locked".to_string()]);
+    for flag in flags {
+        argv.push(flag.to_string());
+    }
+    if suite == "pool" && borrowed {
+        argv.extend(vec!["--".to_string(), "--nocapture".to_string()]);
+    }
+    ci::run_logged(argv, 1500)
+}

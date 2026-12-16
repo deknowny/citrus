@@ -2720,9 +2720,9 @@ mod tests {
 
     /// A child forked by another test holds a copy of a just-dropped lock
     /// until it execs: give the lease a moment to come free.
-    fn lease_soon() -> Option<File> {
+    fn lease_soon(claim: impl Fn() -> Option<File>) -> Option<File> {
         for _ in 0..50 {
-            if let Some(lease) = mac_lease() {
+            if let Some(lease) = claim() {
                 return Some(lease);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -2734,23 +2734,23 @@ mod tests {
     fn mac_exclusion_lasts_until_the_owner_leaves() {
         let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         isolate();
-        let lease = lease_soon().unwrap();
+        let lease = lease_soon(mac_lease).unwrap();
         assert!(mac_lease().is_none());
         drop(lease);
-        assert!(lease_soon().is_some());
+        assert!(lease_soon(mac_lease).is_some());
     }
 
     #[test]
     fn exclusive_mac_lane_and_pool_claims_cannot_overlap() {
         let _one = MAC_LEASE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         isolate();
-        let claim = mac_pool_claim().unwrap();
+        let claim = lease_soon(mac_pool_claim).unwrap();
         assert!(mac_claim_lock(libc::LOCK_EX).is_none());
         drop(claim);
-        let release = mac_claim_lock(libc::LOCK_EX).unwrap();
+        let release = lease_soon(|| mac_claim_lock(libc::LOCK_EX)).unwrap();
         assert!(mac_pool_claim().is_none());
         drop(release);
-        assert!(mac_pool_claim().is_some());
+        assert!(lease_soon(mac_pool_claim).is_some());
     }
 
     #[test]
@@ -2796,7 +2796,7 @@ mod tests {
         // The lease is held: nobody else takes it.
         assert!(mac_lease().is_none());
         drop(lease);
-        assert!(lease_soon().is_some());
+        assert!(lease_soon(mac_lease).is_some());
     }
 
     #[test]
