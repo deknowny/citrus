@@ -77,10 +77,15 @@ individual checks. Shared inputs, changes spanning several tests and new paths
 inside the suite scope select the full check. Declare shared inputs for each
 individual check as well so its result fingerprint includes them.
 
-The CLI test `selects_a_rust_test_for_its_fixture_with_a_full_suite_fallback`
-compares full and selective executions against the same Rust harness, including
-a regression detected by both. Use the full suite when the test-to-input map
-is incomplete or its scope is unknown. Cargo's lock graph identifies package
+The CLI fixture first runs the full Rust suite and records each test's file
+reads through a shared helper. It generates individual checks from those
+records, then compares full and selective runs on the same edits. A read
+through a helper contributes a dependency, and a shared or newly added input
+selects the full suite.
+
+The fixture controls every runtime file read. For other suites, use the full
+suite until an observer can account for the relevant reads, including those
+that only occur on other execution paths. Cargo's lock graph identifies package
 dependencies and provides no mapping from files to Rust test functions.
 
 ## 4. Conditions

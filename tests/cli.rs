@@ -5067,31 +5067,24 @@ fn main() -> Result<(), String> {
 
 #[test]
 fn selects_a_rust_test_for_its_fixture_with_a_full_suite_fallback() {
-    let project = Project::hrs(
-        r#"
+    const CONFIG: &str = r#"
 fn main() -> Result<(), String> {
     let suite = ci::group("suite")?;
     ci::paths(suite, vec!["fixtures/**".to_string(), "cases.rs".to_string()])?;
 
-    let accounts = ci::check("accounts")?;
-    ci::in_group(accounts, suite)?;
-    ci::paths(accounts, vec!["fixtures/accounts.txt".to_string()])?;
-    ci::reads(accounts, vec!["fixtures/shared.txt".to_string(), "cases.rs".to_string()])?;
-    ci::command(accounts, ".scratch/cases --exact accounts")?;
-
-    let orders = ci::check("orders")?;
-    ci::in_group(orders, suite)?;
-    ci::paths(orders, vec!["fixtures/orders.txt".to_string()])?;
-    ci::reads(orders, vec!["fixtures/shared.txt".to_string(), "cases.rs".to_string()])?;
-    ci::command(orders, ".scratch/cases --exact orders")?;
+    INDIVIDUAL_CHECKS
 
     let all = ci::check("all")?;
     ci::in_group(all, suite)?;
-    ci::replaces(all, vec!["accounts".to_string(), "orders".to_string()])?;
+    REPLACEMENTS
     ci::command(all, ".scratch/cases --test-threads=1")?;
     Ok(())
 }
-"#,
+"#;
+    let project = Project::hrs(
+        &CONFIG
+            .replace("INDIVIDUAL_CHECKS", "")
+            .replace("REPLACEMENTS", ""),
     );
     project.write(
         "cases.rs",
@@ -5101,10 +5094,25 @@ fn verify(name: &str) {
     let mut trace = fs::OpenOptions::new().create(true).append(true)
         .open(".scratch/test-names").unwrap();
     writeln!(trace, "{name}").unwrap();
-    let expected = fs::read_to_string("fixtures/shared.txt").unwrap();
-    let actual = fs::read_to_string(format!("fixtures/{name}.txt")).unwrap();
+    let expected = read(name, "fixtures/shared.txt");
+    let actual = read(name, &format!("fixtures/{name}.txt"));
+    if name == "accounts" {
+        assert_eq!(actual.trim(), account_policy(name).trim());
+    }
     assert_eq!(actual.trim(), expected.trim());
 }
+
+// All runtime fixture reads in this binary are instrumented here.
+fn read(test: &str, path: &str) -> String {
+    use std::{fs, io::Write};
+    let text = fs::read_to_string(path).unwrap();
+    let mut trace = fs::OpenOptions::new().create(true).append(true)
+        .open(".scratch/test-inputs").unwrap();
+    writeln!(trace, "{test} {path}").unwrap();
+    text
+}
+
+fn account_policy(test: &str) -> String { read(test, "fixtures/policy.txt") }
 
 #[test]
 fn accounts() { verify("accounts"); }
@@ -5113,7 +5121,7 @@ fn accounts() { verify("accounts"); }
 fn orders() { verify("orders"); }
 "#,
     );
-    for name in ["accounts", "orders", "shared"] {
+    for name in ["accounts", "orders", "shared", "policy"] {
         project.write(&format!("fixtures/{name}.txt"), "valid\n");
     }
     project.commit("Rust tests and their dependencies");
@@ -5133,6 +5141,7 @@ fn orders() { verify("orders"); }
         let trace = project.root().join(".scratch/test-names");
         fs::write(&trace, "").unwrap();
         let args = [&["run", "--force"][..], selection].concat();
+        let started = Instant::now();
         let (result, code) = project.json(&args);
         assert_eq!(code == 0, succeeds, "{result}");
         assert_eq!(
@@ -5141,13 +5150,77 @@ fn orders() { verify("orders"); }
             "{result}"
         );
         assert_eq!(fs::read_to_string(trace).unwrap(), tests, "{result}");
+        started.elapsed()
     };
+    run(&["suite.all"], "suite.all", "accounts\norders\n", true);
+
+    let observed = fs::read_to_string(project.root().join(".scratch/test-inputs")).unwrap();
+    let inputs = |test: &str| {
+        observed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(owner, _)| *owner == test)
+            .map(|(_, path)| path)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let accounts = inputs("accounts");
+    let orders = inputs("orders");
+    assert_eq!(
+        accounts,
+        [
+            "fixtures/accounts.txt",
+            "fixtures/policy.txt",
+            "fixtures/shared.txt"
+        ]
+        .into()
+    );
+    assert_eq!(
+        orders,
+        ["fixtures/orders.txt", "fixtures/shared.txt"].into()
+    );
+    let mut checks = String::new();
+    for (name, reads, other) in [
+        ("accounts", &accounts, &orders),
+        ("orders", &orders, &accounts),
+    ] {
+        let literals = |paths: Vec<&str>| {
+            paths
+                .into_iter()
+                .map(|path| format!("{path:?}.to_string()"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let paths = literals(reads.difference(other).copied().collect());
+        let reads = literals(reads.iter().copied().chain(["cases.rs"]).collect());
+        checks.push_str(&format!(
+            r#"
+    let {name} = ci::check("{name}")?;
+    ci::in_group({name}, suite)?;
+    ci::paths({name}, vec![{paths}])?;
+    ci::reads({name}, vec![{reads}])?;
+    ci::command({name}, ".scratch/cases --exact {name}")?;
+"#
+        ));
+    }
+    let replacements = r#"ci::replaces(all, vec!["accounts".to_string(), "orders".to_string()])?;"#;
+    project.write(
+        "citrus.hrs",
+        &CONFIG
+            .replace("INDIVIDUAL_CHECKS", &checks)
+            .replace("REPLACEMENTS", replacements),
+    );
+    project.commit("configure the recorded test dependencies");
+
+    project.write("fixtures/policy.txt", "valid \n");
+    project.commit("change a transitive fixture input");
+    run(&["--base", "HEAD~1"], "suite.accounts", "accounts\n", true);
     run(&["suite.all"], "suite.all", "accounts\norders\n", true);
 
     project.write("fixtures/accounts.txt", " valid\n");
     project.commit("change only the accounts fixture");
-    run(&["--base", "HEAD~1"], "suite.accounts", "accounts\n", true);
-    run(&["suite.all"], "suite.all", "accounts\norders\n", true);
+    let selective = run(&["--base", "HEAD~1"], "suite.accounts", "accounts\n", true);
+    let full = run(&["suite.all"], "suite.all", "accounts\norders\n", true);
+    eprintln!("same accounts edit: 1 test in {selective:?}, 2 tests in {full:?}");
 
     project.write("fixtures/accounts.txt", "broken\n");
     project.commit("introduce an accounts regression");
