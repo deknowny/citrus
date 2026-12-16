@@ -1207,6 +1207,9 @@ check second {{ run!("sleep 3")?; }}
         ],
     )
     .env("CITRUS_LANES_DIR", work.path().join("lanes"))
+    // This fixture exercises the unclassified lock handoff used on hosted runners.
+    .env("GITHUB_ACTIONS", "true")
+    .env("RUNNER_ENVIRONMENT", "github-hosted")
     .spawn()
     .unwrap();
     let outcome = std::panic::catch_unwind(|| {
