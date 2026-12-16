@@ -51,3 +51,17 @@ checks needing Python 3.11 (`tomllib`; the sandbox has only the system 3.9).
   an 800 MB APK pack the delete took 8 s, every MacBook `report_slot` waiting on that lock hit
   the 5 s statement timeout of `citrus_borrowed`, and the running checks were returned to the
   queue (`prepare database-error`, `executor return`). The pack delete now runs outside the lock.
+
+16.12 evening: `mthell.unit` and `mthell.relay-unit` went to Mac Home (load 11) while the
+MacBook was ready at load 0.1. Causes and fixes:
+
+- Home claims a new job 0.1–0.3 s after its insert; the stager offers a MacBook pack only on
+  its next 30 s pass, so `prefer_native` never saw these jobs queued. The trigger
+  `borrowed_hold_new` (`routing.sql`) now reserves an admitted cargo/heavy job for a free
+  MacBook slot at insert, for 150 s; `prefer_native` releases it as before, and the stager
+  releases it at once when it cannot build the pack.
+- A branch pinned Git dependencies (`zray`, `rock`, `claude-browser-tls`); `mthell.unit`
+  failed offline on the MacBook ("can't checkout … offline mode"), Home passed it, and the
+  admission was revoked. Home now packs each such commit from its own Cargo git database
+  under the tag `citrus-git-overlay`; `native.sh` (generation 1797441791941) loads it into
+  `$CARGO_HOME/git/db` after checking that `Cargo.lock` pins that commit.
