@@ -280,7 +280,7 @@ pub(super) fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             &["fetch", "--quiet", "--", "origin", &base_ref, &pr_ref],
         )?;
 
-        let tree = tree_at(context, "queue", tip)?;
+        let tree = tree_at(context, "queue-pr", tip)?;
         if git_in(&tree, &["merge", "--no-edit", "--quiet", &entry.commit]).is_err() {
             let _ = git_in(&tree, &["merge", "--abort"]);
             context.store.queue_move(
@@ -292,21 +292,15 @@ pub(super) fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             return Ok(());
         }
         let head = git_in(&tree, &["rev-parse", "HEAD"])?;
+        let entries = std::slice::from_ref(entry);
+        let batch = super::SavedBatch::new(tip, head, entries);
         github.status(
             &entry.commit,
             CHECK_CONTEXT,
             "pending",
             "Citrus проверяет результат слияния",
         )?;
-        let outcome = match check(
-            context,
-            &tree,
-            tip,
-            &head,
-            &[],
-            std::slice::from_ref(entry),
-            None,
-        ) {
+        let outcome = match check(context, None, &tree, &batch, &[], entries, None) {
             Ok(outcome) => outcome,
             Err(error) => {
                 let _ = github.status(
