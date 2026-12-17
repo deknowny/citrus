@@ -1098,8 +1098,9 @@ fn run_at_priority(request: &Request) -> Result<i32> {
     // Wait for the turn.
     let mut said = false;
     let mut legacy: Option<File> = None;
-    // An owner build, the merge queue, a release or a heavy waiter that aged
-    // past half an hour, first in its lane, holds the pool's turn on the Mac lease: the pool agent takes no new lease (its next
+    // An owner build, the merge queue, a release or any Mac waiter that aged
+    // past half an hour (17.12: mac-sim waited 98 min behind back-to-back
+    // mac-xcode builds), first in its lane, holds the pool's turn on the Mac lease: the pool agent takes no new lease (its next
     // Docker batch waits) and the lease comes here when the current holder
     // ends (13.12: back-to-back pool Docker batches held a merge-queue run in
     // heavy for 35 minutes).
@@ -1186,8 +1187,8 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             gate = crate::sched::lane_gate(&view);
             if gate == crate::sched::Gate::Go {
                 if lease_turn.is_none()
-                    && (priority >= OWNER_BUILD
-                        || (request.lane == "heavy" && now() - enqueued >= 1800.0))
+                    && request.lane != "heavy"
+                    && (priority >= OWNER_BUILD || now() - enqueued >= 1800.0)
                 {
                     lease_turn = take_lease_turn();
                 }
