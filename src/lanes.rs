@@ -1124,6 +1124,28 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         let release_reserved = mac
             && ((priority < RELEASE && release_waiting(request.lane)?)
                 || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
+        // Starvation guard between the exclusive Mac lanes (18.12: mac-xcode
+        // waited over an hour while mac-sim handed its lease from one agent
+        // check to the next): a waiter yields to one in the other lane that
+        // waited 20 minutes and queued before it.
+        let other = match request.lane {
+            "mac-sim" => Some("mac-xcode"),
+            "mac-xcode" => Some("mac-sim"),
+            _ => None,
+        };
+        let yield_to = match other {
+            Some(other) if mac => entries(other)?
+                .iter()
+                .any(|e| {
+                    e.started.is_none()
+                        && e.enqueued < enqueued
+                        && now() - e.enqueued >= 1200.0
+                        && !e.note.starts_with("waiting for ")
+                        && !e.note.starts_with("delivery queue unavailable")
+                })
+                .then(|| format!("yields to a {other} waiter past 20 min")),
+            _ => None,
+        };
         // Only an Xcode waiter that could take the Mac now holds heavy back;
         // one waiting for the delivery queue would hold it for hours (14.12).
         let owner_waiting = gate_heavy
@@ -1162,7 +1184,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             class: command_class.to_owned(),
             first,
             release_waiting_elsewhere: release_reserved,
-            backlog: backlog.clone(),
+            backlog: backlog.clone().or(yield_to),
             memory_blocked: None,
             cpu_short: false,
             disk_short: false,
@@ -1194,7 +1216,7 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             if gate == crate::sched::Gate::Go {
                 if lease_turn.is_none()
                     && request.lane != "heavy"
-                    && (priority >= OWNER_BUILD || now() - enqueued >= 1800.0)
+                    && (priority >= OWNER_BUILD || now() - enqueued >= 1200.0)
                 {
                     lease_turn = take_lease_turn();
                 }
