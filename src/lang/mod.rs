@@ -158,7 +158,35 @@ pub fn is_v2(text: &str) -> bool {
 
 fn read(root: &Path, relative: &str, revision: Option<&str>) -> Option<String> {
     match revision {
-        None => std::fs::read_to_string(root.join(relative)).ok(),
+        // A path outside the sparse checkout is listed but absent on disk:
+        // its index copy is the source (17.12: a release from a fresh sparse
+        // worktree missed crates/clyer).
+        None => std::fs::read_to_string(root.join(relative)).ok().or_else(|| {
+            if root.join(relative).exists() {
+                return None;
+            }
+            // Only a skip-worktree entry (`S`): a file deleted in the
+            // worktree stays absent.
+            let flags = crate::repo::git()
+                .arg("-C")
+                .arg(root)
+                .args(["ls-files", "-v", "--", relative])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            if !flags.stdout.starts_with(b"S ") {
+                return None;
+            }
+            crate::repo::git()
+                .arg("-C")
+                .arg(root)
+                .args(["show", &format!(":{relative}")])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        }),
         Some(revision) => crate::repo::git()
             .arg("-C")
             .arg(root)
@@ -326,4 +354,41 @@ pub(crate) fn find_body<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn read_takes_the_index_copy_outside_the_sparse_checkout() {
+        let dir = std::env::temp_dir().join(format!("citrus-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/a")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        std::fs::write(dir.join("docs/x.md"), "x\n").unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        git(&dir, &["sparse-checkout", "set", "--no-cone", "/*", "!/*/", "/docs/"]);
+        assert!(!dir.join("crates/a/Cargo.toml").exists());
+        let text = super::read(&dir, "crates/a/Cargo.toml", None).unwrap();
+        assert!(text.contains("name = \"a\""));
+        // A file deleted in a full checkout stays absent.
+        std::fs::remove_file(dir.join("docs/x.md")).unwrap();
+        assert_eq!(super::read(&dir, "docs/x.md", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
