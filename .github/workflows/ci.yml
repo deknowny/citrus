@@ -14,6 +14,10 @@ on:
         description: SHA-256 of the Mac export approved by the dispatcher
         type: string
         required: true
+      mac_signed:
+        description: Require a signed MacHome PASS receipt
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,7 +56,9 @@ jobs:
             CITRUS_STATE="$CITRUS_TEST_STATE" target/debug/citrus test
           '
       - name: Verify the CAS transport policy
-        run: python3 scripts/test-cas-actions.py
+        run: |
+          python3 -I scripts/test-cas-actions.py
+          python3 -I scripts/test-cas-receipts.py
       - uses: actions/setup-python@v6
         if: runner.os == 'macOS'
         with:
@@ -62,11 +68,17 @@ jobs:
         env:
           MAC_BLOB: ${{ inputs.mac_blob }}
           MAC_DIGEST: ${{ inputs.mac_digest }}
+          MAC_SIGNED: ${{ inputs.mac_signed }}
+          CITRUS_MAC_RECEIPT_KEY: ${{ vars.CITRUS_MAC_RECEIPT_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: |
           extra=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
-            pin=$(python3 scripts/cas-actions.py receive "$MAC_BLOB" "$MAC_DIGEST" "$RUNNER_TEMP/from-mac")
+            verify=()
+            if [[ "$MAC_SIGNED" == true ]]; then
+              verify=(--signed-commit "$GITHUB_SHA")
+            fi
+            pin=$(python3 -I scripts/cas-actions.py receive "$MAC_BLOB" "$MAC_DIGEST" "$RUNNER_TEMP/from-mac" "${verify[@]}")
             extra=(--remote "$RUNNER_TEMP/from-mac" --pin "$pin")
           fi
           unset GH_TOKEN
@@ -105,3 +117,28 @@ jobs:
             export CITRUS_TEST_POOL="$CITRUS_POSTGRES_URL"
             cargo test --locked --test pool -- --test-threads 1
           '
+
+  attest-cas:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'deknowny/citrus'
+    needs: [check, pool]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: citrus-cas-macos
+          path: ${{ runner.temp }}/cas
+      - run: python3 -I scripts/cas-actions.py actions-receipt "$RUNNER_TEMP/cas" "$RUNNER_TEMP/receipt.json"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/receipt.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: citrus-cas-macos-receipt
+          path: ${{ runner.temp }}/receipt.json
+          retention-days: 1
+          if-no-files-found: error

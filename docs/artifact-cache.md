@@ -102,3 +102,37 @@ a remote hit when requested, so a failed exchange is visible. Its payload
 measurement counts distinct APFS clone IDs across identical unmodified outputs
 and the stored blob. It excludes inputs, filesystem metadata, transfer time,
 and unrelated build directories. Run benchmarks on Mac Home through the heavy lane.
+
+### Signed public fixture receipts
+
+The optional signed transport binds PASS to the fixture scope, producer,
+source commit, run, issuance time, CAS key and manifest digest. Verification
+rejects receipts older than 24 hours and receipts dated in the future. Citrus
+still verifies the pinned manifest and the blobs when restoring the output.
+
+On a successful push to main, the separate `attest-cas` job signs the receipt
+using GitHub Actions artifact attestations after the check and pool jobs pass.
+Use `download --signed` with an authenticated GitHub CLI. It requires the
+receipt from the requested run and attempt, checks the attestation against
+`deknowny/citrus/.github/workflows/ci.yml@refs/heads/main` and the run's source
+commit, and rejects attestations from self-hosted runners.
+
+```sh
+pin=$(python3 -I scripts/cas-actions.py download "$RUN" /tmp/from-actions --signed)
+python3 -I scripts/bench-cas.py "$CITRUS" --remote /tmp/from-actions --pin "$pin"
+```
+
+For Mac Home, configure the repository variable `CITRUS_MAC_RECEIPT_KEY` with
+the approved `ssh-ed25519 BASE64` public key. Keep the corresponding private
+key on the producer. After the public fixture benchmark passes, the producer
+can explicitly sign that export for the main commit that generated it.
+
+```sh
+python3 -I scripts/cas-actions.py dispatch-public /tmp/from-mac \
+  --sign-key "$MAC_RECEIPT_SIGNING_KEY" --commit "$FIXTURE_COMMIT"
+```
+
+The dispatch workflow checks the signature with that pinned key and requires
+the same commit before using the export. A signed dispatch succeeds only if
+the benchmark restores a remote hit. The legacy transport remains available
+for measurements made without a producer receipt.
