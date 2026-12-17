@@ -75,6 +75,16 @@ completed_epoch=<unix seconds>
 ```
 
 A receipt counts only if it is a regular file (not a symlink), owned by the
-current user, not group- or world-writable, and younger than seven days.
-Other tools of a project may write and read the same receipts by following
-this format.
+current user, not group- or world-writable, and younger than seven days. The
+reader also validates that the body has exactly one each of `target`,
+`fingerprint`, `result`, and `completed_epoch`; that the first two match the
+file's requested target and fingerprint; that `result` is exactly `PASS`; and
+that `completed_epoch` is a recent, non-future Unix timestamp. Malformed,
+duplicate, mismatched, expired, or future-dated receipts are ignored.
+
+These checks validate receipt integrity and freshness, not the identity of a
+remote publisher. A service sharing receipts between Mac and GitHub Actions
+must authenticate publishers and admit only trusted workflows (for example,
+protected `main` builds); file ownership and a passing run alone do not
+establish that trust. Untrusted pull-request jobs must not be able to publish
+receipts consumed by protected builds.

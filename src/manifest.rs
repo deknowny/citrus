@@ -4,8 +4,9 @@
 //! other tools of a project can produce and reuse the same receipts.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -631,18 +632,52 @@ impl Receipts {
 
     pub fn valid(&self, target: &str, fingerprint: &str) -> bool {
         let path = self.path(target, fingerprint);
-        let Ok(info) = fs::symlink_metadata(&path) else {
+        let Ok(mut receipt) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        else {
+            return false;
+        };
+        let Ok(info) = receipt.metadata() else {
             return false;
         };
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
-        if !info.file_type().is_file()
-            || info.uid() != uid
-            || info.permissions().mode() & 0o022 != 0
+        if !info.is_file() || info.uid() != uid || info.permissions().mode() & 0o022 != 0 {
+            return false;
+        }
+        let current = now();
+        if current.saturating_sub(info.mtime().max(0) as u64) >= self.max_age {
+            return false;
+        }
+        let mut contents = String::new();
+        if receipt.read_to_string(&mut contents).is_err() {
+            return false;
+        }
+        let mut fields = BTreeMap::new();
+        for line in contents.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                return false;
+            };
+            if fields.insert(key, value).is_some() {
+                return false;
+            }
+        }
+        if fields.len() != 4
+            || fields.get("target") != Some(&target)
+            || fields.get("fingerprint") != Some(&fingerprint)
+            || fields.get("result") != Some(&"PASS")
         {
             return false;
         }
-        now().saturating_sub(info.mtime().max(0) as u64) < self.max_age
+        let Some(completed) = fields
+            .get("completed_epoch")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        current.saturating_sub(completed) < self.max_age && completed <= current
     }
 
     pub fn write(&self, target: &str, fingerprint: &str) -> Result<()> {
@@ -722,6 +757,80 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn receipt_must_match_its_name_and_record_a_recent_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts {
+            dir: dir.path().to_path_buf(),
+            max_age: 60,
+        };
+        let target = "api.unit";
+        let fingerprint = "a".repeat(64);
+        receipts.write(target, &fingerprint).unwrap();
+        assert!(receipts.valid(target, &fingerprint));
+        assert!(!receipts.valid("web.build", &fingerprint));
+        assert!(!receipts.valid(target, &"b".repeat(64)));
+
+        let path = receipts.path(target, &fingerprint);
+        fs::write(
+            &path,
+            format!(
+                "target={target}\nfingerprint={fingerprint}\nresult=FAIL\ncompleted_epoch={}\n",
+                now()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!receipts.valid(target, &fingerprint));
+    }
+
+    #[test]
+    fn receipt_rejects_duplicate_fields_and_future_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts {
+            dir: dir.path().to_path_buf(),
+            max_age: 60,
+        };
+        let target = "api.unit";
+        let fingerprint = "a".repeat(64);
+        let path = receipts.path(target, &fingerprint);
+        let valid = format!(
+            "target={target}\nfingerprint={fingerprint}\nresult=PASS\ncompleted_epoch={}\n",
+            now()
+        );
+        fs::create_dir_all(&receipts.dir).unwrap();
+        fs::set_permissions(&receipts.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, format!("{valid}result=PASS\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!receipts.valid(target, &fingerprint));
+
+        fs::write(
+            &path,
+            format!(
+                "target={target}\nfingerprint={fingerprint}\nresult=PASS\ncompleted_epoch={}\n",
+                now().saturating_add(3600)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!receipts.valid(target, &fingerprint));
+    }
+
+    #[test]
+    fn receipt_symlinks_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipts = Receipts {
+            dir: dir.path().to_path_buf(),
+            max_age: 60,
+        };
+        let target = "api.unit";
+        let fingerprint = "a".repeat(64);
+        receipts.write(target, &fingerprint).unwrap();
+        let linked = receipts.path("web.build", &fingerprint);
+        std::os::unix::fs::symlink(receipts.path(target, &fingerprint), &linked).unwrap();
+        assert!(!receipts.valid("web.build", &fingerprint));
     }
 
     fn glob(pattern: &str, path: &str) -> bool {
