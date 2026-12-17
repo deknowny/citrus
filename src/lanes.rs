@@ -1178,8 +1178,14 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         if first && mac && gate == crate::sched::Gate::Go {
             view.memory_blocked = crate::admission::blocked(priority);
             if gate_heavy {
+                // Starvation guard (17.12: heavy 0/2 with 8 waiting for hours at
+                // load 27-137 from pool builds and simulators): when no heavy run
+                // is going and the first waiter has waited 20 minutes, it starts
+                // regardless of the CPU gate. Disk still gates.
+                let none_running = !queue.entries.iter().any(|e| e.started.is_some());
                 match heavy_headroom(&here, priority) {
                     Some(why) if why.starts_with("disk") => view.disk_short = true,
+                    Some(_) if none_running && waited >= 1200.0 => {}
                     Some(_) => view.cpu_short = true,
                     None => {}
                 }
