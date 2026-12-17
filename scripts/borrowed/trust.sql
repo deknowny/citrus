@@ -39,16 +39,38 @@ create trigger borrowed_fence_home_retry before update of state on citrus.jobs
 -- A MacBook failure alone does not revoke its admission: the job retries on
 -- machome first. Only a machome PASS of the same run and check proves the
 -- failure was the MacBook's; a machome FAIL is the check's own.
+-- 17.12: one such pair revoked the admission for good, and a single branch with a
+-- dependency the offline MacBook lacked (or a MacBook-side fault) emptied the list,
+-- leaving the MacBook idle beside a full queue. A pair is now a strike; the admission
+-- goes after three strikes of different runs within seven days.
+create table if not exists borrowed.strikes (
+    repo text not null,
+    check_name text not null,
+    run text not null,
+    at timestamptz not null default now(),
+    primary key(repo,check_name,run)
+);
+revoke all on borrowed.strikes from public,citrus_borrowed;
 create or replace function borrowed.revoke_on_home_pass()
 returns trigger language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 declare
     origin text;
+    n int;
 begin
     if not exists(select from borrowed.unreliable u where u.run=new.run
                   and u.check_name=new.check_name and u.retry_on_home) then
         return null;
     end if;
     select repo into origin from citrus.runs where id=new.run;
+    insert into borrowed.strikes(repo,check_name,run) values(origin,new.check_name,new.run)
+        on conflict do nothing;
+    select count(*) into n from borrowed.strikes
+        where repo=origin and check_name=new.check_name and at>now()-interval '7 days';
+    if n<3 then
+        insert into citrus.events(run,agent,line) values(new.run,'machome',
+            'CITRUS_STAGE '||new.check_name||': machome passed after a MacBook failure; strike '||n||'/3, MacBook admission kept');
+        return null;
+    end if;
     delete from borrowed.admissions where repo=origin and check_name=new.check_name;
     update citrus.jobs j set requires=p.original from borrowed.preference p
         join citrus.runs r on r.id=p.run

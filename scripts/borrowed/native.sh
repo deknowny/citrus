@@ -299,6 +299,15 @@ JS
 esac
 export PGHOST="$work/db" PGUSER=postgres PGDATABASE=postgres LC_ALL=C
 echo "stage native PostgreSQL" >&2
+# 17.12: a lease stop kills the job's PostgreSQL without shutdown, and each one left its
+# System V segment behind (macOS kern.sysv.shmmni=32). Once the table filled, every
+# MacBook job failed at initdb with "could not create shared memory segment: No space
+# left on device" and went back to Home. A segment of this user that no process has
+# attached is such a leftover; a live postmaster of another lane keeps its own attached.
+me=$(id -un)
+for id in $(ipcs -m -o 2>/dev/null | awk -v me="$me" '$1=="m" && $5==me && $7=="0" {print $2}'); do
+    ipcrm -m "$id" 2>/dev/null || true
+done
 mkdir "$PGHOST"
 initdb -D "$work/pg" -A trust --no-sync --no-locale -E UTF8 -U postgres >"$work/init.log"
 postgres -D "$work/pg" -h '' -k "$PGHOST" -F >"$work/pg.log" 2>&1 &
