@@ -267,7 +267,9 @@ pub fn policies() -> BTreeMap<String, Policy> {
         "heavy".into(),
         Policy {
             name: "heavy".into(),
-            capacity: 1,
+            // 17.12: two at once; heavy no longer takes the Mac lease, the CPU,
+            // memory and disk headroom gates bound it instead.
+            capacity: 2,
             legacy_lock: if cfg!(target_os = "macos") {
                 known
                     .get("mac-xcode")
@@ -1189,13 +1191,20 @@ fn run_at_priority(request: &Request) -> Result<i32> {
                 {
                     lease_turn = take_lease_turn();
                 }
-                guard = if lease_turn.is_some() {
-                    mac_lease_in_turn()
+                // Only mac-sim and mac-xcode exclude each other (17.12: one b59 gate
+                // in mac-sim held heavy and mac-xcode for over an hour). Heavy runs
+                // beside them, bounded by its headroom gates.
+                if request.lane == "heavy" {
+                    view.mac_lease_free = true;
                 } else {
-                    mac_lease()
-                };
-                view.mac_lease_free = guard.is_some();
-                if guard.is_some()
+                    guard = if lease_turn.is_some() {
+                        mac_lease_in_turn()
+                    } else {
+                        mac_lease()
+                    };
+                    view.mac_lease_free = guard.is_some();
+                }
+                if view.mac_lease_free
                     && let Some(path) = &policy.legacy_lock
                     && (!takes_lock_by_class || xcode_lock_class(command_class))
                 {
