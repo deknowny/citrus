@@ -1305,8 +1305,16 @@ struct Machine {
     cache: PathBuf,
     cargo_target_gib: u64,
     cargo_target_min_free_gib: u64,
+    /// Caps of the slots' Cargo target directories (`--cache-gib`).
+    cache_limits: crate::hygiene::Limits,
     /// SQL `like` patterns of checks this agent never takes.
     decline: Vec<String>,
+}
+
+/// `--cache-gib`: all slot targets together, a third of it for one.
+fn cache_limits(cache_gib: Option<u64>) -> crate::hygiene::Limits {
+    let total = cache_gib.unwrap_or(200).max(10);
+    crate::hygiene::Limits::gib((total / 3).max(5), total)
 }
 
 fn arch() -> &'static str {
@@ -1438,6 +1446,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
         cache: cache_root(),
         cargo_target_gib: options.cargo_target_gib,
         cargo_target_min_free_gib: options.cargo_target_min_free_gib,
+        cache_limits: cache_limits(options.cache_gib),
         decline: options.decline.clone(),
     };
     std::fs::create_dir_all(&machine.cache)?;
@@ -1615,8 +1624,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
     let hygiene = {
         let stop = stop.clone();
         let cache = machine.cache.clone();
-        let total = options.cache_gib.unwrap_or(200).max(10);
-        let limits = crate::hygiene::Limits::gib((total / 3).max(5), total);
+        let limits = machine.cache_limits;
         let name = machine.name.clone();
         let machine_docker = machine.docker;
         std::thread::spawn(move || {
@@ -4060,6 +4068,7 @@ fn execute(
     let mut command;
     let mut repo_cache = short_hash(&run.repo);
     let mut check_targets = None;
+    let mut native_target: Option<PathBuf> = None;
     let mut shared_cargo_lease = None;
     let mut envfile: Option<EnvFile> = None;
     if in_container {
@@ -4246,7 +4255,8 @@ fn execute(
         command.args(&argv[1..]).current_dir(&tree);
         let target = slot.cache("cargo-target");
         std::fs::create_dir_all(&target)?;
-        command.env("CARGO_TARGET_DIR", target);
+        command.env("CARGO_TARGET_DIR", &target);
+        native_target = Some(target);
         // A pool check builds each commit once: incremental sessions only grow
         // the slot's target (a third of a 15 GiB debug target, 16.12). A check
         // that wants them sets CARGO_INCREMENTAL itself.
@@ -4537,6 +4547,19 @@ fn execute(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+    // The slot is still ours and its batch is over: the next batch here may
+    // start at once, so the hourly trim (which skips held slots) cannot be
+    // relied on to bound it.
+    if let Some(target) = &native_target {
+        let (freed, left) = crate::hygiene::fit_target(target, machine.cache_limits.per_target);
+        if freed > (256 << 20) {
+            eprintln!(
+                "citrus agent: slot target trimmed by {} MiB to {} MiB",
+                freed >> 20,
+                left >> 20
+            );
+        }
     }
     if let (Some((image, targets)), Some(lease)) = (check_targets, shared_cargo_lease.as_ref()) {
         trim_check_targets(
@@ -4906,6 +4929,7 @@ mod tests {
             cache: dir.path().to_owned(),
             cargo_target_gib: 0,
             cargo_target_min_free_gib: 0,
+            cache_limits: cache_limits(None),
             decline: Vec::new(),
         };
         let filter = ClaimFilter::default();
