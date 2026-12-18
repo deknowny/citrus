@@ -14,6 +14,7 @@ mod cas;
 mod config;
 mod depinfo;
 mod deploy;
+mod devices;
 mod disk;
 mod dockerfile;
 mod doctor;
@@ -52,6 +53,7 @@ mod tz;
 mod versions;
 mod work;
 mod worktree_cache;
+mod worktrees;
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -446,6 +448,16 @@ enum Command {
         #[command(subcommand)]
         action: Option<PoolAction>,
     },
+    /// Simulators and emulators of the device pool, leased with their lane.
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+    /// Task worktrees: create one, list them, remove finished ones.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
     /// Lanes: queues for a machine's scarce resources (Xcode on the Mac), by priority.
     Lane {
         #[command(subcommand)]
@@ -699,6 +711,112 @@ enum IosAction {
         cache_limit_gib: Option<u64>,
         #[arg(long)]
         jobs: Option<usize>,
+    },
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct DeviceLease {
+    /// iphone, iphone-max, ipad, android, android-31/33/34/35 (`citrus device list`).
+    #[arg(long, default_value = "iphone")]
+    kind: String,
+    /// Devices at once (calls between two devices): their ids in $CITRUS_DEVICE_IDS.
+    #[arg(long, default_value_t = 1)]
+    count: usize,
+    /// Start from this saved state instead of an erased device.
+    #[arg(long)]
+    state: Option<String>,
+    /// After a successful command (or `citrus device release` of a hold), save the device as this state.
+    #[arg(long)]
+    save_state: Option<String>,
+    /// Neither erase nor restore: the device as the last lease left it.
+    #[arg(long, conflicts_with = "state")]
+    keep: bool,
+    /// Lease in this lane instead of the kind's (mac-sim for simulators, android-emu for emulators).
+    #[arg(long)]
+    lane: Option<String>,
+    /// release, merge-queue, owner-build, integrate or agent-check (the default).
+    #[arg(long, default_value = "agent-check")]
+    priority: String,
+    /// What the lane queue shows.
+    #[arg(long)]
+    label: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum DeviceAction {
+    /// Lease devices, run the command with $CITRUS_DEVICE_UDID / $ANDROID_SERIAL, give them back.
+    Run {
+        #[command(flatten)]
+        lease: DeviceLease,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Lease devices and keep them booted for several steps (run it in the background);
+    /// prints `ready <kind> <device> <id>`; ends at --minutes or `citrus device release`.
+    Hold {
+        #[command(flatten)]
+        lease: DeviceLease,
+        #[arg(long, default_value_t = 15)]
+        minutes: u64,
+    },
+    /// End holds of these pool devices (a hold with --save-state saves first).
+    Release {
+        #[arg(required = true)]
+        devices: Vec<String>,
+    },
+    /// The pool, who holds what, saved states and devices outside the pool.
+    List {
+        /// Also measure each device's size (slower).
+        #[arg(long)]
+        sizes: bool,
+    },
+    /// Create the pool's missing devices (only KIND with --kind).
+    Setup {
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Remove simulators and AVDs outside the pool (dry run without --apply).
+    Migrate {
+        #[arg(long)]
+        apply: bool,
+        /// Also shut down and remove booted ones.
+        #[arg(long)]
+        force: bool,
+        /// Names to keep.
+        #[arg(long)]
+        keep: Vec<String>,
+    },
+    /// Shut down booted pool devices nobody leases; drop states over the cap (LRU).
+    Gc,
+    /// Exit 0 when ID (udid, serial, device name or `booted`) is leased now (the xcrun shim asks).
+    #[command(hide = true)]
+    Leased { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum WorktreeAction {
+    /// Create (or return) the worktree of TASK: <repo>-wt/<task> next to this repository.
+    New {
+        task: String,
+        /// Branch name (default: claude-<task> in Claude Code, else codex-<task>).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Start point (default: origin's default branch).
+        #[arg(long)]
+        base: Option<String>,
+        /// Sparse profile the project's .citrus/worktree-setup understands (garvis: minimal, rust, web, full).
+        #[arg(long)]
+        sparse: Option<String>,
+    },
+    /// Agent worktrees with their state: active, open, finished (gc removes) or unsaved.
+    List {
+        #[arg(long)]
+        sizes: bool,
+    },
+    /// Remove finished worktrees (merged or PR closed, everything saved, idle 2 h).
+    Gc {
+        #[arg(long)]
+        dry: bool,
     },
 }
 
@@ -1173,6 +1291,159 @@ fn lane_pool_check(command: &[String], json: bool) -> Result<Option<i32>> {
     })?;
     eprintln!("citrus: {} submitted to the pool", run.id);
     await_state(&context, WaitKind::Run, &run.id, json).map(Some)
+}
+
+fn device_run_request(
+    lease: &DeviceLease,
+    command: Vec<String>,
+    minutes: u64,
+) -> Result<devices::RunRequest> {
+    Ok(devices::RunRequest {
+        kind: lease.kind.clone(),
+        count: lease.count,
+        state: lease.state.clone(),
+        save_state: lease.save_state.clone(),
+        keep: lease.keep,
+        lane: lease.lane.clone(),
+        priority: lanes::priority_value(&lease.priority)?,
+        label: lease.label.clone(),
+        command,
+        minutes,
+    })
+}
+
+fn device_command(action: &DeviceAction, json: bool) -> Result<i32> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    match action {
+        DeviceAction::Run { lease, command } => {
+            devices::run(&device_run_request(lease, command.clone(), 0)?, &raw)
+        }
+        DeviceAction::Hold { lease, minutes } => devices::run(
+            &device_run_request(lease, Vec::new(), (*minutes).max(1))?,
+            &raw,
+        ),
+        DeviceAction::Release { devices: names } => devices::release(names),
+        DeviceAction::List { sizes } => {
+            let inventory = devices::inventory(*sizes);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"schema": SCHEMA, "devices": inventory}))?
+                );
+            } else {
+                devices::print_inventory(&inventory);
+            }
+            Ok(0)
+        }
+        DeviceAction::Setup { kind } => devices::setup(kind.as_deref()),
+        DeviceAction::Migrate { apply, force, keep } => devices::migrate(*apply, *force, keep),
+        DeviceAction::Gc => {
+            let freed = devices::gc(false);
+            println!("freed {:.1} GiB", freed as f64 / (1u64 << 30) as f64);
+            Ok(0)
+        }
+        DeviceAction::Leased { id } => Ok(if devices::leased(id) { 0 } else { 1 }),
+    }
+}
+
+fn worktree_command(action: &WorktreeAction, json: bool) -> Result<i32> {
+    match action {
+        WorktreeAction::New {
+            task,
+            branch,
+            base,
+            sparse,
+        } => {
+            let root = std::env::current_dir()?;
+            let top = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .output()?;
+            if !top.status.success() {
+                anyhow::bail!("not in a git repository");
+            }
+            let common = std::path::PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+            let repo_root = common
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or(root);
+            let branch = branch.clone().unwrap_or_else(|| {
+                if std::env::var_os("CLAUDECODE").is_some() {
+                    format!("claude-{task}")
+                } else {
+                    format!("codex-{task}")
+                }
+            });
+            let made = worktrees::create(
+                &repo_root,
+                task,
+                &branch,
+                base.as_deref(),
+                sparse.as_deref(),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"schema": SCHEMA, "path": made.path, "branch": made.branch, "reused": made.reused})
+                    )?
+                );
+            } else {
+                println!(
+                    "{} {} ({})",
+                    if made.reused { "reuse" } else { "created" },
+                    made.path.display(),
+                    made.branch
+                );
+            }
+            Ok(0)
+        }
+        WorktreeAction::List { sizes } => {
+            let entries = worktrees::list(*sizes)?;
+            if json {
+                let rows: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|entry| json!({"path": entry.path, "repo": entry.repo, "branch": entry.branch, "task": entry.task, "created": entry.created, "bytes": entry.size_bytes, "state": entry.state}))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"schema": SCHEMA, "worktrees": rows}))?
+                );
+            } else {
+                for entry in &entries {
+                    println!(
+                        "{:<9} {:>9}  {}  ({})",
+                        entry.state,
+                        entry
+                            .size_bytes
+                            .map(|bytes| format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64))
+                            .unwrap_or_default(),
+                        entry.path.display(),
+                        entry.branch
+                    );
+                }
+            }
+            Ok(0)
+        }
+        WorktreeAction::Gc { dry } => {
+            let report = worktrees::gc(*dry)?;
+            for (path, branch, why, mb) in &report.removed {
+                println!(
+                    "{} {} ({branch}, {why}, {mb} MB)",
+                    if *dry { "would remove" } else { "removed" },
+                    path.display()
+                );
+            }
+            println!(
+                "{} removed, {} finished but holding unsaved work; free {:.1} GiB",
+                report.removed.len(),
+                report.held.len(),
+                report.free_gib
+            );
+            Ok(0)
+        }
+    }
 }
 
 fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
@@ -1690,6 +1961,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
+        Some(Command::Device { action }) => return device_command(action, json),
+        Some(Command::Worktree { action }) => return worktree_command(action, json),
         Some(Command::Swift { action }) => return swift_command(action, json),
         Some(Command::Ios {
             action:
@@ -2255,6 +2528,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Agent { .. }
         | Command::Pool { .. }
         | Command::Lane { .. }
+        | Command::Device { .. }
+        | Command::Worktree { .. }
         | Command::Swift { .. }
         | Command::Ios { .. }
         | Command::Cache { .. }
