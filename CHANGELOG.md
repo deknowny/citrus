@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `citrus batch run <kind> [--alone] [--detach]`, `citrus batch status`: one
+  expensive build for every branch that waits for one of the same kind
+  (`ci::batch("{\"name\":…,\"command\":[…]}")` in citrus.hrs; lane, window,
+  base, max). Waiting requests of a kind are claimed when its lane is free for
+  them, merged on the base in the kind's kept tree and built once; every
+  requester gets the result and `$CITRUS_BATCH_OUT`. A branch that does not
+  merge builds alone; a red batch splits in halves down to the breaking
+  branch. The same tree joins a running build or reuses a passing one.
+  `citrus wait b-…` waits for a request; `citrus pool` lists batches. The
+  decision is the pure `combine::rule::decide` (moves to the kernel). 18.12:
+  four simulator builds of one product ran one after another for 20–40 min each.
+
 - `citrus device run|hold|release|list|setup|migrate|gc`: a pool of iOS
   simulators (lane `mac-sim`) and Android AVDs (lane `android-emu`). A lease
   erases the device or restores a named state (`--state`, saved by
