@@ -508,11 +508,31 @@ fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry
     waiting
 }
 
+/// Which exclusive Mac lane started work last (mac-sim or mac-xcode).
+fn last_mac_turn() -> Option<String> {
+    let text = std::fs::read_to_string(root().join("mac.last-turn")).ok()?;
+    let lane = text.trim();
+    matches!(lane, "mac-sim" | "mac-xcode").then(|| lane.to_owned())
+}
+
+fn record_mac_turn(lane: &str) {
+    let path = root().join("mac.last-turn");
+    let tmp = root().join(format!("mac.last-turn.{}", std::process::id()));
+    if std::fs::write(&tmp, lane).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// A peer of equal priority that waited this long takes the next turn from
+/// the lane that had the last one, so sim checks and Xcode builds alternate.
+const MAC_TURN_WAIT: f64 = 900.0;
+
 /// Compare only the heads that can contend for the shared Mac lease.
 fn yields_mac_lease<'a>(
     current: &Entry,
     peers: impl IntoIterator<Item = &'a Entry>,
     at: f64,
+    had_last_turn: bool,
 ) -> bool {
     let Some(peer) = peers
         .into_iter()
@@ -532,6 +552,7 @@ fn yields_mac_lease<'a>(
         return false;
     }
     peer.priority > current.priority
+        || (peer.priority == current.priority && had_last_turn && at - peer.enqueued >= MAC_TURN_WAIT)
         || (peer.priority == current.priority
             && at - peer.enqueued >= 1200.0
             && peer
@@ -1541,9 +1562,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 .iter()
                 .filter(|(lane, entry)| *lane == other && !skip_release(lane, entry))
                 .map(|(_, entry)| entry);
+            let had_last_turn = last_mac_turn().as_deref() == Some(request.lane);
             queue
                 .find(&id)
-                .is_some_and(|entry| yields_mac_lease(entry, entries, at))
+                .is_some_and(|entry| yields_mac_lease(entry, entries, at, had_last_turn))
                 .then(|| format!("yields to the mac lease head in {other}"))
         } else {
             None
@@ -1717,6 +1739,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             }
         }
         queue.save()?;
+        if go && needs_mac_lease && exclusive_lane {
+            record_mac_turn(request.lane);
+        }
         drop(queue);
         if go {
             _mac_guard = guard;
@@ -3136,17 +3161,36 @@ mod tests {
         let at = 1900.0;
         // The old follower and sim131.sh are both aged. Only the gate
         // and sim131.sh can acquire their respective lane slots.
-        assert!(!yields_mac_lease(&sim[1], &xcode, at));
-        assert!(yields_mac_lease(&xcode[0], &sim, at));
+        assert!(!yields_mac_lease(&sim[1], &xcode, at, false));
+        assert!(yields_mac_lease(&xcode[0], &sim, at, false));
 
-        assert!(yields_mac_lease(&xcode[0], &sim[..1], at));
-        assert!(!yields_mac_lease(&sim[0], &xcode, at));
+        assert!(yields_mac_lease(&xcode[0], &sim[..1], at, false));
+        assert!(!yields_mac_lease(&sim[0], &xcode, at, false));
 
         xcode[0].priority = RELEASE;
-        assert!(yields_mac_lease(&sim[1], &xcode, at));
-        assert!(!yields_mac_lease(&xcode[0], &sim, at));
+        assert!(yields_mac_lease(&sim[1], &xcode, at, false));
+        assert!(!yields_mac_lease(&xcode[0], &sim, at, false));
         xcode[0].note = "waiting for delivery".into();
-        assert!(!yields_mac_lease(&sim[1], &xcode, at));
+        assert!(!yields_mac_lease(&sim[1], &xcode, at, false));
+    }
+
+    #[test]
+    fn mac_lanes_alternate_when_the_other_waited_fifteen_minutes() {
+        // An Xcode build chain enqueued first keeps the lease by age alone.
+        let xcode = [entry("appstore-build", 0, 0.0, false)];
+        let sim = [entry("attach-sheet", 0, 100.0, false)];
+        let at = 100.0 + MAC_TURN_WAIT;
+        assert!(!yields_mac_lease(&xcode[0], &sim, at, false));
+        // After an Xcode turn the aged sim head goes next, then Xcode again.
+        assert!(yields_mac_lease(&xcode[0], &sim, at, true));
+        assert!(!yields_mac_lease(&sim[0], &xcode, at, false));
+        assert!(yields_mac_lease(&sim[0], &xcode, at, true));
+        // Not before fifteen minutes, and never over a higher priority.
+        assert!(!yields_mac_lease(&xcode[0], &sim, at - 1.0, true));
+        let mut release = [entry("release", RELEASE, 0.0, false)];
+        assert!(!yields_mac_lease(&release[0], &sim, at, true));
+        release[0].priority = 0;
+        assert!(yields_mac_lease(&release[0], &sim, at, true));
     }
 
     #[test]
