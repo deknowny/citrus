@@ -580,13 +580,19 @@ pub fn batch(
     tasks: &BTreeMap<Id, Task>,
     leader: &Task,
     skipped: &BTreeSet<Id>,
+    now: Ms,
 ) -> Vec<Id> {
+    // Work a release waits for runs alone: no one else's mistake holds it.
+    if leader.work.priority >= RELEASE {
+        return Vec::new();
+    }
     order
         .iter()
         .filter(|id| **id != leader.work.id && !skipped.contains(*id))
         .map(|id| &tasks[id])
-        .filter(|task| task.work.lane == leader.work.lane && task.blocked.is_none())
-        .filter(|task| task.work.after.is_empty())
+        .filter(|task| task.work.lane == leader.work.lane && task.cohort == leader.cohort)
+        .filter(|task| task.work.priority < RELEASE)
+        .filter(|task| held_back(task, tasks, now).is_none())
         .take(config.batch_cap.saturating_sub(1))
         .map(|task| task.work.id.clone())
         .collect()

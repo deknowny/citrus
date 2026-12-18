@@ -186,6 +186,10 @@ pub struct Work {
     /// A local lane command that may run on another machine of the pool
     /// when its own host is busy and another is free (Android, Rust).
     pub offload: bool,
+    /// A merge-queue entry: a cheap check (build and clippy of the crates
+    /// it touches) runs first, and only an entry that passed it joins a
+    /// batch (lead 18.12: one clippy error held six branches 2 h 50 min).
+    pub precheck: bool,
 }
 
 // Events pass by value once each; boxing `Submit` only adds noise.
@@ -199,6 +203,12 @@ pub enum Event {
     Finished {
         id: Id,
         ok: bool,
+    },
+    /// A batch failed and the run names who broke it (empty: it cannot
+    /// tell). The named leave; the rest run again at once, together.
+    Failed {
+        id: Id,
+        blame: Vec<Id>,
     },
     Cancel {
         id: Id,
@@ -346,6 +356,9 @@ pub struct Task {
     pub ram_used: u64,
     /// Shell sequence: ties on time go by arrival.
     pub seq: u64,
+    /// The half of a failed batch it was split into (0: none): it batches
+    /// only with its own half.
+    pub cohort: u64,
 }
 
 impl Task {
@@ -433,17 +446,33 @@ impl Kernel {
                     blocked: None,
                     retries: 0,
                     seq: self.seq,
+                    cohort: 0,
                     work,
                 };
-                self.tasks.insert(task.work.id.clone(), task);
+                if task.work.precheck {
+                    self.precheck(task, out);
+                } else {
+                    self.tasks.insert(task.work.id.clone(), task);
+                }
             }
             Event::Finished { id, ok } => {
                 let running = self
                     .tasks
                     .get(&id)
                     .is_some_and(|task| matches!(task.phase, Phase::Running { .. }));
+                if running && ok {
+                    self.end(&id, true, "passed", out);
+                } else if running {
+                    self.fail(&id, &[], "failed", out);
+                }
+            }
+            Event::Failed { id, blame } => {
+                let running = self
+                    .tasks
+                    .get(&id)
+                    .is_some_and(|task| matches!(task.phase, Phase::Running { .. }));
                 if running {
-                    self.end(&id, ok, if ok { "passed" } else { "failed" }, out);
+                    self.fail(&id, &blame, "failed", out);
                 }
             }
             Event::Cancel { id } => self.cancel(&id, out),
@@ -629,6 +658,103 @@ impl Kernel {
             .collect()
     }
 
+    /// A merge-queue entry with a precheck: the check goes in first, on any
+    /// machine of the pool, and the entry waits for it.
+    fn precheck(&mut self, mut task: Task, _out: &mut Vec<Decision>) {
+        let check = Work {
+            id: format!("{}.precheck", task.work.id),
+            agent: task.work.agent.clone(),
+            label: format!("precheck {}", task.work.label),
+            lane: "pool".into(),
+            class: "light".into(),
+            priority: task.work.priority,
+            group: task.work.group.clone(),
+            check: "citrus.precheck".into(),
+            cores: 1,
+            ..Work::default()
+        };
+        task.work.after.push(check.id.clone());
+        task.work.precheck = false;
+        let mut first = task.clone();
+        first.work = check;
+        self.tasks.insert(first.work.id.clone(), first);
+        self.seq += 1;
+        task.seq = self.seq;
+        self.tasks.insert(task.work.id.clone(), task);
+    }
+
+    /// `id` failed. Alone, it simply ends. A batch splits instead: the ones
+    /// the run names end failed and the rest run again at once as one
+    /// batch; with no one named, it halves, and each half runs on its own
+    /// until the culprit is alone. A good entry never fails for another.
+    fn fail(&mut self, id: &str, blame: &[Id], outcome: &'static str, out: &mut Vec<Decision>) {
+        let batched = self
+            .tasks
+            .get(id)
+            .is_some_and(|task| self.config.lane(&task.work.lane).batches);
+        let mut group = vec![id.to_owned()];
+        if batched {
+            group.extend(self.riders(id).into_iter().filter(|rider| {
+                self.config.lane(&self.tasks[rider].work.lane).batches
+            }));
+        }
+        if group.len() < 2 {
+            self.end(id, false, outcome, out);
+            return;
+        }
+        let named: Vec<Id> = group
+            .iter()
+            .filter(|member| blame.contains(member))
+            .cloned()
+            .collect();
+        let rest: Vec<Id> = group
+            .iter()
+            .filter(|member| !named.contains(member))
+            .cloned()
+            .collect();
+        let halves: Vec<(Vec<Id>, String)> = if named.is_empty() {
+            let mut sorted = group.clone();
+            sorted.sort_by_key(|member| self.tasks[member].seq);
+            let (a, b) = sorted.split_at(sorted.len() / 2);
+            vec![
+                (a.to_vec(), format!("{id}'s batch failed: first half again")),
+                (b.to_vec(), format!("{id}'s batch failed: second half after")),
+            ]
+        } else {
+            vec![(rest, format!("{id}'s batch failed on {}", named.join(", ")))]
+        };
+        // The rest leave the run first, so the culprits' end takes no one along.
+        for member in group.iter().filter(|member| !named.contains(member)) {
+            if let Some(task) = self.tasks.get_mut(member) {
+                task.phase = Phase::Waiting;
+            }
+        }
+        for culprit in &named {
+            if culprit != id {
+                out.push(Decision::Finish {
+                    id: culprit.clone(),
+                    ok: false,
+                });
+            }
+            self.end(culprit, false, outcome, out);
+        }
+        for (half, reason) in halves {
+            self.seq += 1;
+            let cohort = self.seq;
+            for member in half {
+                if let Some(task) = self.tasks.get_mut(&member) {
+                    task.phase = Phase::Waiting;
+                    task.cohort = cohort;
+                    task.why = reason.clone();
+                }
+                out.push(Decision::Requeue {
+                    id: member,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+
     /// `id` ended: everyone riding with it ends with the same result, and
     /// whoever rides with them (a batch member others joined).
     fn end(&mut self, id: &str, ok: bool, outcome: &'static str, out: &mut Vec<Decision>) {
@@ -751,7 +877,7 @@ impl Kernel {
                 id: id.clone(),
                 reason: "no heartbeat".into(),
             });
-            self.end(&id, false, "hung", out);
+            self.fail(&id, &[], "hung", out);
         }
     }
 
@@ -885,6 +1011,27 @@ impl Kernel {
     /// Work after a failed, expired or cancelled one never runs; after one
     /// never submitted, it waits [`rules::AWAY_WAIT`].
     fn dependencies(&mut self, out: &mut Vec<Decision>) {
+        // What a waiter needs first inherits its priority: a merge-queue
+        // entry a release waits for ranks as the release.
+        let mut raise: Vec<(Id, i32)> = Vec::new();
+        for task in self.tasks.values() {
+            if matches!(task.phase, Phase::Done { .. }) {
+                continue;
+            }
+            for dep in &task.work.after {
+                if let Some(d) = self.tasks.get(dep)
+                    && !matches!(d.phase, Phase::Done { .. })
+                    && d.work.priority < task.work.priority
+                {
+                    raise.push((dep.clone(), task.work.priority));
+                }
+            }
+        }
+        for (id, priority) in raise {
+            if let Some(task) = self.tasks.get_mut(&id) {
+                task.work.priority = task.work.priority.max(priority);
+            }
+        }
         let mut refuse = Vec::new();
         for task in self.tasks.values().filter(|task| task.waiting()) {
             for dep in &task.work.after {
@@ -1011,7 +1158,7 @@ impl Kernel {
                     }
                     let task = &self.tasks[&chosen];
                     let batch = if self.config.lane(&task.work.lane).batches {
-                        rules::batch(&self.config, &order, &self.tasks, task, &skipped)
+                        rules::batch(&self.config, &order, &self.tasks, task, &skipped, now)
                     } else {
                         Vec::new()
                     };

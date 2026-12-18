@@ -580,6 +580,173 @@ fn merge_queue_batches_up_to_the_cap() {
     assert_eq!(batch.len(), 7);
 }
 
+fn entry(id: &str) -> Work {
+    Work {
+        host: None,
+        ..work(id, "merge-queue", "cargo", MERGE_QUEUE)
+    }
+}
+
+fn start_of(decisions: &[Decision]) -> Option<(Id, Vec<Id>)> {
+    decisions.iter().find_map(|d| match d {
+        Decision::Start { id, batch, .. } => Some((id.clone(), batch.clone())),
+        _ => None,
+    })
+}
+
+/// Lead 18.12: one branch with a clippy error held a batch of six for
+/// 2 h 50 min, a security fix every release needed among them.
+#[test]
+fn a_broken_branch_stops_at_its_precheck_and_a_release_fix_goes_first() {
+    let mut k = kernel();
+    k.step(0, Event::Submit(entry("busy")));
+    for name in ["a", "b", "bad", "c", "d", "fix"] {
+        let d = k.step(
+            1,
+            Event::Submit(Work {
+                precheck: true,
+                ..entry(name)
+            }),
+        );
+        assert_eq!(started(&d), [format!("{name}.precheck").as_str()]);
+    }
+    k.step(
+        1,
+        Event::Submit(Work {
+            after: vec!["fix".into()],
+            ..work("release", "heavy", "cargo", RELEASE)
+        }),
+    );
+    for name in ["a", "b", "c", "d", "fix"] {
+        k.step(
+            MINUTE,
+            Event::Finished {
+                id: format!("{name}.precheck"),
+                ok: true,
+            },
+        );
+    }
+    let d = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "bad.precheck".into(),
+            ok: false,
+        },
+    );
+    assert!(
+        d.iter().any(|d| matches!(d, Decision::Refuse { id, .. } if id == "bad")),
+        "{d:?}"
+    );
+    assert_eq!(k.tasks["fix"].work.priority, RELEASE, "the release lends its priority");
+    let d = k.step(
+        10 * MINUTE,
+        Event::Finished {
+            id: "busy".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(start_of(&d), Some(("fix".into(), Vec::new())), "the fix runs alone");
+    let d = k.step(
+        20 * MINUTE,
+        Event::Finished {
+            id: "fix".into(),
+            ok: true,
+        },
+    );
+    assert!(started(&d).contains(&"release"), "{d:?}");
+    let (leader, batch) = d
+        .iter()
+        .find_map(|d| match d {
+            Decision::Start { id, batch, .. } if id != "release" => {
+                Some((id.clone(), batch.clone()))
+            }
+            _ => None,
+        })
+        .expect("the batch starts");
+    let mut members = batch.clone();
+    members.push(leader);
+    members.sort();
+    assert_eq!(members, ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn a_failed_batch_drops_the_named_culprit_and_reruns_the_rest_at_once() {
+    let mut k = kernel();
+    k.step(0, Event::Submit(entry("busy")));
+    for i in 0..6 {
+        k.step(1, Event::Submit(entry(&format!("m{i}"))));
+    }
+    let d = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "busy".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(start_of(&d).unwrap().1.len(), 5);
+    let d = k.step(
+        10 * MINUTE,
+        Event::Failed {
+            id: "m0".into(),
+            blame: vec!["m3".into()],
+        },
+    );
+    assert!(d.contains(&Decision::Finish {
+        id: "m3".into(),
+        ok: false
+    }));
+    let (leader, batch) = start_of(&d).expect("the rest start again in the same step");
+    assert_eq!(leader, "m0");
+    assert_eq!(batch, ["m1", "m2", "m4", "m5"]);
+    assert_eq!(
+        k.tasks["m3"].phase,
+        Phase::Done {
+            ok: false,
+            outcome: "failed"
+        }
+    );
+}
+
+#[test]
+fn a_batch_that_cannot_name_its_culprit_halves_until_it_is_alone() {
+    let mut k = kernel();
+    k.step(0, Event::Submit(entry("busy")));
+    for i in 0..6 {
+        k.step(1, Event::Submit(entry(&format!("m{i}"))));
+    }
+    let mut now = MINUTE;
+    let mut d = k.step(
+        now,
+        Event::Finished {
+            id: "busy".into(),
+            ok: true,
+        },
+    );
+    let mut runs = 0;
+    while let Some((id, batch)) = start_of(&d) {
+        runs += 1;
+        now += 10 * MINUTE;
+        let broken = id == "m4" || batch.iter().any(|m| m == "m4");
+        let event = if broken && !batch.is_empty() {
+            Event::Failed {
+                id,
+                blame: Vec::new(),
+            }
+        } else {
+            Event::Finished { id, ok: !broken }
+        };
+        d = k.step(now, event);
+    }
+    assert!(runs <= 7, "{runs} runs");
+    for i in 0..6 {
+        let id = format!("m{i}");
+        let Phase::Done { ok, .. } = k.tasks[&id].phase else {
+            panic!("{id} never ended");
+        };
+        assert_eq!(ok, id != "m4", "{id}");
+    }
+}
+
 #[test]
 fn a_hog_is_stopped_when_memory_runs_out() {
     let mut k = Kernel::new(Config::citrus());

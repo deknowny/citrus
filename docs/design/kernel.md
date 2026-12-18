@@ -10,7 +10,8 @@ the lanes. Owner decision 18.12 (OD in garvis `docs/owner-decisions.md`).
 
 `Kernel::step(at, Event) -> Vec<Decision>`.
 
-Events: `Submit`, `Finished`, `Cancel`, `Block`/`Unblock` (held back outside
+Events: `Submit`, `Finished`, `Failed` (a batch failed; the run names the
+culprits, if it can), `Cancel`, `Block`/`Unblock` (held back outside
 the kernel, e.g. the merge queue's backlog), `Priority`, `MachineUp`/`Down`,
 `Battery`, `Disk`, `Beat`, `Usage`, `AgentUp`/`AgentGone`, `Resource`/
 `ResourceGone`, `Tick`.
@@ -37,6 +38,7 @@ whose machine went), `Refuse` (expired, dependency failed), `Trim`, `Reclaim`.
 | After | a release starts only after its check passed; refused if it failed | release gate |
 | Limits | mac-sim agent checks 15 min; heavy 1 h; waiters below owner-build leave after 4 h; no heartbeat for 2 min stops | `SIM_AGENT_TTL`, `LANE_WAIT_LIMIT_SECONDS`, `STALE` |
 | Owned resources | a lease goes with its owner, a worktree 30 min after it, a heavy process outside a running lane command at once, anything past its lifetime | new (owner 18.12) |
+| Merge queue | an entry with `precheck` gets a cheap check (build and clippy of the crates it touches) on any pool machine first and joins a batch only after it passed; work a release waits for inherits the release's priority and runs alone; a failed batch drops the culprits the run names and reruns the rest at once as one batch, or halves until the culprit is alone, so a good branch never fails for another | lead 18.12: one clippy error held six branches 2 h 50 min |
 | Memory | a machine over its RAM stops the command furthest over its reservation | new |
 
 ## Simulator (`sim.rs`)

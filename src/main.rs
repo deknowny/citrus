@@ -1594,6 +1594,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                     "reclaimed": report.reclaimed,
                     "bypass_killed": report.bypass_killed,
                     "joined": report.joined,
+                    "batch_splits": report.batch_splits,
+                    "prechecked_out": report.prechecked_out,
                     "classes": report.classes.iter().map(|(class, s)| (class.clone(), json!({
                         "count": s.count, "passed": s.passed,
                         "mean_turnaround_min": s.mean_turnaround, "max_turnaround_min": s.max_turnaround,

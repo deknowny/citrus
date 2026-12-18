@@ -84,6 +84,7 @@ pub fn mac_turn(
             beat: at,
             ram_used: 0,
             seq: seq as u64,
+            cohort: 0,
         };
         kernel.tasks.insert(waiter.id.clone(), task);
     }

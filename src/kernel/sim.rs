@@ -137,6 +137,10 @@ pub struct Report {
     pub reclaimed: usize,
     pub bypass_killed: usize,
     pub joined: usize,
+    /// Merge-queue batches that failed and split.
+    pub batch_splits: usize,
+    /// Broken entries a precheck stopped before any batch.
+    pub prechecked_out: usize,
     pub violations: Vec<String>,
     /// Hash of every decision with its time: equal runs, equal digests.
     pub digest: u64,
@@ -205,6 +209,8 @@ struct World {
     abandons: Vec<(Ms, String)>,
     abandoned: std::collections::BTreeSet<String>,
     idle: BTreeMap<String, Ms>,
+    /// Members of each running batch, by leader.
+    batches: BTreeMap<Id, Vec<Id>>,
 }
 
 fn macs() -> Vec<Machine> {
@@ -379,6 +385,22 @@ impl World {
         }
         let now = self.kernel.now;
         for decision in decisions {
+            if let Decision::Start { id, batch, .. } = decision {
+                for member in std::iter::once(id).chain(batch) {
+                    let check = format!("{member}.precheck");
+                    if matches!(
+                        self.kernel.tasks.get(&check).map(|t| &t.phase),
+                        Some(Phase::Done { ok: false, .. })
+                    ) {
+                        self.violation(format!("{member} ran after its precheck failed"));
+                    }
+                }
+            }
+            if let Decision::Refuse { reason, .. } = decision
+                && reason.contains(".precheck did not pass")
+            {
+                self.report.prechecked_out += 1;
+            }
             if let Decision::Start { id, machine, .. } = decision {
                 let task = &self.kernel.tasks[id];
                 if let Some(m) = self.kernel.machines.get(machine)
@@ -431,6 +453,11 @@ impl World {
                 self.started.entry(id.clone()).or_insert(at);
                 for member in &batch {
                     self.started.entry(member.clone()).or_insert(at);
+                }
+                if batch.is_empty() {
+                    self.batches.remove(&id);
+                } else {
+                    self.batches.insert(id.clone(), batch.clone());
                 }
                 let epoch = self.bump(&id);
                 let Some(plan) = self.plans.get(&id).cloned() else {
@@ -493,7 +520,10 @@ impl World {
                     self.ended.entry(id).or_insert(at);
                 }
             }
-            Decision::Requeue { id, .. } => {
+            Decision::Requeue { id, reason } => {
+                if reason.contains("batch failed") {
+                    self.report.batch_splits += 1;
+                }
                 self.bump(&id);
             }
             Decision::Join { .. } => self.report.joined += 1,
@@ -577,15 +607,34 @@ impl World {
             ..Work::default()
         };
         let duration = rng.range(low * MINUTE, high * MINUTE);
+        // A merge-queue branch may be broken (18.12: a clippy error); a
+        // precheck catches most such errors before the batch.
+        let merge = work.lane == "merge-queue";
+        let broken = merge && rng.chance(15);
+        let caught = broken && rng.chance(70);
+        let precheck = merge && rng.chance(70);
+        let work = Work { precheck, ..work };
         let plan = Plan {
             class: work.class.clone(),
             lane: work.lane.clone(),
             duration,
-            fails: rng.chance(5),
+            fails: broken || rng.chance(5),
             hangs: behavior == Behavior::Hangs && rng.chance(40),
             hog: behavior == Behavior::Hog && rng.chance(60),
             submitted: at,
         };
+        if precheck {
+            let check = Plan {
+                class: "light".into(),
+                lane: "pool".into(),
+                duration: rng.range(MINUTE, 3 * MINUTE),
+                fails: caught,
+                hangs: false,
+                hog: false,
+                submitted: at,
+            };
+            self.plans.insert(format!("{id}.precheck"), check);
+        }
         self.plans.insert(id.clone(), plan);
         let mut works = vec![work.clone()];
         // A release after its check, now and then.
@@ -755,6 +804,28 @@ impl World {
             Sim::Kernel(event) => self.feed(at, event),
             Sim::End { id, epoch } => {
                 if self.epochs.get(&id) == Some(&epoch) {
+                    // A batch passes only if every member does; the run
+                    // names the culprits most of the time.
+                    let members: Vec<Id> = self
+                        .batches
+                        .remove(&id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| {
+                            matches!(&self.kernel.tasks[m].phase,
+                                Phase::Riding { leader } if *leader == id)
+                        })
+                        .collect();
+                    let broken: Vec<Id> = std::iter::once(id.clone())
+                        .chain(members.iter().cloned())
+                        .filter(|m| self.plans.get(m).is_some_and(|p| p.fails))
+                        .collect();
+                    if !members.is_empty() && !broken.is_empty() {
+                        let blame = if self.rng.chance(60) { broken } else { Vec::new() };
+                        self.ended.entry(id.clone()).or_insert(at);
+                        self.feed(at, Event::Failed { id, blame });
+                        return;
+                    }
                     let ok = !self.plans[&id].fails;
                     self.ended.entry(id.clone()).or_insert(at);
                     let leases: Vec<Id> = self
@@ -851,6 +922,7 @@ pub fn run(scenario: &Scenario) -> Report {
         abandons: Vec::new(),
         abandoned: std::collections::BTreeSet::new(),
         idle: BTreeMap::new(),
+        batches: BTreeMap::new(),
     };
     for machine in macs() {
         world.disk_total.insert(machine.name.clone(), 300);
@@ -964,6 +1036,17 @@ fn finish(mut world: World) -> Report {
                 "{} never ended ({:?}: {})",
                 task.work.id, task.phase, task.why
             ));
+        }
+    }
+    for task in world.kernel.tasks.values() {
+        let good = world.plans.get(&task.work.id).is_some_and(|p| !p.fails && !p.hangs);
+        if task.work.lane == "merge-queue"
+            && good
+            && task.phase == (Phase::Done { ok: false, outcome: "failed" })
+        {
+            report
+                .violations
+                .push(format!("{} failed for another branch's error", task.work.id));
         }
     }
     for resource in world.kernel.resources.values() {

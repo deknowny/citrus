@@ -9,7 +9,10 @@
   submit loops, duplicate builds, memory hogs) checked against the invariants
   in thousands of random scenarios. `citrus lane simulate` runs it; shadow mode
   logs whom the kernel would give each Mac turn (`citrus lane shadow`) without
-  changing who runs.
+  changing who runs. Merge queue in the kernel: a precheck before an entry
+  joins a batch, work a release waits for inherits its priority and runs
+  alone, and a failed batch drops the named culprit (or halves) instead of
+  failing everyone.
 - `citrus batch run <kind> [--alone] [--detach]`, `citrus batch status`: one
   expensive build for every branch that waits for one of the same kind
   (`ci::batch("{\"name\":…,\"command\":[…]}")` in citrus.hrs; lane, window,
