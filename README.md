@@ -1,6 +1,124 @@
 # Citrus
 
-**One command for checks — for people and for AI coding agents.**
+**Agentic chaos into a CI/CD harness.**
+
+Citrus is a harness for AI coding agents that share machines. Think of it as an
+operating system inside the operating system: agents are its processes, and
+Citrus gives them what an OS gives programs, plus an understanding of what the
+work actually is.
+
+## The idea
+
+### What happens without it
+
+Citrus grew on a pool of two Macs where 5–10 agents build, test and release
+the same products every day. Before the harness was mandatory, this is what
+we saw:
+
+- an agent finished and left its caches and worktrees behind, gigabytes each;
+- another agent booted a simulator without asking anyone; in one day sessions
+  created 11 named simulators (24 GiB) and kept 9 of them running, until the
+  Mac hit the process limit (`fork failed`) and ran out of disk;
+- CPU and RAM were overloaded, and the macOS swap made every build slower;
+- the same iOS build ran five times in a row instead of once;
+- a check build that takes minutes took 20–40 minutes, waiting behind others;
+- the exclusive Xcode lane held simulators for hours;
+- a heavy `rustc` ran outside the lanes, so the scheduler did not know it existed.
+
+No agent did anything wrong on purpose. Each one acted sensibly for its own
+task and could not see the rest of the machine. This is the human factor,
+only in neural networks, and asking agents to be polite does not fix it.
+
+### An operating system for agents
+
+Agents on a shared machine are processes on an OS without a kernel. Citrus is
+that kernel. It gives them:
+
+- isolation: every agent gets its own worktree, its own device from the pool,
+  its own lease on a lane;
+- fair shares of what is scarce: CPU, RAM, disk, simulators and emulators,
+  real devices, the Xcode lane;
+- cleanup: when the task ends, what it held is stopped and removed.
+
+### More than a scheduler
+
+A plain OS, or a dumb harness, only divides resources. Citrus knows the
+nature of the work: this is an iOS build, this is a check of a commit that
+was already checked, this is a release. So it can do less work, not only
+share it:
+
+- the same sources join a run already in progress instead of starting a second
+  one, and identical builds are being merged the same way (see below);
+- a check already proven for the same inputs is reused, not re-run
+  ([how reuse stays honest](#how-reuse-stays-honest));
+- the cheap path is picked when it is enough: a check profile for a change,
+  the full release build only for a release;
+- Citrus itself is the layer that describes how to build and where: native
+  builds on the pool's Macs, no Docker in between.
+
+### Principles
+
+- **Mandatory, not polite.** Heavy tools go through Citrus by themselves.
+  `xcodebuild` and `simctl boot` are shims that take a lane; a call around the
+  shim is refused by a hook and named in `citrus status`.
+- **Every resource has an owner and a lifetime.** A cache, a simulator, a
+  worktree, a process belongs to a task and is removed when the task is over.
+  A lease lives while its holder sends a heartbeat; a vanished holder frees it
+  in seconds, and its whole process group ends with it.
+- **Visibility.** Who does what, how much it eats, what it waits for and why:
+  `top` for agents.
+- **Pool policies.** Machines have roles. A borrowed MacBook takes only the
+  work admitted for it, and a failure there sends the job back home. Disk has
+  a floor that builds may not cross: a local builder on a nearly full disk hands
+  the build to another machine.
+
+### A kernel you can prove
+
+The scheduler's brain is sans-IO: a pure state machine that takes events and
+returns decisions. A thin IO shell only carries the decisions out. This lets us
+run thousands of scenarios in a deterministic simulation, with bad agents in
+them: agents that leave caches behind, bypass lanes, hang with a lease, crash,
+retry the same request in a loop, eat memory. Whatever they do, the invariants
+must hold: nobody starves, free disk stays above the floor, what was abandoned
+gets cleaned up, duplicates are merged, bypasses are stopped.
+
+This matters because Citrus is the heart of all the work. If it stops,
+everything stops. So the kernel is kept small and deterministic, and is
+checked by simulation before it runs on real machines.
+
+### Beyond one pool
+
+Anyone who runs more than two or three agents on one machine hits the same
+walls: shared simulators, a full disk, one build slowing down all the others.
+Citrus is built for that case.
+
+### Where it stands
+
+Working today, every day on our pool:
+
+- lanes with leases for the Mac (`mac-xcode`, `mac-sim`, `heavy`) and memory
+  pressure admission; shims and a hook that refuse Xcode work outside a lane;
+  heavy processes outside Citrus (`cargo`, `rustc`, `node`) are shown in
+  `citrus status`;
+- a device pool: `citrus device run|hold` hands out a simulator or an emulator,
+  erased or restored from a saved state, and shuts it down afterwards;
+- worktrees created through Citrus and removed after their branch has landed;
+- disk floor and cache budgets (`citrus cache gc`, the hourly space reclaim);
+- honest reuse of checks, a merge queue that checks branches in batches,
+  releases with postcheck and rollback;
+- the borrowed MacBook in the pool with its own admissions.
+
+In progress (December 2026):
+
+- the sans-IO kernel and its simulation with bad agents; today's decision
+  functions are already tested on a virtual clock
+  ([scheduling matrix](docs/design/scheduling-matrix.md));
+- merging identical builds automatically;
+- a fair queue for `mac-sim`;
+- a check profile for iOS builds;
+- making `cargo` and `gradle` as unavoidable as Xcode already is.
+
+## Checks in one command
 
 Citrus tells you which checks your change needs, skips the ones already proven
 for these exact inputs, runs the rest in a process that survives a closed
@@ -27,7 +145,7 @@ $ citrus run
 next: citrus log r-20261007-121149-2005 · citrus why web.unit · citrus run
 ```
 
-## Why
+## The week before Citrus
 
 When several agents (and people) work on one repository, CI turns into a pile
 of wrapper scripts, repeated runs and status questions. In the repository
@@ -60,6 +178,10 @@ their results shared, reusable and short.
 | `citrus version reserve <start> --scope …` / `check` / `source` / `list` | Release versions held by one committed source; a retry gets the same one, another source the next free one ([docs/releases.md](docs/releases.md#versions)) |
 | `citrus diff <env>` / `citrus apply <env> --approve` | What an environment runs versus what HEAD builds; build what is missing by input key and roll it out by digest ([docs/design/declarative.md](docs/design/declarative.md)) |
 | `citrus release start <unit> --approve` | Release a unit from HEAD: version → build → deploy → postcheck with gates, an environment lock, recovery of interrupted steps and rollback ([docs/releases.md](docs/releases.md)) |
+| `citrus lane run <lane> -- <command>` / `lane status` | Run heavy work under a lease on a machine lane (`mac-xcode`, `mac-sim`, `heavy`); who holds, who waits and for how long |
+| `citrus device run\|hold --kind iphone\|android …` | A simulator or emulator from the pool for one command or several steps, erased or restored from a saved state, shut down afterwards |
+| `citrus worktree new <task>` | A worktree owned by Citrus, removed once its branch has landed |
+| `citrus pool status` | Machines, slots, memory and the longest wait of each class |
 | `citrus` | What can be done here: Citrus commands plus the project's own `commands` |
 | `citrus targets` | Declared checks and when they last passed |
 | `citrus stats` | Runs, reuse rate, time not spent thanks to reuse |
@@ -146,9 +268,7 @@ that observe what runs and reconcile it — see
 Early, used daily in a multi-agent monorepo. The CLI contract (`citrus/v1`)
 and the receipt format are kept stable; see [CHANGELOG.md](CHANGELOG.md).
 
-## License
-
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+## Caches
 
 ### Host build caches
 
@@ -178,3 +298,7 @@ Use [cache step](docs/artifact-cache.md) when a deterministic command can
 declare its inputs. Checkout paths stay out of its key. A cached directory
 is restored as independent APFS clones on the Mac. The same manifest and
 SHA-256 blobs can travel between a trusted Actions run and the Mac.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
