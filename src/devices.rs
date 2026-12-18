@@ -697,6 +697,10 @@ fn touch_state(dir: &Path) {
 
 // ---------------------------------------------------------------- Android
 
+/// The AVD as its first clean boot left it. A clean lease loads it: `-wipe-data`
+/// would also drop the AVD's snapshots, the saved states with them.
+const CLEAN_SNAPSHOT: &str = "citrus-clean";
+
 fn start_emulator(
     config: &Config,
     device: &str,
@@ -726,10 +730,14 @@ fn start_emulator(
         None if keep => {
             command.arg("-no-snapshot-load");
         }
+        None if has_android_state(device, CLEAN_SNAPSHOT) => {
+            command.args(["-snapshot", CLEAN_SNAPSHOT]);
+        }
         None => {
             command.args(["-no-snapshot-load", "-wipe-data"]);
         }
     }
+    let make_clean = state.is_none() && !keep && !has_android_state(device, CLEAN_SNAPSHOT);
     let log = File::create(state_root().join(format!("{device}.emulator.log")))?;
     let child = command
         .stdin(Stdio::null())
@@ -755,6 +763,17 @@ fn start_emulator(
         if adb(&serial, &["shell", "getprop", "sys.boot_completed"])
             .is_some_and(|out| out.trim() == "1")
         {
+            // Shared storage mounts a little after the boot completes.
+            let mounted = Instant::now();
+            while mounted.elapsed() < Duration::from_secs(60)
+                && adb(&serial, &["shell", "test -d /sdcard/Android && echo ok"])
+                    .is_none_or(|out| out.trim() != "ok")
+            {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if make_clean && let Err(error) = save_android(&serial, device, CLEAN_SNAPSHOT) {
+                eprintln!("citrus: {device}: {error:#}");
+            }
             return Ok((serial, child));
         }
         if started.elapsed() > Duration::from_secs(600) {
@@ -1194,7 +1213,7 @@ fn create_avd(name: &str, image: &str, device: &str) -> Result<()> {
          hw.cpu.arch={arch}\nhw.cpu.ncore=2\nhw.device.manufacturer=Google\nhw.device.name={device}\n\
          hw.lcd.width={width}\nhw.lcd.height={height}\nhw.lcd.density={density}\nhw.keyboard=yes\n\
          hw.ramSize=2048\nhw.camera.back=none\nhw.camera.front=none\nhw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\n\
-         disk.dataPartition.size=4G\nfastboot.forceColdBoot=yes\nfastboot.forceFastBoot=no\n\
+         disk.dataPartition.size=4G\nfastboot.forceColdBoot=no\nfastboot.forceFastBoot=no\n\
          image.sysdir.1=system-images/{target}/{tag}/{abi}/\ntag.id={tag}\ntag.display=Google APIs\ntarget={target}\n\
          sdcard.size=128M\nshowDeviceFrame=no\n",
         arch = if abi.starts_with("arm64") {
@@ -1288,7 +1307,10 @@ pub fn states(config: &Config) -> Vec<StateRow> {
                     let dir = avd_dir(&device).join("snapshots");
                     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        if name == "default_boot" || !entry.path().is_dir() {
+                        if name == "default_boot"
+                            || name == CLEAN_SNAPSHOT
+                            || !entry.path().is_dir()
+                        {
                             continue;
                         }
                         let path = entry.path();
