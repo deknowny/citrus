@@ -608,15 +608,33 @@ fn sim_shutdown(udid: &str) {
 
 /// Copy a directory tree as APFS clones (no extra space until either side changes).
 fn clone_tree(from: &Path, to: &Path) -> Result<()> {
-    let status = Command::new("/bin/cp")
+    let output = Command::new("/bin/cp")
         .arg("-cR")
         .arg(from)
         .arg(to)
         .stdin(Stdio::null())
-        .status()
+        .output()
         .context("cp -cR")?;
-    if !status.success() {
-        bail!("cp -cR {} {} failed", from.display(), to.display());
+    if output.status.success() {
+        return Ok(());
+    }
+    // The system keeps some caches of a simulator unreadable (locationd's
+    // locScoreInfo on macOS 27): a state without them is still the state.
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let caches_only = to.is_dir()
+        && errors
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| {
+                line.contains("/Library/Caches/") && line.ends_with("Operation not permitted")
+            });
+    if !caches_only {
+        bail!(
+            "cp -cR {} {} failed: {}",
+            from.display(),
+            to.display(),
+            errors.trim()
+        );
     }
     Ok(())
 }
