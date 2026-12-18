@@ -1,0 +1,70 @@
+name: p36-libtest-strace-probe
+
+on:
+  push:
+    branches: [codex-p36-libtest-strace-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - name: Trace one uninstrumented libtest on Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v strace >/dev/null || sudo apt-get install -y --no-install-recommends strace
+          fixture="$GITHUB_WORKSPACE/experiments/libtest-strace"
+          mkdir -p "$fixture/proof/inputs/catalog" "$fixture/proof/trace"
+          cd "$fixture/proof"
+          gzip -dc "$fixture/citrus-linux-arm64.gz" > citrus
+          echo '059c1a8770cbabfb8dabe59d4d995010ae2c956a621805d5f5565ffbf5d64f61  citrus' | sha256sum -c
+          chmod +x citrus
+          ./citrus --version | tee version.log
+          grep -F '991918dfeb830060e7abd5bb69e680c65009842b)' version.log
+          printf 'child fixture\n' > inputs/child.txt
+          touch inputs/catalog/entry.txt
+          ./citrus lane run heavy -- rustc --edition 2024 --test "$fixture/cases.rs" -o cases
+          strace -ff -v -yy -s 256 -e trace=%file,%process,getdents64 \
+            -o trace/exact ./cases --exact runtime_inputs 2>&1 | tee exact.log
+          python3 - <<'PY' | tee coverage.log
+          from pathlib import Path
+          traces = {p.name: p.read_text() for p in Path("trace").glob("exact.*")}
+          missing = {pid for pid, text in traces.items() if any(
+              "inputs/override.txt" in line and "ENOENT" in line for line in text.splitlines()
+          )}
+          directory = {pid for pid, text in traces.items() if any(
+              "getdents64(" in line and '/inputs/catalog>' in line and 'd_name="entry.txt"' in line
+              for line in text.splitlines()
+          )}
+          child = {pid for pid, text in traces.items() if 'execve("/bin/cat"' in text and any(
+              "inputs/child.txt" in line and line.rsplit("=", 1)[-1].lstrip()[:1].isdigit()
+              and line.startswith(("open(", "openat(")) for line in text.splitlines()
+          )}
+          assert missing and directory and child and (missing | directory).isdisjoint(child), (
+              sorted(missing), sorted(directory), sorted(child)
+          )
+          print("PASS ENOENT, directory listing and a distinct child trace", sorted(missing), sorted(directory), sorted(child))
+          PY
+          # With incomplete mapping, the full run must catch the added input.
+          printf 'broken\n' > inputs/override.txt
+          set +e
+          ./cases > full.log 2>&1
+          full_exit=$?
+          set -e
+          test "$full_exit" -eq 101
+          grep -F 'running 2 tests' full.log
+          grep -F 'runtime_inputs ... FAILED' full.log
+      - name: Save trace evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: p36-libtest-strace-proof
+          path: |
+            experiments/libtest-strace/proof/trace/
+            experiments/libtest-strace/proof/*.log
+          retention-days: 7
