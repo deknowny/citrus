@@ -314,6 +314,52 @@ pub fn policies() -> BTreeMap<String, Policy> {
     known
 }
 
+/// The niceness of a heavy lane's process group.
+const HEAVY_NICE: libc::c_int = 5;
+
+/// How many threads one command in `lane` may run. 18.12: a Telenok Android
+/// build in heavy ran 13+ NDK clang++ (ninja's default) on 11 cores beside
+/// Xcode and the simulators; load 185 and `citrus works` timed out. heavy runs
+/// `capacity` commands at once, so each gets its share, one core kept free.
+pub fn thread_budget(lane: &str, cpus: usize) -> Option<usize> {
+    (lane == "heavy").then(|| (cpus.saturating_sub(1) / policy(lane).capacity.max(1)).max(2))
+}
+
+/// Pass the thread budget to the usual build tools. A value the caller set
+/// stays; a resource reservation already set the cargo ones.
+fn limit_threads(
+    command: &mut Command,
+    jobs: usize,
+    cargo: bool,
+    inherited: impl Fn(&str) -> Option<String>,
+) {
+    let value = jobs.to_string();
+    command.env("CITRUS_LANE_JOBS", &value);
+    let mut keys = vec!["CMAKE_BUILD_PARALLEL_LEVEL"];
+    if cargo {
+        keys.extend(["CARGO_BUILD_JOBS", "RAYON_NUM_THREADS"]);
+    }
+    for key in keys {
+        if inherited(key).is_none_or(|value| value.is_empty()) {
+            command.env(key, &value);
+        }
+    }
+    let make = inherited("MAKEFLAGS").unwrap_or_default();
+    if !make
+        .split_whitespace()
+        .any(|word| word.starts_with("-j") || word.starts_with("--jobs"))
+    {
+        command.env("MAKEFLAGS", format!("{make} -j{jobs}").trim_start());
+    }
+    let gradle = inherited("GRADLE_OPTS").unwrap_or_default();
+    if !gradle.contains("org.gradle.workers.max") {
+        command.env(
+            "GRADLE_OPTS",
+            format!("{gradle} -Dorg.gradle.workers.max={jobs}").trim_start(),
+        );
+    }
+}
+
 pub fn policy(lane: &str) -> Policy {
     policies().remove(lane).unwrap_or_else(|| Policy {
         name: lane.to_owned(),
@@ -1854,6 +1900,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     if let Some(reservation) = &reservation {
         reservation.configure(&mut command);
     }
+    let jobs = std::thread::available_parallelism()
+        .ok()
+        .and_then(|cpus| thread_budget(request.lane, cpus.get()));
+    if let Some(jobs) = jobs {
+        limit_threads(&mut command, jobs, reservation.is_none(), |key| {
+            std::env::var(key).ok()
+        });
+    }
     let mut child = match command
         .args(&argv[1..])
         .env("CITRUS_LANE", lanes.join(","))
@@ -1880,6 +1934,12 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
     };
     let child_pid = i64::from(child.id());
+    if jobs.is_some() {
+        // Below the lanes, Citrus itself and the agents: a build that still
+        // starts more threads than its budget yields the CPU to them.
+        // SAFETY: setpriority on our own child's process group.
+        unsafe { libc::setpriority(libc::PRIO_PGRP, child.id() as libc::id_t, HEAVY_NICE) };
+    }
     if let Some(reservation) = &mut reservation
         && let Err(error) = reservation.attach(child.id())
     {
@@ -2852,6 +2912,45 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn heavy_passes_its_thread_budget_to_build_tools() {
+        assert_eq!(thread_budget("heavy", 11), Some(5));
+        assert_eq!(thread_budget("heavy", 2), Some(2));
+        assert_eq!(thread_budget("mac-sim", 11), None);
+        let envs = |command: &Command| {
+            command
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut command = Command::new("true");
+        limit_threads(&mut command, 5, true, |key| match key {
+            "GRADLE_OPTS" => Some("-Xmx2g".into()),
+            "CMAKE_BUILD_PARALLEL_LEVEL" => Some("3".into()),
+            _ => None,
+        });
+        let env = envs(&command);
+        assert_eq!(env["CITRUS_LANE_JOBS"].as_deref(), Some("5"));
+        assert_eq!(env["CARGO_BUILD_JOBS"].as_deref(), Some("5"));
+        assert_eq!(env["MAKEFLAGS"].as_deref(), Some("-j5"));
+        assert_eq!(
+            env["GRADLE_OPTS"].as_deref(),
+            Some("-Xmx2g -Dorg.gradle.workers.max=5")
+        );
+        assert!(!env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"));
+        let mut command = Command::new("true");
+        limit_threads(&mut command, 4, false, |key| {
+            (key == "MAKEFLAGS").then(|| "-j2 -k".into())
+        });
+        let env = envs(&command);
+        assert!(!env.contains_key("MAKEFLAGS") && !env.contains_key("CARGO_BUILD_JOBS"));
+    }
+
     use super::*;
 
     /// Tests that take the Mac lease share one lanes directory: one at a time.

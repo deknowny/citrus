@@ -10,7 +10,15 @@ if [ "$tool" = citrus ] && [ -n "$agent${CITRUS_POOL_RUN:-}" ]; then
     for arg do
         case "$arg" in
             --json|--text) continue ;;
-            lane) CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" "$@" ;;
+            lane)
+                # ~/.config/citrus/lane-offload may run the lane's command on a
+                # pool machine (75: run it here). It sees the whole command line.
+                if [ -z "${CITRUS_OFFLOADING:-}" ] && [ -x "$HOME/.config/citrus/lane-offload" ]; then
+                    status=0
+                    CITRUS_OFFLOADING=1 "$HOME/.config/citrus/lane-offload" "$PWD" citrus "$@" || status=$?
+                    [ "$status" = 75 ] || exit "$status"
+                fi
+                CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" "$@" ;;
             *) break ;;
         esac
     done
