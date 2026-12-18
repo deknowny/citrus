@@ -280,6 +280,16 @@ pub fn policies() -> BTreeMap<String, Policy> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
+    known
+        .entry(crate::devices::ANDROID_LANE.into())
+        .or_insert_with(|| Policy {
+            name: crate::devices::ANDROID_LANE.into(),
+            capacity: 1,
+            about: "Android emulators of the Citrus device pool (citrus device run --kind android)"
+                .into(),
+            ttl: 3600,
+            ..Policy::default()
+        });
     known.insert(
         "heavy".into(),
         Policy {
@@ -2163,7 +2173,10 @@ fn unquote(command: &str) -> String {
 }
 
 fn heavy_with(command: &str, shimmed: &dyn Fn(&str) -> bool) -> Option<String> {
-    if command.contains("citrus lane run") || command.contains("citrus-lane") {
+    if command.contains("citrus lane run")
+        || command.contains("citrus-lane")
+        || command.contains("citrus device")
+    {
         return None;
     }
     let command = unquote(&without_heredocs(command));
@@ -2259,6 +2272,17 @@ pub fn hook(input: &str) -> (i32, String) {
         return (0, String::new());
     }
     let command = value["tool_input"]["command"].as_str().unwrap_or_default();
+    if let Some(what) = crate::devices::unmanaged(command) {
+        record_violation(&what, command);
+        let output = serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": crate::devices::refusal(&what),
+            }
+        });
+        return (0, output.to_string());
+    }
     let Some(what) = heavy(command) else {
         return (0, String::new());
     };
@@ -2686,9 +2710,25 @@ CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-xcode --
 const SHIM_XCRUN: &str = r#"#!/bin/sh
 # Citrus lane shim (citrus lane install): `xcrun xcodebuild` and `xcrun simctl
 # boot` use mutually exclusive build and simulator lanes.
+if [ "$1" = simctl ] && [ -z "$CITRUS_DEVICE_ADMIN" ]; then
+  case "$2" in
+    create|clone|delete)
+      echo "xcrun simctl $2: simulators belong to the Citrus device pool; use \`citrus device run|hold --kind iphone|iphone-max|ipad\` (citrus device list)" >&2
+      exit 64 ;;
+    boot|erase)
+      case ",$CITRUS_DEVICE_IDS," in *",$3,"*) ;; *)
+        echo "xcrun simctl $2 $3: boot only leased devices: \`citrus device run --kind iphone -- '<command using \$CITRUS_DEVICE_UDID>'\` (citrus device list)" >&2
+        exit 64 ;;
+      esac ;;
+  esac
+fi
 case ",$CITRUS_LANE," in *,mac-xcode,*) exec /usr/bin/xcrun "$@" ;; esac
 if [ "$1" = simctl ]; then
   case ",$CITRUS_LANE," in *,mac-sim,*) exec /usr/bin/xcrun "$@" ;; esac
+  # A device leased by `citrus device hold` is driven directly: its lease holds the lane.
+  case "$2" in install|uninstall|launch|terminate|io|spawn|openurl|addmedia|privacy|status_bar|ui|push|location|keychain|get_app_container|listapps|pbcopy|pbpaste|sendpostnotification)
+    if CITRUS_NO_PIN=1 "$HOME/.local/lib/citrus/lane/citrus" device leased "$3" >/dev/null 2>&1; then exec /usr/bin/xcrun "$@"; fi ;;
+  esac
   case "$2" in
     boot|install|launch|io|spawn)
       CITRUS_NO_PIN=1 exec "$HOME/.local/lib/citrus/lane/citrus" lane run mac-sim --label "xcrun $*" -- /usr/bin/xcrun "$@" ;;
