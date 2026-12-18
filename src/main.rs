@@ -11,6 +11,7 @@ mod apply;
 mod batch;
 mod budget;
 mod cas;
+mod combine;
 mod config;
 mod depinfo;
 mod deploy;
@@ -458,6 +459,12 @@ enum Command {
         #[command(subcommand)]
         action: WorktreeAction,
     },
+    /// Build batches: one expensive build (a simulator build, a device gate) for
+    /// every branch that waits for one of the same kind (`ci::batch` in citrus.hrs).
+    Batch {
+        #[command(subcommand)]
+        action: BatchAction,
+    },
     /// Lanes: queues for a machine's scarce resources (Xcode on the Mac), by priority.
     Lane {
         #[command(subcommand)]
@@ -817,6 +824,32 @@ enum WorktreeAction {
     Gc {
         #[arg(long)]
         dry: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BatchAction {
+    /// Ask for KIND for this worktree's commit and wait: neighbours' branches are
+    /// merged on the kind's base and built once; a red batch is split.
+    Run {
+        kind: String,
+        /// Build this commit by itself (a release build): never merged with others.
+        #[arg(long)]
+        alone: bool,
+        /// Queue and return; `citrus wait <request>` waits.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Wait for a request (the same as `citrus wait <request>`).
+    Wait { request: String },
+    /// Kinds declared here, what waits, what builds, recent results.
+    Status,
+    /// The builder a batch runs in its lane (internal).
+    #[command(hide = true)]
+    Exec {
+        spool: std::path::PathBuf,
+        repo: std::path::PathBuf,
+        kind: String,
     },
 }
 
@@ -1717,7 +1750,9 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({"schema": SCHEMA, "pool": overview}))?
+            serde_json::to_string_pretty(
+                &json!({"schema": SCHEMA, "pool": overview, "batches": combine::status_value()})
+            )?
         );
         return Ok(0);
     }
@@ -1786,7 +1821,80 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     for (run, check, agent) in &overview.running {
         println!("  {run} {check} on {agent}");
     }
+    for line in combine::status_lines() {
+        println!("{line}");
+    }
     Ok(0)
+}
+
+fn batch_command(context: Option<&Context>, action: &BatchAction, json: bool) -> Result<i32> {
+    match action {
+        BatchAction::Run {
+            kind,
+            alone,
+            detach,
+        } => {
+            let context = context.context("citrus batch run needs a repository")?;
+            let kinds = context
+                .project
+                .as_ref()
+                .map(|project| project.batches.clone())
+                .unwrap_or_default();
+            let Some(kind) = kinds.iter().find(|k| &k.name == kind) else {
+                anyhow::bail!(
+                    "no batch `{kind}` here; declared: {}",
+                    if kinds.is_empty() {
+                        "none (ci::batch in citrus.hrs)".to_owned()
+                    } else {
+                        kinds
+                            .iter()
+                            .map(|k| k.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                );
+            };
+            combine::run(
+                &combine::Ask {
+                    kind,
+                    worktree: &context.repo.root,
+                    common: &context.repo.common,
+                    alone: *alone,
+                    detach: *detach,
+                },
+                json,
+            )
+        }
+        BatchAction::Wait { request } => {
+            let (spool, found) = combine::find(request)
+                .with_context(|| format!("no batch request {request} on this machine"))?;
+            let kind = combine::kind_of(&spool, &found)?;
+            combine::wait(&spool, &kind, request, json)
+        }
+        BatchAction::Status => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"schema": SCHEMA, "batches": combine::status_value()})
+                    )?
+                );
+            } else {
+                let lines = combine::status_lines();
+                if lines.is_empty() {
+                    println!("no batches waiting, building or finished in the last day");
+                }
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Ok(0)
+        }
+        BatchAction::Exec { spool, repo, kind } => {
+            let kind: combine::Kind = serde_json::from_str(kind)?;
+            combine::exec(spool, repo, &kind)
+        }
+    }
 }
 
 fn main() {
@@ -1961,6 +2069,19 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
+        Some(Command::Batch {
+            action:
+                action @ (BatchAction::Wait { .. } | BatchAction::Status | BatchAction::Exec { .. }),
+        }) => return batch_command(None, action, json),
+        Some(Command::Wait { run }) if run.starts_with("b-") => {
+            return batch_command(
+                None,
+                &BatchAction::Wait {
+                    request: run.clone(),
+                },
+                json,
+            );
+        }
         Some(Command::Device { action }) => return device_command(action, json),
         Some(Command::Worktree { action }) => return worktree_command(action, json),
         Some(Command::Swift { action }) => return swift_command(action, json),
@@ -2164,6 +2285,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             );
             await_state(&context, WaitKind::Run, &run.id, json)
         }
+        Command::Batch { action } => batch_command(Some(&context), &action, json),
         Command::Wait { run } => {
             let run = context.store.resolve(&run, &context.worktree())?;
             await_state(&context, WaitKind::Run, &run.id, json)
