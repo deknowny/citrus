@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `citrus device run|hold|release|list|setup|migrate|gc`: a pool of iOS
+  simulators (lane `mac-sim`) and Android AVDs (lane `android-emu`). A lease
+  erases the device or restores a named state (`--state`, saved by
+  `--save-state`), boots it, hands `CITRUS_DEVICE_UDID`/`ANDROID_SERIAL` to the
+  command and shuts the device down after. At most 2 booted simulators and 2
+  emulators; states capped at 12 GiB, oldest first (`~/.config/citrus/devices.json`).
+  The hook and the xcrun shim refuse `simctl create|clone|boot|erase|delete`,
+  `avdmanager` and `emulator -avd` outside the pool. 17.12: sessions made 11+
+  named simulators (24 GiB) and booted 9 at once, which ran the Mac out of
+  processes and disk. `citrus disk --trim` also collects devices.
+
+- `citrus worktree new|list|gc`: a task worktree (sparse by the repository's
+  `.citrus/worktree-sparse`, set up by `.citrus/worktree-setup`), recorded and
+  removed by `gc` once its branch is merged or its task closed.
+
 - `citrus postgres [--version N] [--user U] [--database D] [--set K=V] -- COMMAND`:
   COMMAND beside a throwaway PostgreSQL of this machine (initdb in a temporary
   directory, durability off, a free port on 127.0.0.1, locale `C`). COMMAND
