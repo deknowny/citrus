@@ -106,6 +106,24 @@ if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
         tar -xzf "$work/lock-overlay.tgz" -C "$CARGO_HOME/registry"
     done
 fi
+# Host tools the system lacks (18.12: Garvis checks failed on /usr/bin/python3 3.9 without
+# tomllib and backslash f-strings, and on a missing rg). Home stages one blob named by an
+# annotated tag citrus-tools-overlay; only this exact archive is accepted.
+tools_overlay=4c1ca0d08cb9e57261108b501c5688a362c1a235a795b0a2202b0aed0ae6c7ca
+for tag in $(git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' | sed -n 's/^tag //p'); do
+    git cat-file tag "$tag" >"$work/tools-tag.txt"
+    grep -qx 'tag citrus-tools-overlay' "$work/tools-tag.txt" || continue
+    grep -qx 'type blob' "$work/tools-tag.txt" || continue
+    blob=$(sed -n 's/^object \([0-9a-f]\{40\}\)$/\1/p' "$work/tools-tag.txt" | head -1)
+    [ -n "$blob" ] || continue
+    git cat-file blob "$blob" >"$work/tools.tgz"
+    (cd "$work"; echo "$tools_overlay  tools.tgz" | shasum -a 256 -c - >/dev/null) || { echo "tools overlay checksum" >&2; exit 78; }
+    echo "stage host tools (Python 3.14, ripgrep)" >&2
+    tar -xzf "$work/tools.tgz" -C "$work"
+    rm -f "$work/tools.tgz"
+    export PATH="$input:$work/tools/bin:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    break
+done
 # Exact, read-only host-tool probes. No build flags, credentials, signing
 # or device access are inherited from the project or the invoking account.
 if [[ "$target" == docs.macbook-xcode-* ]]; then
