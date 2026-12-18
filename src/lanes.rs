@@ -478,6 +478,26 @@ fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry
     waiting
 }
 
+/// Compare only the heads that can contend for the shared Mac lease.
+fn yields_mac_lease(current: &Entry, other_lane: &str, entries: &[Entry], at: f64) -> bool {
+    let order = waiting_order(other_lane, entries, at);
+    let Some(peer) = order.first() else {
+        return false;
+    };
+    if peer.note.starts_with("waiting for ") || peer.note.starts_with("delivery queue unavailable")
+    {
+        return false;
+    }
+    peer.priority > current.priority
+        || (peer.priority == current.priority
+            && at - peer.enqueued >= 1200.0
+            && peer
+                .enqueued
+                .total_cmp(&current.enqueued)
+                .then(peer.id.cmp(&current.id))
+                .is_lt())
+}
+
 fn record(finished: &Finished) {
     let Ok(line) = serde_json::to_string(finished) else {
         return;
@@ -1124,26 +1144,15 @@ fn run_at_priority(request: &Request) -> Result<i32> {
         let release_reserved = mac
             && ((priority < RELEASE && release_waiting(request.lane)?)
                 || (priority < MERGE_QUEUE && delivery_waiting(request.lane)?));
-        // Starvation guard between the exclusive Mac lanes (18.12: mac-xcode
-        // waited over an hour while mac-sim handed its lease from one agent
-        // check to the next): a waiter yields to one in the other lane that
-        // waited 20 minutes and queued before it.
+        // Read the peer without nesting queue locks. Only the heads can
+        // contend for the lease. A follower cannot ask the other lane to yield.
         let other = match request.lane {
             "mac-sim" => Some("mac-xcode"),
             "mac-xcode" => Some("mac-sim"),
             _ => None,
         };
-        let yield_to = match other {
-            Some(other) if mac => entries(other)?
-                .iter()
-                .any(|e| {
-                    e.started.is_none()
-                        && e.enqueued < enqueued
-                        && now() - e.enqueued >= 1200.0
-                        && !e.note.starts_with("waiting for ")
-                        && !e.note.starts_with("delivery queue unavailable")
-                })
-                .then(|| format!("yields to a {other} waiter past 20 min")),
+        let peer = match other {
+            Some(other) if mac => Some((other, entries(other)?)),
             _ => None,
         };
         // Only an Xcode waiter that could take the Mac now holds heavy back;
@@ -1176,6 +1185,13 @@ fn run_at_priority(request: &Request) -> Result<i32> {
             });
         }
         let first = queue.may_start(&id, capacity);
+        let yield_to = peer.and_then(|(other, entries)| {
+            (first
+                && queue
+                    .find(&id)
+                    .is_some_and(|entry| yields_mac_lease(entry, other, &entries, now())))
+            .then(|| format!("yields to the mac lease head in {other}"))
+        });
         let waited = now() - enqueued;
         let mut view = crate::sched::LaneView {
             mac,
@@ -2542,6 +2558,29 @@ mod tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(order, ["owner", "release", "check-a", "check-b"]);
+    }
+
+    #[test]
+    fn exclusive_mac_lanes_do_not_yield_to_each_others_followers() {
+        let sim = [
+            entry("old-sim", 0, 0.0, false),
+            entry("b59-gate-stand", OWNER_BUILD, 1500.0, false),
+        ];
+        let mut xcode = [entry("sim131.sh", 0, 600.0, false)];
+        let at = 1900.0;
+        // The old follower and sim131.sh are both aged. Only the gate
+        // and sim131.sh can acquire their respective lane slots.
+        assert!(!yields_mac_lease(&sim[1], "mac-xcode", &xcode, at));
+        assert!(yields_mac_lease(&xcode[0], "mac-sim", &sim, at));
+
+        assert!(yields_mac_lease(&xcode[0], "mac-sim", &sim[..1], at));
+        assert!(!yields_mac_lease(&sim[0], "mac-xcode", &xcode, at));
+
+        xcode[0].priority = RELEASE;
+        assert!(yields_mac_lease(&sim[1], "mac-xcode", &xcode, at));
+        assert!(!yields_mac_lease(&xcode[0], "mac-sim", &sim, at));
+        xcode[0].note = "waiting for delivery".into();
+        assert!(!yields_mac_lease(&sim[1], "mac-xcode", &xcode, at));
     }
 
     #[test]
