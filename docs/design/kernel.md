@@ -1,0 +1,70 @@
+# Scheduling kernel (sans-IO)
+
+`src/kernel` is the pool's scheduler as one state machine without IO: no
+network, disk, processes or clock. The shell (lanes, pool agent, queue,
+device pool) feeds it events with their time and carries out its decisions.
+The same kernel runs in the deterministic simulator and, in shadow mode, beside
+the lanes. Owner decision 18.12 (OD in garvis `docs/owner-decisions.md`).
+
+## Interface
+
+`Kernel::step(at, Event) -> Vec<Decision>`.
+
+Events: `Submit`, `Finished`, `Cancel`, `Block`/`Unblock` (held back outside
+the kernel, e.g. the merge queue's backlog), `Priority`, `MachineUp`/`Down`,
+`Battery`, `Disk`, `Beat`, `Usage`, `AgentUp`/`AgentGone`, `Resource`/
+`ResourceGone`, `Tick`.
+
+Decisions: `Start` (machine, device, merge-queue batch), `Join` (identical
+work rides with a running one), `Finish` (a rider ends with its leader),
+`Stop` (time limit, no heartbeat, memory, machine gone), `Requeue` (pool work
+whose machine went), `Refuse` (expired, dependency failed), `Trim`, `Reclaim`.
+
+## Rules (`rules.rs`)
+
+| Rule | Value | Was |
+|---|---|---|
+| Priorities | release 50, merge-queue 40, owner-build 30, integrate 10, agent-check 0 | `lanes::PRIORITIES` |
+| Aging, pool work | +10 per 30 min, cap 39 | `sched::effective_priority` |
+| Aging, heavy agent checks | owner-build after 30 min | `lanes::rank` |
+| One Mac lock per machine | mac-xcode, mac-sim; heavy for swift/sim or `--exclusive` | `mac.admission` flock |
+| Fair Mac turn | the other lane's head goes first when this lane had the last turn and it waited 15 min, or it is older and waited 20 min | `yields_mac_lease`, PR #150 |
+| Lane order | nobody starts behind a waiting head of a pinned lane | `Queue::may_start` |
+| Reservation | a blocked head at merge-queue or above, or waiting 20 min, keeps the Mac lock from lower work | lease turn, `release_reserved` |
+| Borrowed battery | ≥50 % any work, 30–49 % light only, <30 % nothing new; charging lifts it | new (owner) |
+| Disk | floor 10 GiB, heavy 16 GiB, norm 70 GiB: under it caches go LRU | `disk_floor_gib`, `HEAVY_DISK_GIB` |
+| Identical work | one run per `combine` key or per (agent, lane, label) | new (opus-citrus-batch) |
+| After | a release starts only after its check passed; refused if it failed | release gate |
+| Limits | mac-sim agent checks 15 min; heavy 1 h; waiters below owner-build leave after 4 h; no heartbeat for 2 min stops | `SIM_AGENT_TTL`, `LANE_WAIT_LIMIT_SECONDS`, `STALE` |
+| Owned resources | a lease goes with its owner, a worktree 30 min after it, a heavy process outside a running lane command at once, anything past its lifetime | new (owner 18.12) |
+| Memory | a machine over its RAM stops the command furthest over its reservation | new |
+
+## Simulator (`sim.rs`)
+
+Virtual time and a seeded generator (no dependency). Two Macs (Mac Home, the
+borrowed MacBook with battery), devices, disk, and agents. Bad agents, mixed at
+random: litter caches and worktrees, start processes outside the lanes, hang
+holding a lease, crash mid-run, repeat submits in a loop, flood identical
+builds, eat memory. Faults: the MacBook leaves and returns, the battery
+drains, a cache fills the disk.
+
+After every step: `Kernel::check` (one Mac lock holder, lane capacity, cores,
+devices, nothing before its dependency, riders have a live leader), no start
+against the battery or disk policy, nothing reclaimable left unreclaimed, one
+run per identical work. At the end: every command ended, no resource of an
+ended owner left, disk at or above the norm.
+
+`citrus lane simulate --cases N` runs N scenarios and prints metrics (time to
+result and wait per class, idle machines while work waited, fairness) and any
+broken invariant; `cargo test kernel::` runs 300 (CITRUS_FUZZ_CASES for more).
+
+## Migration
+
+1. Shadow (now): when a Mac-lane waiter takes the Mac lock, `lanes` asks
+   `kernel::shadow::mac_turn` whom the kernel would give it and appends both to
+   `~/.citrus/lanes/kernel-shadow.jsonl`; `citrus lane shadow` sums up. Nothing
+   changes who runs.
+2. When a day passes without differences, `lanes` takes the Mac turn from the
+   kernel and its own rule goes. Then, one at a time: pool claims, disk and
+   battery gates, device leases, resource reclaim, merge-queue batches.
+3. Each step keeps the shadow for the next rule.

@@ -1,0 +1,708 @@
+use super::rules::{MERGE_QUEUE, OWNER_BUILD, RELEASE};
+use super::sim::{self, Scenario};
+use super::*;
+
+fn mac(name: &str) -> Machine {
+    Machine {
+        name: name.into(),
+        labels: vec!["macos".into(), "docker".into()],
+        borrowed: false,
+        cpus: 12,
+        disk_free_gib: 200,
+        battery: None,
+        devices: vec![("iphone-1".into(), "iphone".into())],
+        ram_gib: 0,
+    }
+}
+
+fn kernel() -> Kernel {
+    let mut kernel = Kernel::new(Config::citrus());
+    kernel.step(0, Event::MachineUp(mac("machome")));
+    kernel
+}
+
+fn work(id: &str, lane: &str, class: &str, priority: i32) -> Work {
+    Work {
+        id: id.into(),
+        lane: lane.into(),
+        class: class.into(),
+        priority,
+        host: Some("machome".into()),
+        ..Work::default()
+    }
+}
+
+fn started(decisions: &[Decision]) -> Vec<&str> {
+    decisions
+        .iter()
+        .filter_map(|d| match d {
+            Decision::Start { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn one_mac_lock_for_xcode_and_simulator() {
+    let mut k = kernel();
+    let first = k.step(0, Event::Submit(work("build", "mac-xcode", "swift", 0)));
+    assert_eq!(started(&first), ["build"]);
+    let second = k.step(SECOND, Event::Submit(work("sim", "mac-sim", "sim", 0)));
+    assert!(started(&second).is_empty());
+    assert_eq!(k.why("sim"), Some("Mac build or simulator active"));
+    let after = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "build".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(started(&after), ["sim"]);
+}
+
+#[test]
+fn higher_priority_takes_the_mac_lock_first() {
+    let mut k = kernel();
+    k.step(0, Event::Submit(work("running", "mac-xcode", "swift", 0)));
+    k.step(1, Event::Submit(work("agent", "mac-sim", "sim", 0)));
+    k.step(
+        2,
+        Event::Submit(work("release", "mac-xcode", "swift", RELEASE)),
+    );
+    let next = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "running".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(started(&next), ["release"]);
+}
+
+/// opus-pool2 (PR #150): mac_lanes_alternate_when_the_other_waited_fifteen_minutes.
+#[test]
+fn mac_lanes_alternate_when_the_other_waited_fifteen_minutes() {
+    let mut k = kernel();
+    k.step(0, Event::Submit(work("xcode-1", "mac-xcode", "swift", 0)));
+    // mac-xcode has a stream of waiters older than the simulator test.
+    k.step(
+        SECOND,
+        Event::Submit(work("xcode-2", "mac-xcode", "swift", 0)),
+    );
+    k.step(
+        2 * SECOND,
+        Event::Submit(work("xcode-3", "mac-xcode", "swift", 0)),
+    );
+    k.step(3 * SECOND, Event::Submit(work("sim", "mac-sim", "sim", 0)));
+    // Before fifteen minutes the older mac-xcode waiter goes first.
+    let early = k.step(
+        10 * MINUTE,
+        Event::Finished {
+            id: "xcode-1".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(started(&early), ["xcode-2"]);
+    // mac-xcode had the last turn and sim waited past fifteen minutes.
+    let late = k.step(
+        20 * MINUTE,
+        Event::Finished {
+            id: "xcode-2".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(started(&late), ["sim"]);
+    assert_eq!(k.why("xcode-3"), Some("yields the Mac turn to sim"));
+    // Then the turn comes back to mac-xcode.
+    let back = k.step(
+        26 * MINUTE,
+        Event::Finished {
+            id: "sim".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(started(&back), ["xcode-3"]);
+}
+
+/// PR #147: two Mac lanes that each yield to the other never leave the lock idle.
+#[test]
+fn mutual_yield_never_idles_the_lock() {
+    let mut k = kernel();
+    k.mac_last_turn.insert("machome".into(), "mac-sim".into());
+    k.step(
+        0,
+        Event::Submit(Work {
+            host: Some("gone".into()),
+            ..work("x0", "mac-xcode", "swift", 0)
+        }),
+    );
+    k.step(0, Event::Submit(work("x", "mac-xcode", "swift", 0)));
+    k.step(SECOND, Event::Submit(work("s", "mac-sim", "sim", 0)));
+    k.mac_last_turn.insert("machome".into(), "mac-xcode".into());
+    let decisions = k.step(40 * MINUTE, Event::Tick);
+    assert_eq!(started(&decisions).len(), 1, "{decisions:?}");
+}
+
+#[test]
+fn release_waits_for_its_check_and_never_overtakes_it() {
+    let mut k = kernel();
+    let release = Work {
+        after: vec!["check".into()],
+        ..work("release", "heavy", "cargo", RELEASE)
+    };
+    k.step(0, Event::Submit(release));
+    assert_eq!(k.why("release"), Some("after check"));
+    let check = k.step(1, Event::Submit(work("check", "local", "light", 0)));
+    assert_eq!(started(&check), ["check"]);
+    let next = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "check".into(),
+            ok: true,
+        },
+    );
+    assert_eq!(started(&next), ["release"]);
+
+    let mut k = kernel();
+    k.step(0, Event::Submit(work("check", "local", "light", 0)));
+    k.step(
+        1,
+        Event::Submit(Work {
+            after: vec!["check".into()],
+            ..work("release", "heavy", "cargo", RELEASE)
+        }),
+    );
+    let failed = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "check".into(),
+            ok: false,
+        },
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|d| matches!(d, Decision::Refuse { id, .. } if id == "release"))
+    );
+}
+
+#[test]
+fn identical_builds_run_once() {
+    let mut k = kernel();
+    let build = |id: &str| Work {
+        combine: Some("ios-check:abc".into()),
+        ..work(id, "mac-xcode", "swift", 0)
+    };
+    k.step(0, Event::Submit(build("a")));
+    let b = k.step(1, Event::Submit(build("b")));
+    assert!(b.contains(&Decision::Join {
+        id: "b".into(),
+        leader: "a".into()
+    }));
+    let done = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "a".into(),
+            ok: true,
+        },
+    );
+    assert!(done.contains(&Decision::Finish {
+        id: "b".into(),
+        ok: true
+    }));
+}
+
+#[test]
+fn a_repeated_submit_rides_with_the_first() {
+    let mut k = kernel();
+    let mine = |id: &str| Work {
+        agent: "loop".into(),
+        label: "cargo test".into(),
+        ..work(id, "heavy", "cargo", 0)
+    };
+    k.step(0, Event::Submit(mine("1")));
+    let again = k.step(1, Event::Submit(mine("2")));
+    assert!(again.contains(&Decision::Join {
+        id: "2".into(),
+        leader: "1".into()
+    }));
+}
+
+#[test]
+fn borrowed_battery_policy() {
+    let mut k = Kernel::new(Config::citrus());
+    let mut book = mac("macbook");
+    book.borrowed = true;
+    book.battery = Some(Battery {
+        percent: 40,
+        charging: false,
+    });
+    k.step(0, Event::MachineUp(book));
+    let heavy = Work {
+        host: None,
+        ..work("build", "pool", "docker", 0)
+    };
+    let light = Work {
+        host: None,
+        ..work("lint", "pool", "light", 0)
+    };
+    k.step(0, Event::Submit(heavy));
+    let d = k.step(1, Event::Submit(light));
+    assert_eq!(started(&d), ["lint"]);
+    assert!(k.why("build").unwrap().contains("light work only"));
+    let low = Battery {
+        percent: 20,
+        charging: false,
+    };
+    k.step(
+        2,
+        Event::Battery {
+            machine: "macbook".into(),
+            battery: low,
+        },
+    );
+    k.step(
+        3,
+        Event::Finished {
+            id: "lint".into(),
+            ok: true,
+        },
+    );
+    let d = k.step(
+        4,
+        Event::Submit(Work {
+            host: None,
+            ..work("lint2", "pool", "light", 0)
+        }),
+    );
+    assert!(started(&d).is_empty());
+    let charging = Battery {
+        percent: 20,
+        charging: true,
+    };
+    let d = k.step(
+        5,
+        Event::Battery {
+            machine: "macbook".into(),
+            battery: charging,
+        },
+    );
+    assert_eq!(started(&d).len(), 2);
+}
+
+#[test]
+fn disk_under_the_norm_trims_least_recently_used_caches() {
+    let mut k = kernel();
+    let cache = |id: &str, used: Ms, gib: u64| Resource {
+        id: id.into(),
+        kind: ResourceKind::Cache,
+        machine: "machome".into(),
+        owner: None,
+        disk_gib: gib,
+        ram_gib: 0,
+        cores: 0,
+        used,
+        ttl: 0,
+    };
+    k.step(1, Event::Resource(cache("new", 100, 30)));
+    k.step(2, Event::Resource(cache("old", 1, 15)));
+    let d = k.step(
+        3,
+        Event::Disk {
+            machine: "machome".into(),
+            free_gib: 50,
+        },
+    );
+    let reclaimed: Vec<&str> = d
+        .iter()
+        .filter_map(|d| match d {
+            Decision::Reclaim { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reclaimed, ["old", "new"]);
+    assert!(d.contains(&Decision::Trim {
+        machine: "machome".into()
+    }));
+}
+
+#[test]
+fn heavy_waits_for_disk_headroom() {
+    let mut k = kernel();
+    k.step(
+        0,
+        Event::Disk {
+            machine: "machome".into(),
+            free_gib: 12,
+        },
+    );
+    let d = k.step(
+        1,
+        Event::Submit(work("build", "heavy", "cargo", OWNER_BUILD)),
+    );
+    assert!(started(&d).is_empty());
+    let d = k.step(
+        2,
+        Event::Disk {
+            machine: "machome".into(),
+            free_gib: 80,
+        },
+    );
+    assert_eq!(started(&d), ["build"]);
+}
+
+#[test]
+fn bypass_processes_and_orphans_are_reclaimed() {
+    let mut k = kernel();
+    k.step(0, Event::AgentUp { name: "a".into() });
+    let res = |id: &str, kind, owner: Option<&str>| Resource {
+        id: id.into(),
+        kind,
+        machine: "machome".into(),
+        owner: owner.map(str::to_owned),
+        disk_gib: 5,
+        ram_gib: 4,
+        cores: 4,
+        used: 0,
+        ttl: 0,
+    };
+    let d = k.step(
+        1,
+        Event::Resource(res("sim-outside", ResourceKind::Process, Some("a"))),
+    );
+    assert!(matches!(&d[..], [Decision::Reclaim { id, .. }] if id == "sim-outside"));
+    k.step(
+        2,
+        Event::Resource(res("wt", ResourceKind::Worktree, Some("a"))),
+    );
+    k.step(
+        3,
+        Event::Resource(res("hold", ResourceKind::Lease, Some("a"))),
+    );
+    let gone = k.step(4, Event::AgentGone { name: "a".into() });
+    assert!(
+        gone.iter()
+            .any(|d| matches!(d, Decision::Reclaim { id, .. } if id == "hold"))
+    );
+    let later = k.step(rules::WORKTREE_GRACE + MINUTE, Event::Tick);
+    assert!(
+        later
+            .iter()
+            .any(|d| matches!(d, Decision::Reclaim { id, .. } if id == "wt"))
+    );
+}
+
+#[test]
+fn a_hung_holder_loses_its_lease() {
+    let mut k = kernel();
+    k.step(
+        0,
+        Event::Submit(work("hung", "mac-sim", "sim", OWNER_BUILD)),
+    );
+    k.step(1, Event::Submit(work("next", "mac-xcode", "swift", 0)));
+    let d = k.step(rules::STALE + SECOND, Event::Tick);
+    assert!(
+        d.iter()
+            .any(|d| matches!(d, Decision::Stop { id, .. } if id == "hung"))
+    );
+    assert_eq!(started(&d), ["next"]);
+}
+
+#[test]
+fn forgotten_agent_waiters_expire_owner_builds_do_not() {
+    let mut k = kernel();
+    k.step(
+        0,
+        Event::Submit(work("hold", "mac-xcode", "swift", RELEASE)),
+    );
+    k.step(1, Event::Submit(work("agent", "mac-xcode", "swift", 0)));
+    k.step(
+        2,
+        Event::Submit(work("owner", "mac-sim", "sim", OWNER_BUILD)),
+    );
+    for minute in 1..=250 {
+        k.step(minute * MINUTE, Event::Beat { id: "hold".into() });
+    }
+    assert!(matches!(
+        k.tasks["agent"].phase,
+        Phase::Done {
+            outcome: "expired",
+            ..
+        }
+    ));
+    assert!(k.tasks["owner"].waiting());
+}
+
+#[test]
+fn pool_work_moves_when_its_machine_goes() {
+    let mut k = kernel();
+    k.step(0, Event::MachineUp(mac("machome2")));
+    let d = k.step(
+        1,
+        Event::Submit(Work {
+            host: None,
+            ..work("job", "pool", "docker", 0)
+        }),
+    );
+    let Decision::Start { machine, .. } = &d[0] else {
+        panic!("{d:?}")
+    };
+    let machine = machine.clone();
+    let d = k.step(
+        2,
+        Event::MachineDown {
+            name: machine.clone(),
+        },
+    );
+    assert!(d.iter().any(|d| matches!(d, Decision::Requeue { .. })));
+    assert!(
+        d.iter()
+            .any(|d| matches!(d, Decision::Start { machine: m, .. } if *m != machine))
+    );
+}
+
+#[test]
+fn merge_queue_batches_up_to_the_cap() {
+    let mut k = kernel();
+    k.step(0, Event::Submit(work("blocker", "local", "light", 0)));
+    for i in 0..10 {
+        k.step(
+            1,
+            Event::Submit(Work {
+                host: None,
+                ..work(&format!("m{i}"), "merge-queue", "cargo", MERGE_QUEUE)
+            }),
+        );
+    }
+    let first = k
+        .tasks
+        .values()
+        .filter(|t| matches!(t.phase, Phase::Riding { .. }))
+        .count();
+    assert_eq!(
+        first, 0,
+        "the first entry started alone before the rest arrived"
+    );
+    let d = k.step(
+        MINUTE,
+        Event::Finished {
+            id: "m0".into(),
+            ok: true,
+        },
+    );
+    let Decision::Start { batch, .. } = d
+        .iter()
+        .find(|d| matches!(d, Decision::Start { .. }))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(batch.len(), 7);
+}
+
+#[test]
+fn a_hog_is_stopped_when_memory_runs_out() {
+    let mut k = Kernel::new(Config::citrus());
+    let mut m = mac("machome");
+    m.ram_gib = 16;
+    k.step(0, Event::MachineUp(m));
+    k.step(
+        0,
+        Event::Submit(Work {
+            ram_gib: 4,
+            ..work("hog", "local", "light", 0)
+        }),
+    );
+    k.step(
+        0,
+        Event::Submit(Work {
+            ram_gib: 4,
+            ..work("fair", "local", "light", 0)
+        }),
+    );
+    let d = k.step(
+        SECOND,
+        Event::Usage {
+            id: "hog".into(),
+            ram_gib: 14,
+            cores: 2,
+        },
+    );
+    assert!(
+        d.iter()
+            .any(|d| matches!(d, Decision::Stop { id, .. } if id == "hog"))
+    );
+    assert!(k.tasks["fair"].running_on().is_some());
+}
+
+#[test]
+fn shadow_matches_the_lanes_rule() {
+    let waiter = |lane: &str, id: &str, enqueued: f64| shadow::Waiter {
+        lane: lane.into(),
+        id: id.into(),
+        label: id.into(),
+        priority: 0,
+        class: "swift".into(),
+        enqueued,
+        started: false,
+        note: String::new(),
+    };
+    let waiters = [waiter("mac-xcode", "x", 0.0), waiter("mac-sim", "s", 10.0)];
+    assert_eq!(
+        shadow::mac_turn("h", &waiters, None, 100.0).as_deref(),
+        Some("x")
+    );
+    assert_eq!(
+        shadow::mac_turn("h", &waiters, Some("mac-xcode"), 1000.0).as_deref(),
+        Some("s")
+    );
+    let held = [
+        waiter("mac-xcode", "x", 0.0),
+        shadow::Waiter {
+            note: "waiting for queue".into(),
+            ..waiter("mac-sim", "s", 10.0)
+        },
+    ];
+    assert_eq!(
+        shadow::mac_turn("h", &held, Some("mac-xcode"), 1000.0).as_deref(),
+        Some("x")
+    );
+}
+
+/// 18.12: a release waited 2 h 26 min for a Docker agent the pool no longer had.
+#[test]
+fn work_no_agent_can_do_is_refused_at_once() {
+    let mut k = Kernel::new(Config::citrus());
+    let mut home = mac("machome");
+    home.labels = vec!["macos".into()];
+    k.step(0, Event::MachineUp(home));
+    let release = Work {
+        host: None,
+        ..work("release", "pool", "docker", RELEASE)
+    };
+    let d = k.step(1, Event::Submit(release));
+    assert!(d.iter().any(|d| matches!(d, Decision::Refuse { id, reason } if id == "release" && reason.contains("no agent"))));
+
+    // Only the away MacBook can: wait for it a while, then refuse.
+    let mut k = kernel();
+    let mut book = mac("macbook");
+    book.devices = vec![("ipad-1".into(), "ipad".into())];
+    k.step(0, Event::MachineUp(book));
+    k.step(
+        1,
+        Event::MachineDown {
+            name: "macbook".into(),
+        },
+    );
+    let ipad = Work {
+        host: None,
+        device: Some("ipad".into()),
+        ..work("ui", "pool", "sim", 0)
+    };
+    let d = k.step(2, Event::Submit(ipad));
+    assert!(d.is_empty(), "{d:?}");
+    let d = k.step(rules::AWAY_WAIT + MINUTE, Event::Tick);
+    assert!(
+        d.iter()
+            .any(|d| matches!(d, Decision::Refuse { id, .. } if id == "ui"))
+    );
+}
+
+/// 18.12: mac-sim starved 3 h 32 min behind a chain of mac-xcode builds.
+#[test]
+fn mac_sim_never_starves_behind_a_stream_of_builds() {
+    let mut k = kernel();
+    let mut now = 0;
+    let mut sims_started = Vec::new();
+    let mut next = 0;
+    let mut running: Option<(String, Ms)> = None;
+    for step in 0..400 {
+        now += MINUTE;
+        let mut decisions = Vec::new();
+        // A new mac-xcode build every two minutes (more than the Mac can
+        // build), a simulator test every twenty.
+        if step % 2 == 0 {
+            next += 1;
+            decisions.extend(k.step(
+                now,
+                Event::Submit(work(&format!("x{next}"), "mac-xcode", "swift", 0)),
+            ));
+        }
+        if step % 20 == 0 {
+            next += 1;
+            decisions.extend(k.step(
+                now,
+                Event::Submit(work(&format!("s{next}"), "mac-sim", "sim", 0)),
+            ));
+        }
+        if let Some((id, end)) = running.clone()
+            && end <= now
+        {
+            running = None;
+            decisions.extend(k.step(now, Event::Finished { id, ok: true }));
+        }
+        decisions.extend(k.step(now, Event::Tick));
+        for id in started(&decisions) {
+            assert!(running.is_none(), "two holders of the Mac lock");
+            running = Some((id.to_owned(), now + 6 * MINUTE));
+            if id.starts_with('s') {
+                sims_started.push(now - k.tasks[id].enqueued);
+            }
+        }
+        let running_ids: Vec<Id> = k
+            .tasks
+            .values()
+            .filter(|t| matches!(t.phase, Phase::Running { .. }))
+            .map(|t| t.work.id.clone())
+            .collect();
+        for id in running_ids {
+            k.step(now, Event::Beat { id });
+        }
+    }
+    assert!(!sims_started.is_empty());
+    let worst = sims_started.iter().max().copied().unwrap_or(0);
+    // The fifteen-minute turn plus one build in progress, with slack.
+    assert!(
+        worst <= 15 * MINUTE + 6 * MINUTE + 2 * MINUTE,
+        "mac-sim waited {} min",
+        worst / MINUTE
+    );
+}
+
+#[test]
+fn simulation_is_deterministic() {
+    let a = sim::run(&Scenario::new(7));
+    let b = sim::run(&Scenario::new(7));
+    assert_eq!(a.digest, b.digest);
+    assert_eq!(a, b);
+    assert_ne!(a.digest, sim::run(&Scenario::new(8)).digest);
+}
+
+/// Thousands of random pools with misbehaving agents keep every invariant
+/// (CITRUS_FUZZ_CASES raises the count; failures print the seed).
+#[test]
+fn fuzz_misbehaving_agents() {
+    let cases: u64 = std::env::var("CITRUS_FUZZ_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let mut failures = Vec::new();
+    for seed in 0..cases {
+        let mut scenario = Scenario::new(seed);
+        scenario.agents = 3 + (seed % 8) as usize;
+        scenario.bad_percent = 20 + (seed % 5) * 20;
+        let report = sim::run(&scenario);
+        if !report.violations.is_empty() {
+            failures.push(format!(
+                "seed {seed}: {:?}",
+                &report.violations[..report.violations.len().min(3)]
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} failed:\n{}",
+        failures.len(),
+        failures[..failures.len().min(10)].join("\n")
+    );
+}

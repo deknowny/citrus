@@ -541,6 +541,83 @@ fn yields_mac_lease<'a>(
                 .is_lt())
 }
 
+/// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
+/// takes the free Mac lock, ask the kernel whom it would have given the lock
+/// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
+fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f64) {
+    let waiters: Vec<crate::kernel::shadow::Waiter> = peers
+        .iter()
+        .filter(|(_, entry)| entry.host == host())
+        .map(|(lane, entry)| crate::kernel::shadow::Waiter {
+            lane: (*lane).to_owned(),
+            id: entry.id.clone(),
+            label: entry.label.clone(),
+            priority: entry.priority,
+            class: entry.class.clone(),
+            enqueued: entry.enqueued,
+            started: false,
+            note: entry.note.clone(),
+        })
+        .collect();
+    let last_turn = std::fs::read_to_string(root().join("mac.last-turn"))
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let kernel = crate::kernel::shadow::mac_turn(&host(), &waiters, last_turn.as_deref(), at);
+    let label_of = |want: &str| {
+        peers
+            .iter()
+            .find(|(_, entry)| entry.id == want)
+            .map(|(lane, entry)| {
+                format!(
+                    "{} ({lane}, {})",
+                    entry.label,
+                    priority_name(entry.priority)
+                )
+            })
+            .unwrap_or_default()
+    };
+    let line = serde_json::json!({
+        "at": at,
+        "lane": lane,
+        "started": id,
+        "started_label": label_of(id),
+        "kernel": kernel,
+        "kernel_label": kernel.as_deref().map(label_of),
+        "agree": kernel.as_deref() == Some(id),
+        "waiters": waiters.len(),
+        "last_turn": last_turn,
+    });
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root().join("kernel-shadow.jsonl"))
+    {
+        let _ = file.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// Agreement of the kernel's shadow Mac turns with the lanes since `seconds` ago.
+pub fn shadow_summary(seconds: f64) -> serde_json::Value {
+    let since = now() - seconds;
+    let text = std::fs::read_to_string(root().join("kernel-shadow.jsonl")).unwrap_or_default();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| line["at"].as_f64().is_some_and(|at| at >= since))
+        .collect();
+    let differ: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["agree"] == serde_json::Value::Bool(false))
+        .collect();
+    serde_json::json!({
+        "turns": lines.len(),
+        "agree": lines.len() - differ.len(),
+        "differ": differ.len(),
+        "last_differences": differ.iter().rev().take(10).collect::<Vec<_>>(),
+    })
+}
+
 pub(crate) fn record(finished: &Finished) {
     let Ok(line) = serde_json::to_string(finished) else {
         return;
@@ -1718,6 +1795,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
         queue.save()?;
         drop(queue);
+        if go && needs_mac_lease {
+            shadow_mac_turn(request.lane, &id, &peers, at);
+        }
         if go {
             _mac_guard = guard;
             _exclusive_guard = exclusive_guard;

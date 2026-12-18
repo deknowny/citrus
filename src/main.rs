@@ -24,6 +24,7 @@ mod hygiene;
 mod integrate;
 mod ios_actions;
 mod ios_cache;
+mod kernel;
 mod lanes;
 mod lang;
 mod lock;
@@ -865,6 +866,22 @@ enum LaneAction {
     InstallAgentShims,
     /// List heavy processes outside a Citrus lane on this machine.
     Outside,
+    /// How the scheduling kernel's Mac turns (shadow mode) compare with the
+    /// lanes' own over the last N hours.
+    Shadow {
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
+    /// Run the deterministic pool simulator with misbehaving agents: CASES
+    /// random scenarios from SEED; prints metrics and any broken invariant.
+    Simulate {
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 1)]
+        cases: u64,
+        #[arg(long, default_value_t = 6)]
+        agents: usize,
+    },
     /// Claude Code PreToolUse hook: refuse heavy Mac commands outside the lane.
     #[command(hide = true)]
     Hook,
@@ -1507,6 +1524,65 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
         LaneAction::InstallAgentShims => {
             println!("{}", lanes::install_agent_shims()?.display());
             Ok(0)
+        }
+        LaneAction::Shadow { hours } => {
+            let summary = lanes::shadow_summary(*hours as f64 * 3600.0);
+            println!(
+                "{}",
+                if json {
+                    summary.to_string()
+                } else {
+                    serde_json::to_string_pretty(&summary)?
+                }
+            );
+            Ok(0)
+        }
+        LaneAction::Simulate {
+            seed,
+            cases,
+            agents,
+        } => {
+            let mut failed = 0;
+            let mut rows = Vec::new();
+            for seed in *seed..seed + cases.max(&1) {
+                let mut scenario = kernel::sim::Scenario::new(seed);
+                scenario.agents = *agents;
+                let report = kernel::sim::run(&scenario);
+                if !report.violations.is_empty() {
+                    failed += 1;
+                }
+                rows.push(json!({
+                    "seed": report.seed,
+                    "submitted": report.submitted,
+                    "outcomes": report.outcomes,
+                    "max_wait_min": report.max_wait,
+                    "fairness": report.fairness,
+                    "idle_while_waiting": report.idle_while_waiting,
+                    "reclaimed": report.reclaimed,
+                    "bypass_killed": report.bypass_killed,
+                    "joined": report.joined,
+                    "classes": report.classes.iter().map(|(class, s)| (class.clone(), json!({
+                        "count": s.count, "passed": s.passed,
+                        "mean_turnaround_min": s.mean_turnaround, "max_turnaround_min": s.max_turnaround,
+                        "mean_wait_min": s.mean_wait, "max_wait_min": s.max_wait,
+                    }))).collect::<serde_json::Map<_, _>>(),
+                    "violations": report.violations,
+                }));
+            }
+            let out = if *cases == 1 {
+                rows.pop().unwrap_or_default()
+            } else {
+                json!({"cases": cases, "failed": failed, "failures": rows.into_iter().filter(|r| r["violations"].as_array().is_some_and(|v| !v.is_empty())).take(10).collect::<Vec<_>>()})
+            };
+            println!(
+                "{}",
+                if json {
+                    out.to_string()
+                } else {
+                    serde_json::to_string_pretty(&out)?
+                }
+            );
+            Ok(if failed > 0 { 1 } else { 0 })
         }
         LaneAction::Outside => {
             let outside = lanes::outside_heavy();

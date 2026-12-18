@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Scheduling kernel (`src/kernel`, docs/design/kernel.md): the pool's
+  scheduling as one sans-IO state machine (events in, decisions out, no clock
+  or IO), with owned resources that end with their owner, and a deterministic
+  simulator with misbehaving agents (litter, lane bypass, hangs, crashes,
+  submit loops, duplicate builds, memory hogs) checked against the invariants
+  in thousands of random scenarios. `citrus lane simulate` runs it; shadow mode
+  logs whom the kernel would give each Mac turn (`citrus lane shadow`) without
+  changing who runs.
 - `citrus device run|hold|release|list|setup|migrate|gc`: a pool of iOS
   simulators (lane `mac-sim`) and Android AVDs (lane `android-emu`). A lease
   erases the device or restores a named state (`--state`, saved by

@@ -1,0 +1,530 @@
+//! The kernel's rules, each a pure function of its state and the time.
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    Config, Id, Kernel, LanePolicy, MINUTE, MacLock, Machine, Ms, Phase, Resource, ResourceKind,
+    SECOND, Task, Work,
+};
+
+pub const RELEASE: i32 = 50;
+pub const MERGE_QUEUE: i32 = 40;
+pub const OWNER_BUILD: i32 = 30;
+pub const INTEGRATE: i32 = 10;
+
+/// Classes that use Xcode and the simulator.
+pub const XCODE_CLASSES: &[&str] = &["swift", "sim"];
+/// Classes the borrowed MacBook runs on a half-empty battery.
+pub const LIGHT_CLASSES: &[&str] = &["tiny", "light"];
+/// Classes that need heavy-lane disk headroom wherever they run.
+pub const HEAVY_CLASSES: &[&str] = &["swift", "docker", "heavy"];
+
+/// An agent-check or integrate waiter that waited this long leaves
+/// (`sched::LANE_WAIT_LIMIT_SECONDS`).
+pub const WAIT_LIMIT: Ms = 4 * 60 * MINUTE;
+/// Agent checks in mac-sim hold the lane at most this long (`SIM_AGENT_TTL`).
+pub const SIM_AGENT_TTL: Ms = 15 * MINUTE;
+/// The other Mac lane's head takes the turn after this wait when this lane
+/// had the last turn (opus-pool2, PR #150).
+pub const MAC_TURN_WAIT: Ms = 15 * MINUTE;
+/// An older head of the other Mac lane takes the turn after this wait.
+pub const MAC_OLDER_WAIT: Ms = 20 * MINUTE;
+/// Pool work gains one level per this wait (`sched::AGING_SECONDS`).
+pub const AGING: Ms = 30 * MINUTE;
+/// heavy-lane agent checks rank as owner builds after this wait (`lanes::rank`).
+pub const HEAVY_AGING: Ms = 30 * MINUTE;
+/// Battery policy of the borrowed MacBook (owner): at or above `FULL` any
+/// work, from `LOW` light work only, below `LOW` nothing new. Charging lifts it.
+pub const BATTERY_FULL: u8 = 50;
+pub const BATTERY_LOW: u8 = 30;
+
+/// A running command silent this long is hung (`lanes::STALE`).
+pub const STALE: Ms = 120 * SECOND;
+/// A worktree outlives its ended owner this long (a session may come back).
+pub const WORKTREE_GRACE: Ms = 30 * MINUTE;
+/// An owned cache unused this long is trimmed like an unowned one.
+pub const CACHE_IDLE: Ms = 60 * MINUTE;
+
+/// The key of identical work: the declared one (`ios-check:<tree>`), else the
+/// same agent asking the same lane for the same label again.
+pub fn combine_key(work: &Work) -> Option<String> {
+    if let Some(key) = &work.combine {
+        return Some(format!("key\x1f{key}"));
+    }
+    (!work.label.is_empty() && !work.agent.is_empty()).then(|| {
+        format!(
+            "repeat\x1f{}\x1f{}\x1f{}",
+            work.agent, work.lane, work.label
+        )
+    })
+}
+
+/// An owner that still exists: a live task or a live agent session.
+pub fn owner_live(kernel: &Kernel, owner: Option<&str>) -> bool {
+    owner.is_some_and(|owner| {
+        kernel
+            .tasks
+            .get(owner)
+            .is_some_and(|task| !matches!(task.phase, Phase::Done { .. }))
+            || kernel.agents.contains(owner)
+    })
+}
+
+/// Why a resource goes now, if it does.
+pub fn reclaim(kernel: &Kernel, resource: &Resource, now: Ms) -> Option<String> {
+    if resource.ttl > 0 && now - resource.used > resource.ttl {
+        return Some("past its lifetime".into());
+    }
+    let owner = resource.owner.as_deref();
+    match resource.kind {
+        ResourceKind::Process => {
+            // Heavy processes run only as a running command of a lane on
+            // that machine: anything else bypassed the lane.
+            let in_lane = owner
+                .and_then(|owner| kernel.tasks.get(owner))
+                .and_then(|task| task.running_on())
+                .is_some_and(|machine| machine == resource.machine);
+            (!in_lane).then(|| "heavy process outside a lane".into())
+        }
+        ResourceKind::Lease => {
+            (!owner_live(kernel, owner)).then(|| "lease of an ended owner".into())
+        }
+        ResourceKind::Worktree => (!owner_live(kernel, owner)
+            && now - resource.used > WORKTREE_GRACE)
+            .then(|| "worktree of an ended owner".into()),
+        ResourceKind::Cache => None,
+    }
+}
+
+pub fn needs_mac_lock(config: &Config, work: &Work) -> bool {
+    match config.lane(&work.lane).mac_lock {
+        MacLock::Always => true,
+        MacLock::ByClass => work.exclusive || XCODE_CLASSES.contains(&work.class.as_str()),
+        MacLock::Never => work.exclusive,
+    }
+}
+
+/// The command's time limit (0: none).
+pub fn ttl(config: &Config, work: &Work) -> Ms {
+    let ttl = if work.ttl > 0 {
+        work.ttl
+    } else {
+        config.lane(&work.lane).ttl
+    };
+    if work.lane == "mac-sim" && work.priority < OWNER_BUILD {
+        if ttl == 0 {
+            SIM_AGENT_TTL
+        } else {
+            ttl.min(SIM_AGENT_TTL)
+        }
+    } else {
+        ttl
+    }
+}
+
+pub fn expired(task: &Task, now: Ms) -> bool {
+    task.work.priority < OWNER_BUILD && now - task.enqueued >= WAIT_LIMIT
+}
+
+/// The rank a waiter competes with: its priority, aged.
+pub fn rank(config: &Config, task: &Task, now: Ms) -> i32 {
+    let priority = task.work.priority;
+    let waited = now - task.enqueued;
+    if config.lane(&task.work.lane).pool {
+        // `sched::effective_priority`: +10 per half hour below the merge queue.
+        let priority = if priority == 20 { RELEASE } else { priority };
+        if priority >= MERGE_QUEUE {
+            return priority;
+        }
+        let aged = priority + 10 * (waited.max(0) / AGING) as i32;
+        return aged.min((MERGE_QUEUE - 1).max(priority));
+    }
+    if task.work.lane == "heavy" && priority <= INTEGRATE && waited >= HEAVY_AGING {
+        return OWNER_BUILD;
+    }
+    priority
+}
+
+/// Waiters in the order they are offered a place.
+pub fn order(config: &Config, tasks: &BTreeMap<Id, Task>, now: Ms) -> Vec<Id> {
+    let mut waiting: Vec<(&Task, i32)> = tasks
+        .values()
+        .filter(|task| task.waiting())
+        .map(|task| (task, rank(config, task, now)))
+        .collect();
+    waiting.sort_by(|(left, lr), (right, rr)| {
+        rr.cmp(lr)
+            .then(left.enqueued.cmp(&right.enqueued))
+            .then(left.seq.cmp(&right.seq))
+    });
+    waiting
+        .into_iter()
+        .map(|(task, _)| task.work.id.clone())
+        .collect()
+}
+
+/// What keeps a waiter back before any machine is looked at.
+pub fn held_back(task: &Task, tasks: &BTreeMap<Id, Task>, now: Ms) -> Option<String> {
+    if let Some(reason) = &task.blocked {
+        return Some(reason.clone());
+    }
+    if task.work.not_before > now {
+        return Some(format!(
+            "not before +{} min",
+            (task.work.not_before - now) / MINUTE
+        ));
+    }
+    task.work
+        .after
+        .iter()
+        .find(|dep| {
+            !matches!(
+                tasks.get(*dep).map(|t| &t.phase),
+                Some(Phase::Done { ok: true, .. })
+            )
+        })
+        .map(|dep| format!("after {dep}"))
+}
+
+/// A pinned lane keeps its order: no one starts behind a waiting head.
+pub fn block_lane(lane: &LanePolicy, task: &Task, blocked: &mut BTreeSet<(String, String)>) {
+    if !lane.pool
+        && let Some(host) = &task.work.host
+    {
+        blocked.insert((task.work.lane.clone(), host.clone()));
+    }
+}
+
+/// Whether a blocked waiter keeps the Mac lock from lower work.
+pub fn reserves(task: &Task, now: Ms) -> bool {
+    task.work.priority >= MERGE_QUEUE || now - task.enqueued >= MAC_OLDER_WAIT
+}
+
+/// What runs where now.
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    mac: BTreeSet<String>,
+    lanes: BTreeMap<(String, String), usize>,
+    cores: BTreeMap<String, u32>,
+    devices: BTreeSet<(String, String)>,
+    agent_runs: usize,
+}
+
+impl Usage {
+    pub fn of(kernel: &Kernel) -> Usage {
+        let mut usage = Usage::default();
+        for task in kernel.tasks.values() {
+            if let Phase::Running {
+                machine, device, ..
+            } = &task.phase
+            {
+                usage.take(
+                    &kernel.config,
+                    task,
+                    &Placement {
+                        machine: machine.clone(),
+                        mac_lock: needs_mac_lock(&kernel.config, &task.work),
+                        device: device.clone(),
+                    },
+                );
+            }
+        }
+        usage
+    }
+
+    pub fn take(&mut self, _config: &Config, task: &Task, at: &Placement) {
+        if at.mac_lock {
+            self.mac.insert(at.machine.clone());
+        }
+        *self
+            .lanes
+            .entry((at.machine.clone(), task.work.lane.clone()))
+            .or_default() += 1;
+        *self.cores.entry(at.machine.clone()).or_default() += task.work.cores;
+        if let Some(device) = &at.device {
+            self.devices.insert((at.machine.clone(), device.clone()));
+        }
+        if task.work.priority < OWNER_BUILD {
+            self.agent_runs += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    pub machine: String,
+    pub mac_lock: bool,
+    pub device: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blocker {
+    pub reason: String,
+    /// It would run on `machines` but for a busy lock or busy resources.
+    pub reserve: bool,
+    pub machines: Vec<String>,
+}
+
+/// Machines a waiter may use, in preference order: its host, else light work
+/// on the borrowed MacBook first (`PREFERRED_MAC`), the rest on owned Macs.
+fn candidates<'a>(kernel: &'a Kernel, work: &Work) -> Vec<&'a Machine> {
+    if let Some(host) = &work.host {
+        return kernel.machines.get(host).into_iter().collect();
+    }
+    let light = matches!(work.class.as_str(), "tiny" | "light" | "cargo");
+    let mut machines: Vec<&Machine> = kernel.machines.values().collect();
+    machines.sort_by_key(|m| (m.borrowed != light, m.name.clone()));
+    machines
+}
+
+/// Work only an away machine can do waits this long for it.
+pub const AWAY_WAIT: Ms = 10 * MINUTE;
+
+/// The machine has what the work needs (Xcode, Docker, the device kind).
+pub fn capable(machine: &Machine, work: &Work) -> bool {
+    let class = work.class.as_str();
+    let has = |label: &str| machine.labels.iter().any(|l| l == label);
+    (!XCODE_CLASSES.contains(&class) || has("macos"))
+        && (class != "docker" || has("docker"))
+        && work
+            .device
+            .as_ref()
+            .is_none_or(|kind| machine.devices.iter().any(|(_, k)| k == kind))
+}
+
+/// Why `task` can never start here: no machine of the pool can do it, or
+/// only an away one that has not come back in time.
+pub fn unservable(kernel: &Kernel, task: &Task, now: Ms) -> Option<String> {
+    let work = &task.work;
+    if work.host.is_some() {
+        // A lane command runs where it was started: its host is there.
+        return None;
+    }
+    if kernel.machines.values().any(|m| capable(m, work)) {
+        return None;
+    }
+    let away = kernel
+        .known
+        .values()
+        .any(|m| !kernel.machines.contains_key(&m.name) && capable(m, work));
+    if away && now - task.enqueued < AWAY_WAIT {
+        return None;
+    }
+    Some(if away {
+        format!(
+            "no {} agent came back in {} min",
+            work.class,
+            AWAY_WAIT / MINUTE
+        )
+    } else {
+        format!("no agent in the pool can run {} work", work.class)
+    })
+}
+
+/// Why `machine` cannot take `work` by its own state (battery, disk, labels).
+pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Option<String> {
+    let class = work.class.as_str();
+    if XCODE_CLASSES.contains(&class) && !machine.labels.iter().any(|l| l == "macos") {
+        return Some(format!("{} has no Xcode", machine.name));
+    }
+    if class == "docker" && !machine.labels.iter().any(|l| l == "docker") {
+        return Some(format!("{} has no Docker", machine.name));
+    }
+    if machine.borrowed
+        && let Some(battery) = machine.battery
+        && !battery.charging
+    {
+        if battery.percent < BATTERY_LOW {
+            return Some(format!("{} battery {}%", machine.name, battery.percent));
+        }
+        if battery.percent < BATTERY_FULL && !LIGHT_CLASSES.contains(&class) {
+            return Some(format!(
+                "{} battery {}%: light work only",
+                machine.name, battery.percent
+            ));
+        }
+    }
+    if machine.disk_free_gib < config.disk_floor_gib {
+        return Some(format!(
+            "{} disk {} GiB free (floor {})",
+            machine.name, machine.disk_free_gib, config.disk_floor_gib
+        ));
+    }
+    let heavy = work.lane == "heavy" || HEAVY_CLASSES.contains(&class);
+    if heavy && machine.disk_free_gib < config.heavy_disk_gib {
+        return Some(format!(
+            "disk headroom (needs {} GiB free on {})",
+            config.heavy_disk_gib, machine.name
+        ));
+    }
+    None
+}
+
+/// Where `task` can start now, or what stops it.
+pub fn fit(
+    kernel: &Kernel,
+    usage: &Usage,
+    reserved: &BTreeMap<String, i32>,
+    task: &Task,
+    rank: i32,
+) -> Result<Placement, Blocker> {
+    let config = &kernel.config;
+    let work = &task.work;
+    if config.max_agent_runs > 0
+        && work.priority < OWNER_BUILD
+        && usage.agent_runs >= config.max_agent_runs
+    {
+        return Err(Blocker {
+            reason: format!("{} agent runs at once", config.max_agent_runs),
+            reserve: false,
+            machines: Vec::new(),
+        });
+    }
+    let lane = config.lane(&work.lane);
+    let mac_lock = needs_mac_lock(config, work);
+    let machines = candidates(kernel, work);
+    if machines.is_empty() {
+        return Err(Blocker {
+            reason: match &work.host {
+                Some(host) => format!("{host} is not in the pool"),
+                None => "no machine in the pool".into(),
+            },
+            reserve: false,
+            machines: Vec::new(),
+        });
+    }
+    let mut first: Option<String> = None;
+    let mut busy = Vec::new();
+    for machine in machines {
+        let name = &machine.name;
+        let refuse = machine_refuses(config, machine, work).map(|why| (why, false));
+        let refuse = refuse.or_else(|| {
+            let running = usage
+                .lanes
+                .get(&(name.clone(), work.lane.clone()))
+                .copied()
+                .unwrap_or(0);
+            if running >= lane.capacity.max(1) {
+                return Some((format!("{} full on {name}", work.lane), true));
+            }
+            let cores = usage.cores.get(name).copied().unwrap_or(0);
+            if work.cores > 0 && cores + work.cores > machine.cpus.max(1) {
+                return Some((
+                    format!("CPU: {} of {} cores taken on {name}", cores, machine.cpus),
+                    true,
+                ));
+            }
+            if mac_lock && usage.mac.contains(name) {
+                return Some(("Mac build or simulator active".into(), true));
+            }
+            if mac_lock && reserved.get(name).is_some_and(|r| *r > rank) {
+                return Some((
+                    "Mac lease reserved for a higher-priority waiter".into(),
+                    false,
+                ));
+            }
+            None
+        });
+        let device = match (&refuse, &work.device) {
+            (None, Some(kind)) => {
+                let free = machine.devices.iter().find(|(id, k)| {
+                    k == kind && !usage.devices.contains(&(name.clone(), id.clone()))
+                });
+                match free {
+                    Some((id, _)) => Some(id.clone()),
+                    None => {
+                        if first.is_none() {
+                            first = Some(format!("no free {kind} on {name}"));
+                        }
+                        busy.push(name.clone());
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        match refuse {
+            None => {
+                return Ok(Placement {
+                    machine: name.clone(),
+                    mac_lock,
+                    device,
+                });
+            }
+            Some((why, resource)) => {
+                if resource {
+                    busy.push(name.clone());
+                }
+                if first.is_none() {
+                    first = Some(why);
+                }
+            }
+        }
+    }
+    Err(Blocker {
+        reason: first.unwrap_or_default(),
+        reserve: mac_lock && !busy.is_empty(),
+        machines: busy,
+    })
+}
+
+/// The fair Mac turn between mac-xcode and mac-sim on `machine`: the head of
+/// the other lane that takes the lock before `task` (`lanes::yields_mac_lease`
+/// with PR #150).
+pub fn mac_turn_peer(
+    kernel: &Kernel,
+    order: &[Id],
+    task: &Task,
+    machine: &str,
+    skipped: &BTreeSet<Id>,
+) -> Option<Id> {
+    let config = &kernel.config;
+    if config.lane(&task.work.lane).mac_lock != MacLock::Always {
+        return None;
+    }
+    let now = kernel.now;
+    let peer = order
+        .iter()
+        .filter(|id| !skipped.contains(*id) && **id != task.work.id)
+        .map(|id| &kernel.tasks[id])
+        .find(|peer| {
+            peer.work.lane != task.work.lane
+                && config.lane(&peer.work.lane).mac_lock == MacLock::Always
+                && peer.work.host.as_deref().is_none_or(|host| host == machine)
+        })?;
+    // A head that waits for something outside (the queue's backlog) does not
+    // contend for the lock.
+    if held_back(peer, &kernel.tasks, now).is_some() {
+        return None;
+    }
+    let (mine, theirs) = (rank(config, task, now), rank(config, peer, now));
+    let waited = now - peer.enqueued;
+    let had_last_turn = kernel
+        .mac_last_turn
+        .get(machine)
+        .is_some_and(|lane| *lane == task.work.lane);
+    let yields = theirs > mine
+        || (theirs == mine && had_last_turn && waited >= MAC_TURN_WAIT)
+        || (theirs == mine
+            && waited >= MAC_OLDER_WAIT
+            && (peer.enqueued, peer.seq) < (task.enqueued, task.seq));
+    yields.then(|| peer.work.id.clone())
+}
+
+/// Merge-queue entries that start with `leader` as one batch.
+pub fn batch(
+    config: &Config,
+    order: &[Id],
+    tasks: &BTreeMap<Id, Task>,
+    leader: &Task,
+    skipped: &BTreeSet<Id>,
+) -> Vec<Id> {
+    order
+        .iter()
+        .filter(|id| **id != leader.work.id && !skipped.contains(*id))
+        .map(|id| &tasks[id])
+        .filter(|task| task.work.lane == leader.work.lane && task.blocked.is_none())
+        .filter(|task| task.work.after.is_empty())
+        .take(config.batch_cap.saturating_sub(1))
+        .map(|task| task.work.id.clone())
+        .collect()
+}
