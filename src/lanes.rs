@@ -528,11 +528,14 @@ fn record_mac_turn(lane: &str) {
 const MAC_TURN_WAIT: f64 = 900.0;
 
 /// Compare only the heads that can contend for the shared Mac lease.
+/// `had_last_turn`: Some(true) when the current lane took the last Mac turn,
+/// Some(false) when the other lane did, None when unknown. Both heads must
+/// reach the same answer, or each yields to the other and neither starts.
 fn yields_mac_lease<'a>(
     current: &Entry,
     peers: impl IntoIterator<Item = &'a Entry>,
     at: f64,
-    had_last_turn: bool,
+    had_last_turn: Option<bool>,
 ) -> bool {
     let Some(peer) = peers
         .into_iter()
@@ -551,15 +554,20 @@ fn yields_mac_lease<'a>(
     {
         return false;
     }
-    peer.priority > current.priority
-        || (peer.priority == current.priority && had_last_turn && at - peer.enqueued >= MAC_TURN_WAIT)
-        || (peer.priority == current.priority
-            && at - peer.enqueued >= 1200.0
-            && peer
-                .enqueued
-                .total_cmp(&current.enqueued)
-                .then(peer.id.cmp(&current.id))
-                .is_lt())
+    if peer.priority != current.priority {
+        return peer.priority > current.priority;
+    }
+    match had_last_turn {
+        Some(true) if at - peer.enqueued >= MAC_TURN_WAIT => return true,
+        Some(false) if at - current.enqueued >= MAC_TURN_WAIT => return false,
+        _ => {}
+    }
+    at - peer.enqueued >= 1200.0
+        && peer
+            .enqueued
+            .total_cmp(&current.enqueued)
+            .then(peer.id.cmp(&current.id))
+            .is_lt()
 }
 
 pub(crate) fn record(finished: &Finished) {
@@ -1562,7 +1570,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 .iter()
                 .filter(|(lane, entry)| *lane == other && !skip_release(lane, entry))
                 .map(|(_, entry)| entry);
-            let had_last_turn = last_mac_turn().as_deref() == Some(request.lane);
+            let had_last_turn = last_mac_turn().map(|lane| lane == request.lane);
             queue
                 .find(&id)
                 .is_some_and(|entry| yields_mac_lease(entry, entries, at, had_last_turn))
@@ -3161,17 +3169,17 @@ mod tests {
         let at = 1900.0;
         // The old follower and sim131.sh are both aged. Only the gate
         // and sim131.sh can acquire their respective lane slots.
-        assert!(!yields_mac_lease(&sim[1], &xcode, at, false));
-        assert!(yields_mac_lease(&xcode[0], &sim, at, false));
+        assert!(!yields_mac_lease(&sim[1], &xcode, at, None));
+        assert!(yields_mac_lease(&xcode[0], &sim, at, None));
 
-        assert!(yields_mac_lease(&xcode[0], &sim[..1], at, false));
-        assert!(!yields_mac_lease(&sim[0], &xcode, at, false));
+        assert!(yields_mac_lease(&xcode[0], &sim[..1], at, None));
+        assert!(!yields_mac_lease(&sim[0], &xcode, at, None));
 
         xcode[0].priority = RELEASE;
-        assert!(yields_mac_lease(&sim[1], &xcode, at, false));
-        assert!(!yields_mac_lease(&xcode[0], &sim, at, false));
+        assert!(yields_mac_lease(&sim[1], &xcode, at, None));
+        assert!(!yields_mac_lease(&xcode[0], &sim, at, None));
         xcode[0].note = "waiting for delivery".into();
-        assert!(!yields_mac_lease(&sim[1], &xcode, at, false));
+        assert!(!yields_mac_lease(&sim[1], &xcode, at, None));
     }
 
     #[test]
@@ -3180,17 +3188,35 @@ mod tests {
         let xcode = [entry("appstore-build", 0, 0.0, false)];
         let sim = [entry("attach-sheet", 0, 100.0, false)];
         let at = 100.0 + MAC_TURN_WAIT;
-        assert!(!yields_mac_lease(&xcode[0], &sim, at, false));
+        assert!(!yields_mac_lease(&xcode[0], &sim, at, None));
         // After an Xcode turn the aged sim head goes next, then Xcode again.
-        assert!(yields_mac_lease(&xcode[0], &sim, at, true));
-        assert!(!yields_mac_lease(&sim[0], &xcode, at, false));
-        assert!(yields_mac_lease(&sim[0], &xcode, at, true));
+        assert!(yields_mac_lease(&xcode[0], &sim, at, Some(true)));
+        assert!(!yields_mac_lease(&sim[0], &xcode, at, None));
+        assert!(yields_mac_lease(&sim[0], &xcode, at, Some(true)));
         // Not before fifteen minutes, and never over a higher priority.
-        assert!(!yields_mac_lease(&xcode[0], &sim, at - 1.0, true));
+        assert!(!yields_mac_lease(&xcode[0], &sim, at - 1.0, Some(true)));
         let mut release = [entry("release", RELEASE, 0.0, false)];
-        assert!(!yields_mac_lease(&release[0], &sim, at, true));
+        assert!(!yields_mac_lease(&release[0], &sim, at, Some(true)));
         release[0].priority = 0;
-        assert!(yields_mac_lease(&release[0], &sim, at, true));
+        assert!(yields_mac_lease(&release[0], &sim, at, Some(true)));
+    }
+
+    #[test]
+    fn mac_lanes_never_yield_to_each_other_at_once() {
+        // 18.12: Xcode heads enqueued before the sim heads, Xcode had the last
+        // turn. The Xcode head yields by the turn; the sim head must not yield
+        // back by arrival order.
+        let xcode = [entry("ios-141-shots", 0, 0.0, false)];
+        let sim = [entry("demo-call", 0, 600.0, false)];
+        for at in [1600.0, 1800.0, 3000.0, 9000.0] {
+            for turn in [None, Some(true), Some(false)] {
+                let x = yields_mac_lease(&xcode[0], &sim, at, turn);
+                let s = yields_mac_lease(&sim[0], &xcode, at, turn.map(|mine: bool| !mine));
+                assert!(!(x && s), "both yield at={at} turn={turn:?}");
+            }
+        }
+        assert!(yields_mac_lease(&xcode[0], &sim, 1600.0, Some(true)));
+        assert!(!yields_mac_lease(&sim[0], &xcode, 1600.0, Some(false)));
     }
 
     #[test]
