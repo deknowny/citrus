@@ -37,17 +37,19 @@ Only an authenticated response refreshes the registration timestamp. A failed
 request clears it. The probe rejects timestamps older than 25 seconds or
 from before the last wake. The menu controls pause independently.
 Missing or stale signals, a closed lid, a pause file or serious thermal
-pressure stop work. On AC, the broker offers eight jobs and a 14 GiB RSS budget during use,
+pressure stop work. The broker offers eight jobs and a 14 GiB RSS budget during use,
 and thirteen jobs and 18 GiB after ten idle minutes with light owner CPU load.
 The broker holds new claims after the console user's processes have used more than
-4.5 cores for 45 seconds. On battery, charge must be at least
-CITRUS_BATTERY_MIN_PERCENT (default 50).
-CITRUS_BATTERY_CORE_PERCENT selects 25 or 50 (default) percent of the
-eight active-use jobs. The battery budget stays at 14 GiB with one pool slot
-even at night. Install these variables in the agent launchd environment.
-Invalid settings block battery work. Apply trust.sql and then native.sql before updating the worker.
+4.5 cores for 45 seconds. The battery charge sets the budget whether or not the
+adapter is connected (owner, hub 23309). At FULL percent and above the budget above
+applies. From LOW to FULL-1 percent the probe offers six jobs in one slot, below LOW
+two jobs in one slot. Home gives heavy checks only to eight or more jobs.
+/Library/CitrusBorrowed/control/battery holds "FULL LOW", by default "50 30".
+A missing file means the defaults. An invalid file blocks work as battery-settings.
+CITRUS_BATTERY_MIN_PERCENT and CITRUS_BATTERY_CORE_PERCENT remain in limits for
+installed updaters and have no effect. Apply trust.sql and then native.sql before updating the worker.
 During active use two slots each get four jobs. When idle the
-third gets five. Battery operation enables only the first slot. A reduction
+third gets five. Below FULL only the first slot runs. A reduction
 returns excess leases to Home. A claimed Android job runs alone and keeps its
 parallelism across owner CPU, idle and battery budget changes while the fixed
 safety checks allow it. The fixed probe sums RSS for the service UID, including

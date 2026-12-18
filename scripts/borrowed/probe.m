@@ -160,8 +160,9 @@ static bool registered(void) {
     return true;
 }
 
-// Read AC state and capacity from a single IOKit snapshot, without sleep assertions.
-enum { AC = -1, POWER_UNKNOWN = -2 };
+// Read the internal battery charge from a single IOKit snapshot, without sleep
+// assertions. The level alone sets the budget, on the adapter too (owner, hub 23309).
+enum { POWER_UNKNOWN = -2 };
 
 static int chargePercent(NSDictionary *source) {
     NSNumber *current = source[@kIOPSCurrentCapacityKey];
@@ -175,8 +176,8 @@ static int chargePercent(NSDictionary *source) {
 static int readSnapshot(CFTypeRef ps) {
     CFStringRef power = IOPSGetProvidingPowerSourceType(ps);
     if (!power) return POWER_UNKNOWN;
-    if (CFEqual(power, CFSTR(kIOPSACPowerValue))) return AC;
-    if (!CFEqual(power, CFSTR(kIOPSBatteryPowerValue))) return POWER_UNKNOWN;
+    if (!CFEqual(power, CFSTR(kIOPSACPowerValue)) && !CFEqual(power, CFSTR(kIOPSBatteryPowerValue)))
+        return POWER_UNKNOWN;
     NSArray *sources = CFBridgingRelease(IOPSCopyPowerSourcesList(ps));
     for (id item in sources) {
         NSDictionary *source = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(
@@ -202,22 +203,56 @@ static int setting(const char *key) {
     return atoi(s);
 }
 
+// Thresholds in the owner's control directory: "FULL LOW", for example "50 30".
+// FULL and above: the adapter budget. LOW to FULL-1: six cores. Below LOW: two.
+#define BATTERY_FULL 50
+#define BATTERY_LOW 30
+#define BATTERY_MID_CORES 6
+#define BATTERY_MIN_CORES 2
+
+static bool batteryLevels(const char *path, int *full, int *low) {
+    *full = BATTERY_FULL;
+    *low = BATTERY_LOW;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT;
+    struct stat info;
+    char text[32] = {0};
+    ssize_t length = -1;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size < (off_t)sizeof(text))
+        length = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (length < 0) return false;
+    int a, b, used = 0;
+    if (sscanf(text, " %d %d %n", &a, &b, &used) != 2 || used != length) return false;
+    if (b < 0 || a > 100 || b > a) return false;
+    *full = a;
+    *low = b;
+    return true;
+}
+
+static int batteryCores(int percent, int full, int low) {
+    if (percent >= full) return 0;
+    return percent >= low ? BATTERY_MID_CORES : BATTERY_MIN_CORES;
+}
+
+// 0 keeps the adapter budget, a positive value caps the cores, -1 holds.
 static int batteryBudget(int percent) {
     static char detail[24];
-    int minimum = setting("CITRUS_BATTERY_MIN_PERCENT");
-    int share = setting("CITRUS_BATTERY_CORE_PERCENT");
-    if (minimum < 0 || minimum > 100 || (share != 25 && share != 50 && share != 75))
-        return blocked("battery-settings");
+    int full, low;
+    if (!batteryLevels(CONTROL "battery", &full, &low)) {
+        blocked("battery-settings");
+        return -1;
+    }
     snprintf(detail, sizeof(detail), "battery=%d", percent);
     reason = detail;
-    return percent >= minimum ? 8 * share / 100 : 0;
+    return batteryCores(percent, full, low);
 }
 
 static int ready(int group) {
     int power = powerSource();
     if (power == POWER_UNKNOWN) return blocked("power-unavailable");
-    int battery = power == AC ? 0 : batteryBudget(power);
-    if (power != AC && !battery) return 0;
+    int battery = batteryBudget(power);
+    if (battery < 0) return 0;
     NSProcessInfo *info = NSProcessInfo.processInfo;
     if (info.thermalState >= NSProcessInfoThermalStateSerious) return blocked("thermal");
     if (info.activeProcessorCount < 14) return blocked("active-cpus-below-14");
@@ -232,7 +267,8 @@ static int ready(int group) {
     bool conditionOnly = condition && strcmp(condition, "1") == 0;
     enum OwnerLoad load = group || conditionOnly ? OWNER_LIGHT : ownerLoad();
     if (load == OWNER_BUSY) return blocked("owner-busy");
-    int cores = battery ? battery : acBudget(load, idle.longLongValue);
+    int cores = acBudget(load, idle.longLongValue);
+    if (battery && battery < cores) cores = battery;
     bool full = cores == 13;
     // The fixed probe reads the signed limits from its environment and owns
     // the RSS check. The sandboxed condition need not enumerate processes.
@@ -247,7 +283,7 @@ static int ready(int group) {
         const char *hold = memoryHold(memory, limit, group != 0);
         if (hold) return blocked(hold);
     }
-    if (battery) fprintf(stderr, "%s\n", reason);
+    if (battery && cores == battery) fprintf(stderr, "%s\n", reason);
     printf("%d\n", cores);
     return 1;
 }
@@ -275,7 +311,11 @@ int main(int argc, char **argv) {
             if (ownerState(ownerSample(s, 501, 145, -1)) != OWNER_UNKNOWN) return 1;
             if (ownerState(ownerSample(s, 501, 160, 5)) != OWNER_HEAVY) return 1;
             if (ownerState(ownerSample(s, 502, 145, 5)) != OWNER_HEAVY) return 1;
-            if (batteryBudget(49) != 0) return 1;
+            if (batteryCores(100, 50, 30) != 0 || batteryCores(50, 50, 30) != 0) return 1;
+            if (batteryCores(49, 50, 30) != 6 || batteryCores(30, 50, 30) != 6) return 1;
+            if (batteryCores(29, 50, 30) != 2 || batteryCores(0, 50, 30) != 2) return 1;
+            int full, low;
+            if (!batteryLevels(CONTROL "battery", &full, &low)) return 1;
             if (memoryHold((struct MemorySample){0}, 100, true)) return 1;
             if (!memoryHold((struct MemorySample){0}, 100, false)) return 1;
             if (memoryHold((struct MemorySample){.kib = 83, .partial = true}, 100, true)) return 1;
