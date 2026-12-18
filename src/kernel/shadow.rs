@@ -46,6 +46,7 @@ pub fn mac_turn(
             battery: None,
             devices: Vec::new(),
             ram_gib: 0,
+            declines: Vec::new(),
         },
     );
     if let Some(lane) = last_turn {

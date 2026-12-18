@@ -12,6 +12,7 @@ fn mac(name: &str) -> Machine {
         battery: None,
         devices: vec![("iphone-1".into(), "iphone".into())],
         ram_gib: 0,
+        declines: Vec::new(),
     }
 }
 
@@ -209,6 +210,81 @@ fn abandoning_a_release_stops_all_its_commands() {
     );
     assert!(matches!(k.tasks["build-2"].phase, Phase::Done { .. }));
     assert_eq!(started(&d), ["other"]);
+}
+
+/// opus-pool2 18.12: the MacBook idled with twelve checks queued. Every
+/// waiter says why not on each machine, and local heavy work that may move
+/// goes to the free machine.
+#[test]
+fn why_not_on_the_free_machine_and_offload() {
+    let mut k = Kernel::new(Config::citrus());
+    let mut home = mac("machome");
+    home.cpus = 4;
+    let mut book = mac("macbook");
+    book.declines = vec!["garvis.rust.*".into()];
+    k.step(0, Event::MachineUp(home));
+    k.step(0, Event::MachineUp(book));
+    let pool = |id: &str, cores| Work {
+        host: None,
+        cores,
+        ..work(id, "pool", "docker", 0)
+    };
+    k.step(
+        0,
+        Event::Submit(Work {
+            host: Some("machome".into()),
+            ..pool("busy", 4)
+        }),
+    );
+    k.step(
+        1,
+        Event::Submit(Work {
+            check: "garvis.rust.fn-param-budget".into(),
+            ..pool("struck", 2)
+        }),
+    );
+    let why = k.why("struck").unwrap();
+    assert!(
+        why.contains("machome: CPU") && why.contains("macbook: no admission"),
+        "{why}"
+    );
+    k.step(
+        2,
+        Event::Submit(Work {
+            tried: vec!["macbook".into()],
+            ..pool("once", 2)
+        }),
+    );
+    assert!(k.why("once").unwrap().contains("one attempt"));
+    k.step(
+        3,
+        Event::Submit(Work {
+            needs: vec!["web".into()],
+            ..pool("web", 2)
+        }),
+    );
+    // No machine has the label at all: refused at once, not left waiting.
+    assert!(matches!(
+        k.tasks["web"].phase,
+        Phase::Done {
+            outcome: "unservable",
+            ..
+        }
+    ));
+
+    // A heavy-lane command of Mac Home waits for its lane there, unless it
+    // may move: then it runs on the free MacBook.
+    k.step(4, Event::Submit(work("ndk-1", "heavy", "cargo", 0)));
+    let stays = k.step(5, Event::Submit(work("ndk-2", "heavy", "cargo", 0)));
+    assert!(started(&stays).is_empty());
+    let moved = k.step(
+        6,
+        Event::Submit(Work {
+            offload: true,
+            ..work("ndk-3", "heavy", "cargo", 0)
+        }),
+    );
+    assert!(moved.iter().any(|d| matches!(d, Decision::Start { id, machine, .. } if id == "ndk-3" && machine == "macbook")), "{moved:?}");
 }
 
 #[test]

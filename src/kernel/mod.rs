@@ -139,6 +139,9 @@ pub struct Machine {
     pub devices: Vec<(String, String)>,
     /// Physical memory (0: not counted).
     pub ram_gib: u64,
+    /// Checks it does not take: admission revoked after strikes, or never
+    /// granted (`name` or a `prefix*`).
+    pub declines: Vec<String>,
 }
 
 /// A command waiting for its turn, as the shell submits it.
@@ -174,8 +177,19 @@ pub struct Work {
     pub not_before: Ms,
     /// Its own time limit (0: the lane's).
     pub ttl: Ms,
+    /// The Citrus check it serves (admission is per check and machine).
+    pub check: String,
+    /// Labels the machine must have (`ios`, `web`, `network`, ...).
+    pub needs: Vec<String>,
+    /// Machines it already ran on once (one attempt per borrowed machine).
+    pub tried: Vec<String>,
+    /// A local lane command that may run on another machine of the pool
+    /// when its own host is busy and another is free (Android, Rust).
+    pub offload: bool,
 }
 
+// Events pass by value once each; boxing `Submit` only adds noise.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Time passes: limits and aging only.
@@ -956,13 +970,27 @@ impl Kernel {
                 rules::block_lane(&lane, task, &mut lane_blocked);
                 continue;
             }
+            // Behind a waiting head of its lane a command keeps its place on
+            // its host; one that may move tries the other machines only.
+            let mut elsewhere = None;
             if let Some(host) = &task.work.host
                 && lane_blocked.contains(&(task.work.lane.clone(), host.clone()))
             {
-                why.insert(id.clone(), "behind the lane's head".into());
-                continue;
+                if !task.work.offload {
+                    why.insert(id.clone(), "behind the lane's head".into());
+                    continue;
+                }
+                let mut away = task.clone();
+                away.work.tried.push(host.clone());
+                elsewhere = Some(away);
             }
-            let fit = rules::fit(self, &usage, &reserved, task, rank);
+            let fit = rules::fit(
+                self,
+                &usage,
+                &reserved,
+                elsewhere.as_ref().unwrap_or(task),
+                rank,
+            );
             match fit {
                 Ok(placement) => {
                     // The fair Mac turn: the other Mac lane's head may take

@@ -276,7 +276,14 @@ pub struct Blocker {
 /// on the borrowed MacBook first (`PREFERRED_MAC`), the rest on owned Macs.
 fn candidates<'a>(kernel: &'a Kernel, work: &Work) -> Vec<&'a Machine> {
     if let Some(host) = &work.host {
-        return kernel.machines.get(host).into_iter().collect();
+        let own = kernel.machines.get(host).into_iter();
+        if !work.offload {
+            return own.collect();
+        }
+        // Its host first, then any other machine that is free for it.
+        return own
+            .chain(kernel.machines.values().filter(|m| m.name != *host))
+            .collect();
     }
     let light = matches!(work.class.as_str(), "tiny" | "light" | "cargo");
     let mut machines: Vec<&Machine> = kernel.machines.values().collect();
@@ -289,14 +296,44 @@ pub const AWAY_WAIT: Ms = 10 * MINUTE;
 
 /// The machine has what the work needs (Xcode, Docker, the device kind).
 pub fn capable(machine: &Machine, work: &Work) -> bool {
+    incapable(machine, work).is_none()
+}
+
+/// Why `machine` can never run `work` (whatever its load): the answer to
+/// "why not on the free machine" (opus-pool2 18.12: the MacBook idled with
+/// twelve checks queued, each for one of these reasons).
+pub fn incapable(machine: &Machine, work: &Work) -> Option<String> {
     let class = work.class.as_str();
     let has = |label: &str| machine.labels.iter().any(|l| l == label);
-    (!XCODE_CLASSES.contains(&class) || has("macos"))
-        && (class != "docker" || has("docker"))
-        && work
-            .device
-            .as_ref()
-            .is_none_or(|kind| machine.devices.iter().any(|(_, k)| k == kind))
+    if XCODE_CLASSES.contains(&class) && !has("macos") {
+        return Some("no Xcode".into());
+    }
+    if class == "docker" && !has("docker") {
+        return Some("no Docker".into());
+    }
+    if let Some(label) = work.needs.iter().find(|label| !has(label)) {
+        return Some(format!("no {label}"));
+    }
+    if let Some(kind) = &work.device
+        && !machine.devices.iter().any(|(_, k)| k == kind)
+    {
+        return Some(format!("no {kind} device"));
+    }
+    if !work.check.is_empty()
+        && machine
+            .declines
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => work.check.starts_with(prefix),
+                None => *pattern == work.check,
+            })
+    {
+        return Some(format!("no admission for {}", work.check));
+    }
+    if work.tried.contains(&machine.name) {
+        return Some("its one attempt here is used".into());
+    }
+    None
 }
 
 /// Why `task` can never start here: no machine of the pool can do it, or
@@ -339,11 +376,8 @@ pub fn battery_short(machine: &Machine) -> Option<u8> {
 /// Why `machine` cannot take `work` by its own state (battery, disk, labels).
 pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Option<String> {
     let class = work.class.as_str();
-    if XCODE_CLASSES.contains(&class) && !machine.labels.iter().any(|l| l == "macos") {
-        return Some(format!("{} has no Xcode", machine.name));
-    }
-    if class == "docker" && !machine.labels.iter().any(|l| l == "docker") {
-        return Some(format!("{} has no Docker", machine.name));
+    if let Some(why) = incapable(machine, work) {
+        return Some(why);
     }
     if let Some(percent) = battery_short(machine) {
         if percent < BATTERY_LOW && !LIGHT_CLASSES.contains(&class) {
@@ -408,7 +442,8 @@ pub fn fit(
             machines: Vec::new(),
         });
     }
-    let mut first: Option<String> = None;
+    // Each machine's reason, so a waiter says why not on every one.
+    let mut reasons: Vec<(String, String)> = Vec::new();
     let mut busy = Vec::new();
     for machine in machines {
         let name = &machine.name;
@@ -456,9 +491,7 @@ pub fn fit(
                 match free {
                     Some((id, _)) => Some(id.clone()),
                     None => {
-                        if first.is_none() {
-                            first = Some(format!("no free {kind} on {name}"));
-                        }
+                        reasons.push((name.clone(), format!("no free {kind}")));
                         busy.push(name.clone());
                         continue;
                     }
@@ -478,14 +511,20 @@ pub fn fit(
                 if resource {
                     busy.push(name.clone());
                 }
-                if first.is_none() {
-                    first = Some(why);
-                }
+                reasons.push((name.clone(), why));
             }
         }
     }
+    let reason = match &reasons[..] {
+        [(_, why)] => why.clone(),
+        _ => reasons
+            .iter()
+            .map(|(name, why)| format!("{name}: {why}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    };
     Err(Blocker {
-        reason: first.unwrap_or_default(),
+        reason,
         reserve: mac_lock && !busy.is_empty(),
         machines: busy,
     })

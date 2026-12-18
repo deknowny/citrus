@@ -211,7 +211,7 @@ fn macs() -> Vec<Machine> {
     vec![
         Machine {
             name: "machome".into(),
-            labels: vec!["macos".into(), "docker".into()],
+            labels: vec!["macos".into(), "docker".into(), "network".into()],
             borrowed: false,
             cpus: 12,
             disk_free_gib: 0,
@@ -222,6 +222,7 @@ fn macs() -> Vec<Machine> {
                 ("android-1".into(), "android".into()),
             ],
             ram_gib: 32,
+            declines: Vec::new(),
         },
         Machine {
             name: "macbook".into(),
@@ -235,6 +236,7 @@ fn macs() -> Vec<Machine> {
             }),
             devices: vec![("iphone-3".into(), "iphone".into())],
             ram_gib: 16,
+            declines: vec!["garvis.ops.*".into()],
         },
     ]
 }
@@ -537,6 +539,24 @@ impl World {
         let combine = (behavior == Behavior::Duplicates || (class == "swift" && rng.chance(30)))
             .then(|| format!("ios-check:{}", rng.below(4)));
         let class = if combine.is_some() { "swift" } else { class };
+        // Pool checks: some only Mac Home may run (admission revoked on the
+        // MacBook), some need the network.
+        let check = if lane == "pool" {
+            (*rng.pick(&[
+                "garvis.ops.manifests",
+                "garvis.rust.lint",
+                "web.audit",
+                "citrus.test",
+            ]))
+            .to_owned()
+        } else {
+            String::new()
+        };
+        let needs = if check == "web.audit" {
+            vec!["network".to_owned()]
+        } else {
+            Vec::new()
+        };
         let lane = if combine.is_some() { "mac-xcode" } else { lane };
         let device = (lane == "mac-sim" && rng.chance(60))
             .then(|| (if rng.chance(70) { "iphone" } else { "android" }).to_owned());
@@ -552,6 +572,8 @@ impl World {
             ram_gib: rng.range(1, 7) as u64,
             device,
             combine,
+            check,
+            needs,
             ..Work::default()
         };
         let duration = rng.range(low * MINUTE, high * MINUTE);
