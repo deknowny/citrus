@@ -573,7 +573,7 @@ fn new_id(prefix: &str) -> String {
     format!(
         "{prefix}-{}-{:x}",
         chrono_stamp(),
-        (crate::lanes::now() * 1_000_000.0) as u64 % 0xffff_ff ^ std::process::id() as u64
+        ((crate::lanes::now() * 1_000_000.0) as u64 % 0x00ff_ffff) ^ u64::from(std::process::id())
     )
 }
 
@@ -1024,8 +1024,12 @@ impl Builder<'_> {
     fn group(&mut self, members: Vec<Request>, note: &str) -> Result<()> {
         if members.len() == 1 {
             let member = &members[0];
-            let (passed, outcome) =
-                self.build(&[member.branch.clone()], &member.commit, false, note)?;
+            let (passed, outcome) = self.build(
+                std::slice::from_ref(&member.branch),
+                &member.commit,
+                false,
+                note,
+            )?;
             return self.decide(&members, passed, outcome);
         }
         if !self.fetched {
