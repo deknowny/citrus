@@ -23,6 +23,7 @@ struct Registry {
     delivery: Delivery,
     options: Vec<Attr>,
     lanes: Vec<crate::lanes::Policy>,
+    batches: Vec<crate::combine::Kind>,
     tests: BTreeMap<String, String>,
 }
 
@@ -720,12 +721,14 @@ pub fn load(root: &Path, revision: Option<&str>) -> Result<(Project, Sources), S
     let delivery = std::mem::take(&mut registry.delivery);
     let tests = std::mem::take(&mut registry.tests);
     let lanes = std::mem::take(&mut registry.lanes);
+    let batches = std::mem::take(&mut registry.batches);
     let program =
         program(registry, root, revision, &mut sources).map_err(|error| sources.render(&error))?;
     let mut project = compile::compile(&program, &sources, root, revision, true)
         .map_err(|error| sources.render(&error))?;
     project.plan_tests = tests;
     project.lanes = lanes;
+    project.batches = batches;
     delivery
         .lower(&mut project, root, revision, &mut sources)
         .map_err(|error| sources.render(&error))?;
@@ -1695,6 +1698,19 @@ fn register_planner(engine: &mut Engine, registry: &Arc<Mutex<Registry>>) {
             return Err("a lane's capacity is at least 1".into());
         }
         r.lanes.push(lane);
+        Ok(HostValue::Unit)
+    });
+    register(engine, registry, "ci::batch", &[Str], Unit, |r, args| {
+        let [HostValue::Str(spec)] = args else {
+            unreachable!("host signature")
+        };
+        let kind = serde_json::from_str::<crate::combine::Kind>(spec)
+            .map_err(|error| format!("invalid batch: {error}"))?;
+        kind.validate()?;
+        if r.batches.iter().any(|known| known.name == kind.name) {
+            return Err(format!("batch `{}` is declared twice", kind.name));
+        }
+        r.batches.push(kind);
         Ok(HostValue::Unit)
     });
     register(
