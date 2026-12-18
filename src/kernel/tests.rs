@@ -238,55 +238,34 @@ fn borrowed_battery_policy() {
         charging: false,
     });
     k.step(0, Event::MachineUp(book));
-    let heavy = Work {
+    let pool = |id: &str, class: &str| Work {
         host: None,
-        ..work("build", "pool", "docker", 0)
+        ..work(id, "pool", class, 0)
     };
-    let light = Work {
-        host: None,
-        ..work("lint", "pool", "light", 0)
+    let battery = |percent, charging| Event::Battery {
+        machine: "macbook".into(),
+        battery: Battery { percent, charging },
     };
-    k.step(0, Event::Submit(heavy));
-    let d = k.step(1, Event::Submit(light));
+    let finished = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    // 30-49 %: no heavy work, one command at a time.
+    k.step(0, Event::Submit(pool("build", "docker")));
+    let d = k.step(1, Event::Submit(pool("test", "cargo")));
+    assert_eq!(started(&d), ["test"]);
+    assert!(k.why("build").unwrap().contains("no heavy work"));
+    k.step(2, Event::Submit(pool("lint", "light")));
+    assert!(k.why("lint").unwrap().contains("one command at a time"));
+    // Below 30 %: light work only, adapter or not.
+    k.step(3, battery(20, true));
+    let d = k.step(4, finished("test"));
     assert_eq!(started(&d), ["lint"]);
-    assert!(k.why("build").unwrap().contains("light work only"));
-    let low = Battery {
-        percent: 20,
-        charging: false,
-    };
-    k.step(
-        2,
-        Event::Battery {
-            machine: "macbook".into(),
-            battery: low,
-        },
-    );
-    k.step(
-        3,
-        Event::Finished {
-            id: "lint".into(),
-            ok: true,
-        },
-    );
-    let d = k.step(
-        4,
-        Event::Submit(Work {
-            host: None,
-            ..work("lint2", "pool", "light", 0)
-        }),
-    );
+    k.step(5, finished("lint"));
+    let d = k.step(6, Event::Submit(pool("test2", "cargo")));
     assert!(started(&d).is_empty());
-    let charging = Battery {
-        percent: 20,
-        charging: true,
-    };
-    let d = k.step(
-        5,
-        Event::Battery {
-            machine: "macbook".into(),
-            battery: charging,
-        },
-    );
+    // Full again: the rest at once.
+    let d = k.step(7, battery(80, false));
     assert_eq!(started(&d).len(), 2);
 }
 

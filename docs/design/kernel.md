@@ -31,7 +31,7 @@ whose machine went), `Refuse` (expired, dependency failed), `Trim`, `Reclaim`.
 | Fair Mac turn | the other lane's head goes first when this lane had the last turn and it waited 15 min, or it is older and waited 20 min | `yields_mac_lease`, PR #150 |
 | Lane order | nobody starts behind a waiting head of a pinned lane | `Queue::may_start` |
 | Reservation | a blocked head at merge-queue or above, or waiting 20 min, keeps the Mac lock from lower work | lease turn, `release_reserved` |
-| Borrowed battery | ≥50 % any work, 30–49 % light only, <30 % nothing new; charging lifts it | new (owner) |
+| Borrowed battery | the charge sets it, adapter or not: ≥50 % full budget; below, one command at a time and no heavy work; <30 % light work only | owner hub 23309, claude-macbook-battery-levels |
 | Disk | floor 10 GiB, heavy 16 GiB, norm 70 GiB: under it caches go LRU | `disk_floor_gib`, `HEAVY_DISK_GIB` |
 | Identical work | one run per `combine` key or per (agent, lane, label) | new (opus-citrus-batch) |
 | After | a release starts only after its check passed; refused if it failed | release gate |

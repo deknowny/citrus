@@ -13,8 +13,11 @@ pub const INTEGRATE: i32 = 10;
 
 /// Classes that use Xcode and the simulator.
 pub const XCODE_CLASSES: &[&str] = &["swift", "sim"];
-/// Classes the borrowed MacBook runs on a half-empty battery.
+/// Classes the borrowed MacBook runs below [`BATTERY_LOW`] (two jobs).
 pub const LIGHT_CLASSES: &[&str] = &["tiny", "light"];
+/// Classes it never runs below [`BATTERY_FULL`] (Home gives heavy checks
+/// only to eight or more jobs).
+pub const BATTERY_HEAVY: &[&str] = &["swift", "sim", "docker", "heavy"];
 /// Classes that need heavy-lane disk headroom wherever they run.
 pub const HEAVY_CLASSES: &[&str] = &["swift", "docker", "heavy"];
 
@@ -32,8 +35,10 @@ pub const MAC_OLDER_WAIT: Ms = 20 * MINUTE;
 pub const AGING: Ms = 30 * MINUTE;
 /// heavy-lane agent checks rank as owner builds after this wait (`lanes::rank`).
 pub const HEAVY_AGING: Ms = 30 * MINUTE;
-/// Battery policy of the borrowed MacBook (owner): at or above `FULL` any
-/// work, from `LOW` light work only, below `LOW` nothing new. Charging lifts it.
+/// Battery policy of the borrowed MacBook (owner, hub 23309; claude-macbook-
+/// battery-levels): the charge sets the budget, adapter or not. At or above
+/// `FULL` the full budget; below it one command at a time and no heavy work
+/// (six jobs); below `LOW` light work only (two jobs).
 pub const BATTERY_FULL: u8 = 50;
 pub const BATTERY_LOW: u8 = 30;
 
@@ -207,6 +212,8 @@ pub struct Usage {
     cores: BTreeMap<String, u32>,
     devices: BTreeSet<(String, String)>,
     agent_runs: usize,
+    /// Commands running per machine.
+    machines: BTreeMap<String, usize>,
 }
 
 impl Usage {
@@ -246,6 +253,7 @@ impl Usage {
         if task.work.priority < OWNER_BUILD {
             self.agent_runs += 1;
         }
+        *self.machines.entry(at.machine.clone()).or_default() += 1;
     }
 }
 
@@ -320,6 +328,14 @@ pub fn unservable(kernel: &Kernel, task: &Task, now: Ms) -> Option<String> {
     })
 }
 
+/// The charge of a borrowed machine below [`BATTERY_FULL`].
+pub fn battery_short(machine: &Machine) -> Option<u8> {
+    machine
+        .battery
+        .filter(|battery| machine.borrowed && battery.percent < BATTERY_FULL)
+        .map(|battery| battery.percent)
+}
+
 /// Why `machine` cannot take `work` by its own state (battery, disk, labels).
 pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Option<String> {
     let class = work.class.as_str();
@@ -329,17 +345,17 @@ pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Optio
     if class == "docker" && !machine.labels.iter().any(|l| l == "docker") {
         return Some(format!("{} has no Docker", machine.name));
     }
-    if machine.borrowed
-        && let Some(battery) = machine.battery
-        && !battery.charging
-    {
-        if battery.percent < BATTERY_LOW {
-            return Some(format!("{} battery {}%", machine.name, battery.percent));
-        }
-        if battery.percent < BATTERY_FULL && !LIGHT_CLASSES.contains(&class) {
+    if let Some(percent) = battery_short(machine) {
+        if percent < BATTERY_LOW && !LIGHT_CLASSES.contains(&class) {
             return Some(format!(
-                "{} battery {}%: light work only",
-                machine.name, battery.percent
+                "{} battery {percent}%: light work only",
+                machine.name
+            ));
+        }
+        if BATTERY_HEAVY.contains(&class) {
+            return Some(format!(
+                "{} battery {percent}%: no heavy work",
+                machine.name
             ));
         }
     }
@@ -403,6 +419,14 @@ pub fn fit(
                 .get(&(name.clone(), work.lane.clone()))
                 .copied()
                 .unwrap_or(0);
+            if let Some(percent) = battery_short(machine)
+                && usage.machines.get(name).copied().unwrap_or(0) > 0
+            {
+                return Some((
+                    format!("{name} battery {percent}%: one command at a time"),
+                    true,
+                ));
+            }
             if running >= lane.capacity.max(1) {
                 return Some((format!("{} full on {name}", work.lane), true));
             }
