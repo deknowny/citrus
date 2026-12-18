@@ -160,6 +160,14 @@ pub fn run(repo: &Repo, trim: bool, remove_idle_days: Option<u64>) -> Result<i32
             note
         );
     }
+    if trim {
+        // Pool devices nobody leases are shut down, saved states kept under their LRU cap.
+        let gone = crate::devices::gc(false);
+        if gone > 0 {
+            println!("{:>10}  device states over the cap", gib(gone));
+        }
+        freed += gone;
+    }
     if trim || remove_idle_days.is_some() {
         println!("freed: {}", gib(freed));
         if let Some(after) = free_bytes(&repo.root) {
