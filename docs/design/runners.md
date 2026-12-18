@@ -284,8 +284,10 @@ Checks also need two idle CPUs by one-minute load. A release skips the CPU
 test and defers new checks in the pool and other Mac lanes. Running commands
 finish normally.
 
-On shared Macs, heavy, mac-xcode, mac-sim and pool Docker builds share
-an exclusive host lease. Before admission, Citrus samples vm_stat,
+On shared Macs, mac-xcode, mac-sim, Xcode work in heavy, and pool Docker
+builds share an exclusive host lease. Other heavy commands use up to two
+lane slots, subject to resource admission. An explicit `--exclusive` request
+still takes the host lease. Before admission, Citrus samples vm_stat,
 memory_pressure -Q and vm.swapusage. Ordinary work waits below 20% free,
 while pageouts or swapouts increase, or until a valid sample is available.
 Samples span 2–30 seconds. Swap occupancy and swapins are telemetry only.

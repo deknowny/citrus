@@ -284,7 +284,9 @@ pub fn policies() -> BTreeMap<String, Policy> {
         "heavy".into(),
         Policy {
             name: "heavy".into(),
-            capacity: 1,
+            // 17.12: two at once; heavy no longer takes the Mac lease, the CPU,
+            // memory and disk headroom gates bound it instead.
+            capacity: 2,
             legacy_lock: if cfg!(target_os = "macos") {
                 known
                     .get("mac-xcode")
@@ -494,6 +496,39 @@ fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry
             .then(left.id.cmp(&right.id))
     });
     waiting
+}
+
+/// Compare only the heads that can contend for the shared Mac lease.
+fn yields_mac_lease<'a>(
+    current: &Entry,
+    peers: impl IntoIterator<Item = &'a Entry>,
+    at: f64,
+) -> bool {
+    let Some(peer) = peers
+        .into_iter()
+        .filter(|entry| entry.started.is_none())
+        .min_by(|left, right| {
+            right
+                .priority
+                .cmp(&left.priority)
+                .then(left.enqueued.total_cmp(&right.enqueued))
+                .then(left.id.cmp(&right.id))
+        })
+    else {
+        return false;
+    };
+    if peer.note.starts_with("waiting for ") || peer.note.starts_with("delivery queue unavailable")
+    {
+        return false;
+    }
+    peer.priority > current.priority
+        || (peer.priority == current.priority
+            && at - peer.enqueued >= 1200.0
+            && peer
+                .enqueued
+                .total_cmp(&current.enqueued)
+                .then(peer.id.cmp(&current.id))
+                .is_lt())
 }
 
 pub(crate) fn record(finished: &Finished) {
@@ -1213,6 +1248,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         crate::admission::class("heavy", &command_line)
     };
     let takes_lock_by_class = matches!(request.lane, "heavy" | "mac-sim");
+    let exclusive_lane = matches!(request.lane, "mac-sim" | "mac-xcode");
+    // Ordinary heavy work uses the resource gates. Xcode work and explicit
+    // exclusive requests still take the same lease as the simulator.
+    let parallel_heavy =
+        mac && request.lane == "heavy" && !request.exclusive && !xcode_lock_class(command_class);
+    let needs_mac_lease =
+        mac && !inherited_budget && (!budgeted || heavy || exclusive_lane) && !parallel_heavy;
     if mac
         && request.lane == "mac-sim"
         && matches!(
@@ -1376,8 +1418,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // Wait for the turn.
     let mut said = false;
     let mut legacy: Option<File> = None;
-    // An owner build, the merge queue, a release or a heavy waiter that aged
-    // past half an hour, first in its lane, holds the pool's turn on the Mac lease: the pool agent takes no new lease (its next
+    // An owner build, the merge queue, a release or any Mac waiter that aged
+    // past half an hour (17.12: mac-sim waited 98 min behind back-to-back
+    // mac-xcode builds), first in its lane, holds the pool's turn on the Mac lease: the pool agent takes no new lease (its next
     // Docker batch waits) and the lease comes here when the current holder
     // ends (13.12: back-to-back pool Docker batches held a merge-queue run in
     // heavy for 35 minutes).
@@ -1478,7 +1521,24 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         } else {
             queue.may_start(&id, capacity, eligible)
         };
-        let waited = now() - enqueued;
+        let yield_to = if first && needs_mac_lease && exclusive_lane {
+            let other = if request.lane == "mac-sim" {
+                "mac-xcode"
+            } else {
+                "mac-sim"
+            };
+            let entries = peers
+                .iter()
+                .filter(|(lane, entry)| *lane == other && !skip_release(lane, entry))
+                .map(|(_, entry)| entry);
+            queue
+                .find(&id)
+                .is_some_and(|entry| yields_mac_lease(entry, entries, at))
+                .then(|| format!("yields to the mac lease head in {other}"))
+        } else {
+            None
+        };
+        let waited = at - enqueued;
         let mut view = crate::sched::LaneView {
             mac,
             lane: request.lane.to_owned(),
@@ -1486,7 +1546,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             class: command_class.to_owned(),
             first,
             release_waiting_elsewhere: release_reserved,
-            backlog: release_block.or_else(|| backlog.clone()),
+            backlog: release_block.or_else(|| backlog.clone()).or(yield_to),
             memory_blocked: None,
             cpu_short: false,
             disk_short: false,
@@ -1507,23 +1567,23 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 view.memory_blocked = crate::admission::blocked(priority);
             }
             if gate_heavy && (!budgeted || heavy) {
+                let none_running = !queue.entries.iter().any(|entry| entry.started.is_some());
                 match heavy_headroom(&here, priority, budgeted) {
                     Some(why) if why.starts_with("disk") => view.disk_short = true,
+                    Some(_) if parallel_heavy && none_running && waited >= 1200.0 => {}
                     Some(_) => view.cpu_short = true,
                     None => {}
                 }
             }
             gate = crate::sched::lane_gate(&view);
             if gate == crate::sched::Gate::Go {
-                if (!budgeted || heavy && !inherited_budget)
+                if needs_mac_lease
                     && lease_turn.is_none()
-                    && (request.exclusive
-                        || priority >= OWNER_BUILD
-                        || (request.lane == "heavy" && now() - enqueued >= 1800.0))
+                    && (request.exclusive || priority >= OWNER_BUILD || waited >= 1200.0)
                 {
                     lease_turn = take_lease_turn();
                 }
-                if !budgeted || heavy && !inherited_budget {
+                if needs_mac_lease {
                     guard = if lease_turn.is_some() || owner_bypass {
                         mac_lease_in_turn()
                     } else {
@@ -1533,7 +1593,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 if request.exclusive && guard.is_some() {
                     exclusive_guard = mac_claim_lock(libc::LOCK_EX);
                 }
-                view.mac_lease_free = (budgeted && (!heavy || inherited_budget) || guard.is_some())
+                view.mac_lease_free = (!needs_mac_lease || guard.is_some())
                     && (!request.exclusive || exclusive_guard.is_some());
                 if view.mac_lease_free
                     && let Some(path) = &policy.legacy_lock
@@ -1552,7 +1612,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             if heavy && !mac {
                 guard = mac_lease();
             }
-            if (request.exclusive || claim_guard.is_some()) && (!heavy || guard.is_some()) {
+            if (request.exclusive || claim_guard.is_some())
+                && (!heavy || guard.is_some() || parallel_heavy)
+            {
                 let host = crate::resource_budget::Host::open()?;
                 let peak = profiles
                     .as_ref()
@@ -3022,6 +3084,29 @@ mod tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(order, ["owner", "release", "check-a", "check-b"]);
+    }
+
+    #[test]
+    fn exclusive_mac_lanes_do_not_yield_to_each_others_followers() {
+        let sim = [
+            entry("old-sim", 0, 0.0, false),
+            entry("b59-gate-stand", OWNER_BUILD, 1500.0, false),
+        ];
+        let mut xcode = [entry("sim131.sh", 0, 600.0, false)];
+        let at = 1900.0;
+        // The old follower and sim131.sh are both aged. Only the gate
+        // and sim131.sh can acquire their respective lane slots.
+        assert!(!yields_mac_lease(&sim[1], &xcode, at));
+        assert!(yields_mac_lease(&xcode[0], &sim, at));
+
+        assert!(yields_mac_lease(&xcode[0], &sim[..1], at));
+        assert!(!yields_mac_lease(&sim[0], &xcode, at));
+
+        xcode[0].priority = RELEASE;
+        assert!(yields_mac_lease(&sim[1], &xcode, at));
+        assert!(!yields_mac_lease(&xcode[0], &sim, at));
+        xcode[0].note = "waiting for delivery".into();
+        assert!(!yields_mac_lease(&sim[1], &xcode, at));
     }
 
     #[test]
