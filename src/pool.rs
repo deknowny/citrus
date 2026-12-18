@@ -1079,6 +1079,18 @@ pub struct Overview {
     pub queued: i64,
     pub waits: crate::admission::Waits,
     pub running: Vec<(String, String, String)>,
+    /// Queued jobs with the pool's reason they are not on a free machine
+    /// (`citrus.why_not(run, check)`, when the pool defines it).
+    pub waiting: Vec<Waiting>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Waiting {
+    pub run: String,
+    pub check: String,
+    pub class: String,
+    pub waited_seconds: f64,
+    pub why: Option<String>,
 }
 
 pub fn overview() -> Result<Overview> {
@@ -1147,12 +1159,44 @@ pub fn overview() -> Result<Overview> {
             )
         })
         .collect();
+    let has_why: bool = client
+        .query_one(
+            "select to_regprocedure('citrus.why_not(text,text)') is not null",
+            &[],
+        )?
+        .get(0);
+    let why = if has_why {
+        "citrus.why_not(j.run, j.check_name)"
+    } else {
+        "null::text"
+    };
+    let waiting = client
+        .query(
+            &format!(
+                "select j.run, j.check_name, {JOB_CLASS},
+                        extract(epoch from now()-r.created)::float8, {why}
+                 from citrus.jobs j join citrus.runs r on r.id=j.run
+                 where j.state='queued' and r.state='open'
+                 order by r.priority desc, r.created, j.check_name limit 40"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|row| Waiting {
+            run: row.get(0),
+            check: row.get(1),
+            class: row.get(2),
+            waited_seconds: row.get(3),
+            why: row.get(4),
+        })
+        .collect();
     Ok(Overview {
         waits,
         pool: redact(&url),
         agents,
         queued,
         running,
+        waiting,
     })
 }
 

@@ -35,6 +35,11 @@ real=$(PATH=$search_path command -v "$tool") || {
 if [ -z "$agent" ]; then
     exec "$real" "$@"
 fi
+# Agent builds keep no incremental state: it was 8.7 of a 16 GiB worktree target
+# (17.12) and sccache cannot cache incremental crates anyway.
+if [ "$tool" = cargo ] && [ -z "${CARGO_INCREMENTAL:-}" ]; then
+    export CARGO_INCREMENTAL=0
+fi
 # This Mac already has an owner-facing Citrus Xcode shim. Avoid a second
 # lease when the agent shim is responsible for admitting the invocation.
 case "$tool" in
@@ -180,6 +185,14 @@ needs_lane() (
 )
 if lane=$(needs_lane "$@"); then
     lane=${lane:-heavy}
+    # A host may hand heavy work to an idle pool machine (18.12): the executable
+    # ~/.config/citrus/lane-offload gets the directory and the command, runs it
+    # elsewhere and returns its verdict, or exits 75 to leave it to the lane.
+    if [ "$lane" = heavy ] && [ -x "$HOME/.config/citrus/lane-offload" ]; then
+        status=0
+        "$HOME/.config/citrus/lane-offload" "$PWD" "$tool" "$@" || status=$?
+        [ "$status" = 75 ] || exit "$status"
+    fi
     if [ -z "${CITRUS_NO_PIN:-}" ]; then
         CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run "$lane" --label "$tool ${1:-}" -- /usr/bin/env -u CITRUS_NO_PIN "$real" "$@"
     fi
