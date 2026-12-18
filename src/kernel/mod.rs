@@ -167,6 +167,9 @@ pub struct Work {
     pub combine: Option<String>,
     /// Starts only after these finished successfully.
     pub after: Vec<Id>,
+    /// The release (or other whole) it is a step of: cancelling the group
+    /// cancels it.
+    pub group: Option<String>,
     /// Not before this time (night pipeline, delayed retries).
     pub not_before: Ms,
     /// Its own time limit (0: the lane's).
@@ -185,6 +188,10 @@ pub enum Event {
     },
     Cancel {
         id: Id,
+    },
+    /// A release was abandoned or cancelled: all its commands go.
+    CancelGroup {
+        group: String,
     },
     /// Something outside the kernel holds it back (`waiting for queue …`).
     Block {
@@ -426,6 +433,18 @@ impl Kernel {
                 }
             }
             Event::Cancel { id } => self.cancel(&id, out),
+            Event::CancelGroup { group } => {
+                let members: Vec<Id> = self
+                    .tasks
+                    .values()
+                    .filter(|task| task.work.group.as_deref() == Some(group.as_str()))
+                    .filter(|task| !matches!(task.phase, Phase::Done { .. }))
+                    .map(|task| task.work.id.clone())
+                    .collect();
+                for id in members {
+                    self.cancel(&id, out);
+                }
+            }
             Event::Block { id, reason } => {
                 if let Some(task) = self.tasks.get_mut(&id) {
                     task.blocked = Some(reason);

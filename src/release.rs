@@ -905,6 +905,13 @@ pub fn abandon(context: &Context, release: &Release, reason: &str) -> Result<()>
     context
         .store
         .finish_release(&release.id, "abandoned", reason)?;
+    let stopped = crate::lanes::stop_release(&release.id);
+    if stopped > 0 {
+        eprintln!(
+            "citrus release: stopped {stopped} lane command(s) of {}",
+            release.id
+        );
+    }
     context
         .store
         .unlock_environment(&release.environment, &release.id)

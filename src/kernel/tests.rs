@@ -186,6 +186,31 @@ fn release_waits_for_its_check_and_never_overtakes_it() {
     );
 }
 
+/// 18.12: two steps of an abandoned release waited in heavy 3 h 44 min.
+#[test]
+fn abandoning_a_release_stops_all_its_commands() {
+    let mut k = kernel();
+    let step = |id: &str| Work {
+        group: Some("rel-1".into()),
+        ..work(id, "heavy", "docker", RELEASE)
+    };
+    k.step(0, Event::Submit(step("build-1")));
+    k.step(1, Event::Submit(step("build-2")));
+    k.step(2, Event::Submit(work("other", "heavy", "cargo", 0)));
+    let d = k.step(
+        3,
+        Event::CancelGroup {
+            group: "rel-1".into(),
+        },
+    );
+    assert!(
+        d.iter()
+            .any(|d| matches!(d, Decision::Stop { id, .. } if id == "build-1"))
+    );
+    assert!(matches!(k.tasks["build-2"].phase, Phase::Done { .. }));
+    assert_eq!(started(&d), ["other"]);
+}
+
 #[test]
 fn identical_builds_run_once() {
     let mut k = kernel();

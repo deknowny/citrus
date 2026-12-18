@@ -201,6 +201,9 @@ struct World {
     report: Report,
     horizon: Ms,
     busy_since: BTreeMap<String, (Ms, bool)>,
+    /// Releases to abandon, and when; and those abandoned.
+    abandons: Vec<(Ms, String)>,
+    abandoned: std::collections::BTreeSet<String>,
     idle: BTreeMap<String, Ms>,
 }
 
@@ -268,6 +271,9 @@ impl World {
     }
 
     fn feed(&mut self, at: Ms, event: Event) {
+        if let Event::CancelGroup { group } = &event {
+            self.abandoned.insert(group.clone());
+        }
         let agent_gone = match &event {
             Event::AgentGone { name } => Some(name.clone()),
             _ => None,
@@ -351,6 +357,23 @@ impl World {
     fn invariants(&mut self, decisions: &[Decision]) {
         if let Err(error) = self.kernel.check() {
             self.violation(error);
+        }
+        // Nothing of an abandoned release holds a place.
+        let left: Vec<Id> = self
+            .kernel
+            .tasks
+            .values()
+            .filter(|t| !matches!(t.phase, Phase::Done { .. }))
+            .filter(|t| {
+                t.work
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| self.abandoned.contains(g))
+            })
+            .map(|t| t.work.id.clone())
+            .collect();
+        for id in left {
+            self.violation(format!("{id} of an abandoned release still holds a place"));
         }
         let now = self.kernel.now;
         for decision in decisions {
@@ -546,9 +569,11 @@ impl World {
         // A release after its check, now and then.
         if rng.chance(8) {
             self.next_id += 1;
+            let group = format!("rel-{}", self.next_id);
             let release = Work {
                 id: format!("{name}-{}", self.next_id),
                 label: format!("release {}", self.next_id),
+                group: Some(group.clone()),
                 lane: "heavy".into(),
                 class: "cargo".into(),
                 priority: 50,
@@ -560,8 +585,23 @@ impl World {
             let mut plan = self.plans[&work.id].clone();
             plan.hangs = false;
             plan.lane = "heavy".into();
-            self.plans.insert(release.id.clone(), plan);
-            works.push(release);
+            self.plans.insert(release.id.clone(), plan.clone());
+            works.push(release.clone());
+            // A second step of the same release, and sometimes the release
+            // is abandoned while its steps wait (18.12: two waiters sat
+            // 3 h 44 min after an abandon).
+            self.next_id += 1;
+            let step = Work {
+                id: format!("{name}-{}", self.next_id),
+                label: format!("release step {}", self.next_id),
+                ..release
+            };
+            self.plans.insert(step.id.clone(), plan);
+            works.push(step);
+            if rng.chance(40) {
+                let later = at + rng.range(MINUTE, 30 * MINUTE);
+                self.abandons.push((later, group));
+            }
         }
         if behavior == Behavior::Loops {
             for _ in 0..rng.range(2, 6) {
@@ -586,6 +626,9 @@ impl World {
         }
         self.agents[agent].2 -= 1;
         let works = self.new_work(agent, at);
+        for (later, group) in std::mem::take(&mut self.abandons) {
+            self.at(later, Sim::Kernel(Event::CancelGroup { group }));
+        }
         for work in &works {
             self.report.submitted += 1;
             self.feed(at, Event::Submit(work.clone()));
@@ -783,6 +826,8 @@ pub fn run(scenario: &Scenario) -> Report {
         },
         horizon: scenario.horizon,
         busy_since: BTreeMap::new(),
+        abandons: Vec::new(),
+        abandoned: std::collections::BTreeSet::new(),
         idle: BTreeMap::new(),
     };
     for machine in macs() {

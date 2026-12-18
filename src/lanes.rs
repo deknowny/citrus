@@ -163,6 +163,11 @@ pub struct Entry {
     /// An interactive release or a check already claimed by a pool agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release_local: bool,
+    /// The release this command is a step of (`CITRUS_RELEASE_ID`): its
+    /// abandon or cancel stops it (18.12: two waiters of an abandoned release
+    /// sat in heavy for 3 h 44 min).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release: String,
 }
 
 /// The longest a `--perf` command keeps the pool from new checks (14.12:
@@ -629,6 +634,42 @@ pub(crate) fn record(finished: &Finished) {
     {
         let _ = file.write_all(format!("{line}\n").as_bytes());
     }
+}
+
+/// Stop every lane command of `release` on this host, waiting or running
+/// (`citrus release abandon`): nothing of an ended release holds a place.
+/// Returns how many it stopped.
+pub fn stop_release(release: &str) -> usize {
+    if release.is_empty() {
+        return 0;
+    }
+    let here = host();
+    let mut stopped = 0;
+    for lane in lanes() {
+        // Collect under the lane lock, signal after: the stopped command
+        // takes the same lock to leave the queue.
+        let Ok(queue) = Queue::open(&lane) else {
+            continue;
+        };
+        let mine: Vec<Entry> = queue
+            .entries
+            .iter()
+            .filter(|entry| entry.release == release && entry.host == here)
+            .cloned()
+            .collect();
+        drop(queue);
+        for entry in mine {
+            if entry.child > 0 && alive(entry.child) {
+                stop_group(entry.child);
+            }
+            if entry.pid > 1 && alive(entry.pid) {
+                // SAFETY: plain signal delivery to the lane runner of this entry.
+                unsafe { libc::kill(entry.pid as libc::pid_t, libc::SIGTERM) };
+            }
+            stopped += 1;
+        }
+    }
+    stopped
 }
 
 /// The lane's entries now (dead ones removed).
@@ -1441,6 +1482,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let label: String = label.chars().take(120).collect();
     let id = new_id();
     let check = std::env::var("CITRUS_CHECK").unwrap_or_default();
+    let release = std::env::var("CITRUS_RELEASE_ID").unwrap_or_default();
     let cwd = std::env::current_dir()
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1480,6 +1522,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             class: class.into(),
             perf: request.perf,
             release_local,
+            release: release.clone(),
         });
         queue.save()?;
     }
@@ -1587,6 +1630,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 class: class.into(),
                 perf: request.perf,
                 release_local,
+                release: release.clone(),
             });
         }
         let release_block = if mac {
@@ -1987,6 +2031,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                         class: class.into(),
                         perf: request.perf,
                         release_local,
+                        release: release.clone(),
                     });
                 }
                 let _ = queue.save();
@@ -3188,6 +3233,7 @@ mod tests {
             class: String::new(),
             perf: false,
             release_local: false,
+            release: String::new(),
         }
     }
 
