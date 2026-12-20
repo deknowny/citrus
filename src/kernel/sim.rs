@@ -228,6 +228,8 @@ fn macs() -> Vec<Machine> {
                 ("android-1".into(), "android".into()),
             ],
             ram_gib: 32,
+            memory_free_percent: None,
+            swapping: false,
             declines: Vec::new(),
         },
         Machine {
@@ -242,6 +244,8 @@ fn macs() -> Vec<Machine> {
             }),
             devices: vec![("iphone-3".into(), "iphone".into())],
             ram_gib: 16,
+            memory_free_percent: None,
+            swapping: false,
             declines: vec!["garvis.ops.*".into()],
         },
     ]

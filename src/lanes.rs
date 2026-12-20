@@ -1725,7 +1725,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let mut gate = crate::sched::lane_gate(&view);
         if first && mac && gate == crate::sched::Gate::Go {
             if !budgeted {
-                view.memory_blocked = crate::admission::blocked(priority);
+                view.memory_blocked = crate::admission::blocked_for(priority, command_class);
             }
             if gate_heavy && (!budgeted || heavy) {
                 let none_running = !queue.entries.iter().any(|entry| entry.started.is_some());

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Work fits in RAM (owner 20.12): new lane commands and pool checks wait on a
+  Mac with under 30% of memory free (was 25%) or with swap over 1 GiB that
+  grew in the last five minutes; the pool agent takes nothing there, so the
+  other machine gets the work. A lane command also waits until free memory
+  holds its class (`admission::CLASSES`, new `browser` class), so lanes run as
+  many at once as RAM holds. The kernel has the same rule (`Event::Memory`).
 - Scheduling kernel (`src/kernel`, docs/design/kernel.md): the pool's
   scheduling as one sans-IO state machine (events in, decisions out, no clock
   or IO), with owned resources that end with their owner, and a deterministic

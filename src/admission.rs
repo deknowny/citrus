@@ -13,6 +13,7 @@ pub const CLASSES: &[(&str, u64)] = &[
     ("sim", 3),
     ("cargo", 4),
     ("heavy", 3),
+    ("browser", 2),
 ];
 
 const MAX_BACKGROUND_PAGING_PER_SECOND: f64 = 64.0;
@@ -21,8 +22,15 @@ const MAX_BACKGROUND_SWAPOUTS_PER_SECOND: f64 = 50.0;
 /// while a build links is not pressure (13.12: the pool stood 30 minutes on
 /// 1.9 pageouts/s with 61% of memory free).
 const SUSTAINED_SECONDS: f64 = 60.0;
-const PRESSURE_FLOOR_PERCENT: u8 = 25;
+/// Owner 20.12 (hub 24836): the Mac going to swap is an alarm and work must
+/// fit in RAM, so new work waits below 30% free (was 25%).
+const PRESSURE_FLOOR_PERCENT: u8 = 30;
 const PAGING_HEADROOM_FREE_PERCENT: u8 = 30;
+/// Swap above this that grew within [`SWAP_RISING_SECONDS`] blocks new work.
+const SWAP_BLOCK_MIB: f64 = 1024.0;
+/// Growth smaller than this between samples is noise, not swapping.
+const SWAP_GROWTH_MIB: f64 = 32.0;
+const SWAP_RISING_SECONDS: f64 = 300.0;
 
 pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-sim" {
@@ -79,6 +87,9 @@ pub struct Memory {
     /// Physical memory (GiB).
     #[serde(default)]
     pub total_gib: u64,
+    /// When swap last grew by [`SWAP_GROWTH_MIB`] or more (0: not seen).
+    #[serde(default)]
+    pub swap_rose_at: f64,
 }
 
 impl Memory {
@@ -86,9 +97,18 @@ impl Memory {
         self.pageouts_per_second > 0. || self.swapouts_per_second > 0.
     }
 
+    /// Swap is over [`SWAP_BLOCK_MIB`] and still growing.
+    pub fn swapping(&self) -> bool {
+        self.swap_used_mib > SWAP_BLOCK_MIB
+            && self.swap_rose_at > 0.
+            && self.at - self.swap_rose_at < SWAP_RISING_SECONDS
+    }
+
     pub fn blocked(&self) -> Option<&'static str> {
         if self.pressure_free_percent < PRESSURE_FLOOR_PERCENT {
-            Some("memory pressure (under 25% free)")
+            Some("memory pressure (under 30% free)")
+        } else if self.swapping() {
+            Some("swap over 1 GiB and growing")
         } else if self.window_seconds == 0. {
             Some("sampling paging activity")
         } else if self.hot_seconds >= SUSTAINED_SECONDS {
@@ -100,8 +120,27 @@ impl Memory {
         }
     }
 
+    /// Free memory for one more `class` command: under its share of
+    /// [`CLASSES`] (as macOS counts free memory), it waits.
+    pub fn short_for(&self, class: &str) -> Option<&'static str> {
+        let need = CLASSES
+            .iter()
+            .find(|(name, _)| *name == class)
+            .map_or(0, |(_, gib)| *gib);
+        let free = self
+            .available_gib
+            .max(self.total_gib * u64::from(self.pressure_free_percent) / 100);
+        (need > 0 && free < need).then_some("not enough free memory for this class")
+    }
+
     fn observe(&mut self, previous: Option<&Self>) {
         let Some(old) = previous else { return };
+        // Swap growth is tracked across any gap between samples.
+        self.swap_rose_at = if self.swap_used_mib >= old.swap_used_mib + SWAP_GROWTH_MIB {
+            self.at
+        } else {
+            old.swap_rose_at
+        };
         let dt = self.at - old.at;
         if !(2.0..=30.0).contains(&dt) {
             return;
@@ -250,6 +289,7 @@ pub fn sample() -> Option<Memory> {
         window_seconds: 0.,
         hot_seconds: 0.,
         total_gib: total_gib(),
+        swap_rose_at: 0.,
     };
     memory.observe(previous.as_ref());
     let tmp = dir.join("memory.tmp");
@@ -258,11 +298,15 @@ pub fn sample() -> Option<Memory> {
     Some(memory)
 }
 
-pub fn blocked(priority: i32) -> Option<&'static str> {
+/// The memory admission (`Memory::blocked`) plus the free memory one more `class` command needs
+/// (owner 20.12, hub 24836: lanes run as many at once as RAM holds).
+pub fn blocked_for(priority: i32, class: &str) -> Option<&'static str> {
     if priority >= crate::lanes::RELEASE || !managed() {
         return None;
     }
-    sample().map_or(Some("memory sample unavailable"), |m| m.blocked())
+    sample().map_or(Some("memory sample unavailable"), |m| {
+        m.blocked().or_else(|| m.short_for(class))
+    })
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -326,7 +370,7 @@ mod tests {
             cpu_busy_fraction: None,
             at: 50.,
             available_gib: 4,
-            pressure_free_percent: 25,
+            pressure_free_percent: 40,
             swap_used_mib: 99.,
             swap_total_mib: 100.,
             pageouts: 123,
@@ -338,6 +382,7 @@ mod tests {
             window_seconds: 0.,
             hot_seconds: 0.,
             total_gib: 18,
+            swap_rose_at: 0.,
         };
         assert_eq!(
             counter("Pageouts:    123.\nSwapins: 25.", "Pageouts:"),
@@ -353,8 +398,37 @@ mod tests {
         assert_eq!(m.swapins_per_second, 2.);
         assert_eq!(m.cpu_busy_fraction, Some(0.25));
         assert_eq!(m.blocked(), None);
-        m.pressure_free_percent = 24;
-        assert_eq!(m.blocked(), Some("memory pressure (under 25% free)"));
+        m.pressure_free_percent = 29;
+        assert_eq!(m.blocked(), Some("memory pressure (under 30% free)"));
+        m.pressure_free_percent = 40;
+        {
+            // Owner 20.12 (hub 24836): swap over 1 GiB that still grows blocks new
+            // work; swap that stopped growing five minutes ago does not.
+            let mut m = m.clone();
+            let calm = m.clone();
+            m.swap_used_mib = 1500.;
+            m.at += 2.;
+            m.observe(Some(&calm));
+            assert_eq!(m.blocked(), Some("swap over 1 GiB and growing"));
+            let grown = m.clone();
+            m.at += 301.;
+            m.observe(Some(&grown));
+            assert!(!m.swapping());
+            m.swap_used_mib = 99.;
+            m.swap_rose_at = 0.;
+            // Lanes run as many at once as RAM holds: 31% of 18 GiB holds a cargo
+            // command (4 GiB), not a Docker one (6 GiB).
+            m.available_gib = 2;
+            m.pressure_free_percent = 31;
+            assert_eq!(m.short_for("cargo"), None);
+            assert_eq!(
+                m.short_for("docker"),
+                Some("not enough free memory for this class")
+            );
+            assert_eq!(m.short_for("browser"), None);
+            assert_eq!(m.short_for(""), None);
+        }
+        m.pressure_free_percent = 40;
         // 13.12: 1.9 pageouts/s with 61% free is a healthy Mac.
         m.pressure_free_percent = 61;
         m.available_gib = 3;
@@ -362,9 +436,9 @@ mod tests {
         m.observe(Some(&old));
         assert!(m.paging());
         assert_eq!(m.blocked(), None);
-        // Paging with little free memory blocks.
+        // Paging with little free memory blocks (the pressure floor first).
         m.pressure_free_percent = 29;
-        assert_eq!(m.blocked(), Some("paging without enough free memory"));
+        assert_eq!(m.blocked(), Some("memory pressure (under 30% free)"));
         m.pressure_free_percent = 61;
         // A burst above the limits is not pressure until it lasts a minute.
         let mut hot = m.clone();
@@ -387,7 +461,7 @@ mod tests {
         hot.observe(Some(&previous));
         assert_eq!(hot.hot_seconds, 0.);
         assert_eq!(hot.blocked(), None);
-        assert_eq!(blocked(crate::lanes::RELEASE), None);
+        assert_eq!(blocked_for(crate::lanes::RELEASE, ""), None);
     }
     #[test]
     fn wrapped_commands() {

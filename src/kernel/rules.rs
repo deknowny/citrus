@@ -365,6 +365,9 @@ pub fn unservable(kernel: &Kernel, task: &Task, now: Ms) -> Option<String> {
     })
 }
 
+/// New work waits on a machine with less memory free than this (percent).
+pub const MEMORY_FREE_FLOOR: u8 = 30;
+
 /// The charge of a borrowed machine below [`BATTERY_FULL`].
 pub fn battery_short(machine: &Machine) -> Option<u8> {
     machine
@@ -391,6 +394,21 @@ pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Optio
                 "{} battery {percent}%: no heavy work",
                 machine.name
             ));
+        }
+    }
+    // Owner 20.12 (hub 24836): new work fits in RAM. Releases and above are
+    // exempt, as in the lanes' memory admission.
+    if work.priority < crate::lanes::RELEASE {
+        if let Some(free) = machine.memory_free_percent
+            && free < MEMORY_FREE_FLOOR
+        {
+            return Some(format!(
+                "{} memory {free}% free (floor {MEMORY_FREE_FLOOR}%)",
+                machine.name
+            ));
+        }
+        if machine.swapping {
+            return Some(format!("{} swap over 1 GiB and growing", machine.name));
         }
     }
     if machine.disk_free_gib < config.disk_floor_gib {

@@ -46,9 +46,22 @@ pub fn mac_turn(
             battery: None,
             devices: Vec::new(),
             ram_gib: 0,
+            memory_free_percent: None,
+            swapping: false,
             declines: Vec::new(),
         },
     );
+    // The host's memory sample, as the lanes' admission reads it.
+    if let Some(memory) = crate::admission::sample() {
+        kernel.step(
+            at,
+            Event::Memory {
+                machine: host.to_owned(),
+                free_percent: memory.pressure_free_percent,
+                swapping: memory.swapping(),
+            },
+        );
+    }
     if let Some(lane) = last_turn {
         kernel
             .mac_last_turn

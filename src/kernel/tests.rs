@@ -12,6 +12,8 @@ fn mac(name: &str) -> Machine {
         battery: None,
         devices: vec![("iphone-1".into(), "iphone".into())],
         ram_gib: 0,
+        memory_free_percent: None,
+        swapping: false,
         declines: Vec::new(),
     }
 }
@@ -960,4 +962,65 @@ fn fuzz_misbehaving_agents() {
         failures.len(),
         failures[..failures.len().min(10)].join("\n")
     );
+}
+
+/// Owner 20.12 (hub 24836): work fits in RAM. A Mac in swap or under memory
+/// pressure takes no new work; pool work goes to another machine, a lane
+/// command started there waits, a release still runs.
+#[test]
+fn swap_or_memory_pressure_holds_new_work() {
+    let mut k = kernel();
+    k.step(0, Event::MachineUp(mac("macbook")));
+    k.step(
+        0,
+        Event::Memory {
+            machine: "machome".into(),
+            free_percent: 55,
+            swapping: true,
+        },
+    );
+    let on = |d: &[Decision]| -> Vec<(String, String)> {
+        d.iter()
+            .filter_map(|d| match d {
+                Decision::Start { id, machine, .. } => Some((id.clone(), machine.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut pool = work("check", "pool", "cargo", 10);
+    pool.host = None;
+    let d = k.step(1, Event::Submit(pool));
+    assert_eq!(on(&d), [("check".to_owned(), "macbook".to_owned())]);
+    let d = k.step(2, Event::Submit(work("local", "heavy", "cargo", 10)));
+    assert!(
+        started(&d).is_empty(),
+        "a lane command on the swapping Mac waits"
+    );
+    let d = k.step(3, Event::Submit(work("ship", "heavy", "cargo", RELEASE)));
+    assert_eq!(started(&d), ["ship"]);
+    k.step(
+        4,
+        Event::Finished {
+            id: "ship".into(),
+            ok: true,
+        },
+    );
+    let d = k.step(
+        5,
+        Event::Memory {
+            machine: "machome".into(),
+            free_percent: 22,
+            swapping: false,
+        },
+    );
+    assert!(started(&d).is_empty(), "22% free is under the floor");
+    let d = k.step(
+        6,
+        Event::Memory {
+            machine: "machome".into(),
+            free_percent: 60,
+            swapping: false,
+        },
+    );
+    assert_eq!(started(&d), ["local"]);
 }

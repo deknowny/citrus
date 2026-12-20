@@ -139,6 +139,11 @@ pub struct Machine {
     pub devices: Vec<(String, String)>,
     /// Physical memory (0: not counted).
     pub ram_gib: u64,
+    /// Memory pressure: share free as macOS counts it (`None`: not measured).
+    pub memory_free_percent: Option<u8>,
+    /// Swap over 1 GiB that grew in the last five minutes (owner 20.12, hub
+    /// 24836: the Mac going to swap is an alarm, work must fit in RAM).
+    pub swapping: bool,
     /// Checks it does not take: admission revoked after strikes, or never
     /// granted (`name` or a `prefix*`).
     pub declines: Vec<String>,
@@ -240,6 +245,12 @@ pub enum Event {
     Disk {
         machine: String,
         free_gib: u64,
+    },
+    /// The machine's memory sample (agent `pressure_free_percent`, swap trend).
+    Memory {
+        machine: String,
+        free_percent: u8,
+        swapping: bool,
     },
     /// A running command is alive (lane heartbeat).
     Beat {
@@ -530,6 +541,16 @@ impl Kernel {
             Event::Disk { machine, free_gib } => {
                 if let Some(m) = self.machines.get_mut(&machine) {
                     m.disk_free_gib = free_gib;
+                }
+            }
+            Event::Memory {
+                machine,
+                free_percent,
+                swapping,
+            } => {
+                if let Some(m) = self.machines.get_mut(&machine) {
+                    m.memory_free_percent = Some(free_percent);
+                    m.swapping = swapping;
                 }
             }
             Event::Beat { id } => {
