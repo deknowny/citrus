@@ -93,6 +93,8 @@ impl Config {
             ("local", lane(4, 0, MacLock::Never, false, false)),
             ("pool", lane(8, 0, MacLock::ByClass, true, false)),
             ("merge-queue", lane(1, 0, MacLock::ByClass, true, true)),
+            // Safari windows (owner 20.12): two at once, forgotten after 4 h.
+            ("browser", lane(2, 4 * HOUR, MacLock::Never, false, false)),
         ];
         Config {
             lanes: lanes

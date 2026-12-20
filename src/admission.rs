@@ -36,6 +36,9 @@ pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-sim" {
         return "sim";
     }
+    if lane == crate::browser::LANE {
+        return "browser";
+    }
     let mut result = "heavy";
     for token in command.split(|c: char| c.is_whitespace() || "'\";|&".contains(c)) {
         let tool = token.rsplit('/').next().unwrap_or(token);

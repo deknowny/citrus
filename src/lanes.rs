@@ -295,6 +295,15 @@ pub fn policies() -> BTreeMap<String, Policy> {
             ttl: 3600,
             ..Policy::default()
         });
+    known
+        .entry(crate::browser::LANE.into())
+        .or_insert_with(|| Policy {
+            name: crate::browser::LANE.into(),
+            capacity: crate::browser::CAPACITY,
+            about: "Safari on the Mac: one window per lease (citrus browser hold)".into(),
+            ttl: crate::browser::MAX_MINUTES * 60,
+            ..Policy::default()
+        });
     known.insert(
         "heavy".into(),
         Policy {
@@ -1723,6 +1732,12 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         // Measure only what the gate reads, in its order (each measure may
         // take a lease); the gate decides.
         let mut gate = crate::sched::lane_gate(&view);
+        // The browser lane is no Mac lane (no lease), but a window is memory:
+        // it waits like a build when the Mac is short (owner 20.12, hub 24836).
+        if first && request.lane == crate::browser::LANE && gate == crate::sched::Gate::Go {
+            view.memory_blocked = crate::admission::blocked_for(priority, "browser");
+            gate = crate::sched::lane_gate(&view);
+        }
         if first && mac && gate == crate::sched::Gate::Go {
             if !budgeted {
                 view.memory_blocked = crate::admission::blocked_for(priority, command_class);

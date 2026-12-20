@@ -9,6 +9,7 @@
 mod admission;
 mod apply;
 mod batch;
+mod browser;
 mod budget;
 mod cas;
 mod combine;
@@ -455,6 +456,11 @@ enum Command {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    /// Safari on the Mac as a shared resource: a window per lease, at most two at once.
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
     /// Task worktrees: create one, list them, remove finished ones.
     Worktree {
         #[command(subcommand)]
@@ -748,6 +754,98 @@ struct DeviceLease {
     /// What the lane queue shows.
     #[arg(long)]
     label: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserAction {
+    /// Wait for the browser lane, open one Safari window and hold it (run it in
+    /// the background); prints `ready browser window <id>`; ends at --minutes,
+    /// `citrus browser release`, or when the agent session is gone.
+    Hold {
+        /// Page to open (default about:blank).
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, default_value_t = browser::DEFAULT_MINUTES)]
+        minutes: u64,
+        /// What the lane queue and the journal show.
+        #[arg(long)]
+        label: Option<String>,
+        /// release, merge-queue, owner-build, integrate or agent-check (the default).
+        #[arg(long, default_value = "agent-check")]
+        priority: String,
+    },
+    /// Close windows: the ones this session holds, the named ones, or --all.
+    Release {
+        windows: Vec<i64>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Leases now and the journal: who held a window and how long.
+    Status {
+        /// Journal of the last N days.
+        #[arg(long, default_value_t = 1.0)]
+        days: f64,
+    },
+    /// The lane's command behind `hold`.
+    #[command(hide = true)]
+    Session {
+        #[arg(long)]
+        minutes: u64,
+        #[arg(long)]
+        owner: i64,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        label: String,
+    },
+}
+
+fn browser_command(action: &BrowserAction, json: bool) -> Result<i32> {
+    match action {
+        BrowserAction::Hold {
+            url,
+            minutes,
+            label,
+            priority,
+        } => browser::hold(
+            label.as_deref(),
+            *minutes,
+            url.as_deref(),
+            lanes::priority_value(priority)?,
+        ),
+        BrowserAction::Release { windows, all } => browser::release(windows, *all),
+        BrowserAction::Status { days } => {
+            let status = browser::status(days * 86400.0);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                let leases = status["leases"].as_array().cloned().unwrap_or_default();
+                println!(
+                    "browser · {}/{} windows held · {} ended, {:.0} min held in total",
+                    leases.len(),
+                    browser::CAPACITY,
+                    status["ended"],
+                    status["held_seconds"].as_f64().unwrap_or(0.0) / 60.0
+                );
+                for lease in leases {
+                    println!(
+                        "  window {} · {} · owner {} · {:.0} min",
+                        lease["window"],
+                        lease["label"].as_str().unwrap_or(""),
+                        lease["owner"],
+                        (manifest::now() as f64 - lease["since"].as_f64().unwrap_or(0.0)) / 60.0
+                    );
+                }
+            }
+            Ok(0)
+        }
+        BrowserAction::Session {
+            minutes,
+            owner,
+            url,
+            label,
+        } => browser::session(*minutes, *owner, url, label),
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -2161,6 +2259,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             );
         }
         Some(Command::Device { action }) => return device_command(action, json),
+        Some(Command::Browser { action }) => return browser_command(action, json),
         Some(Command::Worktree { action }) => return worktree_command(action, json),
         Some(Command::Swift { action }) => return swift_command(action, json),
         Some(Command::Ios {
@@ -2729,6 +2828,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         | Command::Pool { .. }
         | Command::Lane { .. }
         | Command::Device { .. }
+        | Command::Browser { .. }
         | Command::Worktree { .. }
         | Command::Swift { .. }
         | Command::Ios { .. }

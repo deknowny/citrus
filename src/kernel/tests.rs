@@ -1024,3 +1024,41 @@ fn swap_or_memory_pressure_holds_new_work() {
     );
     assert_eq!(started(&d), ["local"]);
 }
+
+/// Owner 20.12 (hub 24834): Safari is shared. Two windows at once; the third
+/// waits for a release; a Mac in swap opens no new window.
+#[test]
+fn browser_windows_two_at_once_and_none_in_swap() {
+    let mut k = kernel();
+    let d = k.step(0, Event::Submit(work("w1", "browser", "browser", 10)));
+    assert_eq!(started(&d), ["w1"]);
+    let d = k.step(1, Event::Submit(work("w2", "browser", "browser", 10)));
+    assert_eq!(started(&d), ["w2"]);
+    let d = k.step(2, Event::Submit(work("w3", "browser", "browser", 10)));
+    assert!(started(&d).is_empty(), "a third window waits");
+    k.step(
+        3,
+        Event::Memory {
+            machine: "machome".into(),
+            free_percent: 50,
+            swapping: true,
+        },
+    );
+    let d = k.step(
+        4,
+        Event::Finished {
+            id: "w1".into(),
+            ok: true,
+        },
+    );
+    assert!(started(&d).is_empty(), "no new window while the Mac swaps");
+    let d = k.step(
+        5,
+        Event::Memory {
+            machine: "machome".into(),
+            free_percent: 50,
+            swapping: false,
+        },
+    );
+    assert_eq!(started(&d), ["w3"]);
+}

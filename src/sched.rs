@@ -426,6 +426,14 @@ pub fn lane_gate(v: &LaneView) -> Gate {
         } else {
             v.backlog.clone()
         };
+    if v.first
+        && !v.mac
+        && v.lane == crate::browser::LANE
+        && v.priority < RELEASE
+        && blocked.is_none()
+    {
+        blocked = v.memory_blocked.map(str::to_owned);
+    }
     if v.first && v.mac && blocked.is_none() {
         let priority_free = v.priority >= RELEASE;
         blocked = if !priority_free && v.memory_blocked.is_some() {

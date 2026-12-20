@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `citrus browser hold|release|status` (owner 20.12): Safari on the Mac as a
+  shared resource. A lease waits in the `browser` lane (two at once, memory
+  admission like a build), opens one window and closes it on release, at
+  `--minutes`, on a signal or when the agent session that asked is gone; a
+  holder killed outright is swept by the next call. Windows Citrus did not
+  open are never touched; the new window is the one id that appeared, not
+  Safari's front window. `browser/journal.jsonl` keeps who held which window,
+  how long and why it ended. The kernel has the lane (capacity 2, 4 h).
 - Work fits in RAM (owner 20.12): new lane commands and pool checks wait on a
   Mac with under 30% of memory free (was 25%) or with swap over 1 GiB that
   grew in the last five minutes; the pool agent takes nothing there, so the
