@@ -821,7 +821,11 @@ impl World {
                         .filter(|m| self.plans.get(m).is_some_and(|p| p.fails))
                         .collect();
                     if !members.is_empty() && !broken.is_empty() {
-                        let blame = if self.rng.chance(60) { broken } else { Vec::new() };
+                        let blame = if self.rng.chance(60) {
+                            broken
+                        } else {
+                            Vec::new()
+                        };
                         self.ended.entry(id.clone()).or_insert(at);
                         self.feed(at, Event::Failed { id, blame });
                         return;
@@ -1039,14 +1043,22 @@ fn finish(mut world: World) -> Report {
         }
     }
     for task in world.kernel.tasks.values() {
-        let good = world.plans.get(&task.work.id).is_some_and(|p| !p.fails && !p.hangs);
+        let good = world
+            .plans
+            .get(&task.work.id)
+            .is_some_and(|p| !p.fails && !p.hangs);
         if task.work.lane == "merge-queue"
             && good
-            && task.phase == (Phase::Done { ok: false, outcome: "failed" })
+            && task.phase
+                == (Phase::Done {
+                    ok: false,
+                    outcome: "failed",
+                })
         {
-            report
-                .violations
-                .push(format!("{} failed for another branch's error", task.work.id));
+            report.violations.push(format!(
+                "{} failed for another branch's error",
+                task.work.id
+            ));
         }
     }
     for resource in world.kernel.resources.values() {

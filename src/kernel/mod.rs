@@ -694,9 +694,11 @@ impl Kernel {
             .is_some_and(|task| self.config.lane(&task.work.lane).batches);
         let mut group = vec![id.to_owned()];
         if batched {
-            group.extend(self.riders(id).into_iter().filter(|rider| {
-                self.config.lane(&self.tasks[rider].work.lane).batches
-            }));
+            group.extend(
+                self.riders(id)
+                    .into_iter()
+                    .filter(|rider| self.config.lane(&self.tasks[rider].work.lane).batches),
+            );
         }
         if group.len() < 2 {
             self.end(id, false, outcome, out);
@@ -718,7 +720,10 @@ impl Kernel {
             let (a, b) = sorted.split_at(sorted.len() / 2);
             vec![
                 (a.to_vec(), format!("{id}'s batch failed: first half again")),
-                (b.to_vec(), format!("{id}'s batch failed: second half after")),
+                (
+                    b.to_vec(),
+                    format!("{id}'s batch failed: second half after"),
+                ),
             ]
         } else {
             vec![(rest, format!("{id}'s batch failed on {}", named.join(", ")))]

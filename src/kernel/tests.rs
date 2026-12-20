@@ -634,10 +634,14 @@ fn a_broken_branch_stops_at_its_precheck_and_a_release_fix_goes_first() {
         },
     );
     assert!(
-        d.iter().any(|d| matches!(d, Decision::Refuse { id, .. } if id == "bad")),
+        d.iter()
+            .any(|d| matches!(d, Decision::Refuse { id, .. } if id == "bad")),
         "{d:?}"
     );
-    assert_eq!(k.tasks["fix"].work.priority, RELEASE, "the release lends its priority");
+    assert_eq!(
+        k.tasks["fix"].work.priority, RELEASE,
+        "the release lends its priority"
+    );
     let d = k.step(
         10 * MINUTE,
         Event::Finished {
@@ -645,7 +649,11 @@ fn a_broken_branch_stops_at_its_precheck_and_a_release_fix_goes_first() {
             ok: true,
         },
     );
-    assert_eq!(start_of(&d), Some(("fix".into(), Vec::new())), "the fix runs alone");
+    assert_eq!(
+        start_of(&d),
+        Some(("fix".into(), Vec::new())),
+        "the fix runs alone"
+    );
     let d = k.step(
         20 * MINUTE,
         Event::Finished {
