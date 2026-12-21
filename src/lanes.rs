@@ -972,9 +972,24 @@ fn effective_ttl(lane: &str, priority: i32, ttl: u64) -> u64 {
         } else {
             ttl.min(SIM_AGENT_TTL)
         }
+    } else if lane == "heavy" && priority >= RELEASE && ttl > 0 {
+        ttl.max(crate::sched::RELEASE_TTL_SECONDS)
     } else {
         ttl
     }
+}
+
+/// The release building in this host's heavy lane, for at most
+/// [`crate::sched::RELEASE_QUIET_SECONDS`] of a step.
+pub fn release_building() -> Option<String> {
+    let at = now();
+    entries("heavy").ok()?.into_iter().find_map(|entry| {
+        let started = entry.started?;
+        (entry.priority >= RELEASE
+            && entry.host == host()
+            && at - started < crate::sched::RELEASE_QUIET_SECONDS)
+            .then_some(entry.label)
+    })
 }
 
 fn waiting_release(entry: &Entry) -> bool {
@@ -1648,6 +1663,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     && !entry.note.starts_with("waiting for ")
                     && !entry.note.starts_with("delivery queue unavailable")
             });
+        // Read before this lane's queue is opened: both take the queue lock.
+        let release_building = (competes && priority < OWNER_BUILD)
+            .then(release_building)
+            .flatten();
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -1716,6 +1735,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             class: command_class.to_owned(),
             first,
             release_waiting_elsewhere: release_reserved,
+            release_building: release_building.clone(),
             backlog: release_block.or_else(|| backlog.clone()).or(yield_to),
             memory_blocked: None,
             cpu_short: false,
@@ -3084,6 +3104,9 @@ mod tests {
         assert_eq!(effective_ttl("mac-sim", 0, 600), 600);
         assert_eq!(effective_ttl("mac-sim", OWNER_BUILD, 1800), 1800);
         assert_eq!(effective_ttl("heavy", 0, 3600), 3600);
+        // 21.12: a release build was stopped at minute 60, almost done.
+        assert_eq!(effective_ttl("heavy", RELEASE, 3600), 7200);
+        assert_eq!(effective_ttl("heavy", RELEASE, 0), 0);
     }
 
     #[test]

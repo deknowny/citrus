@@ -581,6 +581,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                                     && o.ended.is_none()
                                     && o.enqueued <= t
                             })),
+                    release_building: None,
                     backlog: None,
                     memory_blocked: if w.priority >= RELEASE {
                         None
@@ -709,6 +710,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                 && !turn_now
                 && aged(Some(&["docker"][..]), i64::from(sched::TURN_WAIT_SECONDS)),
             exclusive_holder: None,
+            release_building: None,
             perf_holder: waiters
                 .iter()
                 .find(|w| {

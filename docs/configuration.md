@@ -119,6 +119,13 @@ or for a lane (`citrus lane run`) does not count. A hung batch goes back to
 the queue once per run; a second hung check fails. A stopped batch's local run
 is cancelled with it, so its commands and the lanes they hold end too.
 
+While a release builds in the heavy lane of a Mac, that Mac starts nothing heavy
+beside it: its pool agent takes release checks only, and new commands in the
+`heavy` and `mac-xcode` lanes wait unless they belong to a release or to the
+owner's build. Running work finishes, and other machines take the queue. One
+build step holds the Mac this way for at most an hour. A release command may
+run two hours in the heavy lane even when the lane's own limit is shorter.
+
 
 Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
 mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.

@@ -1724,6 +1724,7 @@ fn serve(
     let mut mac_turn_batch: Option<String> = None;
     let mut lock_status = String::new();
     let mut disk_waiting = false;
+    let mut release_seen: Option<(Instant, String)> = None;
     let mut trimmed = Instant::now() - Duration::from_secs(3600);
     // A check that uses a lane protected by one of these locks could wait
     // for the agent itself. Older requesters can be excluded by check name.
@@ -1958,7 +1959,15 @@ fn serve(
                 .clone()
                 .unwrap_or_else(|| "Mac workspace".to_owned())
         });
+        if let Some(label) = mac.then(crate::lanes::release_building).flatten() {
+            release_seen = Some((Instant::now(), label));
+        }
+        let release_building = release_seen
+            .as_ref()
+            .filter(|(at, _)| at.elapsed().as_secs() < crate::sched::RELEASE_STEP_GAP_SECONDS)
+            .map(|(_, label)| label.clone());
         let view = crate::sched::AgentView {
+            release_building,
             mac,
             resource_budget,
             cpus: machine.cpus,

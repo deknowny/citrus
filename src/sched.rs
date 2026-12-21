@@ -35,6 +35,14 @@ pub const AGED_CAP: i32 = MERGE_QUEUE - 1;
 pub const LANE_WAIT_LIMIT_SECONDS: f64 = 4.0 * 3600.0;
 /// The heavy lane's time limit when the project sets none (seconds).
 pub const HEAVY_TTL_SECONDS: u64 = 3600;
+/// A release build's limit in the heavy lane: a slow Mac must not throw away an
+/// almost finished build (21.12: `garvis-backend` was stopped at minute 60).
+pub const RELEASE_TTL_SECONDS: u64 = 2 * HEAVY_TTL_SECONDS;
+/// While a release builds on this Mac nothing heavy starts beside it, at most
+/// this long per build step: a stuck release does not idle the pool.
+pub const RELEASE_QUIET_SECONDS: f64 = 3600.0;
+/// Between two steps of one release the Mac stays its own.
+pub const RELEASE_STEP_GAP_SECONDS: u64 = 60;
 /// Free space the heavy lane needs on local volumes (GiB).
 pub const HEAVY_DISK_GIB: u64 = 16;
 pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
@@ -135,6 +143,8 @@ pub struct AgentView {
     pub perf_holder: Option<String>,
     /// An exclusive Mac lane is running (its label).
     pub exclusive_holder: Option<String>,
+    /// A release builds in the heavy lane of this machine (its label).
+    pub release_building: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -238,6 +248,14 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         }
         turn.min_priority = RELEASE;
         why.push(format!("{p}: release checks only"));
+    }
+    // 21.12: garvis took 64 minutes instead of 13-19 beside pool checks (load 48
+    // on 11 cores). Running checks finish; new ones go to the MacBook or wait.
+    if let Some(release) = &v.release_building {
+        turn.min_priority = RELEASE;
+        why.push(format!(
+            "release {release} builds here: release checks only"
+        ));
     }
     let locked = v.lock_held.as_deref().filter(|_| !v.lease);
     let mut classes = if v.resource_budget {
@@ -392,6 +410,8 @@ pub struct LaneView {
     /// It is the first waiter that may start (`Queue::may_start`).
     pub first: bool,
     pub release_waiting_elsewhere: bool,
+    /// A release builds in the heavy lane now (its label).
+    pub release_building: Option<String>,
     pub backlog: Option<String>,
     pub memory_blocked: Option<&'static str>,
     pub cpu_short: bool,
@@ -423,6 +443,13 @@ pub fn lane_gate(v: &LaneView) -> Gate {
     let mut blocked: Option<String> =
         if v.mac && v.priority < RELEASE && v.release_waiting_elsewhere {
             Some("Mac lease reserved for a waiting release".into())
+        } else if let Some(release) = v
+            .release_building
+            .as_ref()
+            .filter(|_| v.priority < 30 && matches!(v.lane.as_str(), "heavy" | "mac-xcode"))
+        {
+            // "waiting for": it does not contend for the Mac lease meanwhile.
+            Some(format!("waiting for the release build {release}"))
         } else {
             v.backlog.clone()
         };
@@ -600,5 +627,50 @@ mod tests {
             .limit
                 > 0
         );
+    }
+
+    /// 21.12: `garvis-backend` built for 64 minutes beside pool checks.
+    #[test]
+    fn a_release_build_keeps_new_heavy_work_off_its_mac() {
+        let view = AgentView {
+            mac: true,
+            cpus: 11,
+            slots: 4,
+            free: 3,
+            allowed: 4,
+            memory: Some(Memory {
+                available_gib: 12,
+                total_gib: 18,
+                free_percent: 60,
+                ..Memory::default()
+            }),
+            release_building: Some("garvis-backend OCI".into()),
+            ..AgentView::default()
+        };
+        let turn = agent_turn(&view);
+        assert_eq!(turn.min_priority, RELEASE);
+        assert!(turn.limit > 0, "the release's own checks still start");
+        assert!(turn.status.contains("garvis-backend OCI"));
+        let after = agent_turn(&AgentView {
+            release_building: None,
+            ..view
+        });
+        assert!(after.min_priority < RELEASE);
+
+        let waiter = |lane: &str, priority| LaneView {
+            mac: true,
+            lane: lane.into(),
+            priority,
+            first: true,
+            mac_lease_free: true,
+            legacy_lock_free: true,
+            release_building: Some("garvis-backend OCI".into()),
+            ..LaneView::default()
+        };
+        assert!(matches!(lane_gate(&waiter("heavy", 0)), Gate::Wait(_)));
+        assert!(matches!(lane_gate(&waiter("mac-xcode", 10)), Gate::Wait(_)));
+        // Another part of the release and the owner's own build go on.
+        assert_eq!(lane_gate(&waiter("heavy", RELEASE)), Gate::Go);
+        assert_eq!(lane_gate(&waiter("mac-xcode", 30)), Gate::Go);
     }
 }
