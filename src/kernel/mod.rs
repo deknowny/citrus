@@ -143,8 +143,9 @@ pub struct Machine {
     pub ram_gib: u64,
     /// Memory pressure: share free as macOS counts it (`None`: not measured).
     pub memory_free_percent: Option<u8>,
-    /// Swap over 1 GiB that grew in the last five minutes (owner 20.12, hub
-    /// 24836: the Mac going to swap is an alarm, work must fit in RAM).
+    /// Swap growing by 256 MiB or more in five minutes (owner 20.12, hub
+    /// 24836: the Mac going to swap is an alarm, work must fit in RAM; the
+    /// rate counts, not the size, 21.12).
     pub swapping: bool,
     /// Checks it does not take: admission revoked after strikes, or never
     /// granted (`name` or a `prefix*`).

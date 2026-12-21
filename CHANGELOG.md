@@ -11,8 +11,9 @@
   Safari's front window. `browser/journal.jsonl` keeps who held which window,
   how long and why it ended. The kernel has the lane (capacity 2, 4 h).
 - Work fits in RAM (owner 20.12): new lane commands and pool checks wait on a
-  Mac with under 30% of memory free (was 25%) or with swap over 1 GiB that
-  grew in the last five minutes; the pool agent takes nothing there, so the
+  Mac with under 30% of memory free (was 25%) or whose swap grows by 256 MiB
+  or more in five minutes (the rate, not the size: macOS keeps old pages in
+  swap long after memory is free); the pool agent takes nothing there, so the
   other machine gets the work. A lane command also waits until free memory
   holds its class (`admission::CLASSES`, new `browser` class), so lanes run as
   many at once as RAM holds. The kernel has the same rule (`Event::Memory`).

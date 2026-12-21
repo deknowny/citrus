@@ -26,11 +26,12 @@ const SUSTAINED_SECONDS: f64 = 60.0;
 /// fit in RAM, so new work waits below 30% free (was 25%).
 const PRESSURE_FLOOR_PERCENT: u8 = 30;
 const PAGING_HEADROOM_FREE_PERCENT: u8 = 30;
-/// Swap above this that grew within [`SWAP_RISING_SECONDS`] blocks new work.
-const SWAP_BLOCK_MIB: f64 = 1024.0;
-/// Growth smaller than this between samples is noise, not swapping.
-const SWAP_GROWTH_MIB: f64 = 32.0;
-const SWAP_RISING_SECONDS: f64 = 300.0;
+/// Swap is judged by its growth over this window, not by its size: macOS
+/// keeps old pages in swap long after memory is free again (21.12: the pool
+/// stood on 1.9 GiB of swap with 53% of memory free).
+const SWAP_WINDOW_SECONDS: f64 = 300.0;
+/// Growth over [`SWAP_WINDOW_SECONDS`] that means the Mac is swapping now.
+const SWAP_GROWTH_MIB: f64 = 256.0;
 
 pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-sim" {
@@ -90,9 +91,14 @@ pub struct Memory {
     /// Physical memory (GiB).
     #[serde(default)]
     pub total_gib: u64,
-    /// When swap last grew by [`SWAP_GROWTH_MIB`] or more (0: not seen).
+    /// Start of the current swap window and swap used then (0: none yet).
     #[serde(default)]
-    pub swap_rose_at: f64,
+    pub swap_base_at: f64,
+    #[serde(default)]
+    pub swap_base_mib: f64,
+    /// Swap growth over the last finished window, MiB per [`SWAP_WINDOW_SECONDS`].
+    #[serde(default)]
+    pub swap_growth_mib: f64,
 }
 
 impl Memory {
@@ -100,18 +106,20 @@ impl Memory {
         self.pageouts_per_second > 0. || self.swapouts_per_second > 0.
     }
 
-    /// Swap is over [`SWAP_BLOCK_MIB`] and still growing.
+    /// Swap grew by [`SWAP_GROWTH_MIB`] or more over the last window, or
+    /// already has within the current one.
     pub fn swapping(&self) -> bool {
-        self.swap_used_mib > SWAP_BLOCK_MIB
-            && self.swap_rose_at > 0.
-            && self.at - self.swap_rose_at < SWAP_RISING_SECONDS
+        let started = self.swap_base_at > 0.;
+        let fresh = started && self.at - self.swap_base_at < 2. * SWAP_WINDOW_SECONDS;
+        let current = started && self.swap_used_mib - self.swap_base_mib >= SWAP_GROWTH_MIB;
+        current || (fresh && self.swap_growth_mib >= SWAP_GROWTH_MIB)
     }
 
     pub fn blocked(&self) -> Option<&'static str> {
         if self.pressure_free_percent < PRESSURE_FLOOR_PERCENT {
             Some("memory pressure (under 30% free)")
         } else if self.swapping() {
-            Some("swap over 1 GiB and growing")
+            Some("swap growing over 256 MiB in 5 minutes")
         } else if self.window_seconds == 0. {
             Some("sampling paging activity")
         } else if self.hot_seconds >= SUSTAINED_SECONDS {
@@ -139,11 +147,16 @@ impl Memory {
     fn observe(&mut self, previous: Option<&Self>) {
         let Some(old) = previous else { return };
         // Swap growth is tracked across any gap between samples.
-        self.swap_rose_at = if self.swap_used_mib >= old.swap_used_mib + SWAP_GROWTH_MIB {
-            self.at
+        self.swap_growth_mib = old.swap_growth_mib;
+        if old.swap_base_at == 0. || self.swap_used_mib < old.swap_base_mib {
+            (self.swap_base_at, self.swap_base_mib) = (self.at, self.swap_used_mib);
+        } else if self.at - old.swap_base_at >= SWAP_WINDOW_SECONDS {
+            self.swap_growth_mib = (self.swap_used_mib - old.swap_base_mib) * SWAP_WINDOW_SECONDS
+                / (self.at - old.swap_base_at);
+            (self.swap_base_at, self.swap_base_mib) = (self.at, self.swap_used_mib);
         } else {
-            old.swap_rose_at
-        };
+            (self.swap_base_at, self.swap_base_mib) = (old.swap_base_at, old.swap_base_mib);
+        }
         let dt = self.at - old.at;
         if !(2.0..=30.0).contains(&dt) {
             return;
@@ -292,7 +305,9 @@ pub fn sample() -> Option<Memory> {
         window_seconds: 0.,
         hot_seconds: 0.,
         total_gib: total_gib(),
-        swap_rose_at: 0.,
+        swap_base_at: 0.,
+        swap_base_mib: 0.,
+        swap_growth_mib: 0.,
     };
     memory.observe(previous.as_ref());
     let tmp = dir.join("memory.tmp");
@@ -385,7 +400,9 @@ mod tests {
             window_seconds: 0.,
             hot_seconds: 0.,
             total_gib: 18,
-            swap_rose_at: 0.,
+            swap_base_at: 0.,
+            swap_base_mib: 0.,
+            swap_growth_mib: 0.,
         };
         assert_eq!(
             counter("Pageouts:    123.\nSwapins: 25.", "Pageouts:"),
@@ -405,20 +422,35 @@ mod tests {
         assert_eq!(m.blocked(), Some("memory pressure (under 30% free)"));
         m.pressure_free_percent = 40;
         {
-            // Owner 20.12 (hub 24836): swap over 1 GiB that still grows blocks new
-            // work; swap that stopped growing five minutes ago does not.
+            // Swap is judged by its growth over 5 minutes, not its size (21.12:
+            // 1.9 GiB of old swap with 53% free stopped the pool).
             let mut m = m.clone();
-            let calm = m.clone();
-            m.swap_used_mib = 1500.;
-            m.at += 2.;
-            m.observe(Some(&calm));
-            assert_eq!(m.blocked(), Some("swap over 1 GiB and growing"));
-            let grown = m.clone();
-            m.at += 301.;
-            m.observe(Some(&grown));
-            assert!(!m.swapping());
+            let step = |m: &mut Memory, seconds: f64, mib: f64| {
+                let old = m.clone();
+                m.at += seconds;
+                m.swap_used_mib += mib;
+                m.observe(Some(&old));
+            };
+            // A sample from before the swap window fields starts a window.
+            m.swap_used_mib = 1900.;
+            m.swap_base_at = 0.;
+            step(&mut m, 2., 0.);
+            assert_eq!(m.blocked(), None, "old swap alone does not block");
+            for _ in 0..30 {
+                step(&mut m, 10., 1.);
+            }
+            assert!(!m.swapping(), "slow growth is not swapping");
+            step(&mut m, 10., 300.);
+            assert_eq!(m.blocked(), Some("swap growing over 256 MiB in 5 minutes"));
+            for _ in 0..30 {
+                step(&mut m, 10., 0.);
+            }
+            assert!(m.swapping(), "the last window still counts");
+            for _ in 0..31 {
+                step(&mut m, 10., 0.);
+            }
+            assert!(!m.swapping(), "a quiet window clears it");
             m.swap_used_mib = 99.;
-            m.swap_rose_at = 0.;
             // Lanes run as many at once as RAM holds: 31% of 18 GiB holds a cargo
             // command (4 GiB), not a Docker one (6 GiB).
             m.available_gib = 2;

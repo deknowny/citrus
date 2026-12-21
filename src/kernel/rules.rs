@@ -408,7 +408,10 @@ pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Optio
             ));
         }
         if machine.swapping {
-            return Some(format!("{} swap over 1 GiB and growing", machine.name));
+            return Some(format!(
+                "{} swap growing over 256 MiB in 5 minutes",
+                machine.name
+            ));
         }
     }
     if machine.disk_free_gib < config.disk_floor_gib {
