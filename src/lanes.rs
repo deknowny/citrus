@@ -625,7 +625,13 @@ fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f6
             class: entry.class.clone(),
             enqueued: entry.enqueued,
             started: false,
-            note: entry.note.clone(),
+            // The one that starts passed every gate: its note is from an
+            // earlier look (21.12 16:09, the kernel saw nobody ready).
+            note: if entry.id == id {
+                String::new()
+            } else {
+                entry.note.clone()
+            },
         })
         .collect();
     let last_turn = std::fs::read_to_string(root().join("mac.last-turn"))

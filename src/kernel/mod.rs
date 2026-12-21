@@ -21,6 +21,8 @@
 //!
 //! Everything iterates `BTreeMap`s: the same events give the same decisions.
 
+#[cfg(test)]
+mod replay;
 pub mod rules;
 pub mod shadow;
 pub mod sim;

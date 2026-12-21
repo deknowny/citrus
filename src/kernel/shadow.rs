@@ -18,10 +18,15 @@ pub struct Waiter {
     pub note: String,
 }
 
-/// Notes of waiters held back by something outside the lanes: they do not
-/// contend for the lock (`lanes::yields_mac_lease`).
+/// Whether a waiter's note names something other than the Mac lock: short CPU,
+/// memory or disk, a release, the delivery queue. Such a waiter does not contend
+/// for the lock. 20-21.12: seven of eight differences were a `heavy` command
+/// waiting for CPU headroom, or behind one, that the kernel took for ready.
 fn held_outside(note: &str) -> bool {
-    note.starts_with("waiting for ") || note.starts_with("delivery queue unavailable")
+    !(note.is_empty()
+        || note == "Mac build or simulator active"
+        || note == "waits for the legacy lock"
+        || note.starts_with("yields to the mac lease head"))
 }
 
 /// Whom the kernel gives the free Mac lock of `host` among `waiters`, with

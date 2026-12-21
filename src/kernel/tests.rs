@@ -796,7 +796,7 @@ fn a_hog_is_stopped_when_memory_runs_out() {
 /// on the 18 GiB Mac beside ordinary builds; 6 minutes later the Mac panicked.
 #[test]
 fn a_command_stops_at_its_share_of_the_machine_before_the_mac_swaps() {
-    let stop = |used, reserved, free, priority| {
+    let stop = |used: u64, reserved, free, priority| {
         rules::memory_ceiling(used * 1024, reserved, 18, free, priority).is_some()
     };
     assert!(stop(48, 3, Some(5), 0));
@@ -848,6 +848,32 @@ fn shadow_matches_the_lanes_rule() {
         shadow::mac_turn("h", &held, Some("mac-xcode"), 1000.0).as_deref(),
         Some("x")
     );
+}
+
+/// 21.12 12:47-19:50: a `heavy` swift command came first but waited for CPU
+/// headroom; the lanes rightly gave the Mac to the next lane.
+#[test]
+fn a_waiter_short_of_cpu_does_not_contend_for_the_mac() {
+    let waiter = |lane: &str, id: &str, enqueued: f64, note: &str| shadow::Waiter {
+        lane: lane.into(),
+        id: id.into(),
+        label: id.into(),
+        priority: 0,
+        class: "swift".into(),
+        enqueued,
+        started: false,
+        note: note.into(),
+    };
+    let turn = |note: &str| {
+        let waiters = [
+            waiter("heavy", "h", 0.0, note),
+            waiter("mac-xcode", "x", 68.0, ""),
+        ];
+        shadow::mac_turn("h", &waiters, Some("mac-xcode"), 70.0)
+    };
+    let short = "CPU headroom (needs two idle cores on the Mac)";
+    assert_eq!(turn(short).as_deref(), Some("x"));
+    assert_eq!(turn("Mac build or simulator active").as_deref(), Some("h"));
 }
 
 /// 18.12: a release waited 2 h 26 min for a Docker agent the pool no longer had.
