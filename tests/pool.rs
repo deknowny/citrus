@@ -1858,8 +1858,8 @@ check kept {
         started.elapsed().as_secs() < 90,
         "the run waited for a result nobody can use"
     );
-    assert_eq!(result(&done["run"], "format")["result"], "failed", "{done}");
-    assert_eq!(result(&done["run"], "lost")["result"], "not_run", "{done}");
-    assert_eq!(result(&done["run"], "kept")["result"], "passed", "{done}");
+    assert_eq!(result(&done, "format")["result"], "failed", "{done}");
+    assert_eq!(result(&done, "lost")["result"], "not_run", "{done}");
+    assert_eq!(result(&done, "kept")["result"], "passed", "{done}");
     let _ = agent.wait();
 }
