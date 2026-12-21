@@ -364,7 +364,9 @@ fn panic_1221_the_runaway_stops_and_the_mac_lives() {
     compare("panic-1221", &rows, &outcome);
     let (row, at, reason) = &outcome.stops[0];
     assert_eq!(*row, hog, "{reason}");
-    assert!(reason.contains("one command may take"), "{reason}");
+    // Its own ceiling, or sooner: the machine's memory is spoken for and it is
+    // the one furthest over what it reserved.
+    assert!(reason.starts_with("memory: uses"), "{reason}");
     let start = rows[hog].at + outcome.waits[hog].unwrap();
     let used = grows(hog, at - start).unwrap();
     assert!(used <= 12, "stopped only at {used} GiB");
@@ -374,7 +376,7 @@ fn panic_1221_the_runaway_stops_and_the_mac_lives() {
         "a neighbour paid for it: {:?}",
         outcome.stops
     );
-    assert!(outcome.unfinished.is_empty());
+    assert!(outcome.unfinished.is_empty(), "{:?}", outcome.unfinished);
     assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
 }
 
@@ -405,7 +407,7 @@ fn macbook_1221_no_machine_idles_while_checks_wait() {
         pool(|w| w.1),
         pool(|w| w.2)
     );
-    assert!(outcome.unfinished.is_empty());
+    assert!(outcome.unfinished.is_empty(), "{:?}", outcome.unfinished);
     assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
 }
 
@@ -427,8 +429,9 @@ fn night_1221_old_swap_does_not_stop_the_pool() {
     let calm = vec![memory(90, 53, false), memory(240, 73, false)];
     let outcome = replay(&rows, &["machome"], calm, nothing_measured);
     compare("night-1221", &rows, &outcome);
-    assert!(outcome.idle.get("machome").copied().unwrap_or(0) <= SECOND);
-    assert!(outcome.unfinished.is_empty());
+    let idle = outcome.idle.get("machome").copied().unwrap_or(0);
+    assert!(idle <= SECOND, "idle {} s", idle / SECOND);
+    assert!(outcome.unfinished.is_empty(), "{:?}", outcome.unfinished);
     assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
 
     // The same night with real pressure from 01:30 to 02:30: nothing below a
@@ -440,7 +443,7 @@ fn night_1221_old_swap_does_not_stop_the_pool() {
         let inside = (60 * MINUTE + 1..120 * MINUTE).contains(&at);
         assert!(!inside || wait.is_none() || row.priority >= RELEASE);
     }
-    assert!(outcome.unfinished.is_empty());
+    assert!(outcome.unfinished.is_empty(), "{:?}", outcome.unfinished);
     assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
 }
 
@@ -467,11 +470,32 @@ fn days_1217_and_1218_nobody_starves() {
             "{name}: {:?}",
             outcome.idle
         );
-        for lane in ["pool", "mac-sim", "mac-xcode"] {
-            let waits: Vec<_> = outcome.waits_of(&rows, |row| row.lane == lane).collect();
-            let old = percentile(waits.iter().map(|w| w.2), 90);
-            let new = percentile(waits.iter().map(|w| w.1), 90);
-            assert!(new <= old, "{name} {lane}: p90 {new} min, was {old}");
+        // The Mac turn is one lock: a fair order takes from mac-xcode what
+        // mac-sim starved for, so its users are held against the old
+        // scheduler together. Alone, no lane may wait past the lanes' limit.
+        let mac = |row: &Row| {
+            matches!(row.lane.as_str(), "mac-xcode" | "mac-sim")
+                || row.lane == "heavy" && rules::XCODE_CLASSES.contains(&row.class.as_str())
+        };
+        let pool = |row: &Row| row.pool;
+        let groups: [(&str, &dyn Fn(&Row) -> bool); 2] = [("pool", &pool), ("mac", &mac)];
+        for (group, of) in groups {
+            let waits: Vec<_> = outcome.waits_of(&rows, of).collect();
+            for percent in [50, 90, 100] {
+                let old = percentile(waits.iter().map(|w| w.2), percent);
+                let new = percentile(waits.iter().map(|w| w.1), percent);
+                println!("{name} {group} p{percent}: {new} min, was {old}");
+                assert!(
+                    new <= old,
+                    "{name} {group}: p{percent} {new} min, was {old}"
+                );
+            }
         }
+        let longest = outcome.waits.iter().flatten().max().copied().unwrap_or(0);
+        assert!(
+            longest < rules::WAIT_LIMIT,
+            "{name}: {} min",
+            longest / MINUTE
+        );
     }
 }
