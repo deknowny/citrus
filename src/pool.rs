@@ -702,7 +702,7 @@ pub fn run(
     if let Some(row) = client.query_opt("select ref_name from citrus.runs where id = $1", &[&id])? {
         let refname: String = row.get(0);
         on_line(format!("CITRUS_STAGE following {id} in the pool again"))?;
-        let outcome = follow(&mut client, id, on_line);
+        let outcome = follow(&mut client, id, Lost::new(context, id), on_line);
         let _ = client.execute(
             "update citrus.runs set state = 'closed', closed = now() where id = $1 and state = 'open'",
             &[&id],
@@ -819,7 +819,7 @@ pub fn run(
     }
     context.store.set_fact(&format!("pool:{id}"), &refname)?;
     on_line(format!("CITRUS_WAIT pool · {} checks queued", checks.len()))?;
-    let outcome = follow(&mut client, id, on_line);
+    let outcome = follow(&mut client, id, Lost::new(context, id), on_line);
     if outcome.is_ok() {
         bring_back(&mut client, id, &context.repo.root, on_line)?;
     }
@@ -892,9 +892,120 @@ fn pack_outputs(tree: &Path, globs: &[String]) -> Result<Option<Vec<u8>>> {
     Ok(Some(output.stdout))
 }
 
+/// Drops the heavy checks of a run whose result its cheap failures already
+/// made worthless ([`crate::sched::result_lost`]): queued ones never start, and
+/// an agent stops a running one when it sees it is no longer its own.
+struct Lost<'a> {
+    context: &'a crate::exec::Context,
+    changed: Vec<String>,
+    /// Failed checks already looked at.
+    seen: BTreeSet<String>,
+}
+
+impl<'a> Lost<'a> {
+    fn new(context: &'a crate::exec::Context, id: &str) -> Lost<'a> {
+        let repo = &context.repo;
+        let base = context
+            .store
+            .run(id)
+            .ok()
+            .flatten()
+            .and_then(|run| run.base)
+            .unwrap_or_else(|| repo.config.plan.base.clone());
+        let fork = crate::plan::fork_point(repo, &base);
+        Lost {
+            context,
+            changed: crate::plan::changed_paths(repo, &fork).unwrap_or_default(),
+            seen: BTreeSet::new(),
+        }
+    }
+
+    fn drop_checks(
+        &mut self,
+        client: &mut Client,
+        id: &str,
+        on_line: &mut dyn FnMut(String) -> Result<()>,
+    ) -> Result<()> {
+        let targets = &self.context.manifest.targets;
+        let failed = client.query(
+            "select j.check_name, coalesce(j.agent, ''), coalesce(d.seconds <= $2, false),
+                 (select coalesce(string_agg(e.line, chr(10)), '') from citrus.events e
+                  where e.run = j.run and e.agent = j.agent and e.at between j.claimed and j.finished)
+             from citrus.jobs j join citrus.runs r on r.id = j.run
+             left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
+             where j.run = $1 and j.state = 'done' and j.result = 'failed'
+               and not (j.check_name = any($3))",
+            &[
+                &id,
+                &(crate::sched::CHEAP_SECONDS as f32),
+                &self.seen.iter().cloned().collect::<Vec<_>>(),
+            ],
+        )?;
+        for row in failed {
+            let (check, cheap, output): (String, bool, String) =
+                (row.get(0), row.get(2), row.get(3));
+            self.seen.insert(check.clone());
+            let Some(target) = targets.get(&check).filter(|_| cheap) else {
+                continue;
+            };
+            let fault: Vec<String> = self
+                .changed
+                .iter()
+                .filter(|path| target.reads(path))
+                .cloned()
+                .collect();
+            let named: Vec<String> = fault
+                .iter()
+                .filter(|path| output.contains(path.as_str()))
+                .cloned()
+                .collect();
+            let heavy = client.query(
+                "select j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+                 join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
+                 where j.run = $1 and j.state in ('queued', 'claimed') and d.seconds > $2
+                 order by 1",
+                &[&id, &(crate::sched::CHEAP_SECONDS as f32)],
+            )?;
+            let lost: Vec<String> = heavy
+                .iter()
+                .map(|row| row.get::<_, String>(0))
+                .filter(|name| {
+                    targets.get(name).is_some_and(|heavy| {
+                        crate::sched::result_lost(&fault, &named, heavy.cache, |path| {
+                            heavy.reads(path)
+                        })
+                    })
+                })
+                .collect();
+            if lost.is_empty() {
+                continue;
+            }
+            let dropped: Vec<String> = client
+                .query(
+                    "update citrus.jobs set state = 'done', result = 'cancelled', finished = now()
+                     where run = $1 and check_name = any($2) and state in ('queued', 'claimed')
+                     returning check_name",
+                    &[&id, &lost],
+                )?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            if !dropped.is_empty() {
+                notify(client, "citrus_jobs", id)?;
+                on_line(format!(
+                    "CITRUS_STAGE {check} failed and its fix changes what {} read: not run now",
+                    dropped.join(", ")
+                ))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn follow(
     client: &mut Client,
     id: &str,
+    mut lost: Lost<'_>,
     on_line: &mut dyn FnMut(String) -> Result<()>,
 ) -> Result<i64> {
     client.batch_execute("listen citrus_events")?;
@@ -949,6 +1060,7 @@ fn follow(
                 return Ok(3);
             }
         }
+        lost.drop_checks(client, id, on_line)?;
         let jobs = client.query_one(
             "select count(*), count(*) filter (where state = 'claimed')
              from citrus.jobs where run = $1 and state in ('queued', 'claimed')",
@@ -2777,8 +2889,9 @@ fn settle(
         };
         retry(|| {
             client.execute(
+                // Not over a check its run dropped meanwhile (`Lost`).
                 "update citrus.jobs set state = 'done', result = $3, seconds = $4, finished = now()
-                 where run = $1 and check_name = $2",
+                 where run = $1 and check_name = $2 and state <> 'done'",
                 &[&run, check, &result, &seconds],
             )
         })?;
@@ -4354,6 +4467,8 @@ fn execute(
     let mut looked = Instant::now();
     let mut cancelled = false;
     let mut stopped = false;
+    // Its run needs none of these checks any more (`Lost`).
+    let mut dropped = false;
     let mut gone: Option<Instant> = None;
     let mut abandoned = false;
     loop {
@@ -4380,7 +4495,7 @@ fn execute(
                 }
                 // What a stopped batch's executor says about its checks is
                 // not their result: the agent reports them.
-                if !hung.is_empty()
+                if (!hung.is_empty() || dropped)
                     && line
                         .strip_prefix("CITRUS_TARGET target=")
                         .is_some_and(|rest| {
@@ -4495,7 +4610,19 @@ fn execute(
             let state: String = client
                 .query_one("select state from citrus.runs where id = $1", &[&run.id])?
                 .get(0);
-            if state == "cancelled" {
+            let rest: Vec<&String> = checks
+                .iter()
+                .filter(|check| !released.contains(check))
+                .collect();
+            let mine: i64 = client
+                .query_one(
+                    "select count(*) from citrus.jobs
+                     where run = $1 and agent = $2 and state = 'claimed' and check_name = any($3)",
+                    &[&run.id, &machine.name, &rest],
+                )?
+                .get(0);
+            dropped = !rest.is_empty() && mine == 0;
+            if state == "cancelled" || dropped {
                 cancelled = true;
                 executor.kill();
             }
@@ -4554,6 +4681,10 @@ fn execute(
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
         return Err(Stopped.into());
+    }
+    if dropped {
+        // Already settled by the run: no result of ours.
+        return emit(client, &run.id, &machine.name, &pending);
     }
     if !hung.is_empty() {
         emit(client, &run.id, &machine.name, &pending)?;

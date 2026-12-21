@@ -119,6 +119,14 @@ or for a lane (`citrus lane run`) does not count. A hung batch goes back to
 the queue once per run; a second hung check fails. A stopped batch's local run
 is cancelled with it, so its commands and the lanes they hold end too.
 
+Once a cheap check of a pool run has failed (its passes take up to two minutes),
+the run drops its heavier checks whose result the fix would void: queued ones do
+not start, a running one is stopped, and they end as `not_run`. A result is void
+when the check is not cached, or when it reads a changed file the failure names
+(with no file named, when it reads every changed file the failed check reads).
+The others run on: their pass is reused after the fix. An agent of an older
+build finishes a check it already runs.
+
 
 Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
 mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.
