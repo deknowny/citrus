@@ -68,3 +68,24 @@ MacBook was ready at load 0.1. Causes and fixes:
   out every submodule of a Git dependency (rock: 1.2–3.3 GB under `vendor/`), so a commit
   with `.gitmodules` gets no offer and runs on Home, without a MacBook failure or a revoked
   admission; zray/rock of `claude-browser-tls` stay on Home for that reason.
+
+21.12: the MacBook sat at load 0.0 with no checks while Mac Home ran four at load 44–136
+(`rustc` runnable at 0 % CPU: the agent is a background job, a booting simulator outranks it).
+`scripts/borrowed/idle.sql` (apply after `routing.sql`) holds the fixes; its scenarios are in
+`scripts/borrowed/idle_test.sql`:
+
+- Holds counted only free MacBook slots, so Home claimed everything that arrived while both
+  were busy, and the MacBook then had nothing to take. While Home is hot (1-minute load over
+  1.5 per CPU, `borrowed.home_hot`) up to `2 * slots` more admitted cargo/heavy checks wait for
+  the MacBook, at most 10 minutes; they go to Home sooner when it cools or the MacBook leaves.
+- One lost lease used up a check's only MacBook attempt: a heartbeat gap of 45 s on a hot Home
+  returned `lane.offload`, whose `borrowed` label no other machine has, and its agent waited
+  1 h 42 min for nobody. The lease is now 120 s, a returned check gets one more ticket, and
+  after a second return a MacBook-only check ends as cancelled (the caller runs it locally).
+- `rust.fmt`, `docs.lint` and `docs.features` failures on the MacBook are final: Home had failed
+  all 26 of them too (13–21.12). Compiled and database checks still get Home's second opinion.
+- `telenok.server` got its admission back: its three strikes of 18.12 were zray's submodules.
+
+Not covered: a check Home has already claimed stays there, however starved. `settle` in
+`src/pool.rs` writes a result without checking who holds the claim, so a takeover needs that
+guard and a kill of the old executor first.
