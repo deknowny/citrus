@@ -7032,6 +7032,17 @@ fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
         project.dir.path().display().to_string(),
     )
     .unwrap();
+    // Its own Xcode lock: the Mac's real iOS builds hold /tmp/telenok-xc-build.lock
+    // for an hour and more, and this test hung behind them (21.12).
+    let lock = lanes.path().join("xc-build.lock");
+    fs::write(
+        lanes.path().join("policy.json"),
+        serde_json::json!({"mac-xcode": {
+            "name": "mac-xcode", "capacity": 1, "legacy_lock": lock.to_str().unwrap()
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let env = [("CITRUS_LANES_DIR", lanes.path().to_str().unwrap())];
     let (queued, code) = citrus_at_env(&branch, queue_dir.path(), &["queue", "add"], &env);
     assert_eq!(code, 0, "{queued}");
