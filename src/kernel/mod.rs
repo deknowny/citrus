@@ -918,6 +918,25 @@ impl Kernel {
             if machine.ram_gib == 0 {
                 continue;
             }
+            let over: Vec<(Id, String)> = self
+                .tasks
+                .values()
+                .filter(|task| task.running_on() == Some(name.as_str()))
+                .filter_map(|task| {
+                    let why = rules::memory_ceiling(
+                        task.ram_used * 1024,
+                        task.work.ram_gib,
+                        machine.ram_gib,
+                        machine.memory_free_percent,
+                        task.work.priority,
+                    )?;
+                    Some((task.work.id.clone(), format!("memory: {why}")))
+                })
+                .collect();
+            if !over.is_empty() {
+                victims.extend(over);
+                continue;
+            }
             let mut used: u64 = self
                 .resources
                 .values()

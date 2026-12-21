@@ -7089,6 +7089,57 @@ fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
     assert!(marker.exists());
 }
 
+/// The 21.12 kernel panic in small: a parent with workers, each under the limit,
+/// all together over it. The lane stops every one of them, also a worker in a
+/// process group of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_lane_command_over_its_memory_is_stopped_with_all_its_workers() {
+    let lanes = tempfile::tempdir().unwrap();
+    let pids = lanes.path().join("pids");
+    let worker = "$SIG{TERM}='IGNORE'; setpgrp(0,0) if $ARGV[1]; \
+         open(my $f,'>>',$ARGV[0]); print $f \"$$\\n\"; close $f; \
+         my $x='a' x (120<<20); sleep 60";
+    let run = |limit: &str| {
+        citrus_command()
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env("CITRUS_LANE_MEMORY_MIB", limit)
+            .args(["--text", "lane", "run", "memory-test", "--", "sh", "-c"])
+            .arg("perl -e \"$1\" \"$2\" 0 & perl -e \"$1\" \"$2\" 1 & sleep \"$3\"")
+            .args(["sh", worker])
+            .arg(&pids)
+            .arg(if limit == "200" { "60" } else { "5" })
+            .output()
+            .unwrap()
+    };
+    let started = Instant::now();
+    let output = run("200");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(137), "{said}");
+    assert!(
+        said.contains("over its own CITRUS_LANE_MEMORY_MIB=200"),
+        "{said}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(40));
+    std::thread::sleep(Duration::from_millis(500));
+    let listed = fs::read_to_string(&pids).unwrap();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    for pid in listed.lines() {
+        // SAFETY: signal 0 only checks for existence.
+        let gone = unsafe { libc::kill(pid.parse().unwrap(), 0) } != 0;
+        assert!(gone, "worker {pid} outlived the lane");
+    }
+    let history = fs::read_to_string(lanes.path().join("history.jsonl")).unwrap();
+    assert!(history.contains("\"outcome\":\"memory\""), "{history}");
+    // The same command under its limit runs to its end.
+    let output = run("2000");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn queue_preflight_runs_between_a_waiting_release_and_agent_check() {
     let project = Project::hrs(

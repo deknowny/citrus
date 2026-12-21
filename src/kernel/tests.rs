@@ -792,6 +792,30 @@ fn a_hog_is_stopped_when_memory_runs_out() {
     assert!(k.tasks["fair"].running_on().is_some());
 }
 
+/// 21.12 19:00: one PyTorch command of `heavy` (3 GiB reserved) grew to 48 GiB
+/// on the 18 GiB Mac beside ordinary builds; 6 minutes later the Mac panicked.
+#[test]
+fn a_command_stops_at_its_share_of_the_machine_before_the_mac_swaps() {
+    let stop = |used, reserved, free, priority| {
+        rules::memory_ceiling(used * 1024, reserved, 18, free, priority).is_some()
+    };
+    assert!(stop(48, 3, Some(5), 0));
+    assert!(
+        stop(11, 3, Some(60), 0),
+        "over 60% of the Mac, memory still free"
+    );
+    assert!(stop(11, 3, None, 50), "a release has the same ceiling");
+    assert!(!stop(10, 3, Some(35), 0));
+    // The Mac is nearly out: twice the reservation is enough, for agents only.
+    assert!(stop(7, 3, Some(8), 0));
+    assert!(!stop(6, 3, Some(8), 0));
+    assert!(!stop(7, 3, Some(8), 50));
+    assert!(
+        rules::memory_ceiling(48 * 1024, 3, 0, Some(5), 0).is_none(),
+        "unknown memory"
+    );
+}
+
 #[test]
 fn shadow_matches_the_lanes_rule() {
     let waiter = |lane: &str, id: &str, enqueued: f64| shadow::Waiter {

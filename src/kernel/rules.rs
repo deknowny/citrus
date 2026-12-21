@@ -368,6 +368,42 @@ pub fn unservable(kernel: &Kernel, task: &Task, now: Ms) -> Option<String> {
 /// New work waits on a machine with less memory free than this (percent).
 pub const MEMORY_FREE_FLOOR: u8 = 30;
 
+/// One command, with everything it started, uses at most this share of the
+/// machine's memory (percent). 21.12: a PyTorch command admitted as 3 GiB grew
+/// to 48 GiB in 18 processes on an 18 GiB Mac, and the kernel panicked.
+pub const COMMAND_RAM_PERCENT: u64 = 60;
+/// Below this much free memory (percent) a command over twice its reservation
+/// stops too; releases and above only answer to [`COMMAND_RAM_PERCENT`].
+pub const MEMORY_CRITICAL: u8 = 10;
+
+/// Why a running command must stop for the memory it uses, if it must.
+pub fn memory_ceiling(
+    used_mib: u64,
+    reserved_gib: u64,
+    total_gib: u64,
+    free_percent: Option<u8>,
+    priority: i32,
+) -> Option<String> {
+    if total_gib == 0 {
+        return None;
+    }
+    let ceiling = total_gib * 1024 * COMMAND_RAM_PERCENT / 100;
+    if used_mib > ceiling {
+        return Some(format!(
+            "uses {used_mib} MiB, over the {ceiling} MiB one command may take ({COMMAND_RAM_PERCENT}% of {total_gib} GiB)"
+        ));
+    }
+    free_percent
+        .filter(|free| *free < MEMORY_CRITICAL)
+        .filter(|_| priority < crate::lanes::RELEASE)
+        .filter(|_| reserved_gib > 0 && used_mib > 2 * reserved_gib * 1024)
+        .map(|free| {
+            format!(
+                "uses {used_mib} MiB of {reserved_gib} GiB reserved with {free}% of memory free"
+            )
+        })
+}
+
 /// The charge of a borrowed machine below [`BATTERY_FULL`].
 pub fn battery_short(machine: &Machine) -> Option<u8> {
     machine

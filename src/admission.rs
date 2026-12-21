@@ -64,6 +64,99 @@ pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-xcode" { "swift" } else { result }
 }
 
+/// The memory one `class` command reserves (GiB, 0: none known).
+pub fn reserved_gib(class: &str) -> u64 {
+    CLASSES
+        .iter()
+        .find(|(name, _)| *name == class)
+        .map_or(0, |(_, gib)| *gib)
+}
+
+/// Every live process as (pid, parent, group).
+#[cfg(target_os = "macos")]
+fn process_parents() -> Vec<(i32, i32, i32)> {
+    // SAFETY: a null buffer asks only for the number of processes.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut pids = vec![0i32; usize::try_from(count).unwrap_or(0) + 64];
+    let bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    // SAFETY: the buffer holds `bytes` bytes of pids.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    pids.into_iter()
+        .filter(|pid| *pid > 1)
+        .filter_map(|pid| {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            // SAFETY: the buffer has the size and type this flavor writes.
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            // SAFETY: a full read initialized the structure.
+            let info = (read == size).then(|| unsafe { info.assume_init() })?;
+            Some((
+                pid,
+                i32::try_from(info.pbi_ppid).ok()?,
+                i32::try_from(info.pbi_pgid).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Memory footprint of one process (bytes): resident, compressed and swapped,
+/// so it does not shrink while the Mac pages the process out, as RSS does.
+#[cfg(target_os = "macos")]
+fn footprint(pid: i32) -> u64 {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: the buffer has the type RUSAGE_INFO_V2 writes; zero is valid for it.
+    let (status, info) = unsafe {
+        let status = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast());
+        (status, info.assume_init())
+    };
+    if status == 0 {
+        info.ri_phys_footprint
+    } else {
+        0
+    }
+}
+
+/// Memory of `root` with every descendant and group member: MiB and pids.
+#[cfg(target_os = "macos")]
+pub fn tree_footprint(root: i32) -> (u64, Vec<i32>) {
+    let table = process_parents();
+    let parents: BTreeMap<i32, i32> = table.iter().map(|(pid, up, _)| (*pid, *up)).collect();
+    let inside = |pid: i32| {
+        let mut current = pid;
+        for _ in 0..64 {
+            if current == root {
+                return true;
+            }
+            match parents.get(&current) {
+                Some(up) if *up > 1 => current = *up,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let pids: Vec<i32> = table
+        .iter()
+        .filter(|(pid, _, group)| *group == root || inside(*pid))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    let bytes: u64 = pids.iter().map(|pid| footprint(*pid)).sum();
+    (bytes >> 20, pids)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn tree_footprint(_root: i32) -> (u64, Vec<i32>) {
+    (0, Vec::new())
+}
+
 pub fn managed() -> bool {
     cfg!(target_os = "macos")
         && !(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
@@ -140,10 +233,7 @@ impl Memory {
     /// Free memory for one more `class` command: under its share of
     /// [`CLASSES`] (as macOS counts free memory), it waits.
     pub fn short_for(&self, class: &str) -> Option<&'static str> {
-        let need = CLASSES
-            .iter()
-            .find(|(name, _)| *name == class)
-            .map_or(0, |(_, gib)| *gib);
+        let need = reserved_gib(class);
         let free = self
             .available_gib
             .max(self.total_gib * u64::from(self.pressure_free_percent) / 100);
