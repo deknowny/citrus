@@ -32,6 +32,9 @@ const PAGING_HEADROOM_FREE_PERCENT: u8 = 30;
 const SWAP_WINDOW_SECONDS: f64 = 300.0;
 /// Growth over [`SWAP_WINDOW_SECONDS`] that means the Mac is swapping now.
 const SWAP_GROWTH_MIB: f64 = 256.0;
+/// With this much memory free, growing swap is macOS parking idle pages, not
+/// pressure (21.12: 504 MiB in 5 minutes during an iOS build with 73% free).
+const SWAP_HEADROOM_FREE_PERCENT: u8 = 50;
 
 pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-sim" {
@@ -109,6 +112,9 @@ impl Memory {
     /// Swap grew by [`SWAP_GROWTH_MIB`] or more over the last window, or
     /// already has within the current one.
     pub fn swapping(&self) -> bool {
+        if self.pressure_free_percent >= SWAP_HEADROOM_FREE_PERCENT {
+            return false;
+        }
         let started = self.swap_base_at > 0.;
         let fresh = started && self.at - self.swap_base_at < 2. * SWAP_WINDOW_SECONDS;
         let current = started && self.swap_used_mib - self.swap_base_mib >= SWAP_GROWTH_MIB;
@@ -149,7 +155,10 @@ impl Memory {
         // Swap growth is tracked across any gap between samples.
         self.swap_growth_mib = old.swap_growth_mib;
         if old.swap_base_at == 0. || self.swap_used_mib < old.swap_base_mib {
+            // Shrinking swap is not swapping: restart the window and forget the
+            // last one, or a slow drain would keep an old burst alive.
             (self.swap_base_at, self.swap_base_mib) = (self.at, self.swap_used_mib);
+            self.swap_growth_mib = 0.;
         } else if self.at - old.swap_base_at >= SWAP_WINDOW_SECONDS {
             self.swap_growth_mib = (self.swap_used_mib - old.swap_base_mib) * SWAP_WINDOW_SECONDS
                 / (self.at - old.swap_base_at);
@@ -450,6 +459,23 @@ mod tests {
                 step(&mut m, 10., 0.);
             }
             assert!(!m.swapping(), "a quiet window clears it");
+            step(&mut m, 10., 300.);
+            assert!(m.swapping());
+            for _ in 0..30 {
+                step(&mut m, 10., 0.);
+            }
+            assert!(m.swapping(), "the burst window still counts");
+            step(&mut m, 10., -1.);
+            assert!(
+                !m.swapping(),
+                "swap shrinking below the window start clears it"
+            );
+            step(&mut m, 10., 300.);
+            m.pressure_free_percent = 73;
+            assert!(
+                !m.swapping(),
+                "half of memory free: idle pages, not pressure"
+            );
             m.swap_used_mib = 99.;
             // Lanes run as many at once as RAM holds: 31% of 18 GiB holds a cargo
             // command (4 GiB), not a Docker one (6 GiB).
