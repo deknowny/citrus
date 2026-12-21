@@ -1112,3 +1112,32 @@ fn browser_windows_two_at_once_and_none_in_swap() {
     );
     assert_eq!(started(&d), ["w3"]);
 }
+
+/// 21.12 23:27: an urgent build waited 20 minutes in Home's `heavy` lane behind a
+/// release while the MacBook stood ready at load 0. Work of a lane that another
+/// machine can do starts there at once; a free machine beside it for a minute
+/// is an error (the replays check the same for every recorded hour).
+#[test]
+fn a_free_machine_takes_the_urgent_lane_work_of_a_busy_one() {
+    let mut k = kernel();
+    k.step(
+        0,
+        Event::MachineUp(Machine {
+            borrowed: true,
+            labels: vec!["rust".into()],
+            ..mac("macbook")
+        }),
+    );
+    k.step(1, Event::Submit(work("release", "heavy", "cargo", RELEASE)));
+    assert_eq!(k.tasks["release"].running_on(), Some("machome"));
+    let urgent = |id: &str, offload| Work {
+        offload,
+        ..work(id, "heavy", "cargo", 10)
+    };
+    // Bound to Home, it can only wait: this is what happened.
+    let d = k.step(2, Event::Submit(urgent("bound", false)));
+    assert!(started(&d).is_empty());
+    let d = k.step(3, Event::Submit(urgent("urgent", true)));
+    assert_eq!(started(&d), ["urgent"]);
+    assert_eq!(k.tasks["urgent"].running_on(), Some("macbook"));
+}

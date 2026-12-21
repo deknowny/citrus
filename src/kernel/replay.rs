@@ -131,7 +131,7 @@ fn percentile(values: impl Iterator<Item = Ms>, percent: usize) -> Ms {
 }
 
 enum Next {
-    Feed(Event),
+    Feed(Box<Event>),
     End { row: usize },
     Tick,
 }
@@ -173,7 +173,7 @@ fn replay(
         kernel.step(0, Event::MachineUp(machine(name)));
     }
     for (at, event) in faults {
-        agenda.add(at, Next::Feed(event));
+        agenda.add(at, Next::Feed(Box::new(event)));
     }
     for (i, row) in rows.iter().enumerate() {
         let (cores, ram_gib) = reserves(&row.class);
@@ -190,11 +190,11 @@ fn replay(
             needs: row.needs.clone(),
             ..Work::default()
         };
-        agenda.add(row.at, Next::Feed(Event::Submit(work)));
+        agenda.add(row.at, Next::Feed(Box::new(Event::Submit(work))));
         if row.run == 0 && matches!(row.outcome.as_str(), "cancelled" | "expired") {
             let id = format!("w{i}");
             let at = row.at + row.wait;
-            agenda.add(at, Next::Feed(Event::Cancel { id }));
+            agenda.add(at, Next::Feed(Box::new(Event::Cancel { id })));
         }
     }
     agenda.add(0, Next::Tick);
@@ -216,7 +216,7 @@ fn replay(
             .map(|task| index(&task.work.id))
             .collect();
         let feed: Vec<Event> = match next {
-            Next::Feed(event) => vec![event],
+            Next::Feed(event) => vec![*event],
             Next::End { row } => {
                 // Stopped or moved in the meantime: not this start's end.
                 let due = started.get(&row).map(|start| start + run_time(&rows[row]));
@@ -264,6 +264,8 @@ fn replay(
                         let end = at + run_time(&rows[row]);
                         agenda.add(end, Next::End { row });
                     }
+                    // Its agent gave up on it, as recorded: not the kernel's stop.
+                    Decision::Stop { reason, .. } if reason == "cancelled" => {}
                     Decision::Stop { id, reason } => outcome.stops.push((index(&id), at, reason)),
                     Decision::Refuse { id, reason } => outcome.refused.push((index(&id), reason)),
                     _ => {}
@@ -289,6 +291,14 @@ fn replay(
             let longest = outcome.idle.entry(name.clone()).or_default();
             *longest = (*longest).max(at - since);
         }
+    }
+    // 21.12: a ready MacBook at load 0 beside work it could do.
+    for (name, idle) in &outcome.idle {
+        assert!(
+            *idle <= MINUTE,
+            "{name} idled {} s beside work it can do",
+            idle / SECOND
+        );
     }
     outcome.unfinished = kernel
         .tasks
