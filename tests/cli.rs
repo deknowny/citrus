@@ -8450,3 +8450,124 @@ fn postgres_runs_a_command_beside_a_throwaway_server() {
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
 }
+
+/// Lanes of a throwaway directory: `work` ends after two seconds or, while its
+/// command works, after six.
+fn quiet_lanes() -> tempfile::TempDir {
+    let lanes = tempfile::tempdir().unwrap();
+    fs::write(
+        lanes.path().join("policy.json"),
+        serde_json::json!({"work": {"name": "work", "capacity": 1, "ttl": 2}}).to_string(),
+    )
+    .unwrap();
+    lanes
+}
+
+fn at_lanes(lanes: &Path, dir: &Path, args: &[&str]) -> Command {
+    let mut command = citrus_command();
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("CITRUS_LANES_DIR", lanes)
+        .env("CITRUS_AGENT_CACHE", lanes.join("agent"))
+        .env_remove("CITRUS_POOL_RUN")
+        .env_remove("CITRUS_LANE");
+    command
+}
+
+/// 22.12: the time limit stopped builds that were nearly done.
+#[test]
+fn a_lane_stops_an_idle_command_at_its_limit_and_lets_a_working_one_finish() {
+    let lanes = quiet_lanes();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |command: &str| {
+        let output = at_lanes(
+            lanes.path(),
+            dir.path(),
+            &["lane", "run", "work", "--", command],
+        )
+        .output()
+        .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (code, said) = run("sleep 30; true");
+    assert_eq!(code, Some(124), "{said}");
+    assert!(said.contains("no longer works"), "{said}");
+    let (code, said) =
+        run("end=$(($(date +%s) + 4)); while test $(date +%s) -lt $end; do :; done; exit 3");
+    assert_eq!(code, Some(3), "{said}");
+    assert!(said.contains("still works"), "{said}");
+}
+
+#[test]
+fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
+    let lanes = quiet_lanes();
+    let (inside, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = lanes.path().join("marker");
+    let state = || {
+        let output = at_lanes(lanes.path(), elsewhere.path(), &["quiet", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["quiet"].clone()
+    };
+    assert!(state().is_null());
+
+    // Work that runs already is waited for; too long, and the window is given up.
+    let mut before = at_lanes(
+        lanes.path(),
+        elsewhere.path(),
+        &["lane", "run", "free", "--label", "before", "--", "sleep 5"],
+    )
+    .spawn()
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let refused = at_lanes(
+        lanes.path(),
+        inside.path(),
+        &["quiet", "1", "--drain", "0", "--", "true"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(refused.status.code(), Some(75));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("before (free)"));
+    assert!(state().is_null());
+
+    let script = format!(
+        "\"$TEST_CITRUS\" lane run free -- true && sleep 3 && test ! -e {}",
+        marker.display()
+    );
+    let mut window = at_lanes(
+        lanes.path(),
+        inside.path(),
+        &["quiet", "1", "--label", "calls", "--", &script],
+    )
+    .env("TEST_CITRUS", env!("CARGO_BIN_EXE_citrus"))
+    .spawn()
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while state()["draining"] != Value::Bool(false) {
+        assert!(Instant::now() < deadline, "never quiet: {}", state());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(before.try_wait().unwrap().is_some());
+    let second = at_lanes(lanes.path(), elsewhere.path(), &["quiet", "1"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    let mut other = at_lanes(
+        lanes.path(),
+        elsewhere.path(),
+        &["lane", "run", "free", "--", "touch"],
+    )
+    .arg(&marker)
+    .spawn()
+    .unwrap();
+    // The measured command used the lane itself and saw nobody else in it.
+    assert!(window.wait().unwrap().success());
+    assert!(state().is_null());
+    assert!(other.wait().unwrap().success());
+    assert!(marker.exists());
+}

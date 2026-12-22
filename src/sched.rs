@@ -412,6 +412,8 @@ pub struct LaneView {
     pub release_waiting_elsewhere: bool,
     /// A release builds in the heavy lane now (its label).
     pub release_building: Option<String>,
+    /// A quiet window of this machine that does not let the command through.
+    pub quiet: Option<String>,
     pub backlog: Option<String>,
     pub memory_blocked: Option<&'static str>,
     pub cpu_short: bool,
@@ -439,6 +441,9 @@ pub enum Gate {
 pub fn lane_gate(v: &LaneView) -> Gate {
     if v.priority < 30 && v.waited >= LANE_WAIT_LIMIT_SECONDS {
         return Gate::Expire;
+    }
+    if let Some(quiet) = &v.quiet {
+        return Gate::Wait(quiet.clone());
     }
     let mut blocked: Option<String> =
         if v.mac && v.priority < RELEASE && v.release_waiting_elsewhere {
@@ -672,5 +677,35 @@ mod tests {
         // Another part of the release and the owner's own build go on.
         assert_eq!(lane_gate(&waiter("heavy", RELEASE)), Gate::Go);
         assert_eq!(lane_gate(&waiter("mac-xcode", 30)), Gate::Go);
+    }
+
+    /// 22.12: jobs of the heavy lane started beside a call measurement.
+    #[test]
+    fn a_quiet_window_stops_every_lane() {
+        for (lane, priority) in [
+            ("heavy", 0),
+            ("mac-sim", 30),
+            ("heavy", RELEASE),
+            ("android", 0),
+        ] {
+            let view = LaneView {
+                mac: lane != "android",
+                lane: lane.into(),
+                priority,
+                first: true,
+                mac_lease_free: true,
+                legacy_lock_free: true,
+                quiet: Some("quiet window: calls".into()),
+                ..LaneView::default()
+            };
+            assert_eq!(lane_gate(&view), Gate::Wait("quiet window: calls".into()));
+            assert_eq!(
+                lane_gate(&LaneView {
+                    quiet: None,
+                    ..view
+                }),
+                Gate::Go
+            );
+        }
     }
 }

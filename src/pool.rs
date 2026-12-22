@@ -1378,7 +1378,7 @@ fn home() -> PathBuf {
     PathBuf::from("/tmp")
 }
 
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("CITRUS_AGENT_CACHE").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
@@ -1725,6 +1725,7 @@ fn serve(
     let mut lock_status = String::new();
     let mut disk_waiting = false;
     let mut release_seen: Option<(Instant, String)> = None;
+    let mut perf_seen: Option<(Instant, String)> = None;
     let mut trimmed = Instant::now() - Duration::from_secs(3600);
     // A check that uses a lane protected by one of these locks could wait
     // for the agent itself. Older requesters can be excluded by check name.
@@ -1966,6 +1967,18 @@ fn serve(
             .as_ref()
             .filter(|(at, _)| at.elapsed().as_secs() < crate::sched::RELEASE_STEP_GAP_SECONDS)
             .map(|(_, label)| label.clone());
+        // One look without the measurement is not its end: an older Citrus
+        // build may have dropped the flag until the holder's next beat.
+        if let Some(label) = crate::quiet::active()
+            .map(|window| window.note(crate::lanes::now()))
+            .or_else(crate::lanes::perf_holder)
+        {
+            perf_seen = Some((Instant::now(), label));
+        }
+        let perf_holder = perf_seen
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(15))
+            .map(|(_, label)| label.clone());
         let view = crate::sched::AgentView {
             release_building,
             mac,
@@ -1999,7 +2012,7 @@ fn serve(
             mac_turn_pending: turn_busy,
             aged_lock_work,
             aged_docker_work,
-            perf_holder: crate::lanes::perf_holder(),
+            perf_holder,
             exclusive_holder,
         };
         let turn = crate::sched::agent_turn(&view);

@@ -126,6 +126,14 @@ owner's build. Running work finishes, and other machines take the queue. One
 build step holds the Mac this way for at most an hour. A release command may
 run two hours in the heavy lane even when the lane's own limit is shorter.
 
+A lane's `ttl` frees it from a command that hangs. At the limit Citrus looks at
+the CPU time the command used over the last ten minutes, with its children and
+the Bazel server it talks to. Below five percent of one core the command is
+stopped with exit code 124. A command that still works goes on, up to three
+times the limit, and the lane shows `past its limit, still working`. An
+agent's `mac-sim` session is cut at 15 minutes only while more urgent work waits
+for the Mac.
+
 
 Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
 mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.

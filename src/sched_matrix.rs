@@ -582,6 +582,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                                     && o.enqueued <= t
                             })),
                     release_building: None,
+                    quiet: None,
                     backlog: None,
                     memory_blocked: if w.priority >= RELEASE {
                         None

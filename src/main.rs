@@ -39,7 +39,9 @@ mod plan;
 mod pool;
 mod ports;
 mod postgres;
+mod progress;
 mod queue;
+mod quiet;
 mod release;
 mod repo;
 mod report;
@@ -476,6 +478,26 @@ enum Command {
     Lane {
         #[command(subcommand)]
         action: LaneAction,
+    },
+    /// Keep this machine quiet for MINUTES: a measurement (calls, performance).
+    ///
+    /// The pool agent takes no checks and no lane starts a command; running work
+    /// finishes first. Then COMMAND runs, or the window stays open for commands
+    /// you start. It closes by itself at its time. Without MINUTES: what is open.
+    Quiet {
+        /// 1 to 60, counted from the moment the machine is quiet.
+        minutes: Option<u64>,
+        /// What the waiting commands see.
+        #[arg(long)]
+        label: Option<String>,
+        /// Give up (exit 75) when running work does not finish in this many minutes.
+        #[arg(long, default_value_t = quiet::DRAIN_MINUTES)]
+        drain: u64,
+        /// Close the open window now.
+        #[arg(long, conflicts_with_all = ["minutes", "command"])]
+        end: bool,
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Swift modules compiled with swiftc directly, cached by input hash (the iOS builder's first stage).
     Swift {
@@ -2245,6 +2267,25 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
+        Some(Command::Quiet {
+            minutes,
+            label,
+            drain,
+            end,
+            command,
+        }) => {
+            return match minutes {
+                _ if *end => quiet::end().map(|()| 0),
+                Some(minutes) => quiet::open(&quiet::Options {
+                    minutes: *minutes,
+                    label: label.as_deref(),
+                    drain_minutes: *drain,
+                    command,
+                }),
+                None if command.is_empty() => quiet::status(json).map(|()| 0),
+                None => bail!("say for how long: citrus quiet <minutes> -- <command>"),
+            };
+        }
         Some(Command::Batch {
             action:
                 action @ (BatchAction::Wait { .. } | BatchAction::Status | BatchAction::Exec { .. }),
@@ -2827,6 +2868,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Agent { .. }
         | Command::Pool { .. }
         | Command::Lane { .. }
+        | Command::Quiet { .. }
         | Command::Device { .. }
         | Command::Browser { .. }
         | Command::Worktree { .. }
