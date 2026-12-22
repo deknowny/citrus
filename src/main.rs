@@ -1025,6 +1025,13 @@ enum LaneAction {
         #[arg(long, default_value_t = 24)]
         hours: u64,
     },
+    /// Who decides the turn between mac-sim and mac-xcode on this Mac: the
+    /// scheduling kernel (`on`) or the lanes' own rule (`off`, the default).
+    /// Without an argument: who does now.
+    KernelTurn {
+        #[arg(value_parser = ["on", "off"])]
+        set: Option<String>,
+    },
     /// Run the deterministic pool simulator with misbehaving agents: CASES
     /// random scenarios from SEED; prints metrics and any broken invariant.
     Simulate {
@@ -1688,6 +1695,22 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                     serde_json::to_string_pretty(&summary)?
                 }
             );
+            Ok(0)
+        }
+        LaneAction::KernelTurn { set } => {
+            if let Some(set) = set {
+                lanes::set_kernel_turn(set == "on")?;
+            }
+            let by = if lanes::kernel_turn() {
+                "kernel"
+            } else {
+                "lanes"
+            };
+            if json {
+                println!("{}", serde_json::json!({ "mac_turn": by }));
+            } else {
+                println!("mac-sim and mac-xcode take turns by the {by}' rule");
+            }
             Ok(0)
         }
         LaneAction::Simulate {

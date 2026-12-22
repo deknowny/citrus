@@ -830,11 +830,11 @@ fn shadow_matches_the_lanes_rule() {
     };
     let waiters = [waiter("mac-xcode", "x", 0.0), waiter("mac-sim", "s", 10.0)];
     assert_eq!(
-        shadow::mac_turn("h", &waiters, &[], None, 100.0).as_deref(),
+        shadow::mac_turn("h", &waiters, &[], None, None, 100.0).as_deref(),
         Some("x")
     );
     assert_eq!(
-        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), 1000.0).as_deref(),
+        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), None, 1000.0).as_deref(),
         Some("s")
     );
     let held = [
@@ -845,7 +845,7 @@ fn shadow_matches_the_lanes_rule() {
         },
     ];
     assert_eq!(
-        shadow::mac_turn("h", &held, &[], Some("mac-xcode"), 1000.0).as_deref(),
+        shadow::mac_turn("h", &held, &[], Some("mac-xcode"), None, 1000.0).as_deref(),
         Some("x")
     );
 }
@@ -869,7 +869,7 @@ fn a_waiter_short_of_cpu_does_not_contend_for_the_mac() {
             waiter("heavy", "h", 0.0, note),
             waiter("mac-xcode", "x", 68.0, ""),
         ];
-        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), 70.0)
+        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), None, 70.0)
     };
     let short = "CPU headroom (needs two idle cores on the Mac)";
     assert_eq!(turn(short).as_deref(), Some("x"));
@@ -899,7 +899,14 @@ fn a_waiter_behind_a_full_lane_does_not_keep_the_mac() {
         waiter("mac-sim", "calls", "sim", 0, 12_700.0, false),
     ];
     let turn = |waiters: &[shadow::Waiter], capacity| {
-        shadow::mac_turn("h", waiters, &[("heavy", capacity)], Some("mac-sim"), now)
+        shadow::mac_turn(
+            "h",
+            waiters,
+            &[("heavy", capacity)],
+            Some("mac-sim"),
+            None,
+            now,
+        )
     };
     assert_eq!(turn(&waiters, 1).as_deref(), Some("calls"));
     // With a place left in its lane the oldest one goes.
@@ -929,7 +936,7 @@ fn the_shadow_uses_the_lanes_own_capacity() {
         waiter("mac-xcode", "check", "swift", 264.0),
     ];
     let turn = |capacities: &[(&str, usize)]| {
-        shadow::mac_turn("h", &waiters, capacities, Some("mac-xcode"), 432.0)
+        shadow::mac_turn("h", &waiters, capacities, Some("mac-xcode"), None, 432.0)
     };
     assert_eq!(turn(&[("heavy", 2)]).as_deref(), Some("swiftc"));
     assert_eq!(turn(&[("heavy", 1)]).as_deref(), Some("check"));

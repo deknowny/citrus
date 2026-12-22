@@ -2,6 +2,8 @@
 //! difference is written down; nothing it says changes the pool yet. When a
 //! Mac lane waiter takes the Mac lock, `lanes` asks [`mac_turn`] whom the
 //! kernel would have given it, and logs both (`citrus lane shadow` sums up).
+//! The turn between mac-sim and mac-xcode can be the kernel's own decision:
+//! `citrus lane kernel-turn on`, and `off` gives it back to the lanes' rule.
 use super::{Config, Event, Kernel, Machine, Phase, SECOND, Task, Work};
 
 /// A Mac-lane queue entry as the lanes keep it (`lanes::Entry`).
@@ -31,12 +33,14 @@ fn held_outside(note: &str) -> bool {
 
 /// Whom the kernel gives the free Mac lock of `host` among `waiters` (running
 /// commands of the Mac lanes included), with `capacities` of the lanes and
-/// `last_turn` the lane that had the previous turn (`mac.last-turn`).
+/// `last_turn` the lane that had the previous turn (`mac.last-turn`) and
+/// `memory` of the host: percent free, and whether it swaps.
 pub fn mac_turn(
     host: &str,
     waiters: &[Waiter],
     capacities: &[(&str, usize)],
     last_turn: Option<&str>,
+    memory: Option<(u8, bool)>,
     now: f64,
 ) -> Option<String> {
     let mut config = Config::citrus();
@@ -66,13 +70,13 @@ pub fn mac_turn(
         },
     );
     // The host's memory sample, as the lanes' admission reads it.
-    if let Some(memory) = crate::admission::sample() {
+    if let Some((free_percent, swapping)) = memory {
         kernel.step(
             at,
             Event::Memory {
                 machine: host.to_owned(),
-                free_percent: memory.pressure_free_percent,
-                swapping: memory.swapping(),
+                free_percent,
+                swapping,
             },
         );
     }

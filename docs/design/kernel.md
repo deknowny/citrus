@@ -31,7 +31,7 @@ whose machine went), `Refuse` (expired, dependency failed), `Trim`, `Reclaim`.
 | One Mac lock per machine | mac-xcode, mac-sim; heavy for swift/sim or `--exclusive` | `mac.admission` flock |
 | Fair Mac turn | the other lane's head goes first when this lane had the last turn and it waited 15 min, or it is older and waited 20 min | `yields_mac_lease`, PR #150 |
 | Lane order | nobody starts behind a waiting head of a pinned lane | `Queue::may_start` |
-| Reservation | a blocked head at merge-queue or above, or waiting 20 min, keeps the Mac lock from lower work | lease turn, `release_reserved` |
+| Reservation | a blocked head at merge-queue or above, or one waiting 20 min for the lock or the machine (not for a place in its full lane), keeps the Mac lock from lower work | lease turn, `release_reserved` |
 | Borrowed battery | the charge sets it, adapter or not: ≥50 % full budget; below, one command at a time and no heavy work; <30 % light work only | owner hub 23309, claude-macbook-battery-levels |
 | Disk | floor 10 GiB, heavy 16 GiB, norm 70 GiB: under it caches go LRU | `disk_floor_gib`, `HEAVY_DISK_GIB` |
 | Identical work | one run per `combine` key or per (agent, lane, label) | new (opus-citrus-batch) |
@@ -66,7 +66,9 @@ broken invariant; `cargo test kernel::` runs 300 (CITRUS_FUZZ_CASES for more).
    `kernel::shadow::mac_turn` whom the kernel would give it and appends both to
    `~/.citrus/lanes/kernel-shadow.jsonl`; `citrus lane shadow` sums up. Nothing
    changes who runs.
-2. When a day passes without differences, `lanes` takes the Mac turn from the
-   kernel and its own rule goes. Then, one at a time: pool claims, disk and
+2. When a day passes without differences in `mac_turn` of `citrus lane shadow`,
+   `citrus lane kernel-turn on` gives the turn between mac-sim and mac-xcode to
+   the kernel; `citrus lane kernel-turn off` takes it back at once. After a
+   week the lanes' own rule goes. Then, one at a time: pool claims, disk and
    battery gates, device leases, resource reclaim, merge-queue batches.
 3. Each step keeps the shadow for the next rule.

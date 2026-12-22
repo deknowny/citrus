@@ -644,6 +644,76 @@ fn yields_mac_lease<'a>(
             .is_lt()
 }
 
+/// The two lanes whose turn on the Mac the kernel can decide.
+const TURN_LANES: &[&str] = &["mac-sim", "mac-xcode"];
+
+fn kernel_turn_file() -> PathBuf {
+    root().join("kernel-mac-turn")
+}
+
+/// Whether the kernel decides the turn between mac-sim and mac-xcode
+/// (`citrus lane kernel-turn on`); without the file the lanes' rule does.
+pub fn kernel_turn() -> bool {
+    kernel_turn_file().exists()
+}
+
+/// Give the turn to the kernel or back to the lanes' own rule. Waiting
+/// commands read it at their next look, a few seconds later.
+pub fn set_kernel_turn(on: bool) -> Result<()> {
+    let path = kernel_turn_file();
+    if on {
+        std::fs::create_dir_all(root())?;
+        std::fs::write(&path, "on\n").with_context(|| format!("write {}", path.display()))
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `entries` as the kernel sees them when `id` could start now: it has passed
+/// every gate, so its note from an earlier look does not count (21.12 16:09).
+fn kernel_waiters<'a>(
+    id: &str,
+    entries: impl IntoIterator<Item = &'a (&'static str, Entry)>,
+) -> Vec<crate::kernel::shadow::Waiter> {
+    let here = host();
+    entries
+        .into_iter()
+        .filter(|(_, entry)| entry.host == here)
+        .map(|(lane, entry)| crate::kernel::shadow::Waiter {
+            lane: (*lane).to_owned(),
+            id: entry.id.clone(),
+            label: entry.label.clone(),
+            priority: entry.priority,
+            class: entry.class.clone(),
+            enqueued: entry.enqueued,
+            started: entry.id != id && entry.started.is_some(),
+            note: if entry.id == id {
+                String::new()
+            } else {
+                entry.note.clone()
+            },
+        })
+        .collect()
+}
+
+/// The kernel's turn between the waiters of mac-sim and mac-xcode alone.
+fn kernel_pair_turn<'a>(
+    id: &str,
+    peers: impl IntoIterator<Item = &'a (&'static str, Entry)>,
+    last_turn: Option<&str>,
+    at: f64,
+) -> Option<String> {
+    let pair = peers
+        .into_iter()
+        .filter(|(lane, _)| TURN_LANES.contains(lane));
+    crate::kernel::shadow::mac_turn(&host(), &kernel_waiters(id, pair), &[], last_turn, None, at)
+}
+
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
 /// takes the free Mac lock, ask the kernel whom it would have given the lock
 /// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
@@ -670,28 +740,15 @@ fn shadow_mac_turn(
         .iter()
         .map(|lane| (*lane, policy(lane).capacity))
         .collect();
-    let waiters: Vec<crate::kernel::shadow::Waiter> = peers
-        .iter()
-        .chain(&running)
-        .filter(|(_, entry)| entry.host == host())
-        .map(|(lane, entry)| crate::kernel::shadow::Waiter {
-            lane: (*lane).to_owned(),
-            id: entry.id.clone(),
-            label: entry.label.clone(),
-            priority: entry.priority,
-            class: entry.class.clone(),
-            enqueued: entry.enqueued,
-            started: entry.id != id && entry.started.is_some(),
-            // The one that starts passed every gate: its note is from an
-            // earlier look (21.12 16:09, the kernel saw nobody ready).
-            note: if entry.id == id {
-                String::new()
-            } else {
-                entry.note.clone()
-            },
-        })
-        .collect();
-    let kernel = crate::kernel::shadow::mac_turn(&host(), &waiters, &capacities, last_turn, at);
+    let waiters = kernel_waiters(id, peers.iter().chain(&running));
+    let memory =
+        crate::admission::sample().map(|memory| (memory.pressure_free_percent, memory.swapping()));
+    let kernel =
+        crate::kernel::shadow::mac_turn(&host(), &waiters, &capacities, last_turn, memory, at);
+    // The rule that moves first, by itself: mac-sim against mac-xcode.
+    let turn_agree = TURN_LANES
+        .contains(&lane)
+        .then(|| kernel_pair_turn(id, peers, last_turn, at).as_deref() == Some(id));
     let label_of = |want: &str| {
         peers
             .iter()
@@ -710,7 +767,7 @@ fn shadow_mac_turn(
     // together from the lanes' history.
     let saw: Vec<serde_json::Value> = waiters
         .iter()
-        .filter(|_| !agree)
+        .filter(|_| !agree || turn_agree == Some(false))
         .map(|waiter| {
             serde_json::json!({
                 "id": waiter.id,
@@ -731,6 +788,8 @@ fn shadow_mac_turn(
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
         "agree": agree,
+        "turn_agree": turn_agree,
+        "kernel_turn": kernel_turn(),
         "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
         "saw": saw,
         "last_turn": last_turn,
@@ -757,7 +816,18 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
         .iter()
         .filter(|line| line["agree"] == serde_json::Value::Bool(false))
         .collect();
+    let turn = |agree: bool| {
+        lines
+            .iter()
+            .filter(|line| line["turn_agree"] == serde_json::Value::Bool(agree))
+            .count()
+    };
     serde_json::json!({
+        "mac_turn": {
+            "decided_by": if kernel_turn() { "kernel" } else { "lanes" },
+            "agree": turn(true),
+            "differ": turn(false),
+        },
         "turns": lines.len(),
         "agree": lines.len() - differ.len(),
         "differ": differ.len(),
@@ -2045,11 +2115,20 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 .iter()
                 .filter(|(lane, entry)| *lane == other && !skip_release(lane, entry))
                 .map(|(_, entry)| entry);
-            let had_last_turn = last_mac_turn().map(|lane| lane == request.lane);
-            queue
-                .find(&id)
-                .is_some_and(|entry| yields_mac_lease(entry, entries, at, had_last_turn))
-                .then(|| format!("yields to the mac lease head in {other}"))
+            let last_turn = last_mac_turn();
+            let yields = if kernel_turn() {
+                let ready = peers
+                    .iter()
+                    .filter(|(lane, entry)| *lane == request.lane || !skip_release(lane, entry));
+                // Nobody (this command is not in the snapshot yet): no yielding.
+                kernel_pair_turn(&id, ready, last_turn.as_deref(), at).is_some_and(|to| to != id)
+            } else {
+                let had_last_turn = last_turn.map(|lane| lane == request.lane);
+                queue
+                    .find(&id)
+                    .is_some_and(|entry| yields_mac_lease(entry, entries, at, had_last_turn))
+            };
+            yields.then(|| format!("yields to the mac lease head in {other}"))
         } else {
             None
         };
@@ -3877,6 +3956,45 @@ mod tests {
         }
         assert!(yields_mac_lease(&xcode[0], &sim, 1600.0, Some(true)));
         assert!(!yields_mac_lease(&sim[0], &xcode, 1600.0, Some(false)));
+    }
+
+    #[test]
+    fn the_kernels_mac_turn_agrees_wherever_the_lanes_rule_decides() {
+        let lanes = ["mac-sim", "mac-xcode"];
+        let at = 10_000.0;
+        let waits = [1.0, 600.0, 899.0, 901.0, 1199.0, 1201.0, 3000.0];
+        let mut decided = 0;
+        for sim_waited in waits {
+            for xcode_waited in waits.map(|wait| wait + 0.5) {
+                for (sim_priority, xcode_priority) in [
+                    (0, 0),
+                    (OWNER_BUILD, 0),
+                    (0, MERGE_QUEUE),
+                    (RELEASE, RELEASE),
+                ] {
+                    for last in [None, Some("mac-sim"), Some("mac-xcode")] {
+                        let sim = entry("sim", sim_priority, at - sim_waited, false);
+                        let xcode = entry("xcode", xcode_priority, at - xcode_waited, false);
+                        let had = |lane| last.map(|last| last == lane);
+                        let sim_yields = yields_mac_lease(&sim, [&xcode], at, had("mac-sim"));
+                        let xcode_yields = yields_mac_lease(&xcode, [&sim], at, had("mac-xcode"));
+                        let peers = [(lanes[0], sim), (lanes[1], xcode)];
+                        // Both waiters ask with the same peers: one answer.
+                        let turn = kernel_pair_turn("sim", &peers, last, at);
+                        assert_eq!(turn, kernel_pair_turn("xcode", &peers, last, at));
+                        let turn = turn.expect("a ready waiter gets the free Mac");
+                        // Where neither yields, the first to poll the lock wins
+                        // in the lanes; the kernel names the one that came first.
+                        if sim_yields != xcode_yields {
+                            decided += 1;
+                            let lanes = if sim_yields { "xcode" } else { "sim" };
+                            assert_eq!(turn, lanes, "{peers:?} last={last:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(decided > 300, "{decided}");
     }
 
     #[test]

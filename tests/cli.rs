@@ -8780,3 +8780,23 @@ fn main() -> Result<(), String> {
     }
     assert!(!files.contains("red"), "{files}");
 }
+
+/// The kernel's first rule goes on and off with one command.
+#[test]
+fn the_kernel_takes_and_returns_the_mac_turn_by_one_setting() {
+    let project = Project::new("");
+    let lanes = tempfile::tempdir().unwrap();
+    let env = [("CITRUS_LANES_DIR", lanes.path().to_str().unwrap())];
+    let dir = tempfile::tempdir().unwrap();
+    for (args, by) in [
+        (vec!["lane", "kernel-turn"], "lanes"),
+        (vec!["lane", "kernel-turn", "on"], "kernel"),
+        (vec!["lane", "kernel-turn"], "kernel"),
+        (vec!["lane", "kernel-turn", "off"], "lanes"),
+        (vec!["lane", "kernel-turn", "off"], "lanes"),
+    ] {
+        let (answer, code) = citrus_at_env(project.root(), dir.path(), &args, &env);
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(answer["mac_turn"], by, "{args:?}");
+    }
+}
