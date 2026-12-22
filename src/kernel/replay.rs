@@ -478,7 +478,8 @@ fn days_1217_and_1218_nobody_starves() {
                 || row.lane == "heavy" && rules::XCODE_CLASSES.contains(&row.class.as_str())
         };
         let pool = |row: &Row| row.pool;
-        let groups: [(&str, &dyn Fn(&Row) -> bool); 2] = [("pool", &pool), ("mac", &mac)];
+        type Group<'a> = (&'a str, &'a dyn Fn(&Row) -> bool);
+        let groups: [Group; 2] = [("pool", &pool), ("mac", &mac)];
         for (group, of) in groups {
             let waits: Vec<_> = outcome.waits_of(&rows, of).collect();
             for percent in [50, 90, 100] {
