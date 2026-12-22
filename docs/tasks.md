@@ -163,7 +163,7 @@ and records its head and target branch. Waiting PRs of one target, eight at
 most, are merged together on its tip and checked once; then each lands with
 GitHub's merge-commit method, and the target ends at the checked tree. A red
 batch is halved until the PR that breaks it is found; the others land. `--solo`
-checks an urgent PR by itself, next. Queue and check statuses appear separately
+checks an urgent PR by itself, next; give it again for a PR that already waits. Queue and check statuses appear separately
 on the PR head. Use one queue host for the pilot.
 To retry a failed entry, run `citrus queue add --pr 123 --retry`.
 

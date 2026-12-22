@@ -6752,9 +6752,15 @@ fn urgent_entry_lands_alone_before_waiting_regular_entries() {
         assert_eq!(code, 0, "{added}");
         assert_eq!(added["queue"]["solo"], false);
     }
-    let (added, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "add", "--solo"]);
-    assert_eq!(code, 0, "{added}");
-    assert_eq!(added["queue"]["solo"], true);
+    // It turns urgent while it already waits.
+    for (args, solo) in [
+        (vec!["queue", "add"], false),
+        (vec!["queue", "add", "--solo"], true),
+    ] {
+        let (added, code) = citrus_at(&urgent, queue_dir.path(), &args);
+        assert_eq!(code, 0, "{added}");
+        assert_eq!(added["queue"]["solo"], solo);
+    }
     drop(lock);
 
     let (urgent, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "wait"]);
@@ -8678,7 +8684,12 @@ fn main() -> Result<(), String> {
     }
     project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
     let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
     let land = |numbers: &[u32]| -> Vec<Value> {
+        // No processor takes the first one before the others wait beside it.
+        let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+        lock.lock().unwrap();
         let ids: Vec<String> = numbers
             .iter()
             .map(|number| {
@@ -8687,6 +8698,7 @@ fn main() -> Result<(), String> {
                 added["queue"]["id"].as_str().unwrap().to_owned()
             })
             .collect();
+        drop(lock);
         ids.iter()
             .map(|id| at(&["queue", "wait", id]).0["queue"].clone())
             .collect()
