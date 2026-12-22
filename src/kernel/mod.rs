@@ -1308,7 +1308,11 @@ impl Kernel {
                         ));
                     }
                     let used = cores.entry(machine).or_default();
-                    *used += task.work.cores;
+                    // A lane command on its host may start over the pool's.
+                    if rules::counts_cores(&self.config.lane(&task.work.lane), &task.work, machine)
+                    {
+                        *used += task.work.cores;
+                    }
                     if *used > m.cpus.max(1) {
                         return Err(format!("{machine} over its {} cores", m.cpus));
                     }

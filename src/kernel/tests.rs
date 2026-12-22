@@ -289,6 +289,36 @@ fn why_not_on_the_free_machine_and_offload() {
     assert!(moved.iter().any(|d| matches!(d, Decision::Start { id, machine, .. } if id == "ndk-3" && machine == "macbook")), "{moved:?}");
 }
 
+/// 21.12 01:30: small pool checks held the cores one after another, and the
+/// Xcode checks of Mac Home never found six free at once.
+#[test]
+fn small_pool_checks_do_not_keep_a_lane_command_out() {
+    let mut k = Kernel::new(Config::citrus());
+    k.step(0, Event::MachineUp(mac("machome")));
+    let pool = |id: &str| Work {
+        host: None,
+        cores: 4,
+        ..work(id, "pool", "cargo", 0)
+    };
+    for id in ["a", "b", "c"] {
+        assert_eq!(started(&k.step(0, Event::Submit(pool(id)))), [id]);
+    }
+    let build = Work {
+        cores: 6,
+        ..work("ios", "mac-xcode", "swift", 0)
+    };
+    assert_eq!(started(&k.step(1, Event::Submit(build))), ["ios"]);
+    k.check().unwrap();
+    // Its cores count: the pool's next check waits until they are free.
+    assert!(started(&k.step(2, Event::Submit(pool("d")))).is_empty());
+    let end = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    assert!(started(&k.step(3, end("a"))).is_empty());
+    assert_eq!(started(&k.step(4, end("ios"))), ["d"]);
+}
+
 #[test]
 fn identical_builds_run_once() {
     let mut k = kernel();
