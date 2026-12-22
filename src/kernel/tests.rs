@@ -1037,7 +1037,8 @@ fn an_aged_heavy_check_goes_for_every_two_owner_builds() {
             id: running.clone(),
             ok: true,
         };
-        let next = started(&k.step(now, ended));
+        let decisions = k.step(now, ended);
+        let next = started(&decisions);
         assert_eq!(next.len(), 1, "{next:?} after {line:?}");
         running = next[0].to_string();
         line.push(running.clone());
