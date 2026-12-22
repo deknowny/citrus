@@ -459,7 +459,43 @@ fn night_1221_old_swap_does_not_stop_the_pool() {
         assert!(!inside || wait.is_none() || row.priority >= RELEASE);
     }
     assert!(outcome.unfinished.is_empty(), "{:?}", outcome.unfinished);
-    assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+    // The hour leaves a queue for the Mac lock, and before it is through two
+    // merge-queue builds (99 and 150 min) take the lock one after the other.
+    // Agent checks behind them reach the four hours of the lanes' limit. That
+    // is right only while the lock is never free: nobody else is turned away,
+    // and from the end of the pressure to each refusal the lock is held.
+    let needs_lock = |row: &Row| {
+        matches!(row.lane.as_str(), "mac-xcode" | "mac-sim")
+            || rules::XCODE_CLASSES.contains(&row.class.as_str())
+    };
+    let mut held: Vec<(Ms, Ms)> = rows
+        .iter()
+        .zip(&outcome.waits)
+        .filter(|(row, _)| needs_lock(row))
+        .filter_map(|(row, wait)| {
+            let start = row.at + (*wait)?;
+            Some((start, start + run_time(row)))
+        })
+        .collect();
+    held.sort_unstable();
+    for (i, reason) in &outcome.refused {
+        let row = &rows[*i];
+        assert!(
+            row.priority < rules::OWNER_BUILD && needs_lock(row),
+            "{i}: {reason}"
+        );
+        let mut busy_until = 120 * MINUTE;
+        for (start, end) in &held {
+            if *start <= busy_until + SECOND {
+                busy_until = busy_until.max(*end);
+            }
+        }
+        assert!(
+            busy_until >= row.at + rules::WAIT_LIMIT,
+            "{i} was turned away beside a lock free at {} min",
+            busy_until / MINUTE
+        );
+    }
 }
 
 /// 17 and 18.12, the two days with most waits over half an hour: mac-sim
