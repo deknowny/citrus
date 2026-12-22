@@ -85,6 +85,9 @@ MacBook was ready at load 0.1. Causes and fixes:
 - `rust.fmt`, `docs.lint` and `docs.features` failures on the MacBook are final: Home had failed
   all 26 of them too (13–21.12). Compiled and database checks still get Home's second opinion.
 - `telenok.server` got its admission back: its three strikes of 18.12 were zray's submodules.
+  They were still there at 22:38 on 21.12, in `telenok/server/Cargo.lock`, not the root one. The
+  stager now reads that lockfile too (`OWN_LOCKS` in stage-native.py) and leaves the check on Home
+  while it needs a commit or a crate the packed Cargo cache does not have.
 
 Not covered: a check Home has already claimed stays there, however starved. `settle` in
 `src/pool.rs` writes a result without checking who holds the claim, so a takeover needs that

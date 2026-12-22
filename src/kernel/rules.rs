@@ -199,9 +199,14 @@ pub fn block_lane(lane: &LanePolicy, task: &Task, blocked: &mut BTreeSet<(String
     }
 }
 
-/// Whether a blocked waiter keeps the Mac lock from lower work.
-pub fn reserves(task: &Task, now: Ms) -> bool {
-    task.work.priority >= MERGE_QUEUE || now - task.enqueued >= MAC_OLDER_WAIT
+/// Whether a blocked waiter keeps the Mac lock from lower work. An old agent
+/// check does only when the lock or the machine is what it waits for: behind a
+/// full lane it could not use the lock (22.12: a `heavy` check that had waited
+/// three hours for a slot left the simulator queue with a free, idle Mac).
+pub fn reserves(task: &Task, blocker: &Blocker, now: Ms) -> bool {
+    blocker.reserve
+        && (task.work.priority >= MERGE_QUEUE
+            || !blocker.lane_full && now - task.enqueued >= MAC_OLDER_WAIT)
 }
 
 /// What runs where now.
@@ -269,6 +274,8 @@ pub struct Blocker {
     pub reason: String,
     /// It would run on `machines` but for a busy lock or busy resources.
     pub reserve: bool,
+    /// Its lane has no free place on any of them.
+    pub lane_full: bool,
     pub machines: Vec<String>,
 }
 
@@ -368,6 +375,42 @@ pub fn unservable(kernel: &Kernel, task: &Task, now: Ms) -> Option<String> {
 /// New work waits on a machine with less memory free than this (percent).
 pub const MEMORY_FREE_FLOOR: u8 = 30;
 
+/// One command, with everything it started, uses at most this share of the
+/// machine's memory (percent). 21.12: a PyTorch command admitted as 3 GiB grew
+/// to 48 GiB in 18 processes on an 18 GiB Mac, and the kernel panicked.
+pub const COMMAND_RAM_PERCENT: u64 = 60;
+/// Below this much free memory (percent) a command over twice its reservation
+/// stops too; releases and above only answer to [`COMMAND_RAM_PERCENT`].
+pub const MEMORY_CRITICAL: u8 = 10;
+
+/// Why a running command must stop for the memory it uses, if it must.
+pub fn memory_ceiling(
+    used_mib: u64,
+    reserved_gib: u64,
+    total_gib: u64,
+    free_percent: Option<u8>,
+    priority: i32,
+) -> Option<String> {
+    if total_gib == 0 {
+        return None;
+    }
+    let ceiling = total_gib * 1024 * COMMAND_RAM_PERCENT / 100;
+    if used_mib > ceiling {
+        return Some(format!(
+            "uses {used_mib} MiB, over the {ceiling} MiB one command may take ({COMMAND_RAM_PERCENT}% of {total_gib} GiB)"
+        ));
+    }
+    free_percent
+        .filter(|free| *free < MEMORY_CRITICAL)
+        .filter(|_| priority < crate::lanes::RELEASE)
+        .filter(|_| reserved_gib > 0 && used_mib > 2 * reserved_gib * 1024)
+        .map(|free| {
+            format!(
+                "uses {used_mib} MiB of {reserved_gib} GiB reserved with {free}% of memory free"
+            )
+        })
+}
+
 /// The charge of a borrowed machine below [`BATTERY_FULL`].
 pub fn battery_short(machine: &Machine) -> Option<u8> {
     machine
@@ -447,6 +490,7 @@ pub fn fit(
         return Err(Blocker {
             reason: format!("{} agent runs at once", config.max_agent_runs),
             reserve: false,
+            lane_full: false,
             machines: Vec::new(),
         });
     }
@@ -460,12 +504,14 @@ pub fn fit(
                 None => "no machine in the pool".into(),
             },
             reserve: false,
+            lane_full: false,
             machines: Vec::new(),
         });
     }
     // Each machine's reason, so a waiter says why not on every one.
     let mut reasons: Vec<(String, String)> = Vec::new();
     let mut busy = Vec::new();
+    let mut lane_full = true;
     for machine in machines {
         let name = &machine.name;
         let refuse = machine_refuses(config, machine, work).map(|why| (why, false));
@@ -486,6 +532,7 @@ pub fn fit(
             if running >= lane.capacity.max(1) {
                 return Some((format!("{} full on {name}", work.lane), true));
             }
+            lane_full = false;
             let cores = usage.cores.get(name).copied().unwrap_or(0);
             if work.cores > 0 && cores + work.cores > machine.cpus.max(1) {
                 return Some((
@@ -547,6 +594,7 @@ pub fn fit(
     Err(Blocker {
         reason,
         reserve: mac_lock && !busy.is_empty(),
+        lane_full,
         machines: busy,
     })
 }

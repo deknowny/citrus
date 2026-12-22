@@ -250,6 +250,32 @@ fn stop_group(leader: i64) {
     unsafe { libc::kill(-(leader as libc::pid_t), libc::SIGKILL) };
 }
 
+/// How often a running command's memory is measured.
+const MEMORY_LOOK: Duration = Duration::from_secs(2);
+
+/// Why the command must stop for its memory (`kernel::rules::memory_ceiling`),
+/// and its processes. `CITRUS_LANE_MEMORY_MIB` can only lower the ceiling.
+fn over_memory(child: i64, class: &str, priority: i32) -> Option<(String, Vec<i32>)> {
+    use crate::kernel::rules;
+    let (used, pids) = crate::admission::tree_footprint(i32::try_from(child).ok()?);
+    let own = std::env::var("CITRUS_LANE_MEMORY_MIB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some(own) = own.filter(|own| used > *own) {
+        let why = format!("uses {used} MiB, over its own CITRUS_LANE_MEMORY_MIB={own}");
+        return Some((why, pids));
+    }
+    let reserved = crate::admission::reserved_gib(class);
+    // The system sample costs three commands: only a command well over its
+    // reservation needs it.
+    let free = (used > 2 * reserved * 1024)
+        .then(crate::admission::sample)
+        .flatten()
+        .map(|memory| memory.pressure_free_percent);
+    let total = crate::admission::total_gib();
+    rules::memory_ceiling(used, reserved, total, free, priority).map(|why| (why, pids))
+}
+
 pub(crate) fn alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
@@ -621,9 +647,32 @@ fn yields_mac_lease<'a>(
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
 /// takes the free Mac lock, ask the kernel whom it would have given the lock
 /// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
-fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f64) {
+fn shadow_mac_turn(
+    lane: &str,
+    id: &str,
+    peers: &[(&'static str, Entry)],
+    last_turn: Option<&str>,
+    at: f64,
+) {
+    // What runs beside the waiters takes places of its lane.
+    let running: Vec<(&'static str, Entry)> = MAC_LANES
+        .iter()
+        .flat_map(|lane| {
+            entries(lane)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.started.is_some() && entry.id != id)
+                .filter(|entry| !peers.iter().any(|(_, peer)| peer.id == entry.id))
+                .map(|entry| (*lane, entry))
+        })
+        .collect();
+    let capacities: Vec<(&str, usize)> = MAC_LANES
+        .iter()
+        .map(|lane| (*lane, policy(lane).capacity))
+        .collect();
     let waiters: Vec<crate::kernel::shadow::Waiter> = peers
         .iter()
+        .chain(&running)
         .filter(|(_, entry)| entry.host == host())
         .map(|(lane, entry)| crate::kernel::shadow::Waiter {
             lane: (*lane).to_owned(),
@@ -632,15 +681,17 @@ fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f6
             priority: entry.priority,
             class: entry.class.clone(),
             enqueued: entry.enqueued,
-            started: false,
-            note: entry.note.clone(),
+            started: entry.id != id && entry.started.is_some(),
+            // The one that starts passed every gate: its note is from an
+            // earlier look (21.12 16:09, the kernel saw nobody ready).
+            note: if entry.id == id {
+                String::new()
+            } else {
+                entry.note.clone()
+            },
         })
         .collect();
-    let last_turn = std::fs::read_to_string(root().join("mac.last-turn"))
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty());
-    let kernel = crate::kernel::shadow::mac_turn(&host(), &waiters, last_turn.as_deref(), at);
+    let kernel = crate::kernel::shadow::mac_turn(&host(), &waiters, &capacities, last_turn, at);
     let label_of = |want: &str| {
         peers
             .iter()
@@ -654,6 +705,24 @@ fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f6
             })
             .unwrap_or_default()
     };
+    let agree = kernel.as_deref() == Some(id);
+    // A difference keeps what the kernel saw: 22.12 its reasons had to be put
+    // together from the lanes' history.
+    let saw: Vec<serde_json::Value> = waiters
+        .iter()
+        .filter(|_| !agree)
+        .map(|waiter| {
+            serde_json::json!({
+                "id": waiter.id,
+                "lane": waiter.lane,
+                "class": waiter.class,
+                "priority": waiter.priority,
+                "waited": (at - waiter.enqueued).round(),
+                "running": waiter.started,
+                "note": waiter.note,
+            })
+        })
+        .collect();
     let line = serde_json::json!({
         "at": at,
         "lane": lane,
@@ -661,8 +730,9 @@ fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f6
         "started_label": label_of(id),
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
-        "agree": kernel.as_deref() == Some(id),
-        "waiters": waiters.len(),
+        "agree": agree,
+        "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
+        "saw": saw,
         "last_turn": last_turn,
     });
     if let Ok(mut file) = OpenOptions::new()
@@ -2160,12 +2230,15 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             }
         }
         queue.save()?;
+        // Before this turn is written down: until 22.12 the shadow read the
+        // winner's own lane as the previous turn.
+        let last_turn = last_mac_turn();
         if go && needs_mac_lease && exclusive_lane {
             record_mac_turn(request.lane);
         }
         drop(queue);
         if go && needs_mac_lease {
-            shadow_mac_turn(request.lane, &id, &peers, at);
+            shadow_mac_turn(request.lane, &id, &peers, last_turn.as_deref(), at);
         }
         if go {
             _mac_guard = guard;
@@ -2307,6 +2380,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut extended = false;
     let mut last_beat = std::time::Instant::now() - BEAT;
     let mut last_look = std::time::Instant::now();
+    let mut last_memory = std::time::Instant::now();
+    let mut over = 0;
     let mut forwarded = 0;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -2360,6 +2435,31 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             let _ = child.wait();
             leave("ttl", Some(started), Some(124), Some(monitor.peak));
             return Ok(124);
+        }
+        if last_memory.elapsed() >= MEMORY_LOOK {
+            last_memory = std::time::Instant::now();
+            // Two looks in a row: a short peak of a linker is not a runaway.
+            let found = over_memory(child_pid, command_class, request.priority);
+            over = if found.is_some() { over + 1 } else { 0 };
+            if let Some((why, pids)) = found
+                && over >= 2
+            {
+                eprintln!(
+                    "citrus lane {}: {label} {why} in {} processes; stopped to keep the Mac alive. \
+                     Run fewer workers or a smaller model",
+                    request.lane,
+                    pids.len()
+                );
+                stop_group(child_pid);
+                // Workers that ignored SIGTERM or moved to a group of their own.
+                for pid in pids {
+                    // SAFETY: plain signal delivery to processes the command started.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                let _ = child.wait();
+                leave("memory", Some(started), Some(137), Some(monitor.peak));
+                return Ok(137);
+            }
         }
         if last_beat.elapsed() >= BEAT {
             last_beat = std::time::Instant::now();

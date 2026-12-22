@@ -193,8 +193,9 @@ exception when others then
     return null;
 end$function$;
 
--- telenok.server lost its admission on 18.12 to three failures of one cause: zray in
--- Cargo.lock carried submodules the MacBook cannot fetch. The stager refuses such packs.
+-- telenok.server lost its admission on 18.12 to three failures of one cause: zray's
+-- submodules, which the MacBook cannot fetch. telenok/server has a Cargo.lock of its own that
+-- still named that zray commit; the stager now keeps the check on Home while it does.
 insert into borrowed.admissions(repo,check_name,label)
     values ('/Users/ianeus/citrus-pool/garvis.git','telenok.server','postgres-native') on conflict do nothing;
 delete from borrowed.strikes where repo='/Users/ianeus/citrus-pool/garvis.git' and check_name='telenok.server'

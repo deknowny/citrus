@@ -495,6 +495,49 @@ pub fn lane_gate(v: &LaneView) -> Gate {
     }
 }
 
+/// A check that usually takes no longer is cheap; one that takes longer is
+/// heavy ([`result_lost`]).
+pub const CHEAP_SECONDS: f64 = 120.0;
+
+/// Whether a heavy check's result is worth nothing once a cheap check of the
+/// same run has failed (lead 21.12: a run red by `rust.fmt` held two places of
+/// four for two hours). A pass is reused while the files the check reads stay
+/// the same, so it is lost only when the fix changes one of them. `fault`: the
+/// run's changed files the failed check reads; `named`: those its output names.
+/// Without a name every candidate must be read, or the pass may survive.
+pub fn result_lost(
+    fault: &[String],
+    named: &[String],
+    cached: bool,
+    reads: impl Fn(&str) -> bool,
+) -> bool {
+    if !cached {
+        return true;
+    }
+    if named.is_empty() {
+        return !fault.is_empty() && fault.iter().all(|path| reads(path));
+    }
+    named.iter().any(|path| reads(path))
+}
+
+#[test]
+fn a_heavy_result_is_lost_only_when_the_fix_changes_what_it_reads() {
+    let paths = |list: &[&str]| -> Vec<String> { list.iter().map(|p| (*p).to_owned()).collect() };
+    let rust = |path: &str| path.ends_with(".rs");
+    let fault = paths(&["crates/a/src/lib.rs", "docs/a.md"]);
+    // rust.fmt names the file it wants changed; the unit tests read it.
+    assert!(result_lost(&fault, &fault[..1], true, rust));
+    // A broken link in the docs: the tests' pass is still good after the fix.
+    assert!(!result_lost(&fault, &fault[1..], true, rust));
+    // Nothing named: only when every candidate is read.
+    assert!(!result_lost(&fault, &[], true, rust));
+    assert!(result_lost(&fault[..1], &[], true, rust));
+    // Nothing changed that the failed check reads (a broken machine): keep.
+    assert!(!result_lost(&[], &[], true, rust));
+    // A pass that is never reused is run again after any fix.
+    assert!(result_lost(&[], &[], false, rust));
+}
+
 /// Pool claim order: the effective priority of a run that waited `age` seconds
 /// (the matrix's model of [`effective_priority_sql`]).
 #[cfg_attr(not(test), allow(dead_code))]

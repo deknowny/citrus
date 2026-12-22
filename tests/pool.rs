@@ -1781,3 +1781,85 @@ fn a_cancelled_run_gives_its_slot_back() {
     let _ = holder.wait();
     let _ = agent.wait();
 }
+
+/// 21.12: a run red by `rust.fmt` held two of Home's four places for two hours
+/// with tests its own fix would start again. A heavy check stops once a cheap
+/// one of its run failed over a file both read; one whose pass survives the fix
+/// runs on, and the place is free for it.
+#[test]
+fn a_cheap_failure_stops_the_heavy_checks_its_fix_would_repeat() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let project = project_with(
+        work.path(),
+        r#"#![citrus(2)]
+#![cache(true)]
+
+#[paths("src/**")]
+check format {
+    run!("sh -c 'sleep 8; echo Diff in src/a.txt:1; exit 1'")?;
+}
+
+#[paths("src/**")]
+check lost {
+    run!("sleep 120")?;
+}
+
+#[paths("docs/**")]
+check kept {
+    run!("sleep 12")?;
+}
+"#,
+    );
+    fs::create_dir_all(project.join("docs")).unwrap();
+    fs::write(project.join("docs/a.md"), "text\n").unwrap();
+    let cache = work.path().join("agents");
+    let mut agent = agent_with(&project, &pool, &cache.join("one"), "one", "plain", &[]);
+    let started = std::time::Instant::now();
+    let run = json(
+        &citrus(
+            &project,
+            &pool,
+            &cache,
+            &["run", "--remote", "--force", "--detach", "--json"],
+        )
+        .output()
+        .unwrap(),
+    );
+    let id = run["run"]["id"].as_str().unwrap().to_owned();
+    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    // How long the checks usually take: one cheap, two heavy.
+    while client
+        .execute(
+            "insert into citrus.durations (repo, check_name, seconds)
+             select r.repo, c.name, c.seconds from citrus.runs r,
+                 (values ('format', 5::real), ('lost', 900::real), ('kept', 900::real)) c(name, seconds)
+             where r.id = $1 on conflict (repo, check_name) do update set seconds = excluded.seconds",
+            &[&id],
+        )
+        .unwrap()
+        == 0
+    {
+        assert!(started.elapsed().as_secs() < 30, "the run never reached the pool");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let done = json(
+        &citrus(&project, &pool, &cache, &["wait", &id, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        started.elapsed().as_secs() < 90,
+        "the run waited for a result nobody can use"
+    );
+    assert_eq!(result(&done, "format")["result"], "failed", "{done}");
+    assert_eq!(result(&done, "lost")["result"], "not_run", "{done}");
+    assert_eq!(result(&done, "kept")["result"], "passed", "{done}");
+    let _ = agent.wait();
+}
