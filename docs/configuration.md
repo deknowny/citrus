@@ -126,6 +126,11 @@ owner's build. Running work finishes, and other machines take the queue. One
 build step holds the Mac this way for at most an hour. A release command may
 run two hours in the heavy lane even when the lane's own limit is shorter.
 
+A command in `heavy` that waits only for the Mac lock (Xcode, the simulator)
+does not hold back those behind it that do not need the lock. It keeps its
+place in line. After 20 minutes one place of the lane stays free for it, unless
+the lane has only one.
+
 
 Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
 mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.
