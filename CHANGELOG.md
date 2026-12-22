@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A command of a quiet window no longer waits in its lane behind commands the
+  window holds back: each waited for the other until the window ended.
 - The scheduling kernel follows the two `heavy` rules below. It differs from the
   lanes in one: from 30 minutes of waiting its `heavy` agent check goes for the
   Mac lock before the agent checks of other lanes, never before an owner build;

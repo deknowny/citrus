@@ -7110,6 +7110,8 @@ fn a_lane_command_over_its_memory_is_stopped_with_all_its_workers() {
         citrus_command()
             .env("CITRUS_LANES_DIR", lanes.path())
             .env("CITRUS_LANE_MEMORY_MIB", limit)
+            // Not the pool slot's tree the tests themselves run in.
+            .current_dir(lanes.path())
             .args(["--text", "lane", "run", "memory-test", "--", "sh", "-c"])
             .arg("perl -e \"$1\" \"$2\" 0 & perl -e \"$1\" \"$2\" 1 & sleep \"$3\"")
             .args(["sh", worker])
@@ -8605,6 +8607,20 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
     .spawn()
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(40);
+    while state().is_null() {
+        assert!(Instant::now() < deadline, "no window");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // It stands in the lane before the measured command, which must not wait
+    // for it (23.12: on a loaded Mac each waited for the other).
+    let mut other = at_lanes(
+        lanes.path(),
+        elsewhere.path(),
+        &["lane", "run", "free", "--", "touch"],
+    )
+    .arg(&marker)
+    .spawn()
+    .unwrap();
     while state()["draining"] != Value::Bool(false) {
         assert!(Instant::now() < deadline, "never quiet: {}", state());
         std::thread::sleep(Duration::from_millis(100));
@@ -8614,14 +8630,6 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
         .output()
         .unwrap();
     assert!(!second.status.success());
-    let mut other = at_lanes(
-        lanes.path(),
-        elsewhere.path(),
-        &["lane", "run", "free", "--", "touch"],
-    )
-    .arg(&marker)
-    .spawn()
-    .unwrap();
     // The measured command used the lane itself and saw nobody else in it.
     assert!(window.wait().unwrap().success());
     assert!(state().is_null());

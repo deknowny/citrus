@@ -110,6 +110,20 @@ pub fn blocks(perf: bool, cwd: &str) -> Option<String> {
     (!admits(&window, id.as_deref(), perf, cwd)).then(|| window.note(now()))
 }
 
+/// The open window when this command belongs to it. Waiters the window
+/// [`keeps_out`] must not stand before it in a lane: they wait for the window,
+/// it would wait for them, and the window would pass with nothing measured.
+pub fn mine(perf: bool, cwd: &str) -> Option<Window> {
+    let window = active()?;
+    let id = std::env::var(ID_ENV).ok();
+    admits(&window, id.as_deref(), perf, cwd).then_some(window)
+}
+
+/// Whether the window holds back a waiter known by its lane entry.
+pub fn keeps_out(window: &Window, perf: bool, cwd: &str) -> bool {
+    !admits(window, None, perf, cwd)
+}
+
 fn save(path: &Path, window: &Window) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

@@ -2306,7 +2306,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         } else {
             None
         };
-        let eligible = |entry: &Entry| !mac || !skip_release(request.lane, entry);
+        let quiet_window = crate::quiet::mine(request.perf, &cwd);
+        let eligible = |entry: &Entry| {
+            (!mac || !skip_release(request.lane, entry))
+                && (entry.id == id
+                    || quiet_window.as_ref().is_none_or(|window| {
+                        !crate::quiet::keeps_out(window, entry.perf, &entry.cwd)
+                    }))
+        };
         let first = if inherited_budget {
             true
         } else if budgeted && (!heavy || request.lane == "heavy") {
