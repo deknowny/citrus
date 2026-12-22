@@ -103,6 +103,8 @@ struct Outcome {
     stops: Vec<(usize, Ms, String)>,
     /// Longest time a machine ran nothing while a waiter could have used it.
     idle: BTreeMap<String, Ms>,
+    /// Longest time the Mac lock was free while mac-xcode or mac-sim waited.
+    lock_idle: Ms,
     unfinished: Vec<Id>,
     /// Turned away without running: row, reason.
     refused: Vec<(usize, String)>,
@@ -206,6 +208,7 @@ fn replay(
     };
     let mut started: BTreeMap<usize, Ms> = BTreeMap::new();
     let mut idle_since: BTreeMap<String, Ms> = BTreeMap::new();
+    let mut lock_idle_since: Option<Ms> = None;
     let last = rows.iter().map(|row| row.at).max().unwrap_or(0);
     let index = |id: &str| id.trim_start_matches('w').parse::<usize>().unwrap();
     while let Some((at, next)) = agenda.next() {
@@ -272,6 +275,18 @@ fn replay(
                 }
             }
             kernel.check().unwrap();
+        }
+        let locked = kernel.tasks.values().any(|task| {
+            task.running_on().is_some() && rules::needs_mac_lock(&kernel.config, &task.work)
+        });
+        let lock_wanted = kernel.tasks.values().any(|task| {
+            task.waiting() && matches!(task.work.lane.as_str(), "mac-xcode" | "mac-sim")
+        });
+        if locked || !lock_wanted {
+            lock_idle_since = None;
+        } else {
+            let since = *lock_idle_since.get_or_insert(at);
+            outcome.lock_idle = outcome.lock_idle.max(at - since);
         }
         for (name, machine) in &kernel.machines {
             let busy = kernel
@@ -452,12 +467,15 @@ fn night_1221_old_swap_does_not_stop_the_pool() {
 /// The MacBook is there all day here; on those days it came and went, so part of
 /// the shorter wait is its.
 ///
-/// Known and open: on 18.12 the Mac lanes wait LONGER here than they did (p50
-/// about 31 min against 14, p90 about 124 against 92). Most of that day ran
-/// before the lanes took turns (ca9cdf6, 15:26): 4 h 37 min into the window
-/// two 4-minute simulator checks went before a 70-minute build, and here the
-/// build has the turn. Without turns the kernel is still slower that day, so
-/// this does not explain all of it. The numbers are printed, not asserted.
+/// On 18.12 the Mac lanes wait longer here than they did (p50 about 31 min
+/// against 14, mean 48 against 39), with the same work under one lock that is
+/// never free while somebody waits (`lock_idle`, asserted). What differs is the
+/// order. That day simulator checks of a few minutes mostly went before builds
+/// of half an hour and more (their mean wait 29 min, the builds' 51); most of
+/// it ran before the lanes took turns (ca9cdf6, 15:26). Plain arrival order
+/// gives p50 29, p90 119, mean 47, about what the kernel gives. So its waits
+/// for the Mac on that day are printed, not held against the old ones. Why the
+/// short ones went first is not in the journal.
 #[test]
 fn days_1217_and_1218_nobody_starves() {
     for (name, text) in [
@@ -502,6 +520,11 @@ fn days_1217_and_1218_nobody_starves() {
                 );
             }
         }
+        assert!(
+            outcome.lock_idle <= SECOND,
+            "{name}: the Mac lock stood free {} s beside a waiter",
+            outcome.lock_idle / SECOND
+        );
         // Nobody more is turned away than gave up on the day itself.
         let gave_up = rows.iter().filter(|row| row.outcome == "expired").count();
         assert!(
