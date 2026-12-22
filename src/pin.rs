@@ -3,6 +3,7 @@
 //! once on cache miss. `citrus self pin` changes the pinned commit.
 
 use anyhow::{Context as _, Result, bail};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -34,6 +35,61 @@ fn root() -> Option<PathBuf> {
 
 fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Warn before submission takes its lock, after the normal pin handover.
+pub(crate) fn warn_stale_global(root: &Path) {
+    let (Some(home), Ok(own)) = (std::env::var_os("HOME"), std::env::current_exe()) else {
+        return;
+    };
+    let local = PathBuf::from(home).join(".local");
+    let global = local.join("bin/citrus");
+    if global.canonicalize().ok().as_deref() != Some(&own) {
+        return;
+    }
+    let version = crate::pool::VERSION;
+    if let Some(newer) = newer_installed(root, &local.join("lib/citrus"), version) {
+        eprintln!(
+            "citrus: {} is running an older build ({}). Run {} or update the global binary",
+            global.display(),
+            &version[..12],
+            newer.display()
+        );
+    }
+}
+
+fn newer_installed(root: &Path, installs: &Path, version: &str) -> Option<PathBuf> {
+    if !is_commit(version) {
+        return None;
+    }
+    let git_succeeds = |args: &[&str]| {
+        crate::repo::git()
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let entries = std::fs::read_dir(installs).ok()?;
+    // Order Git revisions by ancestry. Install times also change on reinstall,
+    // and a different commit could be an older build or from another branch.
+    if !git_succeeds(&["cat-file", "-e", &format!("{version}^{{commit}}")]) {
+        return None;
+    }
+    entries.filter_map(Result::ok).find_map(|entry| {
+        let commit = entry.file_name();
+        let commit = commit.to_str()?;
+        let binary = entry.path().join("citrus");
+        (is_commit(commit)
+            && !commit.eq_ignore_ascii_case(version)
+            && binary
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            && git_succeeds(&["merge-base", "--is-ancestor", version, commit]))
+        .then_some(binary)
+    })
 }
 
 /// Hand the command over to the pinned build unless this is it. Returns
@@ -184,6 +240,41 @@ pub fn pin(commit: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_only_for_an_executable_descendant_of_the_global_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "global"]);
+        let old = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-qm", "installed"]);
+        let new = git(&["rev-parse", "HEAD"]);
+        let installs = dir.path().join("installs");
+        let install = |commit: &str, mode| {
+            let directory = installs.join(commit);
+            std::fs::create_dir_all(&directory).unwrap();
+            let binary = directory.join("citrus");
+            std::fs::write(&binary, "").unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(mode)).unwrap();
+            binary
+        };
+        install(&old, 0o755);
+        install(&new, 0o644);
+        assert_eq!(newer_installed(dir.path(), &installs, &old), None);
+        let binary = install(&new, 0o755);
+        assert_eq!(newer_installed(dir.path(), &installs, &old), Some(binary));
+        assert_eq!(newer_installed(dir.path(), &installs, &new), None);
+    }
 
     #[test]
     fn reads_only_a_full_commit_pin() {

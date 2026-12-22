@@ -2352,9 +2352,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             action: Some(QueueAction::Add { .. })
         })
     ) {
-        Some(queue::lock_submission(
-            &repo::Repo::discover()?.state_dir(),
-        )?)
+        let repo = repo::Repo::discover()?;
+        pin::warn_stale_global(&repo.root);
+        Some(queue::lock_submission(&repo.state_dir())?)
     } else {
         None
     };

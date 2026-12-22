@@ -58,7 +58,7 @@ fn main() -> Result<(), String> {
     ci::needs(doctor, cargo)?;
     ci::reads(doctor, vec!["ci/seed-cargo.py".to_string()])?;
     ci::describe(doctor, "This repository's own configuration is valid.")?;
-    ci::paths(doctor, vec!["citrus.hrs".to_string(), "ci/hrust/**".to_string()])?;
+    ci::paths(doctor, vec!["citrus.hrs".to_string(), "ci/hrust/**".to_string(), ".citrus/pin".to_string()])?;
     ci::reads(doctor, rust_inputs())?;
     ci::command(doctor, "cargo run --quiet -- doctor --text")?;
 
