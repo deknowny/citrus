@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `heavy` starts a command when more than two cores stood idle on average over
+  the last 10-15 seconds, not only by the load average (23.12: load 40-59
+  beside an Android build kept its second place empty, also with a fifth of the
+  processor idle). Memory, swap and disk are checked as before.
 - An old check in `heavy` takes turns with owner builds (23.12): from two hours
   of waiting, one such check starts for every two owner builds. It was half an
   hour, after which every old check went before every owner build.
