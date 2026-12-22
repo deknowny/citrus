@@ -1213,7 +1213,9 @@ impl Kernel {
                         Vec::new()
                     };
                     usage.take(&self.config, task, &placement);
-                    if placement.mac_lock {
+                    // Only mac-sim and mac-xcode take turns (`record_mac_turn`):
+                    // a `heavy` command between them does not change whose is next.
+                    if self.config.lane(&task.work.lane).mac_lock == MacLock::Always {
                         self.mac_last_turn
                             .insert(placement.machine.clone(), task.work.lane.clone());
                     }

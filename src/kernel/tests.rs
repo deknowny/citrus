@@ -289,6 +289,28 @@ fn why_not_on_the_free_machine_and_offload() {
     assert!(moved.iter().any(|d| matches!(d, Decision::Start { id, machine, .. } if id == "ndk-3" && machine == "macbook")), "{moved:?}");
 }
 
+/// Replay of 17.12: a `heavy` swift command between two turns made the kernel
+/// forget that mac-sim had the last one, and the build waited for more of them.
+#[test]
+fn a_heavy_command_does_not_change_whose_turn_is_next() {
+    let mut k = kernel();
+    let end = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    k.step(0, Event::Submit(work("sim-1", "mac-sim", "sim", 0)));
+    k.step(
+        1,
+        Event::Submit(work("tests", "heavy", "swift", OWNER_BUILD)),
+    );
+    k.step(2, Event::Submit(work("sim-2", "mac-sim", "sim", 0)));
+    k.step(3, Event::Submit(work("build", "mac-xcode", "swift", 0)));
+    assert_eq!(started(&k.step(MINUTE, end("sim-1"))), ["tests"]);
+    // mac-sim had the last turn and the build waited its fifteen minutes.
+    let next = k.step(rules::MAC_TURN_WAIT + MINUTE, end("tests"));
+    assert_eq!(started(&next), ["build"]);
+}
+
 /// 21.12 01:30: small pool checks held the cores one after another, and the
 /// Xcode checks of Mac Home never found six free at once.
 #[test]
