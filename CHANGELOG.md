@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `citrus stats` shows how long a branch waits to merge (`queue add` to the
+  base: average, median, p90, worst), the share of cache hits among the checks
+  that were needed, and the time lost: checks passed again on inputs already
+  proven in the period, and checks finished in a cancelled or lost run that no
+  later run reused.
 - `citrus browser hold|release|status` (owner 20.12): Safari on the Mac as a
   shared resource. A lease waits in the `browser` lane (two at once, memory
   admission like a build), opens one window and closes it on release, at

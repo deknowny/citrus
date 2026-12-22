@@ -3320,6 +3320,40 @@ fn stats(context: &Context, days: u64, json: bool) -> Result<i32> {
         "  duplicate runs avoided (joined a running one): {}",
         stats.joined_runs
     );
+    let ran: i64 = stats
+        .outcomes
+        .iter()
+        .filter(|(result, _, _)| result == "passed" || result == "failed")
+        .map(|(_, count, _)| count)
+        .sum();
+    if reused + ran > 0 {
+        println!(
+            "  cache hits: {}% ({reused} reused, {ran} ran)",
+            reused * 100 / (reused + ran)
+        );
+    }
+    let losses = &stats.losses;
+    println!(
+        "  time lost: {} · passed again on the same inputs {}× {} · finished in a dropped run and never reused {}× {}",
+        age(losses.repeated_seconds + losses.discarded_seconds),
+        losses.repeated,
+        age(losses.repeated_seconds),
+        losses.discarded,
+        age(losses.discarded_seconds)
+    );
+    let merge = &stats.merge_wait;
+    if merge.landed == 0 {
+        println!("merge wait: nothing landed");
+    } else {
+        println!(
+            "merge wait (queue add to the base): {} landed · avg {} · median {} · p90 {} · worst {}",
+            merge.landed,
+            age(merge.average),
+            age(merge.median),
+            age(merge.p90),
+            age(merge.worst)
+        );
+    }
     print_lane_times(&lane_times);
     if !pool_times.is_empty() {
         println!("pool queue (wait for an agent avg/max · run avg/max):");

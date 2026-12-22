@@ -383,6 +383,50 @@ pub struct Stats {
     pub saved_seconds: i64,
     /// Times a `run` joined an already running run instead of starting a duplicate.
     pub joined_runs: i64,
+    /// How long landed branches took from the queue to the base.
+    pub merge_wait: MergeWait,
+    pub losses: Losses,
+}
+
+/// Seconds from `queue add` to the base, over the entries added in the period
+/// that landed. An entry that also released counts up to the end of its check
+/// run: the release that follows is not waiting for the merge.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct MergeWait {
+    pub landed: i64,
+    pub average: i64,
+    pub median: i64,
+    pub p90: i64,
+    pub worst: i64,
+}
+
+impl MergeWait {
+    fn of(mut waits: Vec<i64>) -> MergeWait {
+        waits.sort_unstable();
+        let Some(&worst) = waits.last() else {
+            return MergeWait::default();
+        };
+        // Nearest rank: always a wait that happened.
+        let rank = |percent: usize| waits[(waits.len() * percent).div_ceil(100).max(1) - 1];
+        MergeWait {
+            landed: waits.len() as i64,
+            average: waits.iter().sum::<i64>() / waits.len() as i64,
+            median: rank(50),
+            p90: rank(90),
+            worst,
+        }
+    }
+}
+
+/// Check time that proved nothing new. The two never count the same target twice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Losses {
+    /// Passed again on inputs that had already passed in the period.
+    pub repeated: i64,
+    pub repeated_seconds: i64,
+    /// Finished in a run that was cancelled or lost, and no later run reused it.
+    pub discarded: i64,
+    pub discarded_seconds: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1187,7 +1231,49 @@ impl Store {
             .fact("joined_runs")?
             .and_then(|(value, _)| value.parse().ok())
             .unwrap_or_default();
+        let waits: Vec<i64> = self.conn.query_map(
+            "SELECT GREATEST(COALESCE(CASE WHEN q.releases <> '' THEN r.ended END, q.ended, q.updated) - q.added, 0)
+             FROM queue q LEFT JOIN runs r ON r.id = q.run
+             WHERE q.added >= ?1 AND q.state IN ('merged', 'releasing', 'released', 'release_failed')",
+            params![since],
+            |row| row.get(0),
+        )?;
+        let losses = self
+            .conn
+            .query_row(
+                "WITH done AS (
+                   SELECT t.run, t.target, COALESCE(t.seconds, 0) AS seconds, r.state,
+                          t.result = 'passed' AND COALESCE(t.fingerprint, '') <> ''
+                            AND ROW_NUMBER() OVER (PARTITION BY t.target, t.fingerprint, t.result
+                                                   ORDER BY r.started, r.id) > 1 AS again
+                   FROM run_targets t JOIN runs r ON r.id = t.run
+                   WHERE r.started >= ?1 AND t.result IN ('passed', 'failed')
+                 ), lost AS (
+                   SELECT seconds, again, NOT again AND state IN ('cancelled', 'unknown')
+                     AND NOT EXISTS (SELECT 1 FROM run_targets u
+                                     WHERE u.evidence_run = done.run AND u.target = done.target
+                                       AND u.run <> done.run) AS discarded
+                   FROM done
+                 )
+                 SELECT COUNT(*) FILTER (WHERE again),
+                        COALESCE(SUM(seconds) FILTER (WHERE again), 0)::bigint,
+                        COUNT(*) FILTER (WHERE discarded),
+                        COALESCE(SUM(seconds) FILTER (WHERE discarded), 0)::bigint
+                 FROM lost",
+                params![since],
+                |row| {
+                    Ok(Losses {
+                        repeated: row.get(0)?,
+                        repeated_seconds: row.get(1)?,
+                        discarded: row.get(2)?,
+                        discarded_seconds: row.get(3)?,
+                    })
+                },
+            )?
+            .unwrap_or_default();
         Ok(Stats {
+            merge_wait: MergeWait::of(waits),
+            losses,
             runs_by_state: count_by("state")?,
             runs_by_agent: count_by("agent")?,
             runs_by_mode: count_by("mode")?,
@@ -2211,4 +2297,20 @@ fn like_prefix(text: &str) -> String {
     text.replace('\\', r"\\")
         .replace('%', r"\%")
         .replace('_', r"\_")
+}
+
+#[cfg(test)]
+mod merge_wait_tests {
+    use super::MergeWait;
+
+    #[test]
+    fn ranks_are_waits_that_happened() {
+        assert_eq!(MergeWait::of(vec![]), MergeWait::default());
+        assert_eq!(MergeWait::of(vec![7]).p90, 7);
+        let wait = MergeWait::of(vec![100, 10, 40, 20, 30]);
+        assert_eq!(
+            (wait.landed, wait.average, wait.median, wait.p90, wait.worst),
+            (5, 40, 30, 100, 100)
+        );
+    }
 }
