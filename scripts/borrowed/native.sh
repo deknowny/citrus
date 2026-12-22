@@ -214,6 +214,24 @@ if [ "$target" = build-android ] || [ "$target" = android-apk ]; then
         export TELENOK_MTHELL_PREBUILT="$work/mthell"
     fi
     a="$tools/android"
+    jdk="$a/jdk"
+    if git cat-file -e "$inputs:jdk-extra.tar.gz" 2>/dev/null; then
+        jdk_id=$(git rev-parse "$inputs:jdk-extra.tar.gz")
+        jdk="$android/jdk-extra/$jdk_id"
+        if [ ! -f "$jdk/.ready" ]; then
+            mkdir -p "$android/jdk-extra"
+            incoming=$(mktemp -d "$android/jdk-extra/staging.XXXXXXXX")
+            git cat-file blob "$jdk_id" | tar -xzf - -C "$incoming"
+            homes=("$incoming"/*/Contents/Home)
+            [[ ${#homes[@]} = 1 && -x "${homes[0]}/bin/java" ]]
+            : >"$incoming/.ready"
+            mv "$incoming" "$jdk"
+        fi
+        homes=("$jdk"/*/Contents/Home)
+        [[ ${#homes[@]} = 1 && -x "${homes[0]}/bin/java" ]]
+        jdk=${homes[0]}
+        echo "stage portable Android JDK $jdk_id" >&2
+    fi
     # The SDK the build sees: the installed components plus the ones Home stages beside the
     # snapshot (sdk-extra.tar: the rest of Mac Home's build set), cached per content.
     sdk="$a/sdk"
@@ -237,7 +255,7 @@ if [ "$target" = build-android ] || [ "$target" = android-apk ]; then
         ln -sfn "$a/sdk/licenses" "$sdk/licenses"
         [ ! -d "$extra/platform-tools" ] || ln -sfn "$extra/platform-tools" "$sdk/platform-tools"
     fi
-    export JAVA_HOME="$a/jdk" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+    export JAVA_HOME="$jdk" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
     # build-mac.sh keeps its tree in $android/android-build and Gradle in $android/android-gradle.
     export ANDROID_USER_HOME="$android/user" TELENOK_ANDROID_CACHE="$android"
     gradle_home="$android/android-gradle"

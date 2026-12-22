@@ -37,16 +37,23 @@ Only an authenticated response refreshes the registration timestamp. A failed
 request clears it. The probe rejects timestamps older than 25 seconds or
 from before the last wake. The menu controls pause independently.
 Missing or stale signals, a closed lid, a pause file or serious thermal
-pressure stop work. On AC, Cargo gets eight jobs and a 14 GiB RSS budget during use,
-thirteen jobs and 18 GiB after ten idle minutes or from midnight to 07:00 local.
-On battery, charge must exceed CITRUS_BATTERY_MIN_PERCENT (default 50).
+pressure stop work. On AC, the broker offers eight jobs and a 14 GiB RSS budget during use,
+and thirteen jobs and 18 GiB after ten idle minutes with light owner CPU load.
+The broker holds new claims after the console user's processes have used more than
+4.5 cores for 45 seconds. On battery, charge must be at least
+CITRUS_BATTERY_MIN_PERCENT (default 50).
 CITRUS_BATTERY_CORE_PERCENT selects 25 or 50 (default) percent of the
 eight active-use jobs. The battery budget stays at 14 GiB with one pool slot
 even at night. Install these variables in the agent launchd environment.
 Invalid settings block battery work. Apply trust.sql and then native.sql before updating the worker.
-During active use two slots each get four jobs. At night or when idle the
+During active use two slots each get four jobs. When idle the
 third gets five. Battery operation enables only the first slot. A reduction
-returns excess leases to Home. Sample the combined RSS of the agent tree.
+returns excess leases to Home. A claimed Android job runs alone and keeps its
+parallelism across owner CPU, idle and battery budget changes while the fixed
+safety checks allow it. The fixed probe sums RSS for the service UID, including
+detached daemons. It compares available readings with the memory cap and logs
+the measured total and cap when the guard state changes. A missing reading
+holds new claims and leaves current leases running.
 Every slot uses one TLS connection, reports its own heartbeat, and has a
 separate verified input cache. Run test-native.sql on an isolated test pool. These are parallelism and sampled
 memory budgets, not CPU affinity or a hard limit on instantaneous allocations.

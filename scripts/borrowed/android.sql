@@ -66,3 +66,29 @@ end $$;
 revoke all on function borrowed.finish_artifact(text,real,bytea) from public;
 grant execute on function borrowed.finish_artifact(text,real,bytea) to citrus_borrowed;
 commit;
+
+-- Why a MacBook job failed or came back (14.12): the broker sends the end of the job's
+-- transcript (about 200 lines, no credentials in the sandbox) with the verdict, for native
+-- jobs as for Docker ones. The lines also go to the run's events, so `citrus log` shows them.
+begin;
+alter table borrowed.job_logs drop constraint if exists job_logs_tail_check;
+alter table borrowed.job_logs add constraint job_logs_tail_check check (length(tail) <= 16384);
+create or replace function borrowed.job_log(token text, tail_in text) returns void
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare job record; clean text;
+begin
+    select i.run,i.check_name into job
+    from borrowed.inputs i join citrus.jobs j using(run,check_name)
+    where i.ticket=token::uuid and (i.vm or i.worker_slot is not null)
+      and j.agent='macbook' and j.state='claimed';
+    if not found then return; end if;
+    clean:=right(regexp_replace(coalesce(tail_in,''),'[^[:print:][:space:]]','','g'),16384);
+    insert into borrowed.job_logs(run,check_name,tail) values (job.run,job.check_name,clean);
+    insert into citrus.events(run,agent,line)
+    select job.run,'macbook','macbook '||job.check_name||' | '||l
+    from unnest(string_to_array(rtrim(clean,E'\n'),E'\n')) as l;
+    perform pg_notify('citrus_events',job.run);
+end $$;
+revoke all on function borrowed.job_log(text,text) from public;
+grant execute on function borrowed.job_log(text,text) to citrus_borrowed;
+commit;

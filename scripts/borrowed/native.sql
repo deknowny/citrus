@@ -229,10 +229,12 @@ begin
             and j.outputs='{c-woodcut-cast.png,c-woodcut-impact.png,c-woodcut.mp4}'))
         and not exists(select from borrowed.inputs i
             where i.run=j.run and i.check_name=j.check_name)
-        -- One Android build at a time: they share the persistent build tree.
-        and (j.check_name not in ('build-android','android-apk') or not exists(
-            select from citrus.jobs a where a.agent='macbook' and a.state='claimed'
-              and a.check_name in ('build-android','android-apk')))
+        -- An Android build runs alone (14.12): it starts only on an idle MacBook, and nothing
+        -- else starts beside it, so the load of other pool jobs never makes the probe preempt
+        -- it after a 700 MB snapshot transfer.
+        and (j.check_name not in ('build-android','android-apk') or busy=0)
+        and not exists(select from citrus.jobs a where a.agent='macbook' and a.state='claimed'
+              and a.check_name in ('build-android','android-apk'))
       order by r.priority desc, ('borrowed'=any(j.requires)) desc,
         (j.resource_class='cargo') desc nulls last,r.created,j.check_name limit 1 for update of j skip locked;
     if not found then return null; end if;
