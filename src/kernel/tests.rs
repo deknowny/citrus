@@ -882,11 +882,11 @@ fn shadow_matches_the_lanes_rule() {
     };
     let waiters = [waiter("mac-xcode", "x", 0.0), waiter("mac-sim", "s", 10.0)];
     assert_eq!(
-        shadow::mac_turn("h", &waiters, &[], None, None, 100.0).as_deref(),
+        shadow::mac_turn("h", &waiters, &[], None, 0, None, 100.0).as_deref(),
         Some("x")
     );
     assert_eq!(
-        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), None, 1000.0).as_deref(),
+        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), 0, None, 1000.0).as_deref(),
         Some("s")
     );
     let held = [
@@ -897,7 +897,7 @@ fn shadow_matches_the_lanes_rule() {
         },
     ];
     assert_eq!(
-        shadow::mac_turn("h", &held, &[], Some("mac-xcode"), None, 1000.0).as_deref(),
+        shadow::mac_turn("h", &held, &[], Some("mac-xcode"), 0, None, 1000.0).as_deref(),
         Some("x")
     );
 }
@@ -921,7 +921,7 @@ fn a_waiter_short_of_cpu_does_not_contend_for_the_mac() {
             waiter("heavy", "h", 0.0, note),
             waiter("mac-xcode", "x", 68.0, ""),
         ];
-        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), None, 70.0)
+        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), 0, None, 70.0)
     };
     let short = "CPU headroom (needs two idle cores on the Mac)";
     assert_eq!(turn(short).as_deref(), Some("x"));
@@ -956,6 +956,7 @@ fn a_waiter_behind_a_full_lane_does_not_keep_the_mac() {
             waiters,
             &[("heavy", capacity)],
             Some("mac-sim"),
+            0,
             None,
             now,
         )
@@ -966,6 +967,73 @@ fn a_waiter_behind_a_full_lane_does_not_keep_the_mac() {
     // A command that already runs takes a place too.
     waiters.push(waiter("heavy", "apk", "heavy", 40, 100.0, true));
     assert_eq!(turn(&waiters, 2).as_deref(), Some("calls"));
+}
+
+/// 23.12: every check older than half an hour went before every owner build of
+/// `heavy`. From two hours one of them goes for every two builds.
+#[test]
+fn an_aged_heavy_check_goes_for_every_two_owner_builds() {
+    let mut k = kernel();
+    k.config.lanes.get_mut("heavy").unwrap().capacity = 1;
+    let lane = |id: &str, priority| Event::Submit(work(id, "heavy", "cargo", priority));
+    let holder = Work {
+        ttl: 4 * 60 * MINUTE,
+        ..work("holder", "heavy", "cargo", RELEASE)
+    };
+    k.step(1, Event::Submit(holder));
+    k.step(2, lane("old-1", 0));
+    k.step(3, lane("old-2", rules::INTEGRATE));
+    let beat = Event::Beat {
+        id: "holder".into(),
+    };
+    k.step(100 * MINUTE, beat);
+    for id in ["b1", "b2", "b3", "b4", "b5"] {
+        k.step(100 * MINUTE, lane(id, OWNER_BUILD));
+    }
+    k.step(101 * MINUTE, lane("fresh", rules::INTEGRATE));
+    let mut running = "holder".to_owned();
+    let mut line = Vec::new();
+    let mut now = rules::AGED_CHECK + MINUTE;
+    while line.len() < 8 {
+        let ended = Event::Finished {
+            id: running.clone(),
+            ok: true,
+        };
+        let next = started(&k.step(now, ended));
+        assert_eq!(next.len(), 1, "{next:?} after {line:?}");
+        running = next[0].to_string();
+        line.push(running.clone());
+        now += MINUTE;
+    }
+    assert_eq!(
+        line,
+        ["b1", "b2", "old-1", "b3", "b4", "old-2", "b5", "fresh"]
+    );
+}
+
+/// The turns stay inside `heavy`: for the Mac lock its old check goes before
+/// other lanes' agent checks, and after an owner build that came later.
+#[test]
+fn an_aged_heavy_check_does_not_take_the_mac_from_an_owner_build() {
+    let waiter = |lane: &str, id: &str, priority, enqueued: f64| shadow::Waiter {
+        lane: lane.into(),
+        id: id.into(),
+        label: id.into(),
+        priority,
+        class: "swift".into(),
+        enqueued,
+        started: false,
+        note: String::new(),
+    };
+    let turn = |peer: i32| {
+        let waiters = [
+            waiter("mac-xcode", "peer", peer, 0.0),
+            waiter("heavy", "old", 0, 10.0),
+        ];
+        shadow::mac_turn("h", &waiters, &[], None, 2, None, 8000.0)
+    };
+    assert_eq!(turn(OWNER_BUILD).as_deref(), Some("peer"));
+    assert_eq!(turn(0).as_deref(), Some("old"));
 }
 
 /// 21.12 01:18: two commands of `heavy` started together, as its policy allows;
@@ -988,7 +1056,7 @@ fn the_shadow_uses_the_lanes_own_capacity() {
         waiter("mac-xcode", "check", "swift", 264.0),
     ];
     let turn = |capacities: &[(&str, usize)]| {
-        shadow::mac_turn("h", &waiters, capacities, Some("mac-xcode"), None, 432.0)
+        shadow::mac_turn("h", &waiters, capacities, Some("mac-xcode"), 0, None, 432.0)
     };
     assert_eq!(turn(&[("heavy", 2)]).as_deref(), Some("swiftc"));
     assert_eq!(turn(&[("heavy", 1)]).as_deref(), Some("check"));

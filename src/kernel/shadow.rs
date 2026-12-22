@@ -32,14 +32,16 @@ fn held_outside(note: &str) -> bool {
 }
 
 /// Whom the kernel gives the free Mac lock of `host` among `waiters` (running
-/// commands of the Mac lanes included), with `capacities` of the lanes and
-/// `last_turn` the lane that had the previous turn (`mac.last-turn`) and
+/// commands of the Mac lanes included), with `capacities` of the lanes,
+/// `last_turn` the lane that had the previous turn (`mac.last-turn`),
+/// `heavy_builds` the owner builds since the last aged check of `heavy`, and
 /// `memory` of the host: percent free, and whether it swaps.
 pub fn mac_turn(
     host: &str,
     waiters: &[Waiter],
     capacities: &[(&str, usize)],
     last_turn: Option<&str>,
+    heavy_builds: u32,
     memory: Option<(u8, bool)>,
     now: f64,
 ) -> Option<String> {
@@ -85,6 +87,7 @@ pub fn mac_turn(
             .mac_last_turn
             .insert(host.to_owned(), lane.to_owned());
     }
+    kernel.heavy_builds.insert(host.to_owned(), heavy_builds);
     let mut ordered: Vec<&Waiter> = waiters.iter().collect();
     ordered.sort_by(|a, b| a.enqueued.total_cmp(&b.enqueued).then(a.id.cmp(&b.id)));
     for (seq, waiter) in ordered.into_iter().enumerate() {

@@ -549,6 +549,7 @@ fn days_1217_and_1218_nobody_starves() {
 /// within 10%, two above it but inside the spread of the lanes' own rules,
 /// where the first to poll takes the lock (mac-xcode p50 on 17.12: 62 min
 /// against 52, 5-95% of the runs 52 to 68; the other on 22.12, not kept here).
+/// The turns of `heavy` from 23.12 (`rules::heavy_turns`) left them as they were.
 /// A change of a number is a change of the order: compare the rules again.
 #[test]
 fn the_mac_lanes_wait_as_long_as_the_accepted_model() {

@@ -27,7 +27,8 @@ whose machine went), `Refuse` (expired, dependency failed), `Trim`, `Reclaim`.
 |---|---|---|
 | Priorities | release 50, merge-queue 40, owner-build 30, integrate 10, agent-check 0 | `lanes::PRIORITIES` |
 | Aging, pool work | +10 per 30 min, cap 39 | `sched::effective_priority` |
-| Aging, heavy agent checks | owner-build after 30 min | `lanes::rank` |
+| Aging, heavy agent checks | from 2 h one starts for every two owner builds of the lane | `lanes::order_after` |
+| Heavy agent checks and the Mac lock | from 30 min before other lanes' agent checks, never before an owner build | new (replay of 17.12) |
 | One Mac lock per machine | mac-xcode, mac-sim; heavy for swift/sim or `--exclusive` | `mac.admission` flock |
 | Fair Mac turn | the other lane's head goes first when this lane had the last turn and it waited 15 min, or it is older and waited 20 min | `yields_mac_lease`, PR #150 |
 | Cores | pool work starts only within a machine's cores, lane commands counted; a lane command on its own host does not wait for reserved cores (the lanes look at the measured load) | pool profiles, `heavy_headroom` |

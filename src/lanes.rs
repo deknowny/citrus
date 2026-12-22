@@ -844,7 +844,15 @@ fn kernel_pair_turn<'a>(
     let pair = peers
         .into_iter()
         .filter(|(lane, _)| TURN_LANES.contains(lane));
-    crate::kernel::shadow::mac_turn(&host(), &kernel_waiters(id, pair), &[], last_turn, None, at)
+    crate::kernel::shadow::mac_turn(
+        &host(),
+        &kernel_waiters(id, pair),
+        &[],
+        last_turn,
+        0,
+        None,
+        at,
+    )
 }
 
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
@@ -855,6 +863,7 @@ fn shadow_mac_turn(
     id: &str,
     peers: &[(&'static str, Entry)],
     last_turn: Option<&str>,
+    heavy_builds: u32,
     at: f64,
 ) {
     // What runs beside the waiters takes places of its lane.
@@ -876,8 +885,15 @@ fn shadow_mac_turn(
     let waiters = kernel_waiters(id, peers.iter().chain(&running));
     let memory =
         crate::admission::sample().map(|memory| (memory.pressure_free_percent, memory.swapping()));
-    let kernel =
-        crate::kernel::shadow::mac_turn(&host(), &waiters, &capacities, last_turn, memory, at);
+    let kernel = crate::kernel::shadow::mac_turn(
+        &host(),
+        &waiters,
+        &capacities,
+        last_turn,
+        heavy_builds,
+        memory,
+        at,
+    );
     // The rule that moves first, by itself: mac-sim against mac-xcode.
     let turn_agree = TURN_LANES
         .contains(&lane)
@@ -926,6 +942,7 @@ fn shadow_mac_turn(
         "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
         "saw": saw,
         "last_turn": last_turn,
+        "heavy_builds": heavy_builds,
     });
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
@@ -2436,6 +2453,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 )
             })
             .collect();
+        // For the shadow, before this start is counted.
+        let heavy_builds = if go { builds_since_aged() } else { 0 };
         if let Some(entry) = queue.find(&id) {
             entry.beat = at;
             entry.note = blocked.unwrap_or_default().into();
@@ -2453,7 +2472,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
         drop(queue);
         if go && needs_mac_lease {
-            shadow_mac_turn(request.lane, &id, &peers, last_turn.as_deref(), at);
+            shadow_mac_turn(
+                request.lane,
+                &id,
+                &peers,
+                last_turn.as_deref(),
+                heavy_builds,
+                at,
+            );
         }
         if go {
             _mac_guard = guard;
@@ -4193,6 +4219,10 @@ mod tests {
                 "b1", "b2", "old1", "b3", "b4", "old2", "b5", "old3", "fresh"
             ]
         );
+        let mut all = entries.clone();
+        all.push(entry("merge", MERGE_QUEUE, 8600.0, false));
+        all.push(entry("release", RELEASE, 8700.0, false));
+        all.push(entry("integrate", 10, 8800.0, false));
         let mut builds = 0;
         let mut started = Vec::new();
         while !entries.is_empty() {
@@ -4203,6 +4233,29 @@ mod tests {
             started.push(next);
         }
         assert_eq!(started, shown);
+        // The kernel gives the same line and the same count.
+        for at in [7199.0, 7200.0, 7202.0, 9000.0, 15_200.0] {
+            for builds in 0..=2 {
+                let line: Vec<&str> = order_after("heavy", &all, at, builds)
+                    .into_iter()
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                let mut arrival: Vec<&Entry> = all.iter().collect();
+                arrival.sort_by(|a, b| a.enqueued.total_cmp(&b.enqueued));
+                let waiting = arrival
+                    .into_iter()
+                    .map(|entry| (entry.id.as_str(), entry.priority, aged("heavy", entry, at)))
+                    .collect();
+                assert_eq!(crate::kernel::rules::heavy_turns(waiting, builds), line);
+                for entry in &all {
+                    let old = aged("heavy", entry, at);
+                    assert_eq!(
+                        crate::kernel::rules::builds_after(entry.priority, old, builds),
+                        turn_after("heavy", entry, at, builds).unwrap_or(builds)
+                    );
+                }
+            }
+        }
         assert_eq!(
             turn_after("mac-xcode", &entry("x", 0, 0.0, false), at, 1),
             None

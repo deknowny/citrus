@@ -33,8 +33,16 @@ pub const MAC_TURN_WAIT: Ms = 15 * MINUTE;
 pub const MAC_OLDER_WAIT: Ms = 20 * MINUTE;
 /// Pool work gains one level per this wait (`sched::AGING_SECONDS`).
 pub const AGING: Ms = 30 * MINUTE;
-/// heavy-lane agent checks rank as owner builds after this wait (`lanes::rank`).
-pub const HEAVY_AGING: Ms = 30 * MINUTE;
+/// A `heavy` agent check that waited this long takes turns with the owner
+/// builds of its lane (`lanes::AGED_CHECK`, owner's lead 23.12).
+pub const AGED_CHECK: Ms = 120 * MINUTE;
+/// Owner builds that start between two aged checks (`lanes`).
+pub const BUILDS_PER_AGED_CHECK: u32 = 2;
+/// From this wait a `heavy` agent check goes for the Mac lock before the agent
+/// checks of other lanes, never before an owner build. mac-sim and mac-xcode
+/// take turns with each other; without this a swift command of `heavy` stood
+/// behind both (replay of 17.12: four hours, and turned away).
+pub const HEAVY_LOCK_WAIT: Ms = 30 * MINUTE;
 /// Battery policy of the borrowed MacBook (owner, hub 23309; claude-macbook-
 /// battery-levels): the charge sets the budget, adapter or not. At or above
 /// `FULL` the full budget; below it one command at a time and no heavy work
@@ -143,14 +151,69 @@ pub fn rank(config: &Config, task: &Task, now: Ms) -> i32 {
         let aged = priority + 10 * (waited.max(0) / AGING) as i32;
         return aged.min((MERGE_QUEUE - 1).max(priority));
     }
-    if task.work.lane == "heavy" && priority <= INTEGRATE && waited >= HEAVY_AGING {
-        return OWNER_BUILD;
+    if task.work.lane == "heavy" && priority <= INTEGRATE && waited >= HEAVY_LOCK_WAIT {
+        return OWNER_BUILD - 1;
     }
     priority
 }
 
-/// Waiters in the order they are offered a place.
-pub fn order(config: &Config, tasks: &BTreeMap<Id, Task>, now: Ms) -> Vec<Id> {
+/// Whether `task` is an old agent check that takes turns with owner builds.
+pub fn aged_check(task: &Task, now: Ms) -> bool {
+    task.work.lane == "heavy"
+        && task.work.priority <= INTEGRATE
+        && now - task.enqueued >= AGED_CHECK
+}
+
+/// The start order of the `heavy` lane once `builds` owner builds started after
+/// the last aged check (`lanes::order_after`): merge and release work, then
+/// owner builds with an aged check after every two, then the other aged checks,
+/// then the rest. `waiting` is (who, priority, aged) in order of arrival.
+pub fn heavy_turns<T>(waiting: Vec<(T, i32, bool)>, mut builds: u32) -> Vec<T> {
+    let (old, mut rest): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|(_, _, aged)| *aged);
+    rest.sort_by_key(|(_, priority, _)| -priority);
+    let mut old = old.into_iter().map(|(who, ..)| who);
+    let mut order = Vec::new();
+    let mut fresh = Vec::new();
+    for (who, priority, _) in rest {
+        if priority < OWNER_BUILD {
+            fresh.push(who);
+            continue;
+        }
+        if priority == OWNER_BUILD {
+            if builds >= BUILDS_PER_AGED_CHECK {
+                order.extend(old.next());
+                builds = 0;
+            }
+            builds += 1;
+        }
+        order.push(who);
+    }
+    order.extend(old);
+    order.extend(fresh);
+    order
+}
+
+/// The count of [`heavy_turns`] after a `heavy` command started.
+pub fn builds_after(priority: i32, aged: bool, builds: u32) -> u32 {
+    if aged {
+        0
+    } else if priority == OWNER_BUILD {
+        builds.saturating_add(1).min(BUILDS_PER_AGED_CHECK)
+    } else {
+        builds
+    }
+}
+
+/// Waiters in the order they are offered a place, each with the rank it
+/// competes with. The turns of `heavy` change who takes which of the lane's
+/// places in this order; the rank stays with the place, so they do not reach
+/// the other lanes. `heavy_builds` counts per host ([`heavy_turns`]).
+pub fn order(
+    config: &Config,
+    tasks: &BTreeMap<Id, Task>,
+    heavy_builds: &BTreeMap<String, u32>,
+    now: Ms,
+) -> Vec<(Id, i32)> {
     let mut waiting: Vec<(&Task, i32)> = tasks
         .values()
         .filter(|task| task.waiting())
@@ -161,9 +224,31 @@ pub fn order(config: &Config, tasks: &BTreeMap<Id, Task>, now: Ms) -> Vec<Id> {
             .then(left.enqueued.cmp(&right.enqueued))
             .then(left.seq.cmp(&right.seq))
     });
+    let mut places: BTreeMap<Option<&str>, Vec<usize>> = BTreeMap::new();
+    for (place, (task, _)) in waiting.iter().enumerate() {
+        if task.work.lane == "heavy" {
+            let host = task.work.host.as_deref();
+            places.entry(host).or_default().push(place);
+        }
+    }
+    for (host, places) in places {
+        let mut lane: Vec<&Task> = places.iter().map(|place| waiting[*place].0).collect();
+        lane.sort_by_key(|task| (task.enqueued, task.seq));
+        let lane = lane
+            .into_iter()
+            .map(|task| (task, task.work.priority, aged_check(task, now)))
+            .collect();
+        let builds = host.and_then(|host| heavy_builds.get(host)).copied();
+        for (place, task) in places
+            .into_iter()
+            .zip(heavy_turns(lane, builds.unwrap_or(0)))
+        {
+            waiting[place].0 = task;
+        }
+    }
     waiting
         .into_iter()
-        .map(|(task, _)| task.work.id.clone())
+        .map(|(task, rank)| (task.work.id.clone(), rank))
         .collect()
 }
 

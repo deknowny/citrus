@@ -399,6 +399,9 @@ pub struct Kernel {
     /// The Mac lane that took the last Mac turn, per machine (was the file
     /// `mac.last-turn`).
     pub mac_last_turn: BTreeMap<String, String>,
+    /// Owner builds `heavy` started since its last aged check, per host
+    /// (`heavy.builds-since-aged`).
+    pub heavy_builds: BTreeMap<String, u32>,
     /// Machines told to trim and not yet back above the norm.
     trimming: BTreeSet<String>,
     pub agents: BTreeSet<String>,
@@ -419,6 +422,7 @@ impl Kernel {
             machines: BTreeMap::new(),
             tasks: BTreeMap::new(),
             mac_last_turn: BTreeMap::new(),
+            heavy_builds: BTreeMap::new(),
             trimming: BTreeSet::new(),
             agents: BTreeSet::new(),
             known: BTreeMap::new(),
@@ -1147,7 +1151,10 @@ impl Kernel {
 
     fn place(&mut self, out: &mut Vec<Decision>) {
         let now = self.now;
-        let order = rules::order(&self.config, &self.tasks, now);
+        let (order, ranks): (Vec<Id>, Vec<i32>) =
+            rules::order(&self.config, &self.tasks, &self.heavy_builds, now)
+                .into_iter()
+                .unzip();
         let mut usage = rules::Usage::of(self);
         // Mac locks reserved by a blocked head: machine -> its rank.
         let mut reserved: BTreeMap<String, i32> = BTreeMap::new();
@@ -1155,12 +1162,11 @@ impl Kernel {
         let mut lane_blocked: BTreeSet<(String, String)> = BTreeSet::new();
         let mut skipped: BTreeSet<Id> = BTreeSet::new();
         let mut why: BTreeMap<Id, String> = BTreeMap::new();
-        for id in &order {
+        for (id, &rank) in order.iter().zip(&ranks) {
             if skipped.contains(id) {
                 continue;
             }
             let task = &self.tasks[id];
-            let rank = rules::rank(&self.config, task, now);
             let lane = self.config.lane(&task.work.lane);
             if let Some(reason) = rules::held_back(task, &self.tasks, now) {
                 why.insert(id.clone(), reason);
@@ -1218,6 +1224,17 @@ impl Kernel {
                     if self.config.lane(&task.work.lane).mac_lock == MacLock::Always {
                         self.mac_last_turn
                             .insert(placement.machine.clone(), task.work.lane.clone());
+                    }
+                    // A command that left for another machine took no turn here.
+                    if task.work.lane == "heavy"
+                        && task.work.host.as_ref() == Some(&placement.machine)
+                    {
+                        let aged = rules::aged_check(task, now);
+                        let builds = self
+                            .heavy_builds
+                            .entry(placement.machine.clone())
+                            .or_default();
+                        *builds = rules::builds_after(task.work.priority, aged, *builds);
                     }
                     for member in &batch {
                         skipped.insert(member.clone());
