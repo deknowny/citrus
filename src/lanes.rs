@@ -270,7 +270,14 @@ pub fn sync_policy(lanes: &[Policy]) {
     let path = root().join("policy.json");
     let mut known = policies();
     for lane in lanes {
-        known.insert(lane.name.clone(), lane.clone());
+        let mut lane = lane.clone();
+        // The file is shared by every checkout: one that is weeks behind must
+        // not bring back a limit that was raised since (22.12: 9000 s over
+        // 14400 s under a running iOS build). To lower a limit, edit the file.
+        if let Some(before) = known.get(&lane.name) {
+            lane.ttl = longer_limit(before.ttl, lane.ttl);
+        }
+        known.insert(lane.name.clone(), lane);
     }
     known.remove("heavy");
     let Ok(text) = serde_json::to_string_pretty(&known) else {
@@ -1115,6 +1122,16 @@ fn shown_start(started: f64, at: f64, ttl: u64) -> f64 {
     } else {
         started.max(at - ttl as f64)
     }
+}
+
+/// The longer of two limits; 0 is none.
+fn longer_limit(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { a.max(b) }
+}
+
+/// The shorter of two limits; 0 is none.
+fn shorter_limit(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { a.max(b) } else { a.min(b) }
 }
 
 /// Someone more urgent waits in a Mac lane.
@@ -2348,7 +2365,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             last_beat = std::time::Instant::now();
             if let Ok(mut queue) = Queue::open(request.lane) {
                 let at = now();
-                let shown = shown_start(started, at, policy.ttl);
+                // An older checkout may have put its own shorter limit into the
+                // shared policy meanwhile: others judge by that one.
+                let judged = shorter_limit(policy.ttl, crate::lanes::policy(request.lane).ttl);
+                let shown = shown_start(started, at, judged);
                 // The whole entry, not only its beat: an older Citrus build of
                 // another checkout drops the fields it does not know whenever
                 // it looks at the lane (22.12: `perf` went that way, and the
@@ -3445,6 +3465,12 @@ mod tests {
         assert_eq!(shown_start(100.0, 9000.0, 3600), 5400.0);
         assert_eq!(shown_start(100.0, 9000.0, 0), 100.0);
         assert!(9000.0 - shown_start(100.0, 9000.0, 3600) < 3600.0 + STALE);
+        assert_eq!(longer_limit(14400, 9000), 14400);
+        assert_eq!(longer_limit(9000, 14400), 14400);
+        assert_eq!(longer_limit(9000, 0), 0);
+        assert_eq!(shorter_limit(14400, 9000), 9000);
+        assert_eq!(shorter_limit(0, 9000), 9000);
+        assert_eq!(shorter_limit(0, 0), 0);
     }
 
     #[test]
