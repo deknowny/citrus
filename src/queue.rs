@@ -777,7 +777,7 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
                 .iter()
                 .map(|entry| is_light(context, entry))
                 .collect();
-            crate::sched::weight_turn(&light, last_batch(context))
+            crate::sched::weight_turn(&light, last_batch(context, queued))
         };
         let keys: Vec<crate::sched::Queued> =
             turn.iter().map(|index| keys[*index].clone()).collect();
@@ -791,7 +791,7 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
 
 /// The weight of the batch checked last, from the entries' runs: run ids sort by time, and a
 /// processor that took over (another build) reads the same answer.
-fn last_batch(context: &Context) -> Option<crate::sched::LastBatch> {
+fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::LastBatch> {
     let recent = context.store.queue_recent(now() as i64 - 86_400).ok()?;
     let last = recent
         .iter()
@@ -799,7 +799,9 @@ fn last_batch(context: &Context) -> Option<crate::sched::LastBatch> {
         .max_by(|a, b| a.run.cmp(&b.run))?;
     Some(crate::sched::LastBatch {
         light: is_light(context, last),
-        interrupted: last.state == "queued",
+        interrupted: (0..queued.len())
+            .filter(|index| queued[*index].run == last.run)
+            .collect(),
     })
 }
 

@@ -613,20 +613,21 @@ pub fn pick_batch(queued: &[Queued], cap: usize) -> Vec<usize> {
 pub const LIGHT_SECONDS: i64 = 180;
 
 /// What the merge queue checked last.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LastBatch {
     pub light: bool,
-    /// It waits again without a verdict (its processor stopped).
-    pub interrupted: bool,
+    /// Its entries that wait again without a verdict (its processor stopped).
+    pub interrupted: Vec<usize>,
 }
 
 /// Which waiting entries the next batch is picked from (`light[i]`: entry i needs only quick
 /// checks). Light entries do not wait for the builds of heavy ones: they go first and among
 /// themselves, then a heavy batch has its turn, so neither side starves. An interrupted batch
-/// keeps its turn. 22.12: 50 light PRs waited 39 minutes (p90 six hours) for 3 minutes of checks.
+/// goes on with the same entries: what it proved may have changed their weight meanwhile.
+/// 22.12: 50 light PRs waited 39 minutes (p90 six hours) for 3 minutes of checks.
 pub fn weight_turn(light: &[bool], last: Option<LastBatch>) -> Vec<usize> {
     let turn = match last {
-        Some(last) if last.interrupted => last.light,
+        Some(last) if !last.interrupted.is_empty() => return last.interrupted,
         Some(last) => !last.light,
         None => true,
     };
@@ -682,17 +683,23 @@ mod tests {
 
     #[test]
     fn light_entries_go_first_and_then_heavy_ones_have_their_turn() {
-        let last = |light, interrupted| Some(LastBatch { light, interrupted });
+        let stopped = |light, interrupted: &[usize]| {
+            Some(LastBatch {
+                light,
+                interrupted: interrupted.to_vec(),
+            })
+        };
+        let last = |light| stopped(light, &[]);
         let mixed = [false, true, false, true];
         assert_eq!(weight_turn(&mixed, None), [1, 3]);
-        assert_eq!(weight_turn(&mixed, last(false, false)), [1, 3]);
-        assert_eq!(weight_turn(&mixed, last(true, false)), [0, 2]);
-        // A stopped processor resumes the batch it was checking.
-        assert_eq!(weight_turn(&mixed, last(false, true)), [0, 2]);
-        assert_eq!(weight_turn(&mixed, last(true, true)), [1, 3]);
+        assert_eq!(weight_turn(&mixed, last(false)), [1, 3]);
+        assert_eq!(weight_turn(&mixed, last(true)), [0, 2]);
+        // A stopped processor resumes the batch it was checking, whatever its entries weigh now.
+        assert_eq!(weight_turn(&mixed, stopped(false, &[0, 1])), [0, 1]);
+        assert_eq!(weight_turn(&mixed, stopped(true, &[0, 1])), [0, 1]);
         // Nothing of that weight waits: whoever does.
         assert_eq!(weight_turn(&[false, false], None), [0, 1]);
-        assert_eq!(weight_turn(&[true, true], last(true, false)), [0, 1]);
+        assert_eq!(weight_turn(&[true, true], last(true)), [0, 1]);
         assert!(weight_turn(&[], None).is_empty());
     }
 
