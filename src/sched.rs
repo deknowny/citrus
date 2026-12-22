@@ -35,7 +35,7 @@ pub const AGED_CAP: i32 = MERGE_QUEUE - 1;
 pub const LANE_WAIT_LIMIT_SECONDS: f64 = 4.0 * 3600.0;
 /// The heavy lane's time limit when the project sets none (seconds).
 pub const HEAVY_TTL_SECONDS: u64 = 3600;
-/// A release build's limit in the heavy lane: a slow Mac must not throw away an
+/// A release or merge-queue command's limit in the heavy lane: a slow Mac must not throw away an
 /// almost finished build (21.12: `garvis-backend` was stopped at minute 60).
 pub const RELEASE_TTL_SECONDS: u64 = 2 * HEAVY_TTL_SECONDS;
 /// While a release builds on this Mac nothing heavy starts beside it, at most

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A `merge-queue` command in `heavy` may run two hours, like a release (a cold
+  Android bundle needs more than one). Other commands sweeping the lane keep
+  that limit too: they ended any command, a release included, at minute 62.
 - An old check in `heavy` takes turns with owner builds (23.12): from two hours
   of waiting, one such check starts for every two owner builds. It was half an
   hour, after which every old check went before every owner build.
