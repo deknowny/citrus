@@ -8571,3 +8571,149 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
     assert!(other.wait().unwrap().success());
     assert!(marker.exists());
 }
+
+/// GitHub for the PR queue: `gh api` over a bare repository, and an ssh that
+/// reaches the same repository under a github.com address.
+fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: String| {
+        let path = dir.path().join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let repo = origin.display();
+    let state = dir.path().display().to_string();
+    script(
+        "gh",
+        format!(
+            r#"#!/bin/sh
+g() {{ git -C '{repo}' -c user.name=t -c user.email=t@t "$@"; }}
+end=$4
+n=$(echo "$end" | sed -n 's|.*/pulls/\([0-9]*\).*|\1|p')
+case "$end" in
+*/merge)
+  head=$(g rev-parse "refs/pull/$n/head")
+  tree=$(g merge-tree --write-tree main "$head") || exit 1
+  sha=$(g commit-tree "$tree" -p main -p "$head" -m "PR $n")
+  g update-ref refs/heads/main "$sha"
+  echo "$sha" > "{state}/merged-$n"
+  echo "{{\"merged\":true,\"sha\":\"$sha\"}}" ;;
+*/pulls/*)
+  merged=false; sha=null; state=open
+  if test -f "{state}/merged-$n"; then
+    merged=true; state=closed; sha="\"$(cat "{state}/merged-$n")\""
+  fi
+  r='{{"full_name":"o/r"}}'
+  echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(g rev-parse main)\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
+*/git/commits/*)
+  c=${{end##*/}}
+  echo "{{\"tree\":{{\"sha\":\"$(g rev-parse "$c^{{tree}}")\"}},\"parents\":[{{\"sha\":\"$(g rev-parse "$c^1")\"}}]}}" ;;
+*) echo '{{}}' ;;
+esac
+"#
+        ),
+    );
+    let ssh = script(
+        "ssh-here",
+        format!(
+            r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+git-upload-pack*) exec git upload-pack '{repo}' ;;
+git-receive-pack*) exec git receive-pack '{repo}' ;;
+esac
+exit 1
+"#
+        ),
+    );
+    let env = vec![
+        (
+            "PATH",
+            format!("{state}:{}", std::env::var("PATH").unwrap_or_default()),
+        ),
+        ("GIT_SSH_COMMAND", ssh.display().to_string()),
+        ("GIT_SSH_VARIANT", "ssh".to_owned()),
+    ];
+    (dir, env)
+}
+
+/// 22.12: PRs landed one at a time, each with a check of its own, and the
+/// queue was twelve hours long.
+#[test]
+fn waiting_pull_requests_are_checked_once_together_and_a_red_one_is_found() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("check")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "test ! -e src/red.txt")?;
+    Ok(())
+}
+"#,
+    );
+    let origin = with_origin(&project);
+    let (_github, env) = fake_github(&origin);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let queue_dir = tempfile::tempdir().unwrap();
+    let pull = |number: u32, path: &str| {
+        let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+        let pushed = Command::new("git")
+            .args(["push", "-q", origin.to_str().unwrap()])
+            .arg(format!("HEAD:refs/pull/{number}/head"))
+            .current_dir(&tree)
+            .status()
+            .unwrap();
+        assert!(pushed.success());
+    };
+    for (number, path) in [
+        (1, "src/one.txt"),
+        (2, "src/two.txt"),
+        (3, "src/three.txt"),
+        (4, "src/four.txt"),
+        (5, "src/red.txt"),
+    ] {
+        pull(number, path);
+    }
+    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
+    let land = |numbers: &[u32]| -> Vec<Value> {
+        let ids: Vec<String> = numbers
+            .iter()
+            .map(|number| {
+                let (added, code) = at(&["queue", "add", "--pr", &number.to_string()]);
+                assert_eq!(code, 0, "{added}");
+                added["queue"]["id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        ids.iter()
+            .map(|id| at(&["queue", "wait", id]).0["queue"].clone())
+            .collect()
+    };
+
+    let green = land(&[1, 2, 3]);
+    for entry in &green {
+        assert_eq!(entry["state"], "merged", "{entry}");
+        assert_eq!(entry["run"], green[0]["run"], "one check for the batch");
+        assert_eq!(entry["merged"], green[2]["merged"]);
+        assert!(
+            entry["note"].as_str().unwrap().contains("with 3 PRs"),
+            "{entry}"
+        );
+    }
+
+    let mixed = land(&[4, 5]);
+    assert_eq!(mixed[0]["state"], "merged", "{}", mixed[0]);
+    assert_eq!(mixed[1]["state"], "failed", "{}", mixed[1]);
+    let files = Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "main", "src"])
+        .current_dir(&origin)
+        .output()
+        .unwrap();
+    let files = String::from_utf8_lossy(&files.stdout).into_owned();
+    for path in ["one", "two", "three", "four"] {
+        assert!(files.contains(&format!("src/{path}.txt")), "{files}");
+    }
+    assert!(!files.contains("red"), "{files}");
+}

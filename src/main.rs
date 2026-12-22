@@ -4134,7 +4134,7 @@ fn queue_command(
                 if let Some(tracked) = &tracked {
                     ensure_open(tracked)?;
                 }
-                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry)?;
+                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry, solo)?;
                 // The task named, else the open tasks of the issues the PR closes.
                 let mut linked = Vec::new();
                 match tracked {

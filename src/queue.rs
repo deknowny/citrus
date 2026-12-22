@@ -428,6 +428,7 @@ pub fn add_pr(
     number: u64,
     releases: &str,
     retry: bool,
+    solo: bool,
 ) -> Result<(QueueEntry, bool, Vec<String>)> {
     let admitted = github::admission(context, number)?;
     let (entry, inserted) = enqueue(
@@ -438,7 +439,7 @@ pub fn add_pr(
         admitted.base,
         releases,
         retry,
-        false,
+        solo,
     )?;
     Ok((entry, inserted, admitted.closes))
 }
@@ -641,28 +642,12 @@ pub fn work(context: &Context) -> Result<()> {
     loop {
         let releasing = advance_releases(context)?;
         let queued = context.store.queue_in(&["queued"])?;
-        let Some(first) = queued.first() else {
+        let Some((base, batch)) = pick_batch(context, &queued) else {
             if releasing {
                 std::thread::sleep(Duration::from_secs(15));
                 continue;
             }
             break;
-        };
-        if first.base.starts_with(github::BASE_PREFIX) {
-            if let Err(error) = github::land(context, first) {
-                log(&format!("{} PR queue: {error:#}", first.id));
-                context.store.queue_move(
-                    &first.id,
-                    &["queued", "checking"],
-                    "failed",
-                    &error.to_string(),
-                )?;
-            }
-            publish_pr_status(context, first);
-            continue;
-        }
-        let Some((base, batch)) = pick_batch(context, &queued) else {
-            continue;
         };
         // The next batch goes with the Citrus its base pins, whoever started
         // this processor: a waiter on an older build (14.12: three times in
@@ -671,6 +656,10 @@ pub fn work(context: &Context) -> Result<()> {
             drop(_lock);
             prebuild_cancel(None);
             return hand_over(&pin, &binary);
+        }
+        if base.starts_with(github::BASE_PREFIX) {
+            github::land_all(context, &batch);
+            continue;
         }
         if let Err(error) = land(context, &base, batch.clone(), true) {
             let text = format!("{error:#}");
@@ -711,14 +700,18 @@ pub fn work(context: &Context) -> Result<()> {
 
 /// The build `base` pins (`.citrus/pin` at its fetched tip) when this
 /// processor is another build, prepared on this machine. `None`: run on
-/// (same build, no pin, `CITRUS_NO_PIN`, a GitHub PR base, a handover to
+/// (same build, no pin, `CITRUS_NO_PIN`, a handover to
 /// this pin already tried, or the build could not be prepared).
 fn base_pinned_build(context: &Context, base: &str) -> Option<(String, PathBuf)> {
-    if base.starts_with(github::BASE_PREFIX)
-        || std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty())
-    {
+    if std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty()) {
         return None;
     }
+    // PRs queue one after another for days: without this the processor would
+    // never take up a new pin.
+    let pr_base = base
+        .strip_prefix(github::BASE_PREFIX)
+        .map(|branch| format!("origin/{branch}"));
+    let base = pr_base.as_deref().unwrap_or(base);
     let (remote, branch) = crate::integrate::split_base(context, base);
     if let Some(remote) = remote {
         let _ = git_in(&context.repo.root, &["fetch", "--quiet", &remote, &branch]);
