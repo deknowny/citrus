@@ -2306,7 +2306,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     command,
                 }),
                 None if command.is_empty() => quiet::status(json).map(|()| 0),
-                None => bail!("say for how long: citrus quiet <minutes> -- <command>"),
+                None => anyhow::bail!("say for how long: citrus quiet <minutes> -- <command>"),
             };
         }
         Some(Command::Batch {
