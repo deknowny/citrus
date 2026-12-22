@@ -1160,6 +1160,10 @@ impl Kernel {
         let mut reserved: BTreeMap<String, i32> = BTreeMap::new();
         // Lanes whose head waits (per machine): no one behind it starts.
         let mut lane_blocked: BTreeSet<(String, String)> = BTreeSet::new();
+        // Lanes whose head waits for the Mac lock alone: no one behind it who
+        // needs the lock starts.
+        let mut lock_blocked: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut kept: BTreeSet<(String, String)> = BTreeSet::new();
         let mut skipped: BTreeSet<Id> = BTreeSet::new();
         let mut why: BTreeMap<Id, String> = BTreeMap::new();
         for (id, &rank) in order.iter().zip(&ranks) {
@@ -1176,8 +1180,14 @@ impl Kernel {
             // Behind a waiting head of its lane a command keeps its place on
             // its host; one that may move tries the other machines only.
             let mut elsewhere = None;
+            let behind = |host: &String| {
+                let key = (task.work.lane.clone(), host.clone());
+                lane_blocked.contains(&key)
+                    || lock_blocked.contains(&key)
+                        && rules::needs_mac_lock(&self.config, &task.work)
+            };
             if let Some(host) = &task.work.host
-                && lane_blocked.contains(&(task.work.lane.clone(), host.clone()))
+                && behind(host)
             {
                 if !task.work.offload {
                     why.insert(id.clone(), "behind the lane's head".into());
@@ -1248,7 +1258,17 @@ impl Kernel {
                             *slot = (*slot).max(rank);
                         }
                     }
-                    rules::block_lane(&lane, task, &mut lane_blocked);
+                    if rules::waits_for_mac_lock(&lane, task, &blocker)
+                        && let Some(host) = &task.work.host
+                    {
+                        let key = (task.work.lane.clone(), host.clone());
+                        if rules::keeps_place(&lane, task, now) && kept.insert(key.clone()) {
+                            usage.keep_place(host, &task.work.lane);
+                        }
+                        lock_blocked.insert(key);
+                    } else {
+                        rules::block_lane(&lane, task, &mut lane_blocked);
+                    }
                     why.insert(id.clone(), blocker.reason);
                 }
             }

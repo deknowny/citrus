@@ -855,6 +855,46 @@ fn kernel_pair_turn<'a>(
     )
 }
 
+/// Why the kernel may name `pick` for the Mac lock where the lanes started
+/// `id`, when the reason is known. `first-to-poll`: no rule of the lanes
+/// decides between the two, so the first to look takes the lock.
+/// `heavy-lock-wait`: the kernel's own rule (`rules::HEAVY_LOCK_WAIT`).
+fn known_difference(
+    id: &str,
+    pick: Option<&str>,
+    peers: &[(&'static str, Entry)],
+    last_turn: Option<&str>,
+    at: f64,
+) -> Option<&'static str> {
+    let find = |want: &str| peers.iter().find(|(_, entry)| entry.id == want);
+    let (lane, entry) = find(id)?;
+    let (pick_lane, pick) = find(pick?)?;
+    if lane == pick_lane {
+        return None;
+    }
+    let lock_wait = crate::kernel::rules::HEAVY_LOCK_WAIT as f64 / 1000.0;
+    if *pick_lane == "heavy"
+        && pick.priority <= 10
+        && entry.priority < OWNER_BUILD
+        && at - pick.enqueued >= lock_wait
+    {
+        return Some("heavy-lock-wait");
+    }
+    let yields = |lane: &str, entry: &Entry, other: &str| {
+        let others = peers
+            .iter()
+            .filter(|(peer, _)| *peer == other)
+            .map(|(_, peer)| peer);
+        yields_mac_lease(entry, others, at, last_turn.map(|last| last == lane))
+    };
+    let undecided = if TURN_LANES.contains(lane) && TURN_LANES.contains(pick_lane) {
+        !yields(lane, entry, pick_lane) && !yields(pick_lane, pick, lane)
+    } else {
+        entry.priority == pick.priority
+    };
+    undecided.then_some("first-to-poll")
+}
+
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
 /// takes the free Mac lock, ask the kernel whom it would have given the lock
 /// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
@@ -895,9 +935,13 @@ fn shadow_mac_turn(
         at,
     );
     // The rule that moves first, by itself: mac-sim against mac-xcode.
-    let turn_agree = TURN_LANES
+    let turn = TURN_LANES
         .contains(&lane)
-        .then(|| kernel_pair_turn(id, peers, last_turn, at).as_deref() == Some(id));
+        .then(|| kernel_pair_turn(id, peers, last_turn, at));
+    let turn_agree = turn.as_ref().map(|turn| turn.as_deref() == Some(id));
+    let turn_known = turn
+        .flatten()
+        .and_then(|pick| known_difference(id, Some(&pick), peers, last_turn, at));
     let label_of = |want: &str| {
         peers
             .iter()
@@ -937,7 +981,9 @@ fn shadow_mac_turn(
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
         "agree": agree,
+        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at),
         "turn_agree": turn_agree,
+        "turn_known": turn_known,
         "kernel_turn": kernel_turn(),
         "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
         "saw": saw,
@@ -972,15 +1018,32 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
             .filter(|line| line["turn_agree"] == serde_json::Value::Bool(agree))
             .count()
     };
+    // Differences whose reason is known, by reason ([`known_difference`]).
+    let known = |agree: &str, reason: &str| {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for line in &lines {
+            if line[agree] == serde_json::Value::Bool(false)
+                && let Some(reason) = line[reason].as_str()
+            {
+                *counts.entry(reason).or_default() += 1;
+            }
+        }
+        counts
+    };
+    let (known, turn_known) = (known("agree", "known"), known("turn_agree", "turn_known"));
     serde_json::json!({
         "mac_turn": {
             "decided_by": if kernel_turn() { "kernel" } else { "lanes" },
             "agree": turn(true),
             "differ": turn(false),
+            "known": turn_known,
+            "unexplained": turn(false) - turn_known.values().sum::<usize>(),
         },
         "turns": lines.len(),
         "agree": lines.len() - differ.len(),
         "differ": differ.len(),
+        "known": known,
+        "unexplained": differ.len() - known.values().sum::<usize>(),
         "last_differences": differ.iter().rev().take(10).collect::<Vec<_>>(),
     })
 }
@@ -4153,16 +4216,36 @@ mod tests {
                         let turn = turn.expect("a ready waiter gets the free Mac");
                         // Where neither yields, the first to poll the lock wins
                         // in the lanes; the kernel names the one that came first.
+                        let other = if turn == "sim" { "xcode" } else { "sim" };
+                        let known = known_difference(other, Some(&turn), &peers, last, at);
                         if sim_yields != xcode_yields {
                             decided += 1;
                             let lanes = if sim_yields { "xcode" } else { "sim" };
                             assert_eq!(turn, lanes, "{peers:?} last={last:?}");
+                            assert_eq!(known, None, "{peers:?} last={last:?}");
+                        } else {
+                            assert_eq!(known, Some("first-to-poll"), "{peers:?}");
                         }
                     }
                 }
             }
         }
         assert!(decided > 300, "{decided}");
+    }
+
+    #[test]
+    fn the_kernels_own_rule_for_an_old_heavy_command_is_a_known_difference() {
+        let known = |waited: f64, priority| {
+            let peers = [
+                ("heavy", entry("old", 0, 9000.0 - waited, false)),
+                ("mac-sim", entry("sim", priority, 8990.0, false)),
+            ];
+            known_difference("sim", Some("old"), &peers, None, 9000.0)
+        };
+        assert_eq!(known(1800.0, 0), Some("heavy-lock-wait"));
+        assert_eq!(known(1799.0, 0), Some("first-to-poll"));
+        // The kernel naming it before an owner build has no known reason.
+        assert_eq!(known(1800.0, OWNER_BUILD), None);
     }
 
     #[test]

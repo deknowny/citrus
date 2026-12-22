@@ -969,6 +969,44 @@ fn a_waiter_behind_a_full_lane_does_not_keep_the_mac() {
     assert_eq!(turn(&waiters, 2).as_deref(), Some("calls"));
 }
 
+/// 22.12: a `swift test` of `heavy` waited for the Xcode build, and fourteen
+/// commands stood behind it with both places of the lane empty.
+#[test]
+fn a_waiter_for_the_mac_lock_holds_back_only_those_who_need_it() {
+    let mut k = kernel();
+    k.config.lanes.get_mut("heavy").unwrap().capacity = 2;
+    let submit = |id: &str, lane: &str, class: &str| Event::Submit(work(id, lane, class, 0));
+    let ends = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    k.step(0, submit("xcode", "mac-xcode", "swift"));
+    assert!(started(&k.step(1, submit("swift-test", "heavy", "swift"))).is_empty());
+    assert!(started(&k.step(2, submit("swiftc", "heavy", "swift"))).is_empty());
+    assert_eq!(
+        started(&k.step(3, submit("cargo-1", "heavy", "cargo"))),
+        ["cargo-1"]
+    );
+    assert_eq!(
+        started(&k.step(4, submit("cargo-2", "heavy", "cargo"))),
+        ["cargo-2"]
+    );
+    for minute in 1..=20 {
+        for id in ["xcode", "cargo-1", "cargo-2"] {
+            k.step(minute * MINUTE, Event::Beat { id: id.into() });
+        }
+    }
+    // After twenty minutes one place stays free for it.
+    let at = rules::LOCK_WAIT_KEEPS_PLACE + MINUTE;
+    assert!(started(&k.step(at, submit("cargo-3", "heavy", "cargo"))).is_empty());
+    assert!(started(&k.step(at, ends("cargo-1"))).is_empty());
+    // The lock frees, and the place is there.
+    assert_eq!(started(&k.step(at, ends("xcode"))), ["swift-test"]);
+    // `swiftc` waits for the lock now and keeps no second place in a full lane.
+    assert_eq!(started(&k.step(at, ends("swift-test"))), ["swiftc"]);
+    assert_eq!(started(&k.step(at, ends("cargo-2"))), ["cargo-3"]);
+}
+
 /// 23.12: every check older than half an hour went before every owner build of
 /// `heavy`. From two hours one of them goes for every two builds.
 #[test]

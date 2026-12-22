@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The scheduling kernel follows the two `heavy` rules below. It differs from the
+  lanes in one: from 30 minutes of waiting its `heavy` agent check goes for the
+  Mac lock before the agent checks of other lanes, never before an owner build;
+  the lanes give the lock to the first that looks. This order exists only in the
+  kernel and its shadow. `citrus lane shadow` counts such differences as
+  `heavy-lock-wait`, those where no rule of the lanes decides as
+  `first-to-poll`, and the rest as `unexplained`.
 - An old check in `heavy` takes turns with owner builds (23.12): from two hours
   of waiting, one such check starts for every two owner builds. It was half an
   hour, after which every old check went before every owner build.
