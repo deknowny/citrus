@@ -46,8 +46,11 @@ impl Window {
     }
 }
 
+/// Not `.json`: every such file beside the lanes is read as a lane's queue, and
+/// one that is no queue is set aside. 23.12: any `citrus lane status` ended the
+/// window that way.
 fn path() -> PathBuf {
-    crate::lanes::root().join("quiet.json")
+    crate::lanes::root().join("quiet.window")
 }
 
 fn read(path: &Path) -> std::io::Result<Option<Window>> {
@@ -128,7 +131,7 @@ fn save(path: &Path, window: &Window) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temporary = path.with_extension(format!("json.{}", std::process::id()));
+    let temporary = path.with_extension(format!("window.{}", std::process::id()));
     std::fs::write(&temporary, serde_json::to_string_pretty(window)?)?;
     std::fs::rename(&temporary, path).with_context(|| format!("write {}", path.display()))
 }
@@ -355,7 +358,7 @@ mod tests {
     #[test]
     fn a_window_ends_with_its_time_or_its_process() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("quiet.json");
+        let path = dir.path().join("quiet.window");
         assert_eq!(active_at(&path, 10.0), None);
         save(&path, &window(100.0, 0)).unwrap();
         assert!(active_at(&path, 99.0).is_some());
@@ -374,7 +377,7 @@ mod tests {
     #[test]
     fn an_unreadable_state_is_busy_for_a_while() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("quiet.json");
+        let path = dir.path().join("quiet.window");
         std::fs::write(&path, "{ half").unwrap();
         let at = now();
         assert!(

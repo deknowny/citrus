@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Looking at the lanes (`citrus lane status`, opening a window) no longer ends a
+  quiet window: its state file was read as a lane's queue and set aside.
 - A command of a quiet window no longer waits in its lane behind commands the
   window holds back: each waited for the other until the window ended.
 - The scheduling kernel follows the two `heavy` rules below. It differs from the

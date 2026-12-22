@@ -8566,6 +8566,7 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
     let lanes = quiet_lanes();
     let (inside, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let marker = lanes.path().join("marker");
+    let looked = lanes.path().join("looked");
     let state = || {
         let output = at_lanes(lanes.path(), elsewhere.path(), &["quiet", "--json"])
             .output()
@@ -8595,7 +8596,8 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
     assert!(state().is_null());
 
     let script = format!(
-        "\"$TEST_CITRUS\" lane run free -- true && sleep 3 && test ! -e {}",
+        "\"$TEST_CITRUS\" lane run free -- true && until test -e {}; do sleep 0.1; done; test ! -e {}",
+        looked.display(),
         marker.display()
     );
     let mut window = at_lanes(
@@ -8626,10 +8628,17 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(before.try_wait().unwrap().is_some());
+    // Whoever looks at the lanes meanwhile does not end the window.
+    let look = at_lanes(lanes.path(), elsewhere.path(), &["lane", "status"])
+        .output()
+        .unwrap();
+    assert!(look.status.success());
+    assert!(!state().is_null());
     let second = at_lanes(lanes.path(), elsewhere.path(), &["quiet", "1"])
         .output()
         .unwrap();
     assert!(!second.status.success());
+    fs::write(&looked, "").unwrap();
     // The measured command used the lane itself and saw nobody else in it.
     assert!(window.wait().unwrap().success());
     assert!(state().is_null());
