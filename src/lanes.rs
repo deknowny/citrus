@@ -880,6 +880,75 @@ fn mac_waiters() -> Result<Vec<(&'static str, Entry)>> {
     Ok(waiting)
 }
 
+/// What runs in the other Mac lanes: a waiter is told who holds the Mac.
+fn mac_holder(own: &str) -> Result<Option<String>> {
+    for &lane in MAC_LANES {
+        if lane == own {
+            continue;
+        }
+        if let Some(entry) = entries(lane)?
+            .into_iter()
+            .find(|entry| entry.started.is_some())
+        {
+            return Ok(Some(format!("{} in {lane}", entry.label)));
+        }
+    }
+    Ok(None)
+}
+
+/// How often a waiting command says so again. Said once, the line scrolled away
+/// or was cut by `| tail`, and a simulator command behind an hour-long Xcode
+/// build looked like a hung simulator (22.12).
+const WAIT_NOTE_EVERY: f64 = 30.0;
+
+#[derive(Default)]
+struct WaitNote {
+    last: Option<f64>,
+}
+
+impl WaitNote {
+    fn due(&mut self, at: f64) -> bool {
+        let due = self.last.is_none_or(|last| at - last >= WAIT_NOTE_EVERY);
+        if due {
+            self.last = Some(at);
+        }
+        due
+    }
+
+    fn said(&self) -> bool {
+        self.last.is_some()
+    }
+}
+
+fn waited_text(seconds: f64) -> String {
+    match seconds {
+        s if s < WAIT_NOTE_EVERY => String::new(),
+        s if s < 120.0 => format!(" {s:.0} s"),
+        s => format!(" {:.0} min", s / 60.0),
+    }
+}
+
+fn wait_reason(blocked: Option<&str>, ahead: &[String], holder: Option<&str>) -> String {
+    let reason = blocked.map_or_else(|| ahead.join("; "), str::to_owned);
+    match holder {
+        Some(holder) if reason.is_empty() => format!("the Mac is held by {holder}"),
+        Some(holder) => format!("{reason}; the Mac is held by {holder}"),
+        None => reason,
+    }
+}
+
+/// The last line of a command stopped while it was still in the queue.
+fn never_started(lane: &str, label: &str, waited: f64) -> String {
+    format!(
+        "citrus lane {lane}: {label} was stopped after{} in the queue and never started; this is the lane's wait, not a hang (`citrus lane status` shows the queue)",
+        if waited < WAIT_NOTE_EVERY {
+            format!(" {waited:.0} s")
+        } else {
+            waited_text(waited)
+        }
+    )
+}
+
 /// Only releases that can use the next lease reserve it against pool claims.
 pub fn release_waiting_label(client: &mut postgres::Client) -> Result<Option<String>> {
     let releases: Vec<_> = mac_waiters()?
@@ -1599,7 +1668,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
     };
     // Wait for the turn.
-    let mut said = false;
+    let mut note = WaitNote::default();
     let mut legacy: Option<File> = None;
     // An owner build, the merge queue, a release or any Mac waiter that aged
     // past half an hour (17.12: mac-sim waited 98 min behind back-to-back
@@ -1619,6 +1688,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let started = loop {
         if SIGNAL.load(Ordering::SeqCst) != 0 {
             leave("cancelled", None, None, None);
+            if !request.quiet {
+                eprintln!("{}", never_started(request.lane, &label, now() - enqueued));
+            }
             return Ok(130);
         }
         let peers = if mac { mac_waiters()? } else { Vec::new() };
@@ -1924,17 +1996,16 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         drop(exclusive_guard);
         drop(guard);
         drop(legacy.take());
-        if !said && !request.quiet {
+        if !request.quiet && note.due(at) {
+            let holder = if mac { mac_holder(request.lane)? } else { None };
             eprintln!(
-                "citrus lane {}: waiting ({} {}): {}",
+                "citrus lane {}: waiting{} ({} {}): {}",
                 request.lane,
+                waited_text(at - enqueued),
                 priority_name(request.priority),
                 label,
-                blocked
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| ahead.join("; "))
+                wait_reason(blocked, &ahead, holder.as_deref())
             );
-            said = true;
         }
         std::thread::sleep(POLL);
     };
@@ -1989,7 +2060,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             let _ = queue.save();
         }
     }
-    if !request.quiet && said {
+    if !request.quiet && note.said() {
         eprintln!(
             "citrus lane {}: running after {:.0} s in the queue",
             request.lane,
@@ -3013,6 +3084,31 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_command_repeats_why_it_waits() {
+        let mut note = WaitNote::default();
+        assert!(!note.said());
+        assert!(note.due(100.0));
+        assert!(note.said());
+        assert!(!note.due(129.0));
+        assert!(note.due(130.0));
+        assert!(!note.due(131.0));
+        assert_eq!(waited_text(0.4), "");
+        assert_eq!(waited_text(31.0), " 31 s");
+        assert_eq!(waited_text(3700.0), " 62 min");
+        assert_eq!(
+            wait_reason(
+                Some("Mac build or simulator active"),
+                &[],
+                Some("ios-check in mac-xcode")
+            ),
+            "Mac build or simulator active; the Mac is held by ios-check in mac-xcode"
+        );
+        assert_eq!(wait_reason(None, &["a".into(), "b".into()], None), "a; b");
+        assert!(never_started("mac-sim", "xcrun simctl", 600.0).contains("10 min in the queue"));
+        assert!(never_started("mac-sim", "xcrun simctl", 5.0).contains("after 5 s in the queue"));
+    }
 
     /// Tests that take the Mac lease share one lanes directory: one at a time.
     static MAC_LEASE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
