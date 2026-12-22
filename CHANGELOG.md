@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An old check in `heavy` takes turns with owner builds (23.12): from two hours
+  of waiting, one such check starts for every two owner builds. It was half an
+  hour, after which every old check went before every owner build.
 - A command in `heavy` that waits only for the Mac lock (an Xcode or simulator
   command beside a running build) no longer holds back the commands behind it
   that do not need the lock. It keeps its place in line, and after 20 minutes
