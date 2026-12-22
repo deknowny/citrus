@@ -542,3 +542,42 @@ fn days_1217_and_1218_nobody_starves() {
         );
     }
 }
+
+/// The Mac lanes' waits (p50 and p90, minutes) on three days. A model of the
+/// kernel gave the same numbers beside a model of the lanes' rules of 22.12
+/// (6691a44), and the kernel's Mac turn was accepted on them: 14 of 16 numbers
+/// within 10%, two above it but inside the spread of the lanes' own rules,
+/// where the first to poll takes the lock (mac-xcode p50 on 17.12: 62 min
+/// against 52, 5-95% of the runs 52 to 68; the other on 22.12, not kept here).
+/// A change of a number is a change of the order: compare the rules again.
+#[test]
+fn the_mac_lanes_wait_as_long_as_the_accepted_model() {
+    for (name, text, sim, xcode) in [
+        (
+            "day-1217",
+            include_str!("replay/day-1217.tsv"),
+            [44, 138],
+            [62, 125],
+        ),
+        (
+            "day-1218",
+            include_str!("replay/day-1218.tsv"),
+            [34, 122],
+            [15, 124],
+        ),
+        (
+            "day-1221",
+            include_str!("replay/day-1221.tsv"),
+            [0, 0],
+            [0, 6],
+        ),
+    ] {
+        let rows = rows(text);
+        let outcome = replay(&rows, &["machome", "macbook"], Vec::new(), nothing_measured);
+        for (lane, expected) in [("mac-sim", sim), ("mac-xcode", xcode)] {
+            let waits: Vec<_> = outcome.waits_of(&rows, |row| row.lane == lane).collect();
+            let got = [50, 90].map(|percent| percentile(waits.iter().map(|w| w.1), percent));
+            assert_eq!(got, expected, "{name} {lane}");
+        }
+    }
+}
