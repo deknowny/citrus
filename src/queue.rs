@@ -770,12 +770,84 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
             .iter()
             .map(|entry| queued_key(context, entry))
             .collect();
+        let turn: Vec<usize> = if queued.len() < 2 || keys.iter().any(|key| key.urgent) {
+            (0..queued.len()).collect()
+        } else {
+            let light: Vec<bool> = queued
+                .iter()
+                .map(|entry| is_light(context, entry))
+                .collect();
+            crate::sched::weight_turn(&light, last_batch(context))
+        };
+        let keys: Vec<crate::sched::Queued> =
+            turn.iter().map(|index| keys[*index].clone()).collect();
         let batch: Vec<QueueEntry> = crate::sched::pick_batch(&keys, batch_size())
             .into_iter()
-            .map(|index| queued[index].clone())
+            .map(|index| queued[turn[index]].clone())
             .collect();
         (batch.first()?.base.clone(), batch)
     })
+}
+
+/// The weight of the batch checked last, from the entries' runs: run ids sort by time, and a
+/// processor that took over (another build) reads the same answer.
+fn last_batch(context: &Context) -> Option<crate::sched::LastBatch> {
+    let recent = context.store.queue_recent(now() as i64 - 86_400).ok()?;
+    let last = recent
+        .iter()
+        .filter(|entry| !entry.run.is_empty())
+        .max_by(|a, b| a.run.cmp(&b.run))?;
+    Some(crate::sched::LastBatch {
+        light: is_light(context, last),
+        interrupted: last.state == "queued",
+    })
+}
+
+/// Every check the entry's own change needs usually passes within `LIGHT_SECONDS`. Unknown
+/// (no plan, a check without a pass, the commit is not here) or with a release: heavy.
+/// Kept per commit for the life of the processor; it only orders the queue, the checks of a
+/// batch are planned from its merged tree as before.
+fn is_light(context: &Context, entry: &QueueEntry) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static KNOWN: Mutex<Option<HashMap<(String, String), bool>>> = Mutex::new(None);
+    if !entry.releases.is_empty() {
+        return false;
+    }
+    let key = (entry.base.clone(), entry.commit.clone());
+    let known = |light: Option<bool>| {
+        let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+        let known = known.get_or_insert_default();
+        match light {
+            Some(light) => {
+                known.insert(key.clone(), light);
+                Some(light)
+            }
+            None => known.get(&key).copied(),
+        }
+    };
+    if let Some(light) = known(None) {
+        return light;
+    }
+    let weigh = || -> Result<bool> {
+        let base = match entry.base.strip_prefix(github::BASE_PREFIX) {
+            Some(branch) => format!("origin/{branch}"),
+            None => entry.base.clone(),
+        };
+        let root = &context.repo.root;
+        let fork = git_in(root, &["merge-base", &base, &entry.commit])?;
+        let files = git_in(root, &["diff", "--name-only", &fork, &entry.commit])?;
+        let paths: Vec<String> = files.lines().map(str::to_owned).collect();
+        let plan = crate::plan::for_paths(&context.repo, &context.manifest, &paths, &fork)?;
+        for target in &plan.targets {
+            match context.store.typical_seconds(target)? {
+                Some(seconds) if seconds <= crate::sched::LIGHT_SECONDS => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    };
+    known(Some(weigh().unwrap_or(false))).unwrap_or(false)
 }
 
 /// The merge queue's view of an entry: its base and product (release units).
