@@ -30,6 +30,7 @@ whose machine went), `Refuse` (expired, dependency failed), `Trim`, `Reclaim`.
 | Aging, heavy agent checks | owner-build after 30 min | `lanes::rank` |
 | One Mac lock per machine | mac-xcode, mac-sim; heavy for swift/sim or `--exclusive` | `mac.admission` flock |
 | Fair Mac turn | the other lane's head goes first when this lane had the last turn and it waited 15 min, or it is older and waited 20 min | `yields_mac_lease`, PR #150 |
+| Cores | pool work starts only within a machine's cores, lane commands counted; a lane command on its own host does not wait for reserved cores (the lanes look at the measured load) | pool profiles, `heavy_headroom` |
 | Lane order | nobody starts behind a waiting head of a pinned lane | `Queue::may_start` |
 | Reservation | a blocked head at merge-queue or above, or one waiting 20 min for the lock or the machine (not for a place in its full lane), keeps the Mac lock from lower work | lease turn, `release_reserved` |
 | Borrowed battery | the charge sets it, adapter or not: ≥50 % full budget; below, one command at a time and no heavy work; <30 % light work only | owner hub 23309, claude-macbook-battery-levels |

@@ -3655,6 +3655,11 @@ mod tests {
 
     #[test]
     fn the_cpu_of_a_command_includes_its_children() {
+        // The MacBook's check sandbox does not let `ps` (setuid) start; the
+        // lanes then keep the plain limit, and there is nothing to measure.
+        if Command::new("/bin/ps").arg("-A").output().is_err() {
+            return;
+        }
         let mut child = Command::new("/bin/sh")
             .args(["-c", "(while :; do :; done) & wait"])
             .process_group(0)

@@ -473,6 +473,15 @@ pub fn machine_refuses(config: &Config, machine: &Machine, work: &Work) -> Optio
     None
 }
 
+/// Whether `work` waits for unreserved cores of `machine`. A lane command on
+/// its own host does not: the lanes look at the measured load there (it comes
+/// in as `Block`), while its cores count against the pool's work. Replay of
+/// 21.12 01:30: small pool checks kept taking the cores one by one, and eight
+/// Xcode checks that really started within ten minutes waited four hours.
+pub fn counts_cores(lane: &LanePolicy, work: &Work, machine: &str) -> bool {
+    work.cores > 0 && (lane.pool || work.host.as_deref() != Some(machine))
+}
+
 /// Where `task` can start now, or what stops it.
 pub fn fit(
     kernel: &Kernel,
@@ -534,7 +543,7 @@ pub fn fit(
             }
             lane_full = false;
             let cores = usage.cores.get(name).copied().unwrap_or(0);
-            if work.cores > 0 && cores + work.cores > machine.cpus.max(1) {
+            if counts_cores(&lane, work, name) && cores + work.cores > machine.cpus.max(1) {
                 return Some((
                     format!("CPU: {} of {} cores taken on {name}", cores, machine.cpus),
                     true,
