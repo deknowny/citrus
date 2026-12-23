@@ -64,6 +64,99 @@ pub fn class(lane: &str, command: &str) -> &'static str {
     if lane == "mac-xcode" { "swift" } else { result }
 }
 
+/// The memory one `class` command reserves (GiB, 0: none known).
+pub fn reserved_gib(class: &str) -> u64 {
+    CLASSES
+        .iter()
+        .find(|(name, _)| *name == class)
+        .map_or(0, |(_, gib)| *gib)
+}
+
+/// Every live process as (pid, parent, group).
+#[cfg(target_os = "macos")]
+fn process_parents() -> Vec<(i32, i32, i32)> {
+    // SAFETY: a null buffer asks only for the number of processes.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut pids = vec![0i32; usize::try_from(count).unwrap_or(0) + 64];
+    let bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    // SAFETY: the buffer holds `bytes` bytes of pids.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    pids.into_iter()
+        .filter(|pid| *pid > 1)
+        .filter_map(|pid| {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            // SAFETY: the buffer has the size and type this flavor writes.
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            // SAFETY: a full read initialized the structure.
+            let info = (read == size).then(|| unsafe { info.assume_init() })?;
+            Some((
+                pid,
+                i32::try_from(info.pbi_ppid).ok()?,
+                i32::try_from(info.pbi_pgid).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Memory footprint of one process (bytes): resident, compressed and swapped,
+/// so it does not shrink while the Mac pages the process out, as RSS does.
+#[cfg(target_os = "macos")]
+fn footprint(pid: i32) -> u64 {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: the buffer has the type RUSAGE_INFO_V2 writes; zero is valid for it.
+    let (status, info) = unsafe {
+        let status = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast());
+        (status, info.assume_init())
+    };
+    if status == 0 {
+        info.ri_phys_footprint
+    } else {
+        0
+    }
+}
+
+/// Memory of `root` with every descendant and group member: MiB and pids.
+#[cfg(target_os = "macos")]
+pub fn tree_footprint(root: i32) -> (u64, Vec<i32>) {
+    let table = process_parents();
+    let parents: BTreeMap<i32, i32> = table.iter().map(|(pid, up, _)| (*pid, *up)).collect();
+    let inside = |pid: i32| {
+        let mut current = pid;
+        for _ in 0..64 {
+            if current == root {
+                return true;
+            }
+            match parents.get(&current) {
+                Some(up) if *up > 1 => current = *up,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let pids: Vec<i32> = table
+        .iter()
+        .filter(|(pid, _, group)| *group == root || inside(*pid))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    let bytes: u64 = pids.iter().map(|pid| footprint(*pid)).sum();
+    (bytes >> 20, pids)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn tree_footprint(_root: i32) -> (u64, Vec<i32>) {
+    (0, Vec::new())
+}
+
 pub fn managed() -> bool {
     cfg!(target_os = "macos")
         && !(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
@@ -140,10 +233,7 @@ impl Memory {
     /// Free memory for one more `class` command: under its share of
     /// [`CLASSES`] (as macOS counts free memory), it waits.
     pub fn short_for(&self, class: &str) -> Option<&'static str> {
-        let need = CLASSES
-            .iter()
-            .find(|(name, _)| *name == class)
-            .map_or(0, |(_, gib)| *gib);
+        let need = reserved_gib(class);
         let free = self
             .available_gib
             .max(self.total_gib * u64::from(self.pressure_free_percent) / 100);
@@ -266,6 +356,49 @@ fn cpu_ticks() -> Option<[u32; 4]> {
     None
 }
 
+/// The average of idle cores is taken over at least this long.
+const IDLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// A longer gap (the process was suspended) says nothing about now.
+const IDLE_WINDOW_MAX: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Cores of this Mac that stood idle on average over the last 10-15 seconds.
+/// The load average counts every thread that wants to run, also a crowd of
+/// short ones; this counts time in which a core had nothing to do.
+#[derive(Default)]
+pub struct IdleCores(std::collections::VecDeque<(std::time::Instant, [u32; 4])>);
+
+impl IdleCores {
+    /// Look at the counters; call it on every poll.
+    pub fn look(&mut self) {
+        if let Some(ticks) = cpu_ticks() {
+            self.add(std::time::Instant::now(), ticks);
+        }
+    }
+
+    fn add(&mut self, at: std::time::Instant, ticks: [u32; 4]) {
+        self.0.push_back((at, ticks));
+        // Keep one look that is old enough, and everything after it.
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(second, _)| at.duration_since(*second) >= IDLE_WINDOW)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    /// None until the looks cover the window.
+    pub fn average(&self, cpus: usize) -> Option<f64> {
+        let ((from, old), (to, new)) = (self.0.front()?, self.0.back()?);
+        if !(IDLE_WINDOW..=IDLE_WINDOW_MAX).contains(&to.duration_since(*from)) {
+            return None;
+        }
+        let ticks = std::array::from_fn::<_, 4, _>(|i| u64::from(new[i].wrapping_sub(old[i])));
+        let total: u64 = ticks.iter().sum();
+        (total > 0).then(|| cpus as f64 * ticks[2] as f64 / total as f64)
+    }
+}
+
 pub fn sample() -> Option<Memory> {
     if !managed() {
         return None;
@@ -380,6 +513,30 @@ pub fn status() -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_cores_are_an_average_over_ten_seconds() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut idle = IdleCores::default();
+        assert_eq!(idle.average(11), None);
+        // User, system, idle, nice: a quarter of the time idle, then none.
+        idle.add(at(0), [u32::MAX - 100, 0, 0, 0]);
+        idle.add(at(5), [274, 0, 125, 0]);
+        assert_eq!(idle.average(11), None, "five seconds are too few");
+        idle.add(at(10), [649, 0, 250, 0]);
+        assert_eq!(idle.average(12), Some(3.0));
+        idle.add(at(15), [1149, 0, 250, 0]);
+        assert_eq!(
+            idle.average(12),
+            Some(1.5),
+            "the first look left the window"
+        );
+        idle.add(at(20), [1649, 0, 250, 0]);
+        assert_eq!(idle.average(12), Some(0.0));
+        idle.add(at(60), [1649, 0, 9000, 0]);
+        assert_eq!(idle.average(12), None, "a gap says nothing about now");
+    }
     #[test]
     fn mac_samples_and_boundaries() {
         assert_eq!(

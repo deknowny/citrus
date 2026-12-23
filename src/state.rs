@@ -1668,6 +1668,15 @@ impl Store {
                 params![entry.worktree, entry.commit, entry.base, entry.releases, now() as i64, entry.solo],
             )?;
         }
+        // 22.12: a PR that became urgent while it waited was moved ahead by
+        // editing the database; asking again with `--solo` does it.
+        if !inserted && entry.solo {
+            self.conn.execute(
+                "UPDATE queue SET solo = ?4, updated = ?5
+                 WHERE worktree = ?1 AND commit_sha = ?2 AND base = ?3 AND state = 'queued'",
+                params![entry.worktree, entry.commit, entry.base, true, now() as i64],
+            )?;
+        }
         let stored = self
             .conn
             .query_row(

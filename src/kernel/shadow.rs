@@ -2,6 +2,8 @@
 //! difference is written down; nothing it says changes the pool yet. When a
 //! Mac lane waiter takes the Mac lock, `lanes` asks [`mac_turn`] whom the
 //! kernel would have given it, and logs both (`citrus lane shadow` sums up).
+//! The turn between mac-sim and mac-xcode can be the kernel's own decision:
+//! `citrus lane kernel-turn on`, and `off` gives it back to the lanes' rule.
 use super::{Config, Event, Kernel, Machine, Phase, SECOND, Task, Work};
 
 /// A Mac-lane queue entry as the lanes keep it (`lanes::Entry`).
@@ -18,21 +20,39 @@ pub struct Waiter {
     pub note: String,
 }
 
-/// Notes of waiters held back by something outside the lanes: they do not
-/// contend for the lock (`lanes::yields_mac_lease`).
+/// Whether a waiter's note names something other than the Mac lock: short CPU,
+/// memory or disk, a release, the delivery queue. Such a waiter does not contend
+/// for the lock. 20-21.12: seven of eight differences were a `heavy` command
+/// waiting for CPU headroom, or behind one, that the kernel took for ready.
 fn held_outside(note: &str) -> bool {
-    note.starts_with("waiting for ") || note.starts_with("delivery queue unavailable")
+    !(note.is_empty()
+        || note == "Mac build or simulator active"
+        || note == "waits for the legacy lock"
+        || note.starts_with("yields to the mac lease head"))
 }
 
-/// Whom the kernel gives the free Mac lock of `host` among `waiters`, with
-/// `last_turn` the lane that had the previous turn (`mac.last-turn`).
+/// Whom the kernel gives the free Mac lock of `host` among `waiters` (running
+/// commands of the Mac lanes included), with `capacities` of the lanes,
+/// `last_turn` the lane that had the previous turn (`mac.last-turn`),
+/// `heavy_builds` the owner builds since the last aged check of `heavy`, and
+/// `memory` of the host: percent free, and whether it swaps.
 pub fn mac_turn(
     host: &str,
     waiters: &[Waiter],
+    capacities: &[(&str, usize)],
     last_turn: Option<&str>,
+    heavy_builds: u32,
+    memory: Option<(u8, bool)>,
     now: f64,
 ) -> Option<String> {
-    let mut kernel = Kernel::new(Config::citrus());
+    let mut config = Config::citrus();
+    // The lanes' own policy: `heavy` runs two commands since 20.12.
+    for (lane, capacity) in capacities {
+        if let Some(policy) = config.lanes.get_mut(*lane) {
+            policy.capacity = *capacity;
+        }
+    }
+    let mut kernel = Kernel::new(config);
     let at = (now * SECOND as f64) as i64;
     kernel.now = at;
     kernel.machines.insert(
@@ -52,13 +72,13 @@ pub fn mac_turn(
         },
     );
     // The host's memory sample, as the lanes' admission reads it.
-    if let Some(memory) = crate::admission::sample() {
+    if let Some((free_percent, swapping)) = memory {
         kernel.step(
             at,
             Event::Memory {
                 machine: host.to_owned(),
-                free_percent: memory.pressure_free_percent,
-                swapping: memory.swapping(),
+                free_percent,
+                swapping,
             },
         );
     }
@@ -67,6 +87,7 @@ pub fn mac_turn(
             .mac_last_turn
             .insert(host.to_owned(), lane.to_owned());
     }
+    kernel.heavy_builds.insert(host.to_owned(), heavy_builds);
     let mut ordered: Vec<&Waiter> = waiters.iter().collect();
     ordered.sort_by(|a, b| a.enqueued.total_cmp(&b.enqueued).then(a.id.cmp(&b.id)));
     for (seq, waiter) in ordered.into_iter().enumerate() {

@@ -159,9 +159,12 @@ citrus queue
 ```
 
 The queue takes an open, ready PR between branches of the same repository,
-and records its head and target branch. It checks one PR at a time against the
-target tip, then lands it with GitHub's merge-commit method. Queue and check
-statuses appear separately on the PR head. Use one queue host for the pilot.
+and records its head and target branch. Waiting PRs of one target, eight at
+most, are merged together on its tip and checked once; then each lands with
+GitHub's merge-commit method, and the target ends at the checked tree. A red
+batch is halved until the PR that breaks it is found; the others land. `--solo`
+checks an urgent PR by itself, next; give it again for a PR that already waits. Queue and check statuses appear separately
+on the PR head. Use one queue host for the pilot.
 To retry a failed entry, run `citrus queue add --pr 123 --retry`.
 
 The GitHub merge API guards the head SHA. Citrus rechecks a moving base and

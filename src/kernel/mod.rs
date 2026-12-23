@@ -21,6 +21,8 @@
 //!
 //! Everything iterates `BTreeMap`s: the same events give the same decisions.
 
+#[cfg(test)]
+mod replay;
 pub mod rules;
 pub mod shadow;
 pub mod sim;
@@ -397,6 +399,9 @@ pub struct Kernel {
     /// The Mac lane that took the last Mac turn, per machine (was the file
     /// `mac.last-turn`).
     pub mac_last_turn: BTreeMap<String, String>,
+    /// Owner builds `heavy` started since its last aged check, per host
+    /// (`heavy.builds-since-aged`).
+    pub heavy_builds: BTreeMap<String, u32>,
     /// Machines told to trim and not yet back above the norm.
     trimming: BTreeSet<String>,
     pub agents: BTreeSet<String>,
@@ -417,6 +422,7 @@ impl Kernel {
             machines: BTreeMap::new(),
             tasks: BTreeMap::new(),
             mac_last_turn: BTreeMap::new(),
+            heavy_builds: BTreeMap::new(),
             trimming: BTreeSet::new(),
             agents: BTreeSet::new(),
             known: BTreeMap::new(),
@@ -918,6 +924,25 @@ impl Kernel {
             if machine.ram_gib == 0 {
                 continue;
             }
+            let over: Vec<(Id, String)> = self
+                .tasks
+                .values()
+                .filter(|task| task.running_on() == Some(name.as_str()))
+                .filter_map(|task| {
+                    let why = rules::memory_ceiling(
+                        task.ram_used * 1024,
+                        task.work.ram_gib,
+                        machine.ram_gib,
+                        machine.memory_free_percent,
+                        task.work.priority,
+                    )?;
+                    Some((task.work.id.clone(), format!("memory: {why}")))
+                })
+                .collect();
+            if !over.is_empty() {
+                victims.extend(over);
+                continue;
+            }
             let mut used: u64 = self
                 .resources
                 .values()
@@ -1126,20 +1151,26 @@ impl Kernel {
 
     fn place(&mut self, out: &mut Vec<Decision>) {
         let now = self.now;
-        let order = rules::order(&self.config, &self.tasks, now);
+        let (order, ranks): (Vec<Id>, Vec<i32>) =
+            rules::order(&self.config, &self.tasks, &self.heavy_builds, now)
+                .into_iter()
+                .unzip();
         let mut usage = rules::Usage::of(self);
         // Mac locks reserved by a blocked head: machine -> its rank.
         let mut reserved: BTreeMap<String, i32> = BTreeMap::new();
         // Lanes whose head waits (per machine): no one behind it starts.
         let mut lane_blocked: BTreeSet<(String, String)> = BTreeSet::new();
+        // Lanes whose head waits for the Mac lock alone: no one behind it who
+        // needs the lock starts.
+        let mut lock_blocked: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut kept: BTreeSet<(String, String)> = BTreeSet::new();
         let mut skipped: BTreeSet<Id> = BTreeSet::new();
         let mut why: BTreeMap<Id, String> = BTreeMap::new();
-        for id in &order {
+        for (id, &rank) in order.iter().zip(&ranks) {
             if skipped.contains(id) {
                 continue;
             }
             let task = &self.tasks[id];
-            let rank = rules::rank(&self.config, task, now);
             let lane = self.config.lane(&task.work.lane);
             if let Some(reason) = rules::held_back(task, &self.tasks, now) {
                 why.insert(id.clone(), reason);
@@ -1149,8 +1180,14 @@ impl Kernel {
             // Behind a waiting head of its lane a command keeps its place on
             // its host; one that may move tries the other machines only.
             let mut elsewhere = None;
+            let behind = |host: &String| {
+                let key = (task.work.lane.clone(), host.clone());
+                lane_blocked.contains(&key)
+                    || lock_blocked.contains(&key)
+                        && rules::needs_mac_lock(&self.config, &task.work)
+            };
             if let Some(host) = &task.work.host
-                && lane_blocked.contains(&(task.work.lane.clone(), host.clone()))
+                && behind(host)
             {
                 if !task.work.offload {
                     why.insert(id.clone(), "behind the lane's head".into());
@@ -1192,9 +1229,22 @@ impl Kernel {
                         Vec::new()
                     };
                     usage.take(&self.config, task, &placement);
-                    if placement.mac_lock {
+                    // Only mac-sim and mac-xcode take turns (`record_mac_turn`):
+                    // a `heavy` command between them does not change whose is next.
+                    if self.config.lane(&task.work.lane).mac_lock == MacLock::Always {
                         self.mac_last_turn
                             .insert(placement.machine.clone(), task.work.lane.clone());
+                    }
+                    // A command that left for another machine took no turn here.
+                    if task.work.lane == "heavy"
+                        && task.work.host.as_ref() == Some(&placement.machine)
+                    {
+                        let aged = rules::aged_check(task, now);
+                        let builds = self
+                            .heavy_builds
+                            .entry(placement.machine.clone())
+                            .or_default();
+                        *builds = rules::builds_after(task.work.priority, aged, *builds);
                     }
                     for member in &batch {
                         skipped.insert(member.clone());
@@ -1202,13 +1252,23 @@ impl Kernel {
                     self.start(&chosen, &placement, &batch, out);
                 }
                 Err(blocker) => {
-                    if blocker.reserve && rules::reserves(task, now) {
+                    if rules::reserves(task, &blocker, now) {
                         for machine in &blocker.machines {
                             let slot = reserved.entry(machine.clone()).or_insert(rank);
                             *slot = (*slot).max(rank);
                         }
                     }
-                    rules::block_lane(&lane, task, &mut lane_blocked);
+                    if rules::waits_for_mac_lock(&lane, task, &blocker)
+                        && let Some(host) = &task.work.host
+                    {
+                        let key = (task.work.lane.clone(), host.clone());
+                        if rules::keeps_place(&lane, task, now) && kept.insert(key.clone()) {
+                            usage.keep_place(host, &task.work.lane);
+                        }
+                        lock_blocked.insert(key);
+                    } else {
+                        rules::block_lane(&lane, task, &mut lane_blocked);
+                    }
                     why.insert(id.clone(), blocker.reason);
                 }
             }
@@ -1287,7 +1347,11 @@ impl Kernel {
                         ));
                     }
                     let used = cores.entry(machine).or_default();
-                    *used += task.work.cores;
+                    // A lane command on its host may start over the pool's.
+                    if rules::counts_cores(&self.config.lane(&task.work.lane), &task.work, machine)
+                    {
+                        *used += task.work.cores;
+                    }
                     if *used > m.cpus.max(1) {
                         return Err(format!("{machine} over its {} cores", m.cpus));
                     }

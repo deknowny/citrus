@@ -119,6 +119,34 @@ or for a lane (`citrus lane run`) does not count. A hung batch goes back to
 the queue once per run; a second hung check fails. A stopped batch's local run
 is cancelled with it, so its commands and the lanes they hold end too.
 
+While a release builds in the heavy lane of a Mac, that Mac starts nothing heavy
+beside it: its pool agent takes release checks only, and new commands in the
+`heavy` and `mac-xcode` lanes wait unless they belong to a release or to the
+owner's build. Running work finishes, and other machines take the queue. One
+build step holds the Mac this way for at most an hour. A release command may
+run two hours in the heavy lane even when the lane's own limit is shorter.
+
+A lane's `ttl` frees it from a command that hangs. At the limit Citrus looks at
+the CPU time the command used over the last ten minutes, with its children and
+the Bazel server it talks to. Below five percent of one core the command is
+stopped with exit code 124. A command that still works goes on, up to three
+times the limit, and the lane shows `past its limit, still working`. An
+agent's `mac-sim` session is cut at 15 minutes only while more urgent work waits
+for the Mac.
+
+Once a cheap check of a pool run has failed (its passes take up to two minutes),
+the run drops its heavier checks whose result the fix would void: queued ones do
+not start, a running one is stopped, and they end as `not_run`. A result is void
+when the check is not cached, or when it reads a changed file the failure names
+(with no file named, when it reads every changed file the failed check reads).
+The others run on: their pass is reused after the fix. An agent of an older
+build finishes a check it already runs.
+
+A command in `heavy` that waits only for the Mac lock (Xcode, the simulator)
+does not hold back those behind it that do not need the lock. It keeps its
+place in line. After 20 minutes one place of the lane stays free for it, unless
+the lane has only one.
+
 
 Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
 mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.
@@ -172,6 +200,23 @@ is tied to both implementation digests and the hrust time budget. Comparison
 still checks the step's position, environment and arguments. Any unused entry
 fails the comparison. The evidence file has no effect on ordinary plans,
 execution or receipt reuse.
+
+## Memory ceiling of a lane command
+
+Admission looks at memory only when a command starts. On 21.12 a `heavy` command admitted for
+3 GiB grew to 48 GiB in 18 processes on an 18 GiB Mac, and the Mac panicked. On macOS a lane
+command is therefore measured every 2 seconds with every process it started (physical footprint,
+so swapped and GPU memory counts), and two looks in a row over the ceiling stop it with exit
+137 and outcome `memory` in `history.jsonl`:
+
+- over 60% of the Mac's memory, at any priority;
+- below release priority, over twice its class reservation while less than 10% of memory is free.
+
+`CITRUS_LANE_MEMORY_MIB` sets a lower ceiling for one command; it cannot raise it. A compiler
+started by the `sccache` server is no child of the command, so its memory is not counted.
+
+`src/kernel/replay.rs` replays that hour and four other recorded episodes through the kernel;
+`scripts/replay-export.py` records a new one without labels, names or paths.
 
 ## Mac resource admission
 

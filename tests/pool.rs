@@ -101,12 +101,43 @@ fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
                 .map_or_else(|| cache.join("files"), |dir| dir.join("files")),
         )
         .env("CITRUS_AGENT", "test")
+        // Neither this machine's lanes nor its memory: 23.12 a busy Mac held
+        // the fixtures' agents back and the suite hung for twenty minutes.
+        .env("CITRUS_LANES_DIR", cache.join("lanes"))
+        .env("GITHUB_ACTIONS", "true")
+        .env("RUNNER_ENVIRONMENT", "github-hosted")
         .env_remove("CODEX_THREAD_ID")
         .env_remove("CLAUDECODE");
     command
 }
 
-fn agent(dir: &Path, pool: &str, cache: &Path, name: &str, labels: &str) -> Child {
+/// An agent that ends with its test: left behind by a failed one, it took the
+/// checks of the next test (23.12: one failure showed as two).
+struct Agent(Child);
+
+impl std::ops::Deref for Agent {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Agent {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn agent(dir: &Path, pool: &str, cache: &Path, name: &str, labels: &str) -> Agent {
     agent_with(dir, pool, cache, name, labels, &[])
 }
 
@@ -117,7 +148,7 @@ fn agent_with(
     name: &str,
     labels: &str,
     env: &[(&str, &str)],
-) -> Child {
+) -> Agent {
     let child = citrus(
         dir,
         pool,
@@ -140,6 +171,7 @@ fn agent_with(
     .stderr(Stdio::null())
     .spawn()
     .unwrap();
+    let child = Agent(child);
     wait_for_agent(pool, name);
     child
 }
@@ -772,6 +804,106 @@ fn a_long_check_does_not_hold_the_agent() {
     assert_eq!(output.status.code(), Some(0), "{run}");
     assert_eq!(result(&run, "slow")["result"], "passed", "{run}");
     assert_eq!(result(&run, "fast")["result"], "passed", "{run}");
+    assert!(agent.wait().unwrap().success());
+}
+
+/// Both slots are in long checks; a check known to take seconds does not wait for them.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_quick_check_has_a_place_beside_the_slots() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let cache = work.path().join("agents");
+    // The long checks end when the test says so, not by a clock a busy Mac outruns.
+    let done = work.path().join("done");
+    let long = format!(
+        "sh -c 'while ! test -e {}; do sleep 0.2; done'",
+        done.display()
+    );
+    let project = project_with(
+        work.path(),
+        &format!(
+            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck longa {{\n    run!(\"{long}\")?;\n}}\n\n\
+             #[paths(\"src/**\")]\ncheck longb {{\n    run!(\"{long}\")?;\n}}\n\n\
+             #[paths(\"src/**\")]\ncheck short {{\n    run!(\"true\")?;\n}}\n"
+        ),
+    );
+    let mut agent = agent(&project, &pool, &cache.join("one"), "one", "plain");
+    // The pool learns that `short` is short.
+    let first = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "short", "--remote", "--force", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(first.status.code(), Some(0), "{}", json(&first));
+    let started = std::time::Instant::now();
+    let long = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "longa", "longb", "--remote", "--force", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let running = || -> usize {
+        json(
+            &citrus_command()
+                .args(["pool", "--json"])
+                .env("CITRUS_POOL", &pool)
+                .output()
+                .unwrap(),
+        )["pool"]["running"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    while running() < 2 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the long checks did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let mut second = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "short", "--remote", "--force", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let asked = std::time::Instant::now();
+    while second.try_wait().unwrap().is_none()
+        && asked.elapsed() < std::time::Duration::from_secs(120)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let beside = second.try_wait().unwrap().is_some();
+    let still = running();
+    fs::write(&done, "").unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(
+        beside,
+        "the short check waited for a slot: {}",
+        json(&second)
+    );
+    assert_eq!(second.status.code(), Some(0), "{}", json(&second));
+    assert_eq!(still, 2, "the long checks still ran");
+    let output = long.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", json(&output));
     assert!(agent.wait().unwrap().success());
 }
 
@@ -1779,5 +1911,87 @@ fn a_cancelled_run_gives_its_slot_back() {
     assert!(!slot.join("holder").exists());
     let _ = holder.kill();
     let _ = holder.wait();
+    let _ = agent.wait();
+}
+
+/// 21.12: a run red by `rust.fmt` held two of Home's four places for two hours
+/// with tests its own fix would start again. A heavy check stops once a cheap
+/// one of its run failed over a file both read; one whose pass survives the fix
+/// runs on, and the place is free for it.
+#[test]
+fn a_cheap_failure_stops_the_heavy_checks_its_fix_would_repeat() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let project = project_with(
+        work.path(),
+        r#"#![citrus(2)]
+#![cache(true)]
+
+#[paths("src/**")]
+check format {
+    run!("sh -c 'sleep 8; echo Diff in src/a.txt:1; exit 1'")?;
+}
+
+#[paths("src/**")]
+check lost {
+    run!("sleep 120")?;
+}
+
+#[paths("docs/**")]
+check kept {
+    run!("sleep 12")?;
+}
+"#,
+    );
+    fs::create_dir_all(project.join("docs")).unwrap();
+    fs::write(project.join("docs/a.md"), "text\n").unwrap();
+    let cache = work.path().join("agents");
+    let mut agent = agent_with(&project, &pool, &cache.join("one"), "one", "plain", &[]);
+    let started = std::time::Instant::now();
+    let run = json(
+        &citrus(
+            &project,
+            &pool,
+            &cache,
+            &["run", "--remote", "--force", "--detach", "--json"],
+        )
+        .output()
+        .unwrap(),
+    );
+    let id = run["run"]["id"].as_str().unwrap().to_owned();
+    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    // How long the checks usually take: one cheap, two heavy.
+    while client
+        .execute(
+            "insert into citrus.durations (repo, check_name, seconds)
+             select r.repo, c.name, c.seconds from citrus.runs r,
+                 (values ('format', 5::real), ('lost', 900::real), ('kept', 900::real)) c(name, seconds)
+             where r.id = $1 on conflict (repo, check_name) do update set seconds = excluded.seconds",
+            &[&id],
+        )
+        .unwrap()
+        == 0
+    {
+        assert!(started.elapsed().as_secs() < 30, "the run never reached the pool");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let done = json(
+        &citrus(&project, &pool, &cache, &["wait", &id, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        started.elapsed().as_secs() < 90,
+        "the run waited for a result nobody can use"
+    );
+    assert_eq!(result(&done, "format")["result"], "failed", "{done}");
+    assert_eq!(result(&done, "lost")["result"], "not_run", "{done}");
+    assert_eq!(result(&done, "kept")["result"], "passed", "{done}");
     let _ = agent.wait();
 }
