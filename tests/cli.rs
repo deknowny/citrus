@@ -6705,6 +6705,61 @@ fn batch_advice_names_ready_branches_for_a_full_run_and_queue_add() {
     fs::remove_dir_all(dirty).unwrap();
 }
 
+/// 23.12: branches of these tests were reported to a real lead: the queue took the relay it
+/// found on the machine, whatever the repository.
+#[test]
+fn a_repository_that_names_no_notifier_tells_nobody() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::new("");
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let told = bin.path().join("told");
+    let relay = bin.path().join("owner-hub-relay");
+    fs::write(&relay, format!("#!/bin/sh\ncat >> '{}'\n", told.display())).unwrap();
+    fs::set_permissions(&relay, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = [
+        ("PATH", path.as_str()),
+        ("CITRUS_QUEUE_BATCH_SIZE", "1"),
+        ("CITRUS_QUEUE_GATE", "0"),
+    ];
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    // Three branches land one by one within the hour: what the lead is told about.
+    let land_three = |name: &str| {
+        let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+        lock.lock().unwrap();
+        let added: Vec<(PathBuf, String)> = (1..=3)
+            .map(|number| {
+                let branch = format!("{name}-{number}");
+                let tree = branch_with(&project, &branch, &format!("src/{branch}.txt"), "1\n");
+                let (added, code) = citrus_at_env(&tree, queue_dir.path(), &["queue", "add"], &env);
+                assert_eq!(code, 0, "{added}");
+                let id = added["queue"]["id"].as_str().unwrap().to_owned();
+                (tree, id)
+            })
+            .collect();
+        drop(lock);
+        for (tree, id) in added {
+            let (value, _) = citrus_at_env(&tree, queue_dir.path(), &["queue", "wait", &id], &env);
+            assert_eq!(value["queue"]["state"], "merged", "{value}");
+        }
+    };
+    land_three("quiet");
+    assert!(!told.exists(), "{}", fs::read_to_string(&told).unwrap());
+
+    let command = serde_json::to_string(&[relay.to_str().unwrap()]).unwrap();
+    project.git(&["config", "citrus.notify", &command]);
+    land_three("loud");
+    let text = fs::read_to_string(&told).unwrap();
+    assert!(text.contains("loud-3"), "{text}");
+}
+
 #[test]
 fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
     let project = Project::new("");

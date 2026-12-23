@@ -505,6 +505,10 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
 - A PR queue processor that replaces a stopped one follows the check it left for
   the same PRs on the same base, and cancels it when either changed. Such a run
   went on beside the one that replaced it.
+- The merge queue reports branches that land one by one to the command the clone
+  names, `git config citrus.notify '["program", "argument"]'`, and to nobody
+  without it. It took a relay it found on the machine, so any repository, the
+  tests' temporary ones included, alerted the real lead.
 
 ## 0.3.0 — 2026-10-07
 
