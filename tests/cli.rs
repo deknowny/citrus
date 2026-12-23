@@ -502,6 +502,28 @@ fn stats_count_reuse_and_saved_time() {
     );
     assert!(stats["stats"]["saved_seconds"].as_i64().unwrap() >= 0);
     assert_eq!(stats["stats"]["runs_by_agent"][0][0], "test");
+    let losses = &stats["stats"]["losses"];
+    assert_eq!(losses["repeated"], 0, "reuse is not a repeat: {stats}");
+    // The same inputs proved a second time are.
+    project.json(&["run", "ok", "--force"]);
+    let (stats, _) = project.json(&["stats"]);
+    assert_eq!(stats["stats"]["losses"]["repeated"], 1, "{stats}");
+    assert_eq!(stats["stats"]["losses"]["discarded"], 0, "{stats}");
+}
+
+#[test]
+fn stats_of_an_empty_history_are_zero() {
+    let project = Project::new("");
+    let (stats, code) = project.json(&["stats"]);
+    assert_eq!(code, 0, "{stats}");
+    assert_eq!(
+        stats["stats"]["merge_wait"],
+        serde_json::json!({"landed": 0, "average": 0, "median": 0, "p90": 0, "worst": 0})
+    );
+    assert_eq!(
+        stats["stats"]["losses"],
+        serde_json::json!({"repeated": 0, "repeated_seconds": 0, "discarded": 0, "discarded_seconds": 0})
+    );
 }
 
 #[test]
@@ -6732,6 +6754,14 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
     assert!(landed.contains("qb\n"), "{landed}\n{status}");
     assert!(!landed.contains("qc"), "{landed}\n{status}");
     assert!(landed.contains("Merge qb into main"), "{landed}\n{status}");
+
+    // Two of the three reached main; the failed one is not a merge wait.
+    let (stats, _) = citrus_at(&a, queue_dir.path(), &["stats"]);
+    let wait = &stats["stats"]["merge_wait"];
+    assert_eq!(wait["landed"], 2, "{stats}");
+    let seconds = |key: &str| wait[key].as_i64().unwrap();
+    assert!(seconds("median") <= seconds("p90"), "{stats}");
+    assert!(seconds("p90") <= seconds("worst"), "{stats}");
 }
 
 #[test]
@@ -6779,6 +6809,52 @@ fn urgent_entry_lands_alone_before_waiting_regular_entries() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(1), "regular entry landed before urgent");
+}
+
+/// `src/*.txt` is checked by `ok`, which has passed quickly; `heavy/**` by a check without a pass.
+#[test]
+fn a_light_entry_does_not_wait_for_a_heavy_one_queued_before_it() {
+    let project =
+        Project::new("#[paths(\"heavy/**\")]\ncheck unproven {\n    run!(\"true\")?;\n}\n");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let light = branch_with(&project, "light", "src/light.txt", "light\n");
+    let heavy = branch_with(&project, "heavy", "heavy/x.txt", "heavy\n");
+    // The history that makes `ok` a quick check.
+    let (run, code) = citrus_at(&light, queue_dir.path(), &["run", "--local"]);
+    assert_eq!(code, 0, "{run}");
+
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    for dir in [&heavy, &light] {
+        let (added, code) = citrus_at_env(
+            dir,
+            queue_dir.path(),
+            &["queue", "add"],
+            &[("CITRUS_QUEUE_GATE", "0")],
+        );
+        assert_eq!(code, 0, "{added}");
+    }
+    drop(lock);
+
+    let (light, code) = citrus_at(&light, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{light}");
+    let (heavy, code) = citrus_at(&heavy, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{heavy}");
+    assert_ne!(light["queue"]["batch"], heavy["queue"]["batch"]);
+    let status = Command::new("git")
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            heavy["queue"]["commit"].as_str().unwrap(),
+            light["queue"]["merged"].as_str().unwrap(),
+        ])
+        .current_dir(project.root())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "the heavy entry landed first");
 }
 
 #[test]
