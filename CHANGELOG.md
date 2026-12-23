@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Above a 1-minute load of 60 a Mac starts no new command of the `heavy` lane and
+  its pool agent takes no new check, also with cores idle; releases go on. The
+  reason is shown: `load 85 > 60`.
+- `citrus device run` and `hold` wait while a release or a build in `mac-xcode` or
+  `heavy` is on the machine, or its load is above 60, and say for what. Leased
+  devices stay, and a release or a command that already holds a lane gets its
+  device at once.
 - `citrus release list` no longer compiles the project's checks either. What these
   commands need of a configuration is kept once per its content for all
   worktrees, and written by whoever compiles it first, such as the merge queue.

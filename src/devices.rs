@@ -971,6 +971,7 @@ pub fn run(request: &RunRequest, raw: &[String]) -> Result<i32> {
             quiet: false,
             perf: false,
             exclusive: false,
+            device: true,
         });
     }
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {

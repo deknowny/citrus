@@ -43,6 +43,11 @@ pub const RELEASE_TTL_SECONDS: u64 = 2 * HEAVY_TTL_SECONDS;
 pub const RELEASE_QUIET_SECONDS: f64 = 3600.0;
 /// Between two steps of one release the Mac stays its own.
 pub const RELEASE_STEP_GAP_SECONDS: u64 = 60;
+/// Above this 1-minute load a Mac starts nothing heavy but releases, also
+/// with cores idle (owner 23.12: a simulator beside a release, load 800).
+pub const LOAD_LIMIT: f64 = 60.0;
+/// The note of a device that waits; such a waiter holds nobody back.
+pub const DEVICE_WAIT: &str = "waiting for the Mac before a device: ";
 /// Free space the heavy lane needs on local volumes (GiB).
 pub const HEAVY_DISK_GIB: u64 = 16;
 pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
@@ -260,6 +265,13 @@ pub fn agent_turn(v: &AgentView) -> Turn {
             "release {release} builds here: release checks only"
         ));
     }
+    let overloaded = overloaded(v.load).filter(|_| v.mac);
+    if let Some(why_load) = &overloaded {
+        turn.min_priority = RELEASE;
+        // A turn on a lock for work that may not start only holds others up.
+        turn.cancel_turns = true;
+        why.push(format!("{why_load}: release checks only"));
+    }
     let locked = v.lock_held.as_deref().filter(|_| !v.lease);
     let mut classes = if v.resource_budget {
         crate::resource_budget::CLASSES.to_vec()
@@ -308,7 +320,12 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         turn.low_priority = true;
         classes.retain(|c| !LOCK_CLASSES.contains(c));
         // Work that needs the lock gets a turn; the rest does not wait for it.
-        if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
+        if pressure.is_none()
+            && overloaded.is_none()
+            && !v.handoff_pending
+            && v.aged_lock_work
+            && limit > 0
+        {
             turn.queue_lock = true;
         }
         let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
@@ -365,6 +382,7 @@ pub fn agent_turn(v: &AgentView) -> Turn {
                 && v.mac_lease_holder.is_some()
                 && v.release_waiting.is_none()
                 && pressure.is_none()
+                && overloaded.is_none()
                 && !v.mac_turn_pending
                 && limit > 0
             {
@@ -431,6 +449,10 @@ pub struct LaneView {
     pub backlog: Option<String>,
     pub memory_blocked: Option<&'static str>,
     pub cpu_short: bool,
+    /// The load of the Mac, for a command it may hold back.
+    pub load: Option<f64>,
+    /// Why this command's device must not boot now ([`device_wait`]).
+    pub device_wait: Option<String>,
     pub disk_short: bool,
     pub owner_waiting: bool,
     pub mac_lease_free: bool,
@@ -451,6 +473,26 @@ pub enum Gate {
     Expire,
 }
 
+/// Why nothing heavy starts at this load. Rounded up: 60.2 reads "61 > 60".
+pub fn overloaded(load: Option<f64>) -> Option<String> {
+    load.filter(|load| *load > LOAD_LIMIT)
+        .map(|load| format!("load {:.0} > {LOAD_LIMIT:.0}", load.ceil()))
+}
+
+/// Why a simulator or an emulator does not boot now: a release, an Xcode
+/// build, another heavy command, or the load.
+pub fn device_wait(
+    release: Option<&str>,
+    build: Option<&str>,
+    load: Option<f64>,
+) -> Option<String> {
+    let why = release
+        .map(|label| format!("release {label}"))
+        .or_else(|| build.map(str::to_owned))
+        .or_else(|| overloaded(load))?;
+    Some(format!("{DEVICE_WAIT}{why}"))
+}
+
 /// The gate of a lane waiter (`lanes::run_at_priority`).
 pub fn lane_gate(v: &LaneView) -> Gate {
     if v.priority < 30 && v.waited >= LANE_WAIT_LIMIT_SECONDS {
@@ -458,6 +500,11 @@ pub fn lane_gate(v: &LaneView) -> Gate {
     }
     if let Some(quiet) = &v.quiet {
         return Gate::Wait(quiet.clone());
+    }
+    if v.priority < RELEASE
+        && let Some(why) = &v.device_wait
+    {
+        return Gate::Wait(why.clone());
     }
     let mut blocked: Option<String> =
         if v.mac && v.priority < RELEASE && v.release_waiting_elsewhere {
@@ -484,6 +531,9 @@ pub fn lane_gate(v: &LaneView) -> Gate {
         let priority_free = v.priority >= RELEASE;
         blocked = if !priority_free && v.memory_blocked.is_some() {
             v.memory_blocked.map(str::to_owned)
+        } else if let Some(why) = overloaded(v.load).filter(|_| v.lane == "heavy" && !priority_free)
+        {
+            Some(why)
         } else if v.lane == "heavy" && !priority_free && v.cpu_short {
             Some("CPU headroom (needs two idle cores on the Mac)".into())
         } else if v.lane == "heavy" && v.disk_short {
@@ -846,6 +896,93 @@ mod tests {
         // Another part of the release and the owner's own build go on.
         assert_eq!(lane_gate(&waiter("heavy", RELEASE)), Gate::Go);
         assert_eq!(lane_gate(&waiter("mac-xcode", 30)), Gate::Go);
+    }
+
+    /// Owner 23.12: load 800, a simulator booted beside a release.
+    #[test]
+    fn an_overloaded_mac_starts_only_releases() {
+        let waiter = |lane: &str, priority, load| LaneView {
+            mac: true,
+            lane: lane.into(),
+            priority,
+            first: true,
+            mac_lease_free: true,
+            legacy_lock_free: true,
+            load: Some(load),
+            ..LaneView::default()
+        };
+        assert_eq!(
+            lane_gate(&waiter("heavy", 0, 84.6)),
+            Gate::Wait("load 85 > 60".into())
+        );
+        assert_eq!(
+            lane_gate(&waiter("heavy", MERGE_QUEUE, 60.2)),
+            Gate::Wait("load 61 > 60".into())
+        );
+        assert_eq!(lane_gate(&waiter("heavy", 0, 60.0)), Gate::Go);
+        assert_eq!(lane_gate(&waiter("heavy", RELEASE, 800.0)), Gate::Go);
+        assert_eq!(lane_gate(&waiter("mac-xcode", 0, 85.0)), Gate::Go);
+
+        let view = AgentView {
+            mac: true,
+            cpus: 11,
+            slots: 4,
+            free: 3,
+            allowed: 4,
+            memory: Some(Memory {
+                available_gib: 12,
+                total_gib: 18,
+                free_percent: 60,
+                ..Memory::default()
+            }),
+            idle_cores: Some(9.0),
+            aged_docker_work: true,
+            mac_lease_holder: Some("ios".into()),
+            load: Some(84.6),
+            ..AgentView::default()
+        };
+        let turn = agent_turn(&view);
+        assert_eq!(turn.min_priority, RELEASE);
+        assert!(turn.limit > 0, "a release's own checks still start");
+        assert!(turn.cancel_turns && !turn.queue_mac_turn && !turn.queue_lock);
+        assert!(turn.status.contains("load 85 > 60"), "{}", turn.status);
+        let calm = agent_turn(&AgentView {
+            load: Some(59.0),
+            ..view
+        });
+        assert!(calm.min_priority < RELEASE && !calm.cancel_turns);
+    }
+
+    #[test]
+    fn a_device_waits_for_releases_builds_and_the_load() {
+        let why = |release, build, load| device_wait(release, build, Some(load));
+        assert_eq!(why(None, None, 60.0), None);
+        for (wait, reason) in [
+            (
+                why(Some("garvis"), Some("gradle in heavy"), 90.0),
+                "release garvis",
+            ),
+            (why(None, Some("gradle in heavy"), 90.0), "gradle in heavy"),
+            (why(None, None, 84.6), "load 85 > 60"),
+        ] {
+            let wait = wait.unwrap();
+            assert!(wait.ends_with(reason), "{wait}");
+            // Android's lane is no Mac lane, and the place in line is no matter.
+            for (lane, mac) in [("mac-sim", true), ("android-emu", false)] {
+                let view = |priority| LaneView {
+                    mac,
+                    lane: lane.into(),
+                    priority,
+                    first: true,
+                    mac_lease_free: true,
+                    legacy_lock_free: true,
+                    device_wait: Some(wait.clone()),
+                    ..LaneView::default()
+                };
+                assert_eq!(lane_gate(&view(30)), Gate::Wait(wait.clone()));
+                assert_eq!(lane_gate(&view(RELEASE)), Gate::Go);
+            }
+        }
     }
 
     /// 22.12: jobs of the heavy lane started beside a call measurement.

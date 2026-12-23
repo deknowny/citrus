@@ -2251,7 +2251,9 @@ fn serve(
                 && quick_free.load(Ordering::SeqCst) == QUICK_CHECKS
                 && (!mac || memory.as_ref().is_some_and(|m| m.blocked().is_none())) =>
             {
-                claim(client, machine, QUICK_CHECKS, 0, false, &quick_filter)?
+                let overloaded = mac && crate::sched::overloaded(view.load).is_some();
+                let floor = if overloaded { crate::lanes::RELEASE } else { 0 };
+                claim(client, machine, QUICK_CHECKS, floor, false, &quick_filter)?
                     .map(|(run, checks)| (run, checks, None))
             }
             claimed => claimed,

@@ -1934,6 +1934,7 @@ pub fn exec_steps(file: &std::path::Path) -> Result<i32> {
                 quiet: false,
                 perf: false,
                 exclusive: false,
+                device: false,
             },
             &workload,
         );

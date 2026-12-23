@@ -897,6 +897,7 @@ fn lead(spool: &Spool, kind: &Kind) -> Result<()> {
             quiet: true,
             perf: false,
             exclusive: false,
+            device: false,
         })?;
         if code != 0 {
             eprintln!("citrus batch: the batch builder exited {code}");

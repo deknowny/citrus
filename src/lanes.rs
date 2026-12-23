@@ -1557,6 +1557,36 @@ pub fn release_building() -> Option<String> {
     })
 }
 
+/// Why a device must not boot on this machine now. It opens the queues of
+/// other lanes: call it before opening one.
+fn device_wait() -> Option<String> {
+    let mut release = None;
+    let mut build = None;
+    for lane in ["mac-xcode", "heavy"] {
+        for entry in entries(lane).unwrap_or_default() {
+            if entry.host != host() {
+                continue;
+            }
+            if entry.priority >= RELEASE {
+                release.get_or_insert(entry.label);
+            } else if entry.started.is_some() && !entry.short_place {
+                build.get_or_insert(format!("{} in {lane}", entry.label));
+            }
+        }
+    }
+    crate::sched::device_wait(
+        release.as_deref(),
+        build.as_deref(),
+        crate::pool::load_average(),
+    )
+}
+
+/// A device that waits for the Mac. It must not hold back the lane: the heavy
+/// build it waits for may itself ask for a device behind it.
+fn device_waits(entry: &Entry) -> bool {
+    entry.started.is_none() && entry.note.starts_with(crate::sched::DEVICE_WAIT)
+}
+
 /// The start other Citrus builds see: never older than the lane's limit, or
 /// their next look at the lane would stop a command that may go on.
 fn shown_start(started: f64, at: f64, ttl: u64) -> f64 {
@@ -1951,6 +1981,8 @@ pub struct Request<'a> {
     pub perf: bool,
     /// A Mac lane that reserves host capacity for its entire command.
     pub exclusive: bool,
+    /// The command boots a simulator or an emulator ([`device_wait`]).
+    pub device: bool,
 }
 
 pub(crate) fn new_id() -> String {
@@ -2343,6 +2375,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // heavy for 35 minutes).
     let mut lease_turn: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
+    // Work that already runs is let through: in a lane it would wait for its
+    // own holder, in a pool batch it would hold a slot.
+    let hosted = std::env::var("RUNNER_ENVIRONMENT").is_ok_and(|kind| kind == "github-hosted");
+    let new_work = held.is_empty() && !in_batch && !inherited_budget && !hosted;
     let mut idle_cores = crate::admission::IdleCores::default();
     let not_measured = crate::admission::IdleCores::default();
     let _mac_guard;
@@ -2413,6 +2449,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             && MAC_LANES
                 .iter()
                 .any(|lane| entries(lane).map_or(true, |entries| short_place_closed(&entries)));
+        let device_wait = (request.device && new_work && priority < RELEASE)
+            .then(device_wait)
+            .flatten();
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -2449,6 +2488,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let quiet_window = crate::quiet::mine(request.perf, &cwd);
         let eligible = |entry: &Entry| {
             (!mac || !skip_release(request.lane, entry))
+                && (entry.id == id || !device_waits(entry))
                 && (entry.id == id
                     || quiet_window.as_ref().is_none_or(|window| {
                         !crate::quiet::keeps_out(window, entry.perf, &entry.cwd)
@@ -2510,6 +2550,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             backlog: release_block.or_else(|| backlog.clone()).or(yield_to),
             memory_blocked: None,
             cpu_short: false,
+            load: (gate_heavy && new_work)
+                .then(crate::pool::load_average)
+                .flatten(),
+            device_wait,
             disk_short: false,
             owner_waiting,
             mac_lease_free: true,
@@ -4502,7 +4546,26 @@ mod tests {
     }
 
     #[test]
-    fn two_idle_cores_open_heavy_whatever_the_load() {
+    fn a_waiting_device_does_not_hold_back_the_one_behind_it() {
+        isolate();
+        let mut queue = Queue::open("device-order").unwrap();
+        queue.entries = vec![
+            entry("outside", 0, 1.0, false),
+            entry("in-the-build", 0, 2.0, false),
+        ];
+        let may = |queue: &Queue| {
+            queue.may_start("in-the-build", 1, |entry| {
+                entry.id == "in-the-build" || !device_waits(entry)
+            })
+        };
+        assert!(!may(&queue));
+        queue.find("outside").unwrap().note =
+            crate::sched::device_wait(None, Some("gradle in heavy"), None).unwrap();
+        assert!(may(&queue));
+    }
+
+    #[test]
+    fn two_idle_cores_open_heavy_below_the_load_limit() {
         // Mac Home has 11 cores.
         assert!(cpu_headroom(11, Some(9.0), None));
         assert!(!cpu_headroom(11, Some(9.1), None));
@@ -4953,6 +5016,7 @@ mod tests {
                 quiet: true,
                 perf: false,
                 exclusive: false,
+                device: false,
             },
             None,
         )
@@ -4967,6 +5031,7 @@ mod tests {
                 quiet: true,
                 perf: false,
                 exclusive: false,
+                device: false,
             },
             None,
         )

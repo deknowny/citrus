@@ -603,6 +603,8 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                     cpu_short: lane == "heavy"
                         && w.priority < RELEASE
                         && load > (c.cpus - 2) as f64,
+                    load: Some(load),
+                    device_wait: None,
                     disk_short: lane == "heavy" && c.disk_free < sched::HEAVY_DISK_GIB,
                     owner_waiting,
                     mac_lease_free: lease_free,
