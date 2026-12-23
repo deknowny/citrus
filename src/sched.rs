@@ -35,6 +35,14 @@ pub const AGED_CAP: i32 = MERGE_QUEUE - 1;
 pub const LANE_WAIT_LIMIT_SECONDS: f64 = 4.0 * 3600.0;
 /// The heavy lane's time limit when the project sets none (seconds).
 pub const HEAVY_TTL_SECONDS: u64 = 3600;
+/// A release or merge-queue command's limit in the heavy lane: a slow Mac must not throw away an
+/// almost finished build (21.12: `garvis-backend` was stopped at minute 60).
+pub const RELEASE_TTL_SECONDS: u64 = 2 * HEAVY_TTL_SECONDS;
+/// While a release builds on this Mac nothing heavy starts beside it, at most
+/// this long per build step: a stuck release does not idle the pool.
+pub const RELEASE_QUIET_SECONDS: f64 = 3600.0;
+/// Between two steps of one release the Mac stays its own.
+pub const RELEASE_STEP_GAP_SECONDS: u64 = 60;
 /// Free space the heavy lane needs on local volumes (GiB).
 pub const HEAVY_DISK_GIB: u64 = 16;
 pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
@@ -121,6 +129,9 @@ pub struct AgentView {
     /// `--locked-min-idle-cpus`, `--locked-min-free-gib`.
     pub headroom: Option<(u32, u64)>,
     pub load: Option<f64>,
+    /// Cores that stood idle on average for ten seconds beside the held lock,
+    /// none of them taken by a check of the last minute.
+    pub idle_cores: Option<f64>,
     pub free_memory_gib: Option<u64>,
     /// The agent holds the Mac lease (taken for this turn or by its turn).
     pub mac_lease: bool,
@@ -135,6 +146,8 @@ pub struct AgentView {
     pub perf_holder: Option<String>,
     /// An exclusive Mac lane is running (its label).
     pub exclusive_holder: Option<String>,
+    /// A release builds in the heavy lane of this machine (its label).
+    pub release_building: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -239,6 +252,14 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         turn.min_priority = RELEASE;
         why.push(format!("{p}: release checks only"));
     }
+    // 21.12: garvis took 64 minutes instead of 13-19 beside pool checks (load 48
+    // on 11 cores). Running checks finish; new ones go to the MacBook or wait.
+    if let Some(release) = &v.release_building {
+        turn.min_priority = RELEASE;
+        why.push(format!(
+            "release {release} builds here: release checks only"
+        ));
+    }
     let locked = v.lock_held.as_deref().filter(|_| !v.lease);
     let mut classes = if v.resource_budget {
         crate::resource_budget::CLASSES.to_vec()
@@ -290,15 +311,26 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
             turn.queue_lock = true;
         }
+        let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
         let cpu_ok = v.resource_budget
             || v.headroom.is_none_or(|(idle, free_gib)| {
                 v.load.is_some_and(|load| {
                     load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
                 }) && v.free_memory_gib.is_some_and(|free| free >= free_gib)
             });
-        if !cpu_ok {
+        // 23.12: at a load of 35-50 the line above never holds, also with cores
+        // idle. One more check at a time: the next one waits for a new look.
+        let idle_ok = v.headroom.is_some_and(|(idle, free_gib)| {
+            v.idle_cores.is_some_and(|cores| cores >= f64::from(idle))
+                && v.free_memory_gib.is_some_and(|free| free >= free_gib)
+        });
+        if !cpu_ok && idle_ok && extra > 0 {
+            limit = limit.min(1);
+            why.push(format!(
+                "{path} is held: Xcode checks wait, others start one by one on idle cores"
+            ));
+        } else if !cpu_ok {
             // One check always goes on beside the lock; more need idle CPUs.
-            let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
             limit = limit.min(1usize.saturating_sub(extra));
             why.push(format!(
                 "{path} is held: Xcode checks wait, one other check at a time (CPU busy)"
@@ -392,6 +424,10 @@ pub struct LaneView {
     /// It is the first waiter that may start (`Queue::may_start`).
     pub first: bool,
     pub release_waiting_elsewhere: bool,
+    /// A release builds in the heavy lane now (its label).
+    pub release_building: Option<String>,
+    /// A quiet window of this machine that does not let the command through.
+    pub quiet: Option<String>,
     pub backlog: Option<String>,
     pub memory_blocked: Option<&'static str>,
     pub cpu_short: bool,
@@ -420,9 +456,19 @@ pub fn lane_gate(v: &LaneView) -> Gate {
     if v.priority < 30 && v.waited >= LANE_WAIT_LIMIT_SECONDS {
         return Gate::Expire;
     }
+    if let Some(quiet) = &v.quiet {
+        return Gate::Wait(quiet.clone());
+    }
     let mut blocked: Option<String> =
         if v.mac && v.priority < RELEASE && v.release_waiting_elsewhere {
             Some("Mac lease reserved for a waiting release".into())
+        } else if let Some(release) = v
+            .release_building
+            .as_ref()
+            .filter(|_| v.priority < 30 && matches!(v.lane.as_str(), "heavy" | "mac-xcode"))
+        {
+            // "waiting for": it does not contend for the Mac lease meanwhile.
+            Some(format!("waiting for the release build {release}"))
         } else {
             v.backlog.clone()
         };
@@ -461,6 +507,49 @@ pub fn lane_gate(v: &LaneView) -> Gate {
         None => Gate::Wait(String::new()),
         Some(why) => Gate::Wait(why),
     }
+}
+
+/// A check that usually takes no longer is cheap; one that takes longer is
+/// heavy ([`result_lost`]).
+pub const CHEAP_SECONDS: f64 = 120.0;
+
+/// Whether a heavy check's result is worth nothing once a cheap check of the
+/// same run has failed (lead 21.12: a run red by `rust.fmt` held two places of
+/// four for two hours). A pass is reused while the files the check reads stay
+/// the same, so it is lost only when the fix changes one of them. `fault`: the
+/// run's changed files the failed check reads; `named`: those its output names.
+/// Without a name every candidate must be read, or the pass may survive.
+pub fn result_lost(
+    fault: &[String],
+    named: &[String],
+    cached: bool,
+    reads: impl Fn(&str) -> bool,
+) -> bool {
+    if !cached {
+        return true;
+    }
+    if named.is_empty() {
+        return !fault.is_empty() && fault.iter().all(|path| reads(path));
+    }
+    named.iter().any(|path| reads(path))
+}
+
+#[test]
+fn a_heavy_result_is_lost_only_when_the_fix_changes_what_it_reads() {
+    let paths = |list: &[&str]| -> Vec<String> { list.iter().map(|p| (*p).to_owned()).collect() };
+    let rust = |path: &str| path.ends_with(".rs");
+    let fault = paths(&["crates/a/src/lib.rs", "docs/a.md"]);
+    // rust.fmt names the file it wants changed; the unit tests read it.
+    assert!(result_lost(&fault, &fault[..1], true, rust));
+    // A broken link in the docs: the tests' pass is still good after the fix.
+    assert!(!result_lost(&fault, &fault[1..], true, rust));
+    // Nothing named: only when every candidate is read.
+    assert!(!result_lost(&fault, &[], true, rust));
+    assert!(result_lost(&fault[..1], &[], true, rust));
+    // Nothing changed that the failed check reads (a broken machine): keep.
+    assert!(!result_lost(&[], &[], true, rust));
+    // A pass that is never reused is run again after any fix.
+    assert!(result_lost(&[], &[], false, rust));
 }
 
 /// Pool claim order: the effective priority of a run that waited `age` seconds
@@ -600,5 +689,116 @@ mod tests {
             .limit
                 > 0
         );
+    }
+
+    #[test]
+    fn idle_cores_let_one_more_check_run_beside_the_xcode_lock() {
+        let view = AgentView {
+            mac: true,
+            cpus: 11,
+            slots: 4,
+            free: 3,
+            allowed: 4,
+            memory: Some(Memory {
+                available_gib: 12,
+                total_gib: 18,
+                free_percent: 60,
+                ..Memory::default()
+            }),
+            lock_held: Some("/tmp/xc.lock".into()),
+            workers_lock_lane: vec![false],
+            headroom: Some((6, 3)),
+            load: Some(45.0),
+            free_memory_gib: Some(12),
+            ..AgentView::default()
+        };
+        let limit = |idle_cores, free_memory_gib| {
+            agent_turn(&AgentView {
+                idle_cores,
+                free_memory_gib: Some(free_memory_gib),
+                ..view.clone()
+            })
+            .limit
+        };
+        assert_eq!(limit(None, 12), 0, "not measured: the load decides");
+        assert_eq!(limit(Some(5.9), 12), 0);
+        assert_eq!(limit(Some(6.0), 12), 1);
+        assert_eq!(limit(Some(9.0), 12), 1, "one by one");
+        assert_eq!(limit(Some(9.0), 2), 0, "memory is asked as before");
+    }
+
+    /// 21.12: `garvis-backend` built for 64 minutes beside pool checks.
+    #[test]
+    fn a_release_build_keeps_new_heavy_work_off_its_mac() {
+        let view = AgentView {
+            mac: true,
+            cpus: 11,
+            slots: 4,
+            free: 3,
+            allowed: 4,
+            memory: Some(Memory {
+                available_gib: 12,
+                total_gib: 18,
+                free_percent: 60,
+                ..Memory::default()
+            }),
+            release_building: Some("garvis-backend OCI".into()),
+            ..AgentView::default()
+        };
+        let turn = agent_turn(&view);
+        assert_eq!(turn.min_priority, RELEASE);
+        assert!(turn.limit > 0, "the release's own checks still start");
+        assert!(turn.status.contains("garvis-backend OCI"));
+        let after = agent_turn(&AgentView {
+            release_building: None,
+            ..view
+        });
+        assert!(after.min_priority < RELEASE);
+
+        let waiter = |lane: &str, priority| LaneView {
+            mac: true,
+            lane: lane.into(),
+            priority,
+            first: true,
+            mac_lease_free: true,
+            legacy_lock_free: true,
+            release_building: Some("garvis-backend OCI".into()),
+            ..LaneView::default()
+        };
+        assert!(matches!(lane_gate(&waiter("heavy", 0)), Gate::Wait(_)));
+        assert!(matches!(lane_gate(&waiter("mac-xcode", 10)), Gate::Wait(_)));
+        // Another part of the release and the owner's own build go on.
+        assert_eq!(lane_gate(&waiter("heavy", RELEASE)), Gate::Go);
+        assert_eq!(lane_gate(&waiter("mac-xcode", 30)), Gate::Go);
+    }
+
+    /// 22.12: jobs of the heavy lane started beside a call measurement.
+    #[test]
+    fn a_quiet_window_stops_every_lane() {
+        for (lane, priority) in [
+            ("heavy", 0),
+            ("mac-sim", 30),
+            ("heavy", RELEASE),
+            ("android", 0),
+        ] {
+            let view = LaneView {
+                mac: lane != "android",
+                lane: lane.into(),
+                priority,
+                first: true,
+                mac_lease_free: true,
+                legacy_lock_free: true,
+                quiet: Some("quiet window: calls".into()),
+                ..LaneView::default()
+            };
+            assert_eq!(lane_gate(&view), Gate::Wait("quiet window: calls".into()));
+            assert_eq!(
+                lane_gate(&LaneView {
+                    quiet: None,
+                    ..view
+                }),
+                Gate::Go
+            );
+        }
     }
 }

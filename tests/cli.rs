@@ -6752,9 +6752,15 @@ fn urgent_entry_lands_alone_before_waiting_regular_entries() {
         assert_eq!(code, 0, "{added}");
         assert_eq!(added["queue"]["solo"], false);
     }
-    let (added, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "add", "--solo"]);
-    assert_eq!(code, 0, "{added}");
-    assert_eq!(added["queue"]["solo"], true);
+    // It turns urgent while it already waits.
+    for (args, solo) in [
+        (vec!["queue", "add"], false),
+        (vec!["queue", "add", "--solo"], true),
+    ] {
+        let (added, code) = citrus_at(&urgent, queue_dir.path(), &args);
+        assert_eq!(code, 0, "{added}");
+        assert_eq!(added["queue"]["solo"], solo);
+    }
     drop(lock);
 
     let (urgent, code) = citrus_at(&urgent, queue_dir.path(), &["queue", "wait"]);
@@ -7087,6 +7093,59 @@ fn the_xcode_lane_defers_an_ad_hoc_build_and_points_at_the_queued_commit() {
     assert_eq!(code, 0, "{settled}");
     assert!(adhoc.wait().unwrap().success());
     assert!(marker.exists());
+}
+
+/// The 21.12 kernel panic in small: a parent with workers, each under the limit,
+/// all together over it. The lane stops every one of them, also a worker in a
+/// process group of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_lane_command_over_its_memory_is_stopped_with_all_its_workers() {
+    let lanes = tempfile::tempdir().unwrap();
+    let pids = lanes.path().join("pids");
+    let worker = "$SIG{TERM}='IGNORE'; setpgrp(0,0) if $ARGV[1]; \
+         open(my $f,'>>',$ARGV[0]); print $f \"$$\\n\"; close $f; \
+         my $x='a' x (120<<20); sleep 60";
+    let run = |limit: &str| {
+        citrus_command()
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env("CITRUS_LANE_MEMORY_MIB", limit)
+            // Not the pool slot's tree the tests themselves run in.
+            .current_dir(lanes.path())
+            .args(["--text", "lane", "run", "memory-test", "--", "sh", "-c"])
+            .arg("perl -e \"$1\" \"$2\" 0 & perl -e \"$1\" \"$2\" 1 & sleep \"$3\"")
+            .args(["sh", worker])
+            .arg(&pids)
+            .arg(if limit == "200" { "60" } else { "5" })
+            .output()
+            .unwrap()
+    };
+    let started = Instant::now();
+    let output = run("200");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(137), "{said}");
+    assert!(
+        said.contains("over its own CITRUS_LANE_MEMORY_MIB=200"),
+        "{said}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(40));
+    std::thread::sleep(Duration::from_millis(500));
+    let listed = fs::read_to_string(&pids).unwrap();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    for pid in listed.lines() {
+        // SAFETY: signal 0 only checks for existence.
+        let gone = unsafe { libc::kill(pid.parse().unwrap(), 0) } != 0;
+        assert!(gone, "worker {pid} outlived the lane");
+    }
+    let history = fs::read_to_string(lanes.path().join("history.jsonl")).unwrap();
+    assert!(history.contains("\"outcome\":\"memory\""), "{history}");
+    // The same command under its limit runs to its end.
+    let output = run("2000");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -8449,4 +8508,312 @@ fn postgres_runs_a_command_beside_a_throwaway_server() {
         .map(|entry| entry.file_name())
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// Lanes of a throwaway directory: `work` ends after two seconds or, while its
+/// command works, after six.
+fn quiet_lanes() -> tempfile::TempDir {
+    let lanes = tempfile::tempdir().unwrap();
+    fs::write(
+        lanes.path().join("policy.json"),
+        serde_json::json!({"work": {"name": "work", "capacity": 1, "ttl": 2}}).to_string(),
+    )
+    .unwrap();
+    lanes
+}
+
+fn at_lanes(lanes: &Path, dir: &Path, args: &[&str]) -> Command {
+    let mut command = citrus_command();
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("CITRUS_LANES_DIR", lanes)
+        .env("CITRUS_AGENT_CACHE", lanes.join("agent"))
+        .env_remove("CITRUS_POOL_RUN")
+        .env_remove("CITRUS_LANE");
+    command
+}
+
+/// 22.12: the time limit stopped builds that were nearly done.
+#[test]
+fn a_lane_stops_an_idle_command_at_its_limit_and_lets_a_working_one_finish() {
+    let lanes = quiet_lanes();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |command: &str| {
+        let output = at_lanes(
+            lanes.path(),
+            dir.path(),
+            &["lane", "run", "work", "--", command],
+        )
+        .output()
+        .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (code, said) = run("sleep 30; true");
+    assert_eq!(code, Some(124), "{said}");
+    assert!(said.contains("no longer works"), "{said}");
+    let (code, said) =
+        run("end=$(($(date +%s) + 4)); while test $(date +%s) -lt $end; do :; done; exit 3");
+    assert_eq!(code, Some(3), "{said}");
+    assert!(said.contains("still works"), "{said}");
+}
+
+#[test]
+fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
+    let lanes = quiet_lanes();
+    let (inside, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = lanes.path().join("marker");
+    let looked = lanes.path().join("looked");
+    let state = || {
+        let output = at_lanes(lanes.path(), elsewhere.path(), &["quiet", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["quiet"].clone()
+    };
+    assert!(state().is_null());
+
+    // Work that runs already is waited for; too long, and the window is given up.
+    let mut before = at_lanes(
+        lanes.path(),
+        elsewhere.path(),
+        &["lane", "run", "free", "--label", "before", "--", "sleep 5"],
+    )
+    .spawn()
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let refused = at_lanes(
+        lanes.path(),
+        inside.path(),
+        &["quiet", "1", "--drain", "0", "--", "true"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(refused.status.code(), Some(75));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("before (free)"));
+    assert!(state().is_null());
+
+    let script = format!(
+        "\"$TEST_CITRUS\" lane run free -- true && until test -e {}; do sleep 0.1; done; test ! -e {}",
+        looked.display(),
+        marker.display()
+    );
+    let mut window = at_lanes(
+        lanes.path(),
+        inside.path(),
+        &["quiet", "1", "--label", "calls", "--", &script],
+    )
+    .env("TEST_CITRUS", env!("CARGO_BIN_EXE_citrus"))
+    .spawn()
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while state().is_null() {
+        assert!(Instant::now() < deadline, "no window");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // It stands in the lane before the measured command, which must not wait
+    // for it (23.12: on a loaded Mac each waited for the other).
+    let mut other = at_lanes(
+        lanes.path(),
+        elsewhere.path(),
+        &["lane", "run", "free", "--", "touch"],
+    )
+    .arg(&marker)
+    .spawn()
+    .unwrap();
+    while state()["draining"] != Value::Bool(false) {
+        assert!(Instant::now() < deadline, "never quiet: {}", state());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(before.try_wait().unwrap().is_some());
+    // Whoever looks at the lanes meanwhile does not end the window.
+    let look = at_lanes(lanes.path(), elsewhere.path(), &["lane", "status"])
+        .output()
+        .unwrap();
+    assert!(look.status.success());
+    assert!(!state().is_null());
+    let second = at_lanes(lanes.path(), elsewhere.path(), &["quiet", "1"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    fs::write(&looked, "").unwrap();
+    // The measured command used the lane itself and saw nobody else in it.
+    assert!(window.wait().unwrap().success());
+    assert!(state().is_null());
+    assert!(other.wait().unwrap().success());
+    assert!(marker.exists());
+}
+
+/// GitHub for the PR queue: `gh api` over a bare repository, and an ssh that
+/// reaches the same repository under a github.com address.
+fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: String| {
+        let path = dir.path().join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let repo = origin.display();
+    let state = dir.path().display().to_string();
+    script(
+        "gh",
+        format!(
+            r#"#!/bin/sh
+g() {{ git -C '{repo}' -c user.name=t -c user.email=t@t "$@"; }}
+end=$4
+n=$(echo "$end" | sed -n 's|.*/pulls/\([0-9]*\).*|\1|p')
+case "$end" in
+*/merge)
+  head=$(g rev-parse "refs/pull/$n/head")
+  tree=$(g merge-tree --write-tree main "$head") || exit 1
+  sha=$(g commit-tree "$tree" -p main -p "$head" -m "PR $n")
+  g update-ref refs/heads/main "$sha"
+  echo "$sha" > "{state}/merged-$n"
+  echo "{{\"merged\":true,\"sha\":\"$sha\"}}" ;;
+*/pulls/*)
+  merged=false; sha=null; state=open
+  if test -f "{state}/merged-$n"; then
+    merged=true; state=closed; sha="\"$(cat "{state}/merged-$n")\""
+  fi
+  r='{{"full_name":"o/r"}}'
+  echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(g rev-parse main)\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
+*/git/commits/*)
+  c=${{end##*/}}
+  echo "{{\"tree\":{{\"sha\":\"$(g rev-parse "$c^{{tree}}")\"}},\"parents\":[{{\"sha\":\"$(g rev-parse "$c^1")\"}}]}}" ;;
+*) echo '{{}}' ;;
+esac
+"#
+        ),
+    );
+    let ssh = script(
+        "ssh-here",
+        format!(
+            r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+git-upload-pack*) exec git upload-pack '{repo}' ;;
+git-receive-pack*) exec git receive-pack '{repo}' ;;
+esac
+exit 1
+"#
+        ),
+    );
+    let env = vec![
+        (
+            "PATH",
+            format!("{state}:{}", std::env::var("PATH").unwrap_or_default()),
+        ),
+        ("GIT_SSH_COMMAND", ssh.display().to_string()),
+        ("GIT_SSH_VARIANT", "ssh".to_owned()),
+    ];
+    (dir, env)
+}
+
+/// 22.12: PRs landed one at a time, each with a check of its own, and the
+/// queue was twelve hours long.
+#[test]
+fn waiting_pull_requests_are_checked_once_together_and_a_red_one_is_found() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("check")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "test ! -e src/red.txt")?;
+    Ok(())
+}
+"#,
+    );
+    let origin = with_origin(&project);
+    let (_github, env) = fake_github(&origin);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let queue_dir = tempfile::tempdir().unwrap();
+    let pull = |number: u32, path: &str| {
+        let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+        let pushed = Command::new("git")
+            .args(["push", "-q", origin.to_str().unwrap()])
+            .arg(format!("HEAD:refs/pull/{number}/head"))
+            .current_dir(&tree)
+            .status()
+            .unwrap();
+        assert!(pushed.success());
+    };
+    for (number, path) in [
+        (1, "src/one.txt"),
+        (2, "src/two.txt"),
+        (3, "src/three.txt"),
+        (4, "src/four.txt"),
+        (5, "src/red.txt"),
+    ] {
+        pull(number, path);
+    }
+    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let land = |numbers: &[u32]| -> Vec<Value> {
+        // No processor takes the first one before the others wait beside it.
+        let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+        lock.lock().unwrap();
+        let ids: Vec<String> = numbers
+            .iter()
+            .map(|number| {
+                let (added, code) = at(&["queue", "add", "--pr", &number.to_string()]);
+                assert_eq!(code, 0, "{added}");
+                added["queue"]["id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        drop(lock);
+        ids.iter()
+            .map(|id| at(&["queue", "wait", id]).0["queue"].clone())
+            .collect()
+    };
+
+    let green = land(&[1, 2, 3]);
+    for entry in &green {
+        assert_eq!(entry["state"], "merged", "{entry}");
+        assert_eq!(entry["run"], green[0]["run"], "one check for the batch");
+        assert_eq!(entry["merged"], green[2]["merged"]);
+        assert!(
+            entry["note"].as_str().unwrap().contains("with 3 PRs"),
+            "{entry}"
+        );
+    }
+
+    let mixed = land(&[4, 5]);
+    assert_eq!(mixed[0]["state"], "merged", "{}", mixed[0]);
+    assert_eq!(mixed[1]["state"], "failed", "{}", mixed[1]);
+    let files = Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "main", "src"])
+        .current_dir(&origin)
+        .output()
+        .unwrap();
+    let files = String::from_utf8_lossy(&files.stdout).into_owned();
+    for path in ["one", "two", "three", "four"] {
+        assert!(files.contains(&format!("src/{path}.txt")), "{files}");
+    }
+    assert!(!files.contains("red"), "{files}");
+}
+
+/// The kernel's first rule goes on and off with one command.
+#[test]
+fn the_kernel_takes_and_returns_the_mac_turn_by_one_setting() {
+    let project = Project::new("");
+    let lanes = tempfile::tempdir().unwrap();
+    let env = [("CITRUS_LANES_DIR", lanes.path().to_str().unwrap())];
+    let dir = tempfile::tempdir().unwrap();
+    for (args, by) in [
+        (vec!["lane", "kernel-turn"], "lanes"),
+        (vec!["lane", "kernel-turn", "on"], "kernel"),
+        (vec!["lane", "kernel-turn"], "kernel"),
+        (vec!["lane", "kernel-turn", "off"], "lanes"),
+        (vec!["lane", "kernel-turn", "off"], "lanes"),
+    ] {
+        let (answer, code) = citrus_at_env(project.root(), dir.path(), &args, &env);
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(answer["mac_turn"], by, "{args:?}");
+    }
 }

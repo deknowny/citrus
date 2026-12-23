@@ -483,13 +483,22 @@ fn b10_equal_priority_waiters_start_by_arrival() {
 
 #[test]
 fn b11_an_aged_agent_check_outranks_a_fresh_integrate_in_heavy() {
-    let mut c = case("B11", "agent-check waited 30m in heavy, integrate arrives");
-    c.waiters
-        .push(waiter("holder", "heavy", 0, "cargo", 0, 40 * MIN));
+    // From two hours of waiting (23.12; it was half an hour).
+    let mut c = case("B11", "agent-check waited 2h in heavy, integrate arrives");
+    for name in ["build1", "build2", "build3"] {
+        c.waiters
+            .push(waiter(name, "heavy", 30, "cargo", 0, 45 * MIN));
+    }
     c.waiters
         .push(waiter("old", "heavy", 0, "cargo", 5, 5 * MIN));
-    c.waiters
-        .push(waiter("integrate", "heavy", 10, "cargo", 35 * MIN, 5 * MIN));
+    c.waiters.push(waiter(
+        "integrate",
+        "heavy",
+        10,
+        "cargo",
+        100 * MIN,
+        5 * MIN,
+    ));
     check(
         c,
         |o| {
@@ -499,7 +508,42 @@ fn b11_an_aged_agent_check_outranks_a_fresh_integrate_in_heavy() {
                 fmt(o.lane("integrate"))
             )
         },
-        |o| o.lane("old").is_some_and(|w| w <= 41 * MIN),
+        |o| {
+            o.lane("old").is_some_and(|w| w <= 136 * MIN)
+                && o.lane("integrate").is_some_and(|w| w >= 39 * MIN)
+        },
+    );
+}
+
+#[test]
+fn b22_an_aged_agent_check_takes_turns_with_owner_builds_in_heavy() {
+    // 23.12: old checks went before every owner build of the lane.
+    let mut c = case("B22", "two aged agent-checks, five owner-builds in heavy");
+    for name in ["release1", "release2", "release3"] {
+        c.waiters
+            .push(waiter(name, "heavy", 50, "cargo", 0, 45 * MIN));
+    }
+    for name in ["old1", "old2"] {
+        c.waiters
+            .push(waiter(name, "heavy", 0, "cargo", 5, 5 * MIN));
+    }
+    for name in ["build1", "build2", "build3", "build4", "build5"] {
+        c.waiters
+            .push(waiter(name, "heavy", 30, "cargo", 100 * MIN, 5 * MIN));
+    }
+    let builds = |o: &Outcome, name: &str| o.lane(name).map(|w| w + 100 * MIN);
+    check(
+        c,
+        |o| format!("old1 {} old2 {}", fmt(o.lane("old1")), fmt(o.lane("old2"))),
+        |o| {
+            let old1 = o.lane("old1").map(|w| w + 5);
+            let old2 = o.lane("old2").map(|w| w + 5);
+            builds(o, "build2") < old1
+                && old1 < builds(o, "build3")
+                && builds(o, "build4") < old2
+                && old2 < builds(o, "build5")
+                && builds(o, "build5").is_some()
+        },
     );
 }
 

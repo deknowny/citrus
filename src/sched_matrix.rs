@@ -8,6 +8,7 @@
 //!
 //! `cargo test sched_matrix -- --nocapture` prints one `MATRIX` line per case
 //! with both policies; every case asserts its criterion under `Now`.
+use crate::kernel::rules;
 use crate::lanes::{MERGE_QUEUE, RELEASE};
 use crate::sched::{self, AgentView, Gate, LaneView, Memory, Turn};
 
@@ -377,12 +378,15 @@ fn pick_before(queued: &[sched::Queued], cap: usize) -> Vec<usize> {
 
 // ------------------------------------------------------------ the simulator
 
-fn lane_rank(lane: &str, w: &Waiter, at: i64) -> i32 {
-    if lane == "heavy" && w.priority <= 10 && at - w.enqueued >= 1800 {
-        30
-    } else {
-        w.priority
-    }
+/// An old agent check of `heavy` takes turns with owner builds (`lanes::aged`).
+fn aged(w: &Waiter, at: i64) -> bool {
+    w.lane == "heavy" && w.priority <= 10 && at - w.enqueued >= 7200
+}
+
+/// The first waiter asks for the pool's turn of the Mac lease
+/// (`lanes::take_lease_turn`).
+fn asks_for_turn(w: &Waiter, at: i64) -> bool {
+    w.priority >= 30 || at - w.enqueued >= 1200
 }
 
 pub fn simulate(c: &Case, policy: Policy) -> Outcome {
@@ -396,6 +400,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
     let mut handoff_running = false;
     let mut turn_pending = false;
     let mut turn_running = false;
+    let mut heavy_builds = 0;
     let mut last_status = String::new();
     let mut t = 0;
     while t <= c.horizon {
@@ -541,7 +546,14 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                     w.lane == lane && w.started.is_none() && w.ended.is_none() && w.enqueued <= t
                 })
                 .collect();
-            order.sort_by_key(|i| (-lane_rank(lane, &waiters[*i], t), waiters[*i].enqueued));
+            order.sort_by_key(|i| waiters[*i].enqueued);
+            let order = rules::heavy_turns(
+                order
+                    .into_iter()
+                    .map(|i| (i, waiters[i].priority, aged(&waiters[i], t)))
+                    .collect(),
+                heavy_builds,
+            );
             // Only the first waiter may start (`Queue::may_start` with capacity 1).
             if let Some(&i) = order.first() {
                 let first = i;
@@ -559,8 +571,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                     || sched::heavy_takes_xcode_lock(w.class);
                 let lock_free =
                     !outside && xc_lane.is_none() && !handoff_running && !handoff_pending;
-                let has_turn = policy == Policy::Now
-                    && (w.priority >= 30 || (lane == "heavy" && t - w.enqueued >= 1800));
+                let has_turn = policy == Policy::Now && asks_for_turn(&w, t);
                 let lease_free = mac_lease.is_none()
                     && !turn_pending
                     && (has_turn || !(pool_freed && docker_waiting));
@@ -581,6 +592,8 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                                     && o.ended.is_none()
                                     && o.enqueued <= t
                             })),
+                    release_building: None,
+                    quiet: None,
                     backlog: None,
                     memory_blocked: if w.priority >= RELEASE {
                         None
@@ -603,6 +616,10 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                 match gate {
                     Gate::Go => {
                         let w = &mut waiters[i];
+                        if lane == "heavy" {
+                            heavy_builds =
+                                rules::builds_after(w.priority, aged(w, t), heavy_builds);
+                        }
                         w.started = Some(t);
                         mac_lease = Some(Holder::Lane(i));
                         if takes_lock {
@@ -633,10 +650,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
         // Mac lease (`lanes::take_lease_turn`): the pool takes no new lease.
         let lane_turn = policy == Policy::Now
             && waiters.iter().any(|w| {
-                (w.priority >= 30 || (w.lane == "heavy" && t - w.enqueued >= 1800))
-                    && w.started.is_none()
-                    && w.ended.is_none()
-                    && w.enqueued <= t
+                asks_for_turn(w, t) && w.started.is_none() && w.ended.is_none() && w.enqueued <= t
             });
         let mut turn_now = false;
         if turn_pending && mac_lease.is_none() && !lane_turn {
@@ -697,6 +711,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
             workers_lock_lane: running.iter().map(|r| r.own_lock).collect(),
             headroom: c.headroom,
             load: Some(load),
+            idle_cores: None,
             free_memory_gib: Some(available),
             mac_lease: (lease_free && !lane_turn) || turn_now,
             mac_lease_holder: mac_lease.and_then(|h| match h {
@@ -709,6 +724,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                 && !turn_now
                 && aged(Some(&["docker"][..]), i64::from(sched::TURN_WAIT_SECONDS)),
             exclusive_holder: None,
+            release_building: None,
             perf_holder: waiters
                 .iter()
                 .find(|w| {

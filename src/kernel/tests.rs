@@ -289,6 +289,58 @@ fn why_not_on_the_free_machine_and_offload() {
     assert!(moved.iter().any(|d| matches!(d, Decision::Start { id, machine, .. } if id == "ndk-3" && machine == "macbook")), "{moved:?}");
 }
 
+/// Replay of 17.12: a `heavy` swift command between two turns made the kernel
+/// forget that mac-sim had the last one, and the build waited for more of them.
+#[test]
+fn a_heavy_command_does_not_change_whose_turn_is_next() {
+    let mut k = kernel();
+    let end = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    k.step(0, Event::Submit(work("sim-1", "mac-sim", "sim", 0)));
+    k.step(
+        1,
+        Event::Submit(work("tests", "heavy", "swift", OWNER_BUILD)),
+    );
+    k.step(2, Event::Submit(work("sim-2", "mac-sim", "sim", 0)));
+    k.step(3, Event::Submit(work("build", "mac-xcode", "swift", 0)));
+    assert_eq!(started(&k.step(MINUTE, end("sim-1"))), ["tests"]);
+    // mac-sim had the last turn and the build waited its fifteen minutes.
+    let next = k.step(rules::MAC_TURN_WAIT + MINUTE, end("tests"));
+    assert_eq!(started(&next), ["build"]);
+}
+
+/// 21.12 01:30: small pool checks held the cores one after another, and the
+/// Xcode checks of Mac Home never found six free at once.
+#[test]
+fn small_pool_checks_do_not_keep_a_lane_command_out() {
+    let mut k = Kernel::new(Config::citrus());
+    k.step(0, Event::MachineUp(mac("machome")));
+    let pool = |id: &str| Work {
+        host: None,
+        cores: 4,
+        ..work(id, "pool", "cargo", 0)
+    };
+    for id in ["a", "b", "c"] {
+        assert_eq!(started(&k.step(0, Event::Submit(pool(id)))), [id]);
+    }
+    let build = Work {
+        cores: 6,
+        ..work("ios", "mac-xcode", "swift", 0)
+    };
+    assert_eq!(started(&k.step(1, Event::Submit(build))), ["ios"]);
+    k.check().unwrap();
+    // Its cores count: the pool's next check waits until they are free.
+    assert!(started(&k.step(2, Event::Submit(pool("d")))).is_empty());
+    let end = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    assert!(started(&k.step(3, end("a"))).is_empty());
+    assert_eq!(started(&k.step(4, end("ios"))), ["d"]);
+}
+
 #[test]
 fn identical_builds_run_once() {
     let mut k = kernel();
@@ -792,6 +844,30 @@ fn a_hog_is_stopped_when_memory_runs_out() {
     assert!(k.tasks["fair"].running_on().is_some());
 }
 
+/// 21.12 19:00: one PyTorch command of `heavy` (3 GiB reserved) grew to 48 GiB
+/// on the 18 GiB Mac beside ordinary builds; 6 minutes later the Mac panicked.
+#[test]
+fn a_command_stops_at_its_share_of_the_machine_before_the_mac_swaps() {
+    let stop = |used: u64, reserved, free, priority| {
+        rules::memory_ceiling(used * 1024, reserved, 18, free, priority).is_some()
+    };
+    assert!(stop(48, 3, Some(5), 0));
+    assert!(
+        stop(11, 3, Some(60), 0),
+        "over 60% of the Mac, memory still free"
+    );
+    assert!(stop(11, 3, None, 50), "a release has the same ceiling");
+    assert!(!stop(10, 3, Some(35), 0));
+    // The Mac is nearly out: twice the reservation is enough, for agents only.
+    assert!(stop(7, 3, Some(8), 0));
+    assert!(!stop(6, 3, Some(8), 0));
+    assert!(!stop(7, 3, Some(8), 50));
+    assert!(
+        rules::memory_ceiling(48 * 1024, 3, 0, Some(5), 0).is_none(),
+        "unknown memory"
+    );
+}
+
 #[test]
 fn shadow_matches_the_lanes_rule() {
     let waiter = |lane: &str, id: &str, enqueued: f64| shadow::Waiter {
@@ -806,11 +882,11 @@ fn shadow_matches_the_lanes_rule() {
     };
     let waiters = [waiter("mac-xcode", "x", 0.0), waiter("mac-sim", "s", 10.0)];
     assert_eq!(
-        shadow::mac_turn("h", &waiters, None, 100.0).as_deref(),
+        shadow::mac_turn("h", &waiters, &[], None, 0, None, 100.0).as_deref(),
         Some("x")
     );
     assert_eq!(
-        shadow::mac_turn("h", &waiters, Some("mac-xcode"), 1000.0).as_deref(),
+        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), 0, None, 1000.0).as_deref(),
         Some("s")
     );
     let held = [
@@ -821,9 +897,225 @@ fn shadow_matches_the_lanes_rule() {
         },
     ];
     assert_eq!(
-        shadow::mac_turn("h", &held, Some("mac-xcode"), 1000.0).as_deref(),
+        shadow::mac_turn("h", &held, &[], Some("mac-xcode"), 0, None, 1000.0).as_deref(),
         Some("x")
     );
+}
+
+/// 21.12 12:47-19:50: a `heavy` swift command came first but waited for CPU
+/// headroom; the lanes rightly gave the Mac to the next lane.
+#[test]
+fn a_waiter_short_of_cpu_does_not_contend_for_the_mac() {
+    let waiter = |lane: &str, id: &str, enqueued: f64, note: &str| shadow::Waiter {
+        lane: lane.into(),
+        id: id.into(),
+        label: id.into(),
+        priority: 0,
+        class: "swift".into(),
+        enqueued,
+        started: false,
+        note: note.into(),
+    };
+    let turn = |note: &str| {
+        let waiters = [
+            waiter("heavy", "h", 0.0, note),
+            waiter("mac-xcode", "x", 68.0, ""),
+        ];
+        shadow::mac_turn("h", &waiters, &[], Some("mac-xcode"), 0, None, 70.0)
+    };
+    let short = "CPU headroom (needs two idle cores on the Mac)";
+    assert_eq!(turn(short).as_deref(), Some("x"));
+    assert_eq!(turn("Mac build or simulator active").as_deref(), Some("h"));
+}
+
+/// 22.12 16:54: `heavy` was full, and its swift command had waited three and a
+/// half hours for a place there. The kernel kept the Mac lock for it, so nobody
+/// ran; the lanes rightly started the simulator.
+#[test]
+fn a_waiter_behind_a_full_lane_does_not_keep_the_mac() {
+    let waiter =
+        |lane: &str, id: &str, class: &str, priority, enqueued: f64, started| shadow::Waiter {
+            lane: lane.into(),
+            id: id.into(),
+            label: id.into(),
+            priority,
+            class: class.into(),
+            enqueued,
+            started,
+            note: String::new(),
+        };
+    let now = 13_000.0;
+    let mut waiters = vec![
+        waiter("heavy", "rate", "swift", 0, 0.0, false),
+        waiter("heavy", "image", "docker", 40, 12_500.0, false),
+        waiter("mac-sim", "calls", "sim", 0, 12_700.0, false),
+    ];
+    let turn = |waiters: &[shadow::Waiter], capacity| {
+        shadow::mac_turn(
+            "h",
+            waiters,
+            &[("heavy", capacity)],
+            Some("mac-sim"),
+            0,
+            None,
+            now,
+        )
+    };
+    assert_eq!(turn(&waiters, 1).as_deref(), Some("calls"));
+    // With a place left in its lane the oldest one goes.
+    assert_eq!(turn(&waiters, 2).as_deref(), Some("rate"));
+    // A command that already runs takes a place too.
+    waiters.push(waiter("heavy", "apk", "heavy", 40, 100.0, true));
+    assert_eq!(turn(&waiters, 2).as_deref(), Some("calls"));
+}
+
+/// 22.12: a `swift test` of `heavy` waited for the Xcode build, and fourteen
+/// commands stood behind it with both places of the lane empty.
+#[test]
+fn a_waiter_for_the_mac_lock_holds_back_only_those_who_need_it() {
+    let mut k = kernel();
+    k.config.lanes.get_mut("heavy").unwrap().capacity = 2;
+    let submit = |id: &str, lane: &str, class: &str| Event::Submit(work(id, lane, class, 0));
+    let ends = |id: &str| Event::Finished {
+        id: id.into(),
+        ok: true,
+    };
+    k.step(0, submit("xcode", "mac-xcode", "swift"));
+    assert!(started(&k.step(1, submit("swift-test", "heavy", "swift"))).is_empty());
+    assert!(started(&k.step(2, submit("swiftc", "heavy", "swift"))).is_empty());
+    assert_eq!(
+        started(&k.step(3, submit("cargo-1", "heavy", "cargo"))),
+        ["cargo-1"]
+    );
+    assert_eq!(
+        started(&k.step(4, submit("cargo-2", "heavy", "cargo"))),
+        ["cargo-2"]
+    );
+    for minute in 1..=20 {
+        for id in ["xcode", "cargo-1", "cargo-2"] {
+            k.step(minute * MINUTE, Event::Beat { id: id.into() });
+        }
+    }
+    // After twenty minutes one place stays free for it.
+    let at = rules::LOCK_WAIT_KEEPS_PLACE + MINUTE;
+    assert!(started(&k.step(at, submit("cargo-3", "heavy", "cargo"))).is_empty());
+    assert!(started(&k.step(at, ends("cargo-1"))).is_empty());
+    // The lock frees, and the place is there.
+    assert_eq!(started(&k.step(at, ends("xcode"))), ["swift-test"]);
+    // `swiftc` waits for the lock now and keeps no second place in a full lane.
+    assert_eq!(started(&k.step(at, ends("swift-test"))), ["swiftc"]);
+    assert_eq!(started(&k.step(at, ends("cargo-2"))), ["cargo-3"]);
+}
+
+/// 23.12: every check older than half an hour went before every owner build of
+/// `heavy`. From two hours one of them goes for every two builds.
+#[test]
+fn an_aged_heavy_check_goes_for_every_two_owner_builds() {
+    let mut k = kernel();
+    k.config.lanes.get_mut("heavy").unwrap().capacity = 1;
+    let lane = |id: &str, priority| Event::Submit(work(id, "heavy", "cargo", priority));
+    let holder = Work {
+        ttl: 4 * 60 * MINUTE,
+        ..work("holder", "heavy", "cargo", RELEASE)
+    };
+    k.step(1, Event::Submit(holder));
+    k.step(2, lane("old-1", 0));
+    k.step(3, lane("old-2", rules::INTEGRATE));
+    let beat = Event::Beat {
+        id: "holder".into(),
+    };
+    k.step(100 * MINUTE, beat);
+    for id in ["b1", "b2", "b3", "b4", "b5"] {
+        k.step(100 * MINUTE, lane(id, OWNER_BUILD));
+    }
+    k.step(101 * MINUTE, lane("fresh", rules::INTEGRATE));
+    let mut running = "holder".to_owned();
+    let mut line = Vec::new();
+    let mut now = rules::AGED_CHECK + MINUTE;
+    while line.len() < 8 {
+        let ended = Event::Finished {
+            id: running.clone(),
+            ok: true,
+        };
+        let decisions = k.step(now, ended);
+        let next = started(&decisions);
+        assert_eq!(next.len(), 1, "{next:?} after {line:?}");
+        running = next[0].to_string();
+        line.push(running.clone());
+        now += MINUTE;
+    }
+    assert_eq!(
+        line,
+        ["b1", "b2", "old-1", "b3", "b4", "old-2", "b5", "fresh"]
+    );
+}
+
+/// The turns stay inside `heavy`: for the Mac lock its old check goes before
+/// other lanes' agent checks, and after an owner build that came later.
+#[test]
+fn an_aged_heavy_check_does_not_take_the_mac_from_an_owner_build() {
+    let waiter = |lane: &str, id: &str, priority, enqueued: f64| shadow::Waiter {
+        lane: lane.into(),
+        id: id.into(),
+        label: id.into(),
+        priority,
+        class: "swift".into(),
+        enqueued,
+        started: false,
+        note: String::new(),
+    };
+    let turn = |peer: i32| {
+        let waiters = [
+            waiter("mac-xcode", "peer", peer, 0.0),
+            waiter("heavy", "old", 0, 10.0),
+        ];
+        shadow::mac_turn("h", &waiters, &[], None, 2, None, 8000.0)
+    };
+    assert_eq!(turn(OWNER_BUILD).as_deref(), Some("peer"));
+    assert_eq!(turn(0).as_deref(), Some("old"));
+}
+
+/// 21.12 01:18: two commands of `heavy` started together, as its policy allows;
+/// the kernel knew one place and gave the Mac to the next lane.
+#[test]
+fn the_shadow_uses_the_lanes_own_capacity() {
+    let waiter = |lane: &str, id: &str, class: &str, enqueued: f64| shadow::Waiter {
+        lane: lane.into(),
+        id: id.into(),
+        label: id.into(),
+        priority: 0,
+        class: class.into(),
+        enqueued,
+        started: false,
+        note: String::new(),
+    };
+    let waiters = [
+        waiter("heavy", "cargo", "cargo", 0.0),
+        waiter("heavy", "swiftc", "swift", 66.0),
+        waiter("mac-xcode", "check", "swift", 264.0),
+    ];
+    let turn = |capacities: &[(&str, usize)]| {
+        shadow::mac_turn("h", &waiters, capacities, Some("mac-xcode"), 0, None, 432.0)
+    };
+    assert_eq!(turn(&[("heavy", 2)]).as_deref(), Some("swiftc"));
+    assert_eq!(turn(&[("heavy", 1)]).as_deref(), Some("check"));
+}
+
+/// 21.12: a release build was stopped at minute 60, almost done.
+#[test]
+fn a_release_and_the_merge_queue_build_for_two_hours() {
+    let config = Config::citrus();
+    let limit = |lane: &str, priority| {
+        let work = Work {
+            ttl: 60 * MINUTE,
+            ..work("build", lane, "cargo", priority)
+        };
+        rules::ttl(&config, &work)
+    };
+    assert_eq!(limit("heavy", RELEASE), 120 * MINUTE);
+    assert_eq!(limit("heavy", MERGE_QUEUE), 120 * MINUTE);
+    assert_eq!(limit("heavy", OWNER_BUILD), 60 * MINUTE);
+    assert_eq!(limit("mac-xcode", RELEASE), 60 * MINUTE);
 }
 
 /// 18.12: a release waited 2 h 26 min for a Docker agent the pool no longer had.
@@ -1061,4 +1353,33 @@ fn browser_windows_two_at_once_and_none_in_swap() {
         },
     );
     assert_eq!(started(&d), ["w3"]);
+}
+
+/// 21.12 23:27: an urgent build waited 20 minutes in Home's `heavy` lane behind a
+/// release while the MacBook stood ready at load 0. Work of a lane that another
+/// machine can do starts there at once; a free machine beside it for a minute
+/// is an error (the replays check the same for every recorded hour).
+#[test]
+fn a_free_machine_takes_the_urgent_lane_work_of_a_busy_one() {
+    let mut k = kernel();
+    k.step(
+        0,
+        Event::MachineUp(Machine {
+            borrowed: true,
+            labels: vec!["rust".into()],
+            ..mac("macbook")
+        }),
+    );
+    k.step(1, Event::Submit(work("release", "heavy", "cargo", RELEASE)));
+    assert_eq!(k.tasks["release"].running_on(), Some("machome"));
+    let urgent = |id: &str, offload| Work {
+        offload,
+        ..work(id, "heavy", "cargo", 10)
+    };
+    // Bound to Home, it can only wait: this is what happened.
+    let d = k.step(2, Event::Submit(urgent("bound", false)));
+    assert!(started(&d).is_empty());
+    let d = k.step(3, Event::Submit(urgent("urgent", true)));
+    assert_eq!(started(&d), ["urgent"]);
+    assert_eq!(k.tasks["urgent"].running_on(), Some("macbook"));
 }

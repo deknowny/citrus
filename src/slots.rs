@@ -283,6 +283,39 @@ pub fn unheld(dir: &Path) -> Option<String> {
     }
 }
 
+/// The slots of this user's pool agent that a batch holds now.
+pub fn busy_here() -> Result<Vec<String>> {
+    busy_in(&crate::pool::cache_root().join("slots"))
+}
+
+fn busy_in(root: &Path) -> Result<Vec<String>> {
+    let mut busy = Vec::new();
+    let repos = match std::fs::read_dir(root) {
+        Ok(repos) => repos,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(busy),
+        Err(error) => return Err(error).with_context(|| format!("read {}", root.display())),
+    };
+    for repo in repos {
+        let repo = repo?.path();
+        if !repo.is_dir() {
+            continue;
+        }
+        for slot in std::fs::read_dir(&repo)? {
+            let holder = match std::fs::read_to_string(slot?.path().join(HOLDER)) {
+                Ok(holder) => holder,
+                // No holder, or a lock file beside the slots.
+                Err(_) => continue,
+            };
+            let mut words = holder.split_whitespace();
+            let pid: i64 = words.next().and_then(|pid| pid.parse().ok()).unwrap_or(0);
+            if pid > 0 && alive(pid) {
+                busy.push(format!("pool run {}", words.next().unwrap_or("?")));
+            }
+        }
+    }
+    Ok(busy)
+}
+
 fn alive(pid: i64) -> bool {
     // SAFETY: signal 0 only checks for existence.
     let result = unsafe { libc::kill(pid as libc::pid_t, 0) };

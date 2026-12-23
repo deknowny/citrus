@@ -69,7 +69,7 @@ fn compute_all(repo: &Repo, manifest: &Manifest, base: Option<&str>) -> Result<P
     select(repo, manifest, paths, &fork, false, &[])
 }
 
-fn fork_point(repo: &Repo, base: &str) -> String {
+pub(crate) fn fork_point(repo: &Repo, base: &str) -> String {
     repo.git(&["merge-base", base, "HEAD"])
         .or_else(|_| repo.git(&["rev-parse", "HEAD"]))
         .unwrap_or_default()

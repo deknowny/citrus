@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- Looking at the lanes (`citrus lane status`, opening a window) no longer ends a
+  quiet window: its state file was read as a lane's queue and set aside.
+- A command of a quiet window no longer waits in its lane behind commands the
+  window holds back: each waited for the other until the window ended.
+- The scheduling kernel follows the two `heavy` rules below. It differs from the
+  lanes in one: from 30 minutes of waiting its `heavy` agent check goes for the
+  Mac lock before the agent checks of other lanes, never before an owner build;
+  the lanes give the lock to the first that looks. This order exists only in the
+  kernel and its shadow. `citrus lane shadow` counts such differences as
+  `heavy-lock-wait`, those where no rule of the lanes decides as
+  `first-to-poll`, and the rest as `unexplained`.
+- An agent with `--idle-exit` stays while work it could do waits behind its
+  memory, a lock or a measurement. It left, and the run waited for nobody.
+- The quick place stays closed beside an exclusive Mac lane, like the slots.
+- Beside a held Xcode lock the pool agent takes one more check when at least
+  `--locked-min-idle-cpus` cores stood idle on average for ten seconds, not only
+  by the load average; the next one a minute later at the earliest.
+- The pool agent on a Mac has one place beside its slots for checks known to
+  take seconds (30 s on average, never over two minutes in a month; no image,
+  no Xcode). 23.12: checks of one second waited 3 minutes at the median and 35
+  at p90 for a slot. They run up to four at once in a tree of their own.
+  Memory pressure, a measurement window and a drain still hold them.
+- A `merge-queue` command in `heavy` may run two hours, like a release (a cold
+  Android bundle needs more than one). Other commands sweeping the lane keep
+  that limit too: they ended any command, a release included, at minute 62.
+- `heavy` has one more place for commands known to be short: at least three of
+  the last ten runs with the same label passed and none took over a minute.
+  Such a command waits for no build and no idle core, only for memory and disk.
+  The place stays closed while a release runs or waits in a Mac lane and beside
+  a `--perf` measurement; commands that need the Mac lock do not use it.
+- `heavy` starts a command when more than two cores stood idle on average over
+  the last 10-15 seconds, not only by the load average (23.12: load 40-59
+  beside an Android build kept its second place empty, also with a fifth of the
+  processor idle). Memory, swap and disk are checked as before.
+- An old check in `heavy` takes turns with owner builds (23.12): from two hours
+  of waiting, one such check starts for every two owner builds. It was half an
+  hour, after which every old check went before every owner build.
+- A command in `heavy` that waits only for the Mac lock (an Xcode or simulator
+  command beside a running build) no longer holds back the commands behind it
+  that do not need the lock. It keeps its place in line, and after 20 minutes
+  one place of the lane stays free for it. 22.12: fourteen commands stood
+  behind a `swift test` for over an hour with the lane empty.
 - `citrus browser hold|release|status` (owner 20.12): Safari on the Mac as a
   shared resource. A lease waits in the `browser` lane (two at once, memory
   admission like a build), opens one window and closes it on release, at

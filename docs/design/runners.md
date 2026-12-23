@@ -196,6 +196,11 @@ citrus pool drain NAME          # finish current checks, take no more
 citrus lane run LANE --perf -- CMD  # a measurement: the agent on this Mac starts no
                                 # new checks while CMD runs (at most 30 min); no
                                 # drain/resume by hand
+citrus quiet 20 -- CMD          # a quiet machine for 20 minutes: no new checks and no
+                                # new commands in any lane, releases included; waits for
+                                # running work first (--drain 30), exits 75 if it does not
+                                # end; without CMD the window stays open for its time
+citrus quiet                    # the open window; `citrus quiet --end` closes it
 citrus run --remote             # through the pool when one is configured
                                 # (CITRUS_REMOTE=runner: the declared runner script)
 ```

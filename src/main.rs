@@ -39,7 +39,9 @@ mod plan;
 mod pool;
 mod ports;
 mod postgres;
+mod progress;
 mod queue;
+mod quiet;
 mod release;
 mod repo;
 mod report;
@@ -476,6 +478,26 @@ enum Command {
     Lane {
         #[command(subcommand)]
         action: LaneAction,
+    },
+    /// Keep this machine quiet for MINUTES: a measurement (calls, performance).
+    ///
+    /// The pool agent takes no checks and no lane starts a command; running work
+    /// finishes first. Then COMMAND runs, or the window stays open for commands
+    /// you start. It closes by itself at its time. Without MINUTES: what is open.
+    Quiet {
+        /// 1 to 60, counted from the moment the machine is quiet.
+        minutes: Option<u64>,
+        /// What the waiting commands see.
+        #[arg(long)]
+        label: Option<String>,
+        /// Give up (exit 75) when running work does not finish in this many minutes.
+        #[arg(long, default_value_t = quiet::DRAIN_MINUTES)]
+        drain: u64,
+        /// Close the open window now.
+        #[arg(long, conflicts_with_all = ["minutes", "command"])]
+        end: bool,
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Swift modules compiled with swiftc directly, cached by input hash (the iOS builder's first stage).
     Swift {
@@ -1002,6 +1024,13 @@ enum LaneAction {
     Shadow {
         #[arg(long, default_value_t = 24)]
         hours: u64,
+    },
+    /// Who decides the turn between mac-sim and mac-xcode on this Mac: the
+    /// scheduling kernel (`on`) or the lanes' own rule (`off`, the default).
+    /// Without an argument: who does now.
+    KernelTurn {
+        #[arg(value_parser = ["on", "off"])]
+        set: Option<String>,
     },
     /// Run the deterministic pool simulator with misbehaving agents: CASES
     /// random scenarios from SEED; prints metrics and any broken invariant.
@@ -1668,6 +1697,22 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             );
             Ok(0)
         }
+        LaneAction::KernelTurn { set } => {
+            if let Some(set) = set {
+                lanes::set_kernel_turn(set == "on")?;
+            }
+            let by = if lanes::kernel_turn() {
+                "kernel"
+            } else {
+                "lanes"
+            };
+            if json {
+                println!("{}", serde_json::json!({ "mac_turn": by }));
+            } else {
+                println!("mac-sim and mac-xcode take turns by the {by}' rule");
+            }
+            Ok(0)
+        }
         LaneAction::Simulate {
             seed,
             cases,
@@ -1755,11 +1800,21 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
 
 fn print_lanes(states: &[lanes::LaneState]) {
     for state in states {
+        let short = state
+            .running
+            .iter()
+            .filter(|entry| entry.short_place)
+            .count();
         println!(
-            "lane {} · {}/{} running · {} waiting{}",
+            "lane {} · {}/{} running{} · {} waiting{}",
             state.lane,
-            state.running.len(),
+            state.running.len() - short,
             state.capacity,
+            if short > 0 {
+                format!(" + {short} short")
+            } else {
+                String::new()
+            },
             state.waiting.len(),
             if state.about.is_empty() {
                 String::new()
@@ -2245,6 +2300,25 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         }
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
+        Some(Command::Quiet {
+            minutes,
+            label,
+            drain,
+            end,
+            command,
+        }) => {
+            return match minutes {
+                _ if *end => quiet::end().map(|()| 0),
+                Some(minutes) => quiet::open(&quiet::Options {
+                    minutes: *minutes,
+                    label: label.as_deref(),
+                    drain_minutes: *drain,
+                    command,
+                }),
+                None if command.is_empty() => quiet::status(json).map(|()| 0),
+                None => anyhow::bail!("say for how long: citrus quiet <minutes> -- <command>"),
+            };
+        }
         Some(Command::Batch {
             action:
                 action @ (BatchAction::Wait { .. } | BatchAction::Status | BatchAction::Exec { .. }),
@@ -2827,6 +2901,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Agent { .. }
         | Command::Pool { .. }
         | Command::Lane { .. }
+        | Command::Quiet { .. }
         | Command::Device { .. }
         | Command::Browser { .. }
         | Command::Worktree { .. }
@@ -4092,7 +4167,7 @@ fn queue_command(
                 if let Some(tracked) = &tracked {
                     ensure_open(tracked)?;
                 }
-                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry)?;
+                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry, solo)?;
                 // The task named, else the open tasks of the issues the PR closes.
                 let mut linked = Vec::new();
                 match tracked {
