@@ -2420,10 +2420,11 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     let command = dashed(command);
     // Serialize memory-heavy submission setup across worktrees. A submitter
     // releases this lock while its detached preflight waits for resources.
+    // A PR has no such setup: it only asks GitHub, and must not wait for others.
     let submission = if matches!(
         command,
         Some(Command::Queue {
-            action: Some(QueueAction::Add { .. })
+            action: Some(QueueAction::Add { pr: None, .. })
         })
     ) {
         Some(queue::lock_submission(

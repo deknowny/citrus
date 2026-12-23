@@ -273,6 +273,10 @@ pub fn parse_releases(context: &mut Context, items: &[String]) -> Result<String>
     Ok(parsed.join(","))
 }
 
+/// How long `queue add` waits for its quick checks. 14.12: a submitter waited
+/// two hours for a lane, its agent with it.
+const GATE_SECONDS: u64 = 120;
+
 fn run_priority() -> i32 {
     crate::lanes::inherited_priority().max(crate::lanes::MERGE_QUEUE)
 }
@@ -281,7 +285,9 @@ fn run_priority() -> i32 {
 /// is queued: a check that took at most `QUICK_SECONDS` in its recent passes
 /// (formatting, documentation lint, budgets) fails in seconds here instead of
 /// minutes later in a batch that then has to be split. Slower checks stay the
-/// batch's. `CITRUS_QUEUE_GATE=0` skips it.
+/// batch's. `CITRUS_QUEUE_GATE=0` skips it. No verdict within
+/// `CITRUS_QUEUE_GATE_SECONDS` (120): the branch is queued without one, and the
+/// batch checks it as it checks everything.
 fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) -> Result<()> {
     if std::env::var("CITRUS_QUEUE_GATE").is_ok_and(|value| value == "0") {
         return Ok(());
@@ -317,10 +323,23 @@ fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) ->
     // The worker is detached. Queueing another branch must not depend on
     // when this worker gets a lane or a result from another run.
     drop(submission.take());
+    let limit = std::env::var("CITRUS_QUEUE_GATE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(GATE_SECONDS);
+    let deadline = std::time::Instant::now() + Duration::from_secs(limit);
     let run = loop {
         let run = context.reconcile(context.store.run(&run.id)?.context("unknown run")?)?;
         if run.finished() {
             break run;
+        }
+        if std::time::Instant::now() >= deadline {
+            // The run goes on: the batch joins its checks.
+            eprintln!(
+                "citrus: no verdict from the quick checks in {limit} s ({}); queued without it, the queue checks the branch",
+                run.id
+            );
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500));
     };
@@ -789,6 +808,13 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
     })
 }
 
+fn light_seconds() -> i64 {
+    std::env::var("CITRUS_QUEUE_LIGHT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(crate::sched::LIGHT_SECONDS)
+}
+
 /// The weight of the batch checked last, from the entries' runs: run ids sort by time, and a
 /// processor that took over (another build) reads the same answer.
 fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::LastBatch> {
@@ -797,8 +823,17 @@ fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::
         .iter()
         .filter(|entry| !entry.run.is_empty())
         .max_by(|a, b| a.run.cmp(&b.run))?;
+    // By what its run checked: once it landed, its own diff to the base is empty
+    // and any entry looks light (23.12: two heavy batches in a row).
+    let light = context.store.targets(&last.run).is_ok_and(|targets| {
+        !targets.is_empty()
+            && targets.iter().all(|target| {
+                matches!(context.store.typical_seconds(&target.target),
+                    Ok(Some(seconds)) if seconds <= light_seconds())
+            })
+    });
     Some(crate::sched::LastBatch {
-        light: is_light(context, last),
+        light,
         interrupted: (0..queued.len())
             .filter(|index| queued[*index].run == last.run)
             .collect(),
@@ -843,7 +878,7 @@ fn is_light(context: &Context, entry: &QueueEntry) -> bool {
         let plan = crate::plan::for_paths(&context.repo, &context.manifest, &paths, &fork)?;
         for target in &plan.targets {
             match context.store.typical_seconds(target)? {
-                Some(seconds) if seconds <= crate::sched::LIGHT_SECONDS => {}
+                Some(seconds) if seconds <= light_seconds() => {}
                 _ => return Ok(false),
             }
         }

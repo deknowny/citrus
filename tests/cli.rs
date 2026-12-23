@@ -6601,6 +6601,18 @@ fn main() -> Result<(), String> {
     );
 }
 
+/// The base had `first` before `second`. The next check starts beside the one that lands, so
+/// two runs may start in the same second and their ids do not tell the order.
+fn landed_before(project: &Project, first: &str, second: &str) -> bool {
+    first != second
+        && Command::new("git")
+            .args(["merge-base", "--is-ancestor", first, second])
+            .current_dir(project.root())
+            .status()
+            .unwrap()
+            .success()
+}
+
 /// A worktree of `project` on a new branch with one committed change.
 fn branch_with(project: &Project, name: &str, path: &str, content: &str) -> PathBuf {
     let dir = project.root().with_extension(name);
@@ -7527,6 +7539,167 @@ check lint {
         Some(1),
         "{listed}"
     );
+}
+
+#[test]
+fn light_entries_have_their_turn_after_a_heavy_one_landed() {
+    let project = Project::new(
+        r#"
+#[paths("heavy/*")]
+check heavy {
+    run!("sleep 6")?;
+}
+#[paths("light/*")]
+check light {
+    run!("true")?;
+}
+"#,
+    );
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let env = [
+        ("CITRUS_QUEUE_LIGHT_SECONDS", "4"),
+        ("CITRUS_QUEUE_GATE", "0"),
+    ];
+    let at = |tree: &Path, args: &[&str]| citrus_at_env(tree, queue_dir.path(), args, &env);
+    // A pass of each on record: their usual time is known.
+    let seed = branch_with(&project, "turn-seed", "light/seed", "1\n");
+    fs::create_dir_all(seed.join("heavy")).unwrap();
+    fs::write(seed.join("heavy/seed"), "1\n").unwrap();
+    let (ran, code) = at(&seed, &["run", "heavy", "light", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let add = |tree: &Path| {
+        let (added, code) = at(tree, &["queue", "add"]);
+        assert_eq!(code, 0, "{added}");
+        added["queue"]["id"].as_str().unwrap().to_owned()
+    };
+    let landed = |tree: &Path, id: &str| {
+        let (value, _) = at(tree, &["queue", "wait", id]);
+        assert_eq!(value["queue"]["state"], "merged", "{value}");
+        value["queue"]["merged"].as_str().unwrap().to_owned()
+    };
+    let first = branch_with(&project, "turn-first", "heavy/first", "1\n");
+    let id = add(&first);
+    landed(&first, &id);
+
+    // Another processor takes over: all it knows is in the store.
+    let lock_path = project.root().join(".git/citrus/queue.lock");
+    let lock = fs::OpenOptions::new().write(true).open(lock_path).unwrap();
+    lock.lock().unwrap();
+    let heavy = branch_with(&project, "turn-heavy", "heavy/second", "1\n");
+    let light = branch_with(&project, "turn-light", "light/second", "1\n");
+    let (heavy_id, light_id) = (add(&heavy), add(&light));
+    drop(lock);
+    let (light, heavy) = (landed(&light, &light_id), landed(&heavy, &heavy_id));
+    assert!(
+        landed_before(&project, &light, &heavy),
+        "light {light}, heavy {heavy}"
+    );
+}
+
+#[test]
+fn a_branch_keeps_its_place_in_the_queue_when_its_commit_changes() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("check")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "true")?;
+    Ok(())
+}
+"#,
+    );
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let env = [("CITRUS_QUEUE_BATCH_SIZE", "1")];
+    let add = |tree: &Path| {
+        let (added, code) = citrus_at_env(tree, queue_dir.path(), &["queue", "add"], &env);
+        assert_eq!(code, 0, "{added}");
+        added["queue"]["id"].as_str().unwrap().to_owned()
+    };
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let first = branch_with(&project, "place-first", "src/first", "1\n");
+    let second = branch_with(&project, "place-second", "src/second", "1\n");
+    let replaced = add(&first);
+    let later = add(&second);
+    fs::write(first.join("src/first"), "2\n").unwrap();
+    let committed = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["commit", "-qam", "fixed"])
+        .current_dir(&first)
+        .status()
+        .unwrap();
+    assert!(committed.success());
+    let fixed = add(&first);
+    assert_ne!(fixed, replaced);
+    drop(lock);
+    let landed = |tree: &Path, id: &str| {
+        let (value, _) = citrus_at_env(tree, queue_dir.path(), &["queue", "wait", id], &env);
+        assert_eq!(value["queue"]["state"], "merged", "{value}");
+        value["queue"]["merged"].as_str().unwrap().to_owned()
+    };
+    let (later, fixed) = (landed(&second, &later), landed(&first, &fixed));
+    assert!(
+        landed_before(&project, &fixed, &later),
+        "fixed {fixed}, later {later}"
+    );
+}
+
+#[test]
+fn queue_add_without_a_verdict_in_time_leaves_the_check_to_the_queue() {
+    // 14.12: a submitter waited two hours for its quick checks to get a lane.
+    let project = Project::new(
+        r#"
+#[paths("lint/*")]
+check lint {
+    run!("sh lint.sh")?;
+}
+"#,
+    );
+    let flags = tempfile::tempdir().unwrap();
+    let go = flags.path().join("go");
+    project.write("lint/a", "good\n");
+    project.write(
+        "lint.sh",
+        &format!(
+            "if [ -e lint/slow ]; then i=0; while [ ! -e {0} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; [ -e {0} ]; fi\n",
+            go.display()
+        ),
+    );
+    project.git(&["add", "-A"]);
+    project.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "lint",
+    ]);
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let seed = branch_with(&project, "bseed", "lint/seed", "fine\n");
+    let (ran, code) = citrus_at(&seed, queue_dir.path(), &["run", "lint", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let slow = branch_with(&project, "bslow", "lint/slow", "slow\n");
+    let (added, code) = citrus_at_env(
+        &slow,
+        queue_dir.path(),
+        &["queue", "add"],
+        &[("CITRUS_QUEUE_GATE_SECONDS", "1")],
+    );
+    fs::write(&go, "").unwrap();
+    assert_eq!(code, 0, "{added}");
+    assert_eq!(added["queue"]["state"], "queued", "{added}");
+    // The branch still lands only after its check.
+    let (landed, code) = citrus_at(&slow, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{landed}");
+    assert_eq!(landed["queue"]["state"], "merged", "{landed}");
 }
 
 #[test]
@@ -8917,6 +9090,9 @@ fn main() -> Result<(), String> {
         // No processor takes the first one before the others wait beside it.
         let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
         lock.lock().unwrap();
+        // Another branch is being submitted all the while: a PR does not wait.
+        let submitting = fs::File::create(state_dir.join("queue-add.lock")).unwrap();
+        submitting.lock().unwrap();
         let ids: Vec<String> = numbers
             .iter()
             .map(|number| {
@@ -8925,6 +9101,7 @@ fn main() -> Result<(), String> {
                 added["queue"]["id"].as_str().unwrap().to_owned()
             })
             .collect();
+        drop(submitting);
         drop(lock);
         ids.iter()
             .map(|id| at(&["queue", "wait", id]).0["queue"].clone())

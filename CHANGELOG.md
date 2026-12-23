@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `citrus queue add --pr` no longer waits for another branch being queued: it
+  has no local setup to serialize. `citrus queue add` waits for its quick checks
+  at most 120 s (`CITRUS_QUEUE_GATE_SECONDS`); without a verdict the branch is
+  queued and the queue checks it. A submitter once waited two hours for a lane.
+- A branch keeps its place in the merge queue when a new commit replaces the
+  waiting one, or fixes one that failed or conflicted: its place is that of its
+  first attempt since it last landed, for a week. It went to the end each time.
+  `--retry` of the same commit already kept it.
+- After a heavy batch the merge queue turns to the light entries, as intended:
+  a landed entry no longer differs from its base, so the batch before was taken
+  for a light one and heavy batches followed each other. Its weight now comes
+  from the checks of its run. `CITRUS_QUEUE_LIGHT_SECONDS` (180) is the bound.
 - A command made of many short processes no longer looks idle at its lane's
   limit: the time of children that ended between two looks counts, and Linux
   tells it in hundredths, not whole seconds.
