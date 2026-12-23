@@ -795,7 +795,10 @@ fn a_quick_check_has_a_place_beside_the_slots() {
     let cache = work.path().join("agents");
     // The long checks end when the test says so, not by a clock a busy Mac outruns.
     let done = work.path().join("done");
-    let long = format!("while ! test -e {}; do sleep 0.2; done", done.display());
+    let long = format!(
+        "sh -c 'while ! test -e {}; do sleep 0.2; done'",
+        done.display()
+    );
     let project = project_with(
         work.path(),
         &format!(
