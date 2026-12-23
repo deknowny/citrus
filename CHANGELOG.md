@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The lanes' journal keeps what every command used: `memory_mib` (the most its
+  processes held together), `cpu_seconds` and the key of the same command in the
+  same repository. Until now only the resource budget, which is off, wrote it.
 - Looking at the lanes (`citrus lane status`, opening a window) no longer ends a
   quiet window: its state file was read as a lane's queue and set aside.
 - A command of a quiet window no longer waits in its lane behind commands the

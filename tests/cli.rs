@@ -8562,6 +8562,30 @@ fn a_lane_stops_an_idle_command_at_its_limit_and_lets_a_working_one_finish() {
 }
 
 #[test]
+fn a_lane_records_what_its_command_used() {
+    let lanes = quiet_lanes();
+    let dir = tempfile::tempdir().unwrap();
+    let busy = "end=$(($(date +%s) + 4)); while test $(date +%s) -lt $end; do :; done";
+    let output = at_lanes(
+        lanes.path(),
+        dir.path(),
+        &["lane", "run", "free", "--label", "busy", "--", busy],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success());
+    let history = fs::read_to_string(lanes.path().join("history.jsonl")).unwrap();
+    let run: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(run["label"], "busy");
+    assert!(run["resource_key"].is_string(), "{run}");
+    let cpu = run["cpu_seconds"].as_f64().unwrap();
+    assert!(cpu > 0.0 && cpu < 60.0, "{run}");
+    if cfg!(target_os = "macos") {
+        assert!(run["memory_mib"].as_u64().unwrap() > 0, "{run}");
+    }
+}
+
+#[test]
 fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
     let lanes = quiet_lanes();
     let (inside, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
