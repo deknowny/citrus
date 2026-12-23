@@ -9420,7 +9420,7 @@ fn main() -> Result<(), String> {
     project.git(&["remote", "set-url", "origin", &github_url(&github)]);
     let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
     let add = |args: &[&str]| -> String {
-        let (added, code) = at(&[&["queue", "add", "--pr"], args].concat());
+        let (added, code) = at(&[&["queue", "add", "--pr"][..], args].concat());
         assert_eq!(code, 0, "{added}");
         added["queue"]["id"].as_str().unwrap().to_owned()
     };

@@ -7,7 +7,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ use crate::{exec::Context, manifest::now, state::QueueEntry};
 
 const TREE: &str = "queue-base";
 /// A stopped base is checked again this often: a failure that was not the code ends by itself.
-const AGAIN_SECONDS: i64 = 15 * 60;
+const AGAIN_SECONDS: u64 = 15 * 60;
 /// How often a stopped queue looks for an urgent entry or a base that moved.
 const LOOK: Duration = Duration::from_secs(5);
 
@@ -27,7 +27,7 @@ struct Stop {
     /// The checks that fail on `tip`.
     checks: Vec<String>,
     /// When `tip` was last checked, and how many times.
-    checked: i64,
+    checked: u64,
     times: u32,
     /// Commits of urgent entries that did not mend it.
     tried: Vec<String>,
@@ -54,7 +54,7 @@ fn save(context: &Context, base: &str, stop: Option<&Stop>) -> Result<()> {
     context.store.set_fact(&key(base), &text)
 }
 
-fn again_seconds() -> i64 {
+fn again_seconds() -> u64 {
     std::env::var("CITRUS_QUEUE_RED_BASE_SECONDS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -235,7 +235,9 @@ pub(super) fn may_go(context: &Context, queued: &[QueueEntry]) -> Result<Vec<Que
             Err(error) => log(&format!("{base}: {error:#}")),
         }
         go.retain(|entry| entry.base != full || entry.solo && !stop.tried.contains(&entry.commit));
-        if go.iter().any(|entry| entry.base == full) || now() - stop.checked < again_seconds() {
+        if go.iter().any(|entry| entry.base == full)
+            || now().saturating_sub(stop.checked) < again_seconds()
+        {
             continue;
         }
         let times = stop.times + 1;
