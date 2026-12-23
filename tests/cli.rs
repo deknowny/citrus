@@ -7475,6 +7475,53 @@ check lint {
 }
 
 #[test]
+fn a_branch_keeps_its_place_in_the_queue_when_its_commit_changes() {
+    let project = Project::new(
+        r#"
+#[paths("src/*")]
+check check {
+    run!("true")?;
+}
+"#,
+    );
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let env = [("CITRUS_QUEUE_BATCH_SIZE", "1")];
+    let add = |tree: &Path| {
+        let (added, code) = citrus_at_env(tree, queue_dir.path(), &["queue", "add"], &env);
+        assert_eq!(code, 0, "{added}");
+        added["queue"]["id"].as_str().unwrap().to_owned()
+    };
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let first = branch_with(&project, "place-first", "src/first", "1\n");
+    let second = branch_with(&project, "place-second", "src/second", "1\n");
+    let replaced = add(&first);
+    let later = add(&second);
+    fs::write(first.join("src/first"), "2\n").unwrap();
+    let committed = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["commit", "-qam", "fixed"])
+        .current_dir(&first)
+        .status()
+        .unwrap();
+    assert!(committed.success());
+    let fixed = add(&first);
+    assert_ne!(fixed, replaced);
+    drop(lock);
+    let landed = |tree: &Path, id: &str| {
+        let (value, _) = citrus_at_env(tree, queue_dir.path(), &["queue", "wait", id], &env);
+        assert_eq!(value["queue"]["state"], "merged", "{value}");
+        value["queue"]["run"].as_str().unwrap().to_owned()
+    };
+    // Run ids sort by time.
+    let (later, fixed) = (landed(&second, &later), landed(&first, &fixed));
+    assert!(fixed < later, "fixed {fixed}, later {later}");
+}
+
+#[test]
 fn queue_add_without_a_verdict_in_time_leaves_the_check_to_the_queue() {
     // 14.12: a submitter waited two hours for its quick checks to get a lane.
     let project = Project::new(

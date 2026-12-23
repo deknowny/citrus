@@ -6,6 +6,10 @@
   has no local setup to serialize. `citrus queue add` waits for its quick checks
   at most 120 s (`CITRUS_QUEUE_GATE_SECONDS`); without a verdict the branch is
   queued and the queue checks it. A submitter once waited two hours for a lane.
+- A branch keeps its place in the merge queue when a new commit replaces the
+  waiting one, or fixes one that failed or conflicted: its place is that of its
+  first attempt since it last landed, for a week. It went to the end each time.
+  `--retry` of the same commit already kept it.
 - The PR queue checks a PR merged with the base as it stands now, and lands it
   only while the base still stands there. It took `base.sha` of the pull
   request, which GitHub leaves at the base of the PR's last change: 63 of the

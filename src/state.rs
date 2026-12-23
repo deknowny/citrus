@@ -1696,11 +1696,25 @@ impl Store {
         )
     }
 
-    /// Entries in `states`, oldest first.
+    /// Entries in `states`, by their branch's place: the first of its attempts
+    /// since it last landed, for a week. A fixed or replaced commit goes on
+    /// from where the branch stood, it does not start at the end again.
     pub fn queue_in(&self, states: &[&str]) -> Result<Vec<QueueEntry>> {
         let states: Vec<String> = states.iter().map(|state| (*state).to_owned()).collect();
         self.conn.query_map(
-            &format!("{QUEUE_SELECT} WHERE state = ANY(?1) ORDER BY seq"),
+            &format!(
+                "{QUEUE_SELECT} WHERE state = ANY(?1) ORDER BY (
+                     SELECT min(try.seq) FROM queue AS try
+                     WHERE try.worktree = queue.worktree AND try.branch = queue.branch
+                       AND try.seq <= queue.seq AND try.added >= queue.added - 604800
+                       AND try.seq > COALESCE((
+                           SELECT max(done.seq) FROM queue AS done
+                           WHERE done.worktree = queue.worktree AND done.branch = queue.branch
+                             AND done.seq < queue.seq
+                             AND (done.merged <> '' OR done.state NOT IN ('queued', 'checking', 'failed', 'conflict', 'cancelled'))
+                       ), 0)
+                 ), seq"
+            ),
             params![states],
             queue_row,
         )
