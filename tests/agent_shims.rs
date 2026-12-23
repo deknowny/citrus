@@ -17,7 +17,7 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
     fs::create_dir(&real).unwrap();
     executable(
         &dir.path().join("citrus"),
-        "#!/bin/sh\nif [ \"$1 $2 $3 $CITRUS_NO_PIN\" = '--text lane status 1' ]; then printf 'installed lane\\n'; exit 0; fi\n[ \"$1 $2 $4 $CITRUS_NO_PIN\" = 'lane run --label 1' ] || exit 98\nprintf '%s\\n' \"$3\"\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nexec \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1 $2 $CITRUS_NO_PIN\" = 'device leased 1' ]; then [ \"$3\" = 11111111-AAAA-BBBB-CCCC-222222222222 ]; exit; fi\nif [ \"$1 $2 $3 $CITRUS_NO_PIN\" = '--text lane status 1' ]; then printf 'installed lane\\n'; exit 0; fi\n[ \"$1 $2 $4 $CITRUS_NO_PIN\" = 'lane run --label 1' ] || exit 98\nprintf '%s\\n' \"$3\"\nshift 5\n[ \"$1\" = -- ] || exit 99\nshift\nexec \"$@\"\n",
     );
     for tool in [
         "citrus",
@@ -134,6 +134,28 @@ fn agent_shims_route_heavy_commands_and_preserve_arguments() {
         run("xcrun", &args, Some("CODEX_THREAD_ID"), None, "mac-sim\n");
         run("xcrun", &args, Some("CLAUDECODE"), Some("mac-sim"), "");
     }
+    // A leased simulator is driven directly, its lease holds the lane; another one waits.
+    let held = "11111111-AAAA-BBBB-CCCC-222222222222";
+    let other = "33333333-AAAA-BBBB-CCCC-444444444444";
+    for (device, queued) in [(held, ""), (other, "mac-sim\n"), ("booted", "mac-sim\n")] {
+        for args in [
+            &["simctl", "launch", device, "me.telenok.app"][..],
+            &[
+                "simctl",
+                "launch",
+                "--console-pty",
+                device,
+                "me.telenok.app",
+            ],
+            &["simctl", "install", device, "Telenok App.app"],
+            &["simctl", "io", device, "screenshot", "out.png"],
+            &["simctl", "spawn", "-s", device, "log", "stream"],
+        ] {
+            run("xcrun", args, Some("CLAUDECODE"), None, queued);
+        }
+    }
+    let boot = ["simctl", "boot", held];
+    run("xcrun", &boot, Some("CLAUDECODE"), None, "mac-sim\n");
     for (tool, args) in [
         ("cargo", &["fmt", "--check"][..]),
         ("cargo", &["metadata", "--no-deps"]),
@@ -206,4 +228,55 @@ fn zsh_activation_is_agent_only_and_idempotent() {
             assert_eq!(stdout, "/usr/bin:/bin\n");
         }
     }
+}
+
+/// `~/.config/citrus/lane-offload` may run a heavy command elsewhere: its status is the answer, 75 leaves it to the lane.
+#[test]
+fn heavy_work_is_offered_to_the_offload_hook_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("agent-bin");
+    let real = dir.path().join("real");
+    let config = dir.path().join(".config/citrus");
+    for path in [&shim, &real, &config] {
+        fs::create_dir_all(path).unwrap();
+    }
+    executable(&dir.path().join("citrus"), "#!/bin/sh\necho lane\n");
+    executable(
+        &real.join("cargo"),
+        "#!/bin/sh\necho here $CARGO_INCREMENTAL\n",
+    );
+    executable(&real.join("citrus"), "#!/bin/sh\necho pinned\n");
+    for tool in ["cargo", "citrus"] {
+        executable(&shim.join(tool), include_str!("../scripts/agent-shim.sh"));
+    }
+    let run = |tool: &str, args: &[&str], hook: &str| {
+        executable(&config.join("lane-offload"), hook);
+        let output = Command::new(shim.join(tool))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("CLAUDECODE", "1")
+            .env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", shim.display(), real.display()),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), text)
+    };
+    let away = "#!/bin/sh\nshift\necho \"away $*\"\nexit 3\n";
+    let stay = "#!/bin/sh\nexit 75\n";
+    let lane = ["lane", "run", "heavy", "--", "cargo", "test"];
+    assert_eq!(
+        run("cargo", &["test"], away),
+        (Some(3), "away cargo test\n".into())
+    );
+    assert_eq!(run("cargo", &["test"], stay), (Some(0), "lane\n".into()));
+    assert_eq!(run("cargo", &["fmt"], away), (Some(0), "here 0\n".into()));
+    assert_eq!(
+        run("citrus", &lane, away),
+        (Some(3), "away citrus lane run heavy -- cargo test\n".into())
+    );
+    assert_eq!(run("citrus", &lane, stay), (Some(0), "lane\n".into()));
 }

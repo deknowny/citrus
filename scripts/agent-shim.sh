@@ -10,7 +10,15 @@ if [ "$tool" = citrus ] && [ -n "$agent${CITRUS_POOL_RUN:-}" ]; then
     for arg do
         case "$arg" in
             --json|--text) continue ;;
-            lane) CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" "$@" ;;
+            lane)
+                # ~/.config/citrus/lane-offload may run the lane's command on a
+                # pool machine (75: run it here). It sees the whole command line.
+                if [ -z "${CITRUS_OFFLOADING:-}" ] && [ -x "$HOME/.config/citrus/lane-offload" ]; then
+                    status=0
+                    CITRUS_OFFLOADING=1 "$HOME/.config/citrus/lane-offload" "$PWD" citrus "$@" || status=$?
+                    [ "$status" = 75 ] || exit "$status"
+                fi
+                CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" "$@" ;;
             *) break ;;
         esac
     done
@@ -35,6 +43,11 @@ real=$(PATH=$search_path command -v "$tool") || {
 if [ -z "$agent" ]; then
     exec "$real" "$@"
 fi
+# Agent builds keep no incremental state: it was 8.7 of a 16 GiB worktree target
+# (17.12) and sccache cannot cache incremental crates anyway.
+if [ "$tool" = cargo ] && [ -z "${CARGO_INCREMENTAL:-}" ]; then
+    export CARGO_INCREMENTAL=0
+fi
 # This Mac already has an owner-facing Citrus Xcode shim. Avoid a second
 # lease when the agent shim is responsible for admitting the invocation.
 case "$tool" in
@@ -46,6 +59,19 @@ esac
 if [ -n "${CITRUS_LANE:-}" ]; then
     exec "$real" "$@"
 fi
+
+# Does the command name a simulator that is leased now? Its lease holds the lane,
+# so waiting for the lane would be waiting for the caller's own `citrus device hold`.
+held_device() {
+    for arg do
+        case "$arg" in
+            booted|????????-????-????-????-????????????)
+                CITRUS_NO_PIN=1 "$shim_dir/../citrus" device leased "$arg" >/dev/null 2>&1
+                return ;;
+        esac
+    done
+    return 1
+}
 
 needs_lane() (
     case "${1:-}" in
@@ -148,7 +174,10 @@ needs_lane() (
                 swift|swiftc|swift-*|xcodebuild) needs_lane "$@" ;;
                 simctl)
                     case "${1:-}" in
-                        boot|install|launch|io|spawn) printf 'mac-sim\n' ;;
+                        boot) printf 'mac-sim\n' ;;
+                        install|launch|io|spawn)
+                            ! held_device "$@" || return 1
+                            printf 'mac-sim\n' ;;
                         *) return 1 ;;
                     esac ;;
                 *) return 1 ;;
@@ -180,6 +209,14 @@ needs_lane() (
 )
 if lane=$(needs_lane "$@"); then
     lane=${lane:-heavy}
+    # A host may hand heavy work to an idle pool machine (18.12): the executable
+    # ~/.config/citrus/lane-offload gets the directory and the command, runs it
+    # elsewhere and returns its verdict, or exits 75 to leave it to the lane.
+    if [ "$lane" = heavy ] && [ -x "$HOME/.config/citrus/lane-offload" ]; then
+        status=0
+        "$HOME/.config/citrus/lane-offload" "$PWD" "$tool" "$@" || status=$?
+        [ "$status" = 75 ] || exit "$status"
+    fi
     if [ -z "${CITRUS_NO_PIN:-}" ]; then
         CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" lane run "$lane" --label "$tool ${1:-}" -- /usr/bin/env -u CITRUS_NO_PIN "$real" "$@"
     fi
