@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::github::{self, BASE_PREFIX};
-use super::{SavedBatch, clear_batch, dir, git_in, log, read_batch, start_check, tree_at};
+use super::{SavedBatch, clear_batch, dir, git_in, log, read_batch, start_check_at, tree_at};
 use crate::{exec::Context, state::QueueEntry};
 
 /// The second checkout: made once, then moved from batch to batch.
@@ -45,11 +45,20 @@ fn enabled() -> bool {
     std::env::var("CITRUS_QUEUE_SIDE").map_or(true, |value| value != "0")
 }
 
-fn shared_seconds() -> i64 {
-    std::env::var("CITRUS_QUEUE_SHARED_SECONDS")
+/// Its pass can be reused on other sources with the same inputs.
+fn reusable(context: &Context, target: &str) -> bool {
+    context
+        .manifest
+        .targets
+        .get(target)
+        .is_some_and(|entry| entry.cache)
+}
+
+fn repeat_seconds() -> i64 {
+    std::env::var("CITRUS_QUEUE_REPEAT_SECONDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(crate::sched::SHARED_SECONDS)
+        .unwrap_or(crate::sched::REPEAT_SECONDS)
 }
 
 /// What a stopped processor left beside its batch: the run ends, the entries wait again.
@@ -139,6 +148,14 @@ impl<'a> Side<'a> {
         if !is_heavy {
             return Ok(());
         }
+        // A pass of these holds for the very same sources only: the moved base repeats them all.
+        let mut always = Vec::new();
+        for target in heavy.iter().filter(|target| !reusable(context, target)) {
+            always.push(store.usual_seconds(target)?);
+        }
+        if !crate::sched::may_go_beside(&always, repeat_seconds()) {
+            return Ok(());
+        }
         let queued = store.queue_in(&["queued"])?;
         // An entry that must land alone is next: the base stays still for it.
         if queued.iter().any(|entry| entry.solo) {
@@ -154,11 +171,14 @@ impl<'a> Side<'a> {
             let Some(needs) = super::light_checks(context, &entry) else {
                 continue;
             };
-            let mut shared = Vec::new();
-            for target in needs.iter().filter(|target| heavy.contains(target)) {
-                shared.push(store.usual_seconds(target)?);
+            let mut repeated = always.clone();
+            for target in needs
+                .iter()
+                .filter(|target| heavy.contains(target) && reusable(context, target))
+            {
+                repeated.push(store.usual_seconds(target)?);
             }
-            if crate::sched::may_go_beside(&shared, shared_seconds())
+            if crate::sched::may_go_beside(&repeated, repeat_seconds())
                 && !super::changes_ci_config(context, &entry)
             {
                 picked.push(entry);
@@ -217,7 +237,8 @@ impl<'a> Side<'a> {
             self.stop("another entry of its batch was withdrawn");
             return Ok(());
         }
-        running.run = start_check(context, &running.tree, &running.batch)?;
+        let priority = super::run_priority().max(crate::lanes::MERGE_QUEUE_SIDE);
+        running.run = start_check_at(context, &running.tree, &running.batch, priority)?;
         for entry in &running.entries {
             store.queue_set(&entry.id, "run", &running.run)?;
         }

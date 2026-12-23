@@ -9195,8 +9195,10 @@ struct SideQueue {
 
 impl SideQueue {
     fn new() -> Self {
+        let queue_dir = tempfile::tempdir().unwrap();
+        let priorities = queue_dir.path().join("priorities");
         let project = Project::hrs(
-            r#"
+            &r#"
 fn main() -> Result<(), String> {
     let heavy = ci::check("heavy")?;
     ci::paths(heavy, vec!["heavy/**".to_string()])?;
@@ -9206,16 +9208,21 @@ fn main() -> Result<(), String> {
     ci::command(wide, "sleep 6")?;
     let docs = ci::check("docs")?;
     ci::paths(docs, vec!["docs/**".to_string()])?;
-    ci::command(docs, "true")?;
+    ci::command(docs, "sh -c 'echo $CITRUS_RUN_PRIORITY >> PRIORITIES'")?;
+    let outside = ci::check("outside")?;
+    ci::paths(outside, vec!["outside/**".to_string()])?;
+    ci::cache(outside, false)?;
+    ci::command(outside, "sleep 6")?;
     Ok(())
 }
-"#,
+"#
+            .replace("PRIORITIES", priorities.to_str().unwrap()),
         );
         let origin = with_origin(&project);
         let (github, mut env) = fake_github(&origin);
         for (name, value) in [
             ("CITRUS_QUEUE_LIGHT_SECONDS", "15"),
-            ("CITRUS_QUEUE_SHARED_SECONDS", "4"),
+            ("CITRUS_QUEUE_REPEAT_SECONDS", "4"),
         ] {
             env.push((name, value.to_owned()));
         }
@@ -9224,18 +9231,18 @@ fn main() -> Result<(), String> {
             origin,
             github,
             env,
-            queue_dir: tempfile::tempdir().unwrap(),
+            queue_dir,
         };
         // The state belongs to the origin's address: before anything is on record.
         let url = github_url(&queue.github);
         queue.project.git(&["remote", "set-url", "origin", &url]);
         // A pass of each on record: their usual time is known.
         let seed = branch_with(&queue.project, "side-seed", "heavy/seed", "1\n");
-        for dir in ["wide", "docs"] {
+        for dir in ["wide", "docs", "outside"] {
             fs::create_dir_all(seed.join(dir)).unwrap();
             fs::write(seed.join(dir).join("seed"), "1\n").unwrap();
         }
-        let args = ["run", "heavy", "wide", "docs", "--local"];
+        let args = ["run", "heavy", "wide", "docs", "outside", "--local"];
         let (ran, code) = citrus_at_env(&seed, queue.queue_dir.path(), &args, &queue.env());
         assert_eq!(code, 0, "{ran}");
         queue
@@ -9359,6 +9366,10 @@ fn a_light_pull_request_lands_while_a_heavy_one_is_checked() {
     assert_eq!(queue.result(&heavy["run"], "heavy"), "reused");
     assert_eq!(queue.result(&heavy["run"], "wide"), "reused");
     assert_eq!(queue.result(&heavy["run"], "docs"), "passed");
+    // Beside the heavy batch its checks go before those the heavy one still waits with.
+    let priorities = fs::read_to_string(queue.queue_dir.path().join("priorities")).unwrap();
+    assert!(priorities.lines().any(|line| line == "45"), "{priorities}");
+    assert_eq!(priorities.lines().last(), Some("40"), "{priorities}");
     let note = heavy["note"].as_str().unwrap();
     assert!(note.starts_with("merged through"), "{heavy}");
 
@@ -9367,6 +9378,25 @@ fn a_light_pull_request_lands_while_a_heavy_one_is_checked() {
         shares["batch"].as_str().unwrap().starts_with("b-"),
         "{shares}"
     );
+}
+
+/// The heavy batch would pass a check without `ci::cache` again after every light PR.
+#[test]
+fn a_light_pull_request_waits_for_a_heavy_one_that_repeats_a_long_check() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["heavy", "outside"]);
+    queue.pull(2, &["docs"]);
+    let heavy = queue.add(1);
+    queue.until_checked(&heavy);
+    let light = queue.add(2);
+    let (heavy, light) = (queue.landed(&heavy), queue.landed(&light));
+    assert!(
+        light["batch"].as_str().unwrap().starts_with("b-"),
+        "{light}"
+    );
+    // Run ids sort by time.
+    let run = |entry: &Value| entry["run"].as_str().unwrap().to_owned();
+    assert!(run(&heavy) < run(&light), "{heavy} {light}");
 }
 
 /// 23.12: a replaced processor's run went on for an hour beside the one that replaced it.

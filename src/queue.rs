@@ -1440,6 +1440,15 @@ fn wake_worktree_cleanup(common: &Path) {
 fn wake_worktree_cleanup(_: &Path) {}
 
 fn start_check(context: &Context, tree: &Path, batch: &SavedBatch) -> Result<String> {
+    start_check_at(context, tree, batch, run_priority())
+}
+
+fn start_check_at(
+    context: &Context,
+    tree: &Path,
+    batch: &SavedBatch,
+    priority: i32,
+) -> Result<String> {
     let expected = git_in(tree, &["rev-parse", &format!("{}^{{tree}}", batch.head)])?;
     let key = batch.run_key();
     if let Some(run) = context.store.run_by_key(&key)? {
@@ -1459,7 +1468,7 @@ fn start_check(context: &Context, tree: &Path, batch: &SavedBatch) -> Result<Str
             "run", "--base", &batch.tip, "--key", &key, "--detach", "--json",
         ])
         .env("CITRUS_PREFER_POOL", "1")
-        .env("CITRUS_RUN_PRIORITY", run_priority().to_string());
+        .env("CITRUS_RUN_PRIORITY", priority.to_string());
     let started = command.stderr(Stdio::inherit()).output()?;
     let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);
     let run = value["run"]["id"]

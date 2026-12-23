@@ -34,6 +34,8 @@ use std::time::Duration;
 
 const OWNER_BUILD: i32 = 30;
 pub const MERGE_QUEUE: i32 = 40;
+/// A light batch beside a heavy one: before the checks the heavy one still waits with.
+pub const MERGE_QUEUE_SIDE: i32 = 45;
 pub const RELEASE: i32 = 50;
 /// The note of a holder that waits for the legacy lock.
 const LEGACY_WAIT: &str = "waits for the legacy lock";

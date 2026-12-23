@@ -626,14 +626,15 @@ pub fn pick_batch(queued: &[Queued], cap: usize) -> Vec<usize> {
 /// A waiting entry is light when each check its change needs usually passes within this.
 pub const LIGHT_SECONDS: i64 = 180;
 
-/// A light entry goes beside a heavy batch while the checks both need are quick in total:
-/// the heavy batch passes them again on the moved base. In the week before 23.12 a rule of
-/// no shared check at all would have kept two of three light PRs waiting for `docs.lint`.
-pub const SHARED_SECONDS: i64 = 60;
+/// A light entry goes beside a heavy batch while the checks the heavy one then passes again
+/// on the moved base are quick in total: those both need, and those of the heavy batch whose
+/// passes are never reused. In the week before 23.12 a bound of zero would have kept four of
+/// five such PRs waiting for `docs.lint`.
+pub const REPEAT_SECONDS: i64 = 60;
 
-/// `shared`: the usual seconds of the checks both batches need, `None` when unknown.
-pub fn may_go_beside(shared: &[Option<i64>], bound: i64) -> bool {
-    shared
+/// `repeated`: the usual seconds of the checks to pass again, `None` when unknown.
+pub fn may_go_beside(repeated: &[Option<i64>], bound: i64) -> bool {
+    repeated
         .iter()
         .try_fold(0, |sum, seconds| seconds.map(|seconds| sum + seconds))
         .is_some_and(|sum| sum <= bound)
@@ -731,12 +732,12 @@ mod tests {
     }
 
     #[test]
-    fn a_light_entry_goes_beside_a_heavy_batch_only_while_shared_checks_are_quick() {
-        let beside = |shared: &[Option<i64>]| may_go_beside(shared, SHARED_SECONDS);
+    fn a_light_entry_goes_beside_a_heavy_batch_only_while_repeated_checks_are_quick() {
+        let beside = |repeated: &[Option<i64>]| may_go_beside(repeated, REPEAT_SECONDS);
         assert!(beside(&[]));
         assert!(beside(&[Some(12), Some(3)]));
-        assert!(beside(&[Some(SHARED_SECONDS)]));
-        assert!(!beside(&[Some(SHARED_SECONDS), Some(1)]));
+        assert!(beside(&[Some(REPEAT_SECONDS)]));
+        assert!(!beside(&[Some(REPEAT_SECONDS), Some(1)]));
         assert!(!beside(&[Some(1), None]));
     }
 
