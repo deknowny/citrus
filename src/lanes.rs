@@ -798,7 +798,10 @@ fn shadow_mac_turn(lane: &str, id: &str, peers: &[(&'static str, Entry)], at: f6
         .ok()
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty());
-    let kernel = crate::kernel::shadow::mac_turn(&host(), &waiters, last_turn.as_deref(), at);
+    let memory =
+        crate::admission::sample().map(|memory| (memory.pressure_free_percent, memory.swapping()));
+    let kernel =
+        crate::kernel::shadow::mac_turn(&host(), &waiters, last_turn.as_deref(), memory, at);
     let label_of = |want: &str| {
         peers
             .iter()

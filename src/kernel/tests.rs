@@ -806,11 +806,11 @@ fn shadow_matches_the_lanes_rule() {
     };
     let waiters = [waiter("mac-xcode", "x", 0.0), waiter("mac-sim", "s", 10.0)];
     assert_eq!(
-        shadow::mac_turn("h", &waiters, None, 100.0).as_deref(),
+        shadow::mac_turn("h", &waiters, None, None, 100.0).as_deref(),
         Some("x")
     );
     assert_eq!(
-        shadow::mac_turn("h", &waiters, Some("mac-xcode"), 1000.0).as_deref(),
+        shadow::mac_turn("h", &waiters, Some("mac-xcode"), None, 1000.0).as_deref(),
         Some("s")
     );
     let held = [
@@ -821,7 +821,7 @@ fn shadow_matches_the_lanes_rule() {
         },
     ];
     assert_eq!(
-        shadow::mac_turn("h", &held, Some("mac-xcode"), 1000.0).as_deref(),
+        shadow::mac_turn("h", &held, Some("mac-xcode"), None, 1000.0).as_deref(),
         Some("x")
     );
 }

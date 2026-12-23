@@ -30,6 +30,7 @@ pub fn mac_turn(
     host: &str,
     waiters: &[Waiter],
     last_turn: Option<&str>,
+    memory: Option<(u8, bool)>,
     now: f64,
 ) -> Option<String> {
     let mut kernel = Kernel::new(Config::citrus());
@@ -51,14 +52,15 @@ pub fn mac_turn(
             declines: Vec::new(),
         },
     );
-    // The host's memory sample, as the lanes' admission reads it.
-    if let Some(memory) = crate::admission::sample() {
+    // Free percent and swapping, as the lanes' admission reads them. The caller
+    // samples: a test must not depend on the memory of the Mac it runs on.
+    if let Some((free_percent, swapping)) = memory {
         kernel.step(
             at,
             Event::Memory {
                 machine: host.to_owned(),
-                free_percent: memory.pressure_free_percent,
-                swapping: memory.swapping(),
+                free_percent,
+                swapping,
             },
         );
     }
