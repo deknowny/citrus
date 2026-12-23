@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 pub const CLASSES: &[(&str, u64)] = &[
     ("swift", 5),
     ("docker", 6),
-    ("sim", 3),
+    // As an Xcode build: an Android emulator of a lease used 6.3 GiB at the
+    // median (seven leases, 17-23.12), and it was taken for 3.
+    ("sim", 5),
     ("cargo", 4),
     ("heavy", 3),
     ("browser", 2),
@@ -37,7 +39,7 @@ const SWAP_GROWTH_MIB: f64 = 256.0;
 const SWAP_HEADROOM_FREE_PERCENT: u8 = 50;
 
 pub fn class(lane: &str, command: &str) -> &'static str {
-    if lane == "mac-sim" {
+    if lane == "mac-sim" || lane == crate::devices::ANDROID_LANE {
         return "sim";
     }
     if lane == crate::browser::LANE {
@@ -689,5 +691,7 @@ mod tests {
         assert_eq!(class("heavy", "bazel build"), "swift");
         assert_eq!(class("mac-xcode", "xcrun simctl boot"), "sim");
         assert_eq!(class("mac-sim", "axe"), "sim");
+        assert_eq!(class("android-emu", "./gradlew test"), "sim");
+        assert_eq!(reserved_gib("sim"), reserved_gib("swift"));
     }
 }

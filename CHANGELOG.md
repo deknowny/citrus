@@ -8,7 +8,8 @@
 - `citrus device run` and `hold` wait while a release or a build in `mac-xcode` or
   `heavy` is on the machine, or its load is above 60, and say for what. Leased
   devices stay, and a release or a command that already holds a lane gets its
-  device at once.
+  device at once. A simulator or an emulator now counts as an Xcode build
+  (5 GiB, was 3), and an emulator waits for free memory too.
 - `citrus release list` no longer compiles the project's checks either. What these
   commands need of a configuration is kept once per its content for all
   worktrees, and written by whoever compiles it first, such as the merge queue.

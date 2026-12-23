@@ -2573,9 +2573,15 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             view.memory_blocked = crate::admission::blocked_for(priority, "browser");
             gate = crate::sched::lane_gate(&view);
         }
+        // Neither is the lane of emulators, and one takes as much as a build.
+        if first && !mac && request.device && new_work && gate == crate::sched::Gate::Go {
+            view.memory_blocked = crate::admission::blocked_for(priority, "sim");
+            gate = crate::sched::lane_gate(&view);
+        }
         if first && mac && gate == crate::sched::Gate::Go {
             if !budgeted {
-                view.memory_blocked = crate::admission::blocked_for(priority, command_class);
+                let class = if request.device { "sim" } else { command_class };
+                view.memory_blocked = crate::admission::blocked_for(priority, class);
             }
             if gate_heavy && (!budgeted || heavy) {
                 let none_running = !queue

@@ -521,7 +521,10 @@ pub fn lane_gate(v: &LaneView) -> Gate {
         };
     if v.first
         && !v.mac
-        && v.lane == crate::browser::LANE
+        && matches!(
+            v.lane.as_str(),
+            crate::browser::LANE | crate::devices::ANDROID_LANE
+        )
         && v.priority < RELEASE
         && blocked.is_none()
     {
@@ -981,6 +984,12 @@ mod tests {
                 };
                 assert_eq!(lane_gate(&view(30)), Gate::Wait(wait.clone()));
                 assert_eq!(lane_gate(&view(RELEASE)), Gate::Go);
+                let short = LaneView {
+                    device_wait: None,
+                    memory_blocked: Some("no memory"),
+                    ..view(30)
+                };
+                assert_eq!(lane_gate(&short), Gate::Wait("no memory".into()));
             }
         }
     }
