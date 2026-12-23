@@ -9,6 +9,19 @@ fn rust_inputs() -> Vec<String> {
     ]
 }
 
+fn pool_part(cargo: i64, name: &str, body: &str) -> Result<(), String> {
+    let pool = ci::check(name)?;
+    ci::needs(pool, cargo)?;
+    ci::reads(pool, vec!["ci/seed-cargo.py".to_string()])?;
+    ci::describe(pool, "The pool against a throwaway Postgres.")?;
+    ci::paths(pool, vec!["src/pool.rs".to_string(), "src/state.rs".to_string(), "tests/pool.rs".to_string()])?;
+    ci::reads(pool, rust_inputs())?;
+    ci::env(pool, "CITRUS_POOL_RUN", "${CITRUS_POOL_RUN}")?;
+    ci::env(pool, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
+    ci::inputs_command(pool, "cargo test --locked --test pool")?;
+    ci::body(pool, body, 1800)
+}
+
 fn main() -> Result<(), String> {
     ci::toolchain(vec!["Cargo.lock".to_string()])?;
     ci::plan_test("agent_changes_select_pool_tests", "ci/hrust/plan.hrs")?;
@@ -27,16 +40,13 @@ fn main() -> Result<(), String> {
     ci::inputs_command(test, "cargo test --locked --bins --test cli --test agent_shims")?;
     ci::body(test, "ci/hrust/test.hrs", 1800)?;
 
-    let pool = ci::check("pool")?;
-    ci::needs(pool, cargo)?;
-    ci::reads(pool, vec!["ci/seed-cargo.py".to_string()])?;
-    ci::describe(pool, "The pool against a throwaway Postgres.")?;
-    ci::paths(pool, vec!["src/pool.rs".to_string(), "src/state.rs".to_string(), "tests/pool.rs".to_string()])?;
-    ci::reads(pool, rust_inputs())?;
-    ci::env(pool, "CITRUS_POOL_RUN", "${CITRUS_POOL_RUN}")?;
-    ci::env(pool, "CARGO_TARGET_DIR", "${CARGO_TARGET_DIR}")?;
-    ci::inputs_command(pool, "cargo test --locked --test pool")?;
-    ci::body(pool, "ci/hrust/pool.hrs", 1800)?;
+    // The fixtures share one database and run one by one: in four checks they
+    // fit the 15 minutes a borrowed MacBook gives a check (23.12). A fixture no
+    // part names runs in `pool` (ci/hrust/postgres-tests.hrs).
+    pool_part(cargo, "pool", "ci/hrust/pool.hrs")?;
+    pool_part(cargo, "pool-lanes", "ci/hrust/pool-lanes.hrs")?;
+    pool_part(cargo, "pool-recovery", "ci/hrust/pool-recovery.hrs")?;
+    pool_part(cargo, "pool-slots", "ci/hrust/pool-slots.hrs")?;
 
     let pg_tests = ci::task("postgres-tests")?;
     ci::body(pg_tests, "ci/hrust/postgres-tests.hrs", 1600)?;

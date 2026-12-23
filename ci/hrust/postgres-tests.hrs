@@ -1,5 +1,58 @@
 mod postgres;
 
+fn lanes() -> Vec<&'static str> {
+    vec![
+        "a_batch_waiting_for_a_lane_keeps_its_slot",
+        "a_check_waiting_for_a_lane_is_not_hung",
+        "a_tree_swapped_while_its_check_waits_for_a_lane_fails_the_check",
+        "aged_pool_work_takes_the_build_lock_for_one_batch",
+    ]
+}
+
+fn recovery() -> Vec<&'static str> {
+    vec![
+        "a_stopped_agent_hands_its_checks_back",
+        "a_lost_worker_follows_the_pool_run_again",
+        "a_killed_agent_takes_its_checks_back_when_it_restarts",
+        "a_hung_check_tries_once_more_then_fails",
+    ]
+}
+
+fn slots() -> Vec<&'static str> {
+    vec![
+        "a_long_check_does_not_hold_the_agent",
+        "a_quick_check_has_a_place_beside_the_slots",
+        "a_cancelled_run_gives_its_slot_back",
+        "a_cheap_failure_stops_the_heavy_checks_its_fix_would_repeat",
+    ]
+}
+
+/// The fixtures of one part. `pool` skips what the others name, so a new or
+/// renamed fixture runs there and is never lost.
+fn fixtures(suite: &str) -> Vec<String> {
+    let mut args = vec!["--exact".to_string()];
+    if suite == "pool" {
+        for part in vec![lanes(), recovery(), slots()] {
+            for name in part {
+                args.push("--skip".to_string());
+                args.push(name.to_string());
+            }
+        }
+        return args;
+    }
+    let names = if suite == "pool-lanes" {
+        lanes()
+    } else if suite == "pool-recovery" {
+        recovery()
+    } else {
+        slots()
+    };
+    for name in names {
+        args.push(name.to_string());
+    }
+    args
+}
+
 fn main() -> Result<(), String> {
     let suite = postgres::env("CITRUS_SELF_TEST_SUITE")?;
     let borrowed = postgres::env("CITRUS_POOL_RUN")?.starts_with("borrow-");
@@ -12,7 +65,11 @@ fn main() -> Result<(), String> {
     let (state_var, flags) = if suite == "test" {
         ("CITRUS_TEST_STATE", vec!["--bins", "--test", "cli", "--test", "agent_shims"])
     } else {
-        assert!(suite == "pool", "unknown suite: {}", suite);
+        assert!(
+            ["pool", "pool-lanes", "pool-recovery", "pool-slots"].contains(&suite.as_str()),
+            "unknown suite: {}",
+            suite
+        );
         ("CITRUS_TEST_POOL", vec!["--test", "pool"])
     };
     let mut argv = vec![
@@ -27,8 +84,12 @@ fn main() -> Result<(), String> {
     for flag in flags {
         argv.push(flag.to_string());
     }
-    if suite == "pool" && borrowed {
-        argv.extend(vec!["--".to_string(), "--nocapture".to_string()]);
+    if suite != "test" {
+        argv.push("--".to_string());
+        argv.extend(fixtures(&suite));
+        if borrowed {
+            argv.push("--nocapture".to_string());
+        }
     }
     ci::run_logged(argv, 1500)
 }
