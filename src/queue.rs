@@ -205,6 +205,21 @@ fn lock_path(context: &Context) -> PathBuf {
     context.repo.state_dir().join("queue.lock")
 }
 
+/// The lock [`claim`] took for [`work`] of this process.
+static CLAIMED: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
+
+/// Take the processor's lock before the configuration is compiled; false: a
+/// processor runs. Compiling takes a busy Mac up to a minute, and every waiter
+/// that saw no lock meanwhile started one more (23.12: 38 at once).
+pub fn claim(repo: &crate::repo::Repo) -> Result<bool> {
+    let lock = try_lock(&repo.state_dir().join("queue.lock"))?;
+    let claimed = lock.is_some();
+    *CLAIMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = lock;
+    Ok(claimed)
+}
+
 /// The processor's lock, if no other process holds it.
 fn try_lock(path: &Path) -> Result<Option<fs::File>> {
     use std::os::fd::AsRawFd;
@@ -629,8 +644,16 @@ fn citrus_in(dir: &Path) -> Result<Command> {
 /// The processor: lands batches while entries wait, follows releases, leaves
 /// when nothing is left. One at a time per clone (a lock in the state dir).
 pub fn work(context: &Context) -> Result<()> {
-    let Some(_lock) = try_lock(&lock_path(context))? else {
-        return Ok(());
+    let claimed = CLAIMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let _lock = match claimed {
+        Some(lock) => lock,
+        None => match try_lock(&lock_path(context))? {
+            Some(lock) => lock,
+            None => return Ok(()),
+        },
     };
     log("queue processor started");
     // Let more branches join the first batch (tests, a burst of agents).

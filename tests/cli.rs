@@ -1775,17 +1775,63 @@ fn held_work_leaves_the_open_work_and_comes_back() {
     };
 
     // defer: why, and when it comes back.
-    let (deferred, code) = project.json(&["work", "defer", "android", "OD-337:", "только", "iOS"]);
+    refused(&["work", "defer", "android", "позже"], "--because apple");
+    refused(
+        &["work", "defer", "android", "позже", "--because", "queue"],
+        "invalid value 'queue'",
+    );
+    refused(
+        &[
+            "work",
+            "defer",
+            "android",
+            "Ждёт очередь пула",
+            "--because",
+            "external",
+        ],
+        "is ours, not an outside reason",
+    );
+    let (deferred, code) = project.json(&[
+        "work",
+        "defer",
+        "android",
+        "--because",
+        "owner-answer",
+        "OD-337:",
+        "только",
+        "iOS",
+    ]);
     assert_eq!(code, 0, "{deferred}");
     assert!(deferred["task"]["deferred"].is_i64(), "{deferred}");
-    assert_eq!(deferred["task"]["deferred_reason"], "OD-337: только iOS");
+    assert_eq!(
+        deferred["task"]["deferred_reason"],
+        "owner-answer: OD-337: только iOS"
+    );
     assert_eq!(deferred["hold"], "deferred", "{deferred}");
     refused(
-        &["work", "defer", "later", "x", "--until", "2001-01-01"],
+        &[
+            "work",
+            "defer",
+            "later",
+            "x",
+            "--because",
+            "bank",
+            "--until",
+            "2001-01-01",
+        ],
         "has passed",
     );
     refused(
-        &["work", "defer", "later", "x", "--until", "soon"],
+        &[
+            "work",
+            "defer",
+            "later",
+            "x",
+            "--because",
+            "bank",
+            "--until",
+            "soon",
+        ],
         "--until is a date",
     );
     let deferred_at = Instant::now();
@@ -1793,7 +1839,9 @@ fn held_work_leaves_the_open_work_and_comes_back() {
         "work",
         "defer",
         "later",
-        "after the release",
+        "after the review",
+        "--because",
+        "apple",
         "--until",
         "20s",
     ]);
@@ -1846,7 +1894,7 @@ fn held_work_leaves_the_open_work_and_comes_back() {
     let text = project.citrus(&["works", "--deferred", "--text"]);
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(
-        text.contains("deferred with no date: OD-337: только iOS"),
+        text.contains("deferred with no date: owner-answer: OD-337: только iOS"),
         "{text}"
     );
     let (waits, _) = project.json(&["works", "--waiting"]);
@@ -1893,7 +1941,7 @@ fn held_work_leaves_the_open_work_and_comes_back() {
     let told = fs::read_to_string(&sent).unwrap_or_default();
     assert!(
         told.contains("пора вернуться: t-later — later (отложено до ")
-            && told.contains("after the release) → lead"),
+            && told.contains("after the review) → lead"),
         "{told}"
     );
     assert!(!told.contains("можно начинать"), "t-other is open: {told}");
@@ -7784,6 +7832,29 @@ fn main() -> Result<(), String> {
         landed_before(&project, &fixed, &later),
         "fixed {fixed}, later {later}"
     );
+}
+
+#[test]
+fn a_second_queue_processor_leaves_before_it_compiles_the_configuration() {
+    // It would fail on this configuration, had it read it.
+    let project = Project::hrs("fn main() -> Result<(), String> { nonsense }\n");
+    let queue_dir = tempfile::tempdir().unwrap();
+    let work = || {
+        citrus_command()
+            .args(["queue", "work"])
+            .current_dir(project.root())
+            .env("CITRUS_QUEUE_DIR", queue_dir.path())
+            .status()
+            .unwrap()
+            .code()
+    };
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(work(), Some(0));
+    drop(lock);
+    assert_ne!(work(), Some(0));
 }
 
 #[test]
