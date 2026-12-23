@@ -1502,6 +1502,20 @@ impl Store {
             .and_then(|all| all.get(target).copied()))
     }
 
+    /// The median time of the target's last five passes; one slow pass does not move it.
+    pub fn usual_seconds(&self, target: &str) -> Result<Option<i64>> {
+        let median = self.conn.query_row(
+            "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY seconds)::bigint FROM (
+                 SELECT run_targets.seconds
+                 FROM run_targets JOIN runs ON runs.id = run_targets.run
+                 WHERE target = ?1 AND result = 'passed' AND seconds IS NOT NULL
+                 ORDER BY runs.started DESC LIMIT 5) AS passes",
+            params![target],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+        Ok(median.flatten())
+    }
+
     pub fn latest_evidence(&self, target: &str, kind: &str) -> Result<Option<(String, String)>> {
         self.conn.query_row(
             "SELECT key, detail FROM evidence WHERE target = ?1 AND kind = ?2

@@ -29,6 +29,7 @@ use crate::manifest::now;
 use crate::state::QueueEntry;
 
 mod github;
+mod side;
 
 /// Branches merged into one batch at most.
 const BATCH: usize = crate::sched::BATCH_CAP;
@@ -157,6 +158,8 @@ fn split_after(context: &Context) -> Option<Duration> {
 }
 /// A base that keeps moving under a green batch: integrate this often, then fail it.
 const PUSH_ATTEMPTS: usize = 6;
+/// The first rounds of a PR batch that light PRs may land beside (`side`).
+const SIDE_ROUNDS: usize = 2;
 /// Release levels, lowest first.
 const BUMPS: [&str; 3] = ["patch", "minor", "major"];
 /// Pool priority of a batch's checks (`citrus integrate`'s): a prebuild waits while any wait.
@@ -637,6 +640,9 @@ pub fn work(context: &Context) -> Result<()> {
     {
         std::thread::sleep(Duration::from_secs(seconds));
     }
+    if let Err(error) = side::recover(context) {
+        log(&format!("the batch left beside another one: {error:#}"));
+    }
     // A stopped processor left its entries checking. A replacement added
     // while the old commit was checking takes precedence on restart.
     let waiting = context.store.queue_in(&["queued"])?;
@@ -821,7 +827,8 @@ fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::
     let recent = context.store.queue_recent(now() as i64 - 86_400).ok()?;
     let last = recent
         .iter()
-        .filter(|entry| !entry.run.is_empty())
+        // A batch checked beside another one was nobody's turn.
+        .filter(|entry| !entry.run.is_empty() && !entry.batch.starts_with(side::BATCH_PREFIX))
         .max_by(|a, b| a.run.cmp(&b.run))?;
     // By what its run checked: once it landed, its own diff to the base is empty
     // and any entry looks light (23.12: two heavy batches in a row).
@@ -845,28 +852,23 @@ fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::
 /// Kept per commit for the life of the processor; it only orders the queue, the checks of a
 /// batch are planned from its merged tree as before.
 fn is_light(context: &Context, entry: &QueueEntry) -> bool {
+    light_checks(context, entry).is_some()
+}
+
+/// The checks a light entry's own change needs; `None`: it is heavy.
+fn light_checks(context: &Context, entry: &QueueEntry) -> Option<Vec<String>> {
     use std::collections::HashMap;
-    use std::sync::Mutex;
-    static KNOWN: Mutex<Option<HashMap<(String, String), bool>>> = Mutex::new(None);
+    type Known = HashMap<(String, String), Option<Vec<String>>>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
     if !entry.releases.is_empty() {
-        return false;
+        return None;
     }
     let key = (entry.base.clone(), entry.commit.clone());
-    let known = |light: Option<bool>| {
-        let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
-        let known = known.get_or_insert_default();
-        match light {
-            Some(light) => {
-                known.insert(key.clone(), light);
-                Some(light)
-            }
-            None => known.get(&key).copied(),
-        }
-    };
-    if let Some(light) = known(None) {
-        return light;
+    let known = || KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(checks) = known().get_or_insert_default().get(&key) {
+        return checks.clone();
     }
-    let weigh = || -> Result<bool> {
+    let weigh = || -> Result<Option<Vec<String>>> {
         let base = match entry.base.strip_prefix(github::BASE_PREFIX) {
             Some(branch) => format!("origin/{branch}"),
             None => entry.base.clone(),
@@ -879,12 +881,14 @@ fn is_light(context: &Context, entry: &QueueEntry) -> bool {
         for target in &plan.targets {
             match context.store.typical_seconds(target)? {
                 Some(seconds) if seconds <= light_seconds() => {}
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
-        Ok(true)
+        Ok(Some(plan.targets))
     };
-    known(Some(weigh().unwrap_or(false))).unwrap_or(false)
+    let checks = weigh().unwrap_or(None);
+    known().get_or_insert_default().insert(key, checks.clone());
+    checks
 }
 
 /// The merge queue's view of an entry: its base and product (release units).
@@ -914,6 +918,22 @@ fn only_ci_config(context: &Context, entry: &QueueEntry) -> bool {
         ])
         .is_ok_and(|files| {
             !files.trim().is_empty() && files.lines().all(|file| file.starts_with(".citrus/"))
+        })
+}
+
+/// The entry changes the CI's settings, or it is not known what it changes.
+fn changes_ci_config(context: &Context, entry: &QueueEntry) -> bool {
+    let base = match entry.base.strip_prefix(github::BASE_PREFIX) {
+        Some(branch) => format!("origin/{branch}"),
+        None => entry.base.clone(),
+    };
+    context
+        .repo
+        .git(&["diff", "--name-only", &format!("{base}...{}", entry.commit)])
+        .map_or(true, |files| {
+            files
+                .lines()
+                .any(|file| file.starts_with(".citrus/") || file.ends_with("citrus.hrs"))
         })
 }
 
@@ -1234,7 +1254,11 @@ fn land(
             == git_in(&tree, &["show", &format!("{head}:.citrus/pin")]).ok();
         let outcome = check(
             context,
-            (lookahead && same_pin).then_some(base),
+            if lookahead && same_pin {
+                Meanwhile::Next(base)
+            } else {
+                Meanwhile::Nothing
+            },
             &tree,
             &saved,
             &units,
@@ -1454,10 +1478,19 @@ fn start_check(context: &Context, tree: &Path, batch: &SavedBatch) -> Result<Str
     Ok(run)
 }
 
-/// Check the current batch and let the next check start against its exact head.
+/// What goes on while a batch is checked.
+enum Meanwhile<'a> {
+    Nothing,
+    /// The next batch of this base starts against the exact head of this one.
+    Next(&'a str),
+    /// Light PRs land beside it.
+    Light(Box<side::Side<'a>>),
+}
+
+/// Check the current batch.
 fn check(
     context: &Context,
-    next_base: Option<&str>,
+    mut meanwhile: Meanwhile,
     tree: &Path,
     batch: &SavedBatch,
     units: &[String],
@@ -1514,7 +1547,7 @@ fn check(
                 }
             }
         }
-        if let Some(base) = next_base
+        if let Meanwhile::Next(base) = meanwhile
             && !next_started
             && !timed_out
         {
@@ -1526,11 +1559,16 @@ fn check(
                 }
             };
         }
+        if let Meanwhile::Light(side) = &mut meanwhile {
+            side.step(&run);
+        }
         if let Err(error) = advance_releases(context) {
             log(&format!("releases: {error:#}"));
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+    // What is still checked beside goes back to the queue before this batch lands.
+    drop(meanwhile);
     let code = child.wait()?.code().unwrap_or(-1);
     let text = reader
         .join()

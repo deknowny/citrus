@@ -494,6 +494,17 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
   no longer wait for the builds of heavy ones. Light and heavy batches alternate, so neither
   starves; `--solo` and Citrus's own fixes still go first. An entry with a release, without a
   plan or with a check that never passed counts as heavy. What a batch checks is unchanged.
+- While the PR queue checks a heavy batch, waiting light PRs are checked and
+  landed beside it from a second checkout, when the checks both need take at
+  most 60 s in total (the median of their last passes; an unknown time keeps the
+  PR waiting). The heavy batch is then checked again on the moved base and
+  reuses every check the light PRs did not touch. Light PRs land beside its first
+  two rounds only, never two merges at once, and none starts once it is landing.
+  `CITRUS_QUEUE_SIDE=0` in the processor's environment turns this off;
+  `CITRUS_QUEUE_SHARED_SECONDS` is the bound.
+- A PR queue processor that replaces a stopped one follows the check it left for
+  the same PRs on the same base, and cancels it when either changed. Such a run
+  went on beside the one that replaced it.
 
 ## 0.3.0 — 2026-10-07
 

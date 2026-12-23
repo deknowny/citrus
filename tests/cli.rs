@@ -9115,6 +9115,231 @@ fn main() -> Result<(), String> {
     assert_eq!(second["state"], "failed", "{second}");
 }
 
+/// PRs of a project with a slow check, a quick one and one between them.
+struct SideQueue {
+    project: Project,
+    origin: PathBuf,
+    _github: tempfile::TempDir,
+    env: Vec<(&'static str, String)>,
+    queue_dir: tempfile::TempDir,
+}
+
+impl SideQueue {
+    fn new() -> Self {
+        let project = Project::hrs(
+            r#"
+fn main() -> Result<(), String> {
+    let heavy = ci::check("heavy")?;
+    ci::paths(heavy, vec!["heavy/**".to_string()])?;
+    ci::command(heavy, "sleep 25")?;
+    let wide = ci::check("wide")?;
+    ci::paths(wide, vec!["wide/**".to_string()])?;
+    ci::command(wide, "sleep 6")?;
+    let docs = ci::check("docs")?;
+    ci::paths(docs, vec!["docs/**".to_string()])?;
+    ci::command(docs, "true")?;
+    Ok(())
+}
+"#,
+        );
+        let origin = with_origin(&project);
+        let (github, mut env) = fake_github(&origin);
+        for (name, value) in [
+            ("CITRUS_QUEUE_LIGHT_SECONDS", "15"),
+            ("CITRUS_QUEUE_SHARED_SECONDS", "4"),
+        ] {
+            env.push((name, value.to_owned()));
+        }
+        let queue = Self {
+            project,
+            origin,
+            _github: github,
+            env,
+            queue_dir: tempfile::tempdir().unwrap(),
+        };
+        // A pass of each on record: their usual time is known.
+        let seed = branch_with(&queue.project, "side-seed", "heavy/seed", "1\n");
+        for dir in ["wide", "docs"] {
+            fs::create_dir_all(seed.join(dir)).unwrap();
+            fs::write(seed.join(dir).join("seed"), "1\n").unwrap();
+        }
+        let args = ["run", "heavy", "wide", "docs", "--local"];
+        let (ran, code) = citrus_at_env(&seed, queue.queue_dir.path(), &args, &queue.env());
+        assert_eq!(code, 0, "{ran}");
+        queue
+    }
+
+    fn env(&self) -> Vec<(&str, &str)> {
+        self.env.iter().map(|(k, v)| (*k, v.as_str())).collect()
+    }
+
+    fn at(&self, args: &[&str]) -> (Value, i32) {
+        citrus_at_env(
+            self.project.root(),
+            self.queue_dir.path(),
+            args,
+            &self.env(),
+        )
+    }
+
+    fn pull(&self, number: u32, dirs: &[&str]) {
+        let name = format!("pr-{number}");
+        let path = |dir: &str| format!("{dir}/{name}");
+        let tree = branch_with(&self.project, &name, &path(dirs[0]), "1\n");
+        for dir in &dirs[1..] {
+            fs::create_dir_all(tree.join(dir)).unwrap();
+            fs::write(tree.join(path(dir)), "1\n").unwrap();
+        }
+        let git = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&tree)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--amend", "--no-edit"]);
+        let head = format!("HEAD:refs/pull/{number}/head");
+        git(&["push", "-q", self.origin.to_str().unwrap(), &head]);
+    }
+
+    fn add(&self, number: u32) -> String {
+        let (added, code) = self.at(&["queue", "add", "--pr", &number.to_string()]);
+        assert_eq!(code, 0, "{added}");
+        added["queue"]["id"].as_str().unwrap().to_owned()
+    }
+
+    fn entry(&self, id: &str) -> Value {
+        let (listed, _) = self.at(&["queue", "list"]);
+        listed["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {listed}"))
+            .clone()
+    }
+
+    fn until_checked(&self, id: &str) -> Value {
+        for _ in 0..120 {
+            let entry = self.entry(id);
+            if entry["state"] == "checking" && entry["run"] != "" {
+                return entry;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        panic!("{id} is not checked: {}", self.entry(id));
+    }
+
+    fn landed(&self, id: &str) -> Value {
+        let entry = self.at(&["queue", "wait", id]).0["queue"].clone();
+        assert_eq!(entry["state"], "merged", "{entry}");
+        entry
+    }
+
+    fn result(&self, run: &Value, target: &str) -> String {
+        let (shown, _) = self.at(&["show", run.as_str().unwrap()]);
+        shown["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"] == target)
+            .unwrap_or_else(|| panic!("{target} in {shown}"))["result"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+impl Drop for SideQueue {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = self.queue_dir.path().join("queue.log");
+            eprintln!("{}", fs::read_to_string(log).unwrap_or_default());
+        }
+    }
+}
+
+/// 23.12: five PRs with a few seconds of checks waited 48 minutes for a heavy batch.
+#[test]
+fn a_light_pull_request_lands_while_a_heavy_one_is_checked() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["heavy", "wide", "docs"]);
+    queue.pull(2, &["wide"]);
+    queue.pull(3, &["docs"]);
+    let project = &queue.project;
+    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    let heavy = queue.add(1);
+    let first = queue.until_checked(&heavy);
+    // Queued before the other, but the heavy one would repeat its six seconds.
+    let shares = queue.add(2);
+    let light = queue.add(3);
+
+    let light = queue.landed(&light);
+    assert_eq!(queue.entry(&heavy)["state"], "checking");
+    assert_eq!(queue.entry(&shares)["state"], "queued");
+    assert!(
+        light["batch"].as_str().unwrap().starts_with("s-"),
+        "{light}"
+    );
+
+    let heavy = queue.landed(&heavy);
+    assert_ne!(heavy["run"], first["run"], "checked on the moved base");
+    assert_eq!(queue.result(&heavy["run"], "heavy"), "reused");
+    assert_eq!(queue.result(&heavy["run"], "wide"), "reused");
+    assert_eq!(queue.result(&heavy["run"], "docs"), "passed");
+    let note = heavy["note"].as_str().unwrap();
+    assert!(note.starts_with("merged through"), "{heavy}");
+
+    let shares = queue.landed(&shares);
+    assert!(
+        shares["batch"].as_str().unwrap().starts_with("b-"),
+        "{shares}"
+    );
+}
+
+/// 23.12: a replaced processor's run went on for an hour beside the one that replaced it.
+#[test]
+fn a_stopped_queue_goes_on_with_its_heavy_check_and_leaves_no_run_behind() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["heavy"]);
+    queue.pull(2, &["wide"]);
+    let project = &queue.project;
+    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    let state_dir = project.root().join(".git/citrus");
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let (heavy, light) = (queue.add(1), queue.add(2));
+    // The light one would go first; it comes when the heavy one is already checked.
+    let (withdrawn, code) = queue.at(&["queue", "cancel", &light]);
+    assert_eq!(code, 0, "{withdrawn}");
+    drop(lock);
+    let mut processor = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(project.root())
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let heavy_run = queue.until_checked(&heavy)["run"].clone();
+    let (again, code) = queue.at(&["queue", "add", "--pr", "2", "--retry"]);
+    assert_eq!(code, 0, "{again}");
+    let light = again["queue"]["id"].as_str().unwrap().to_owned();
+    let light_run = queue.until_checked(&light)["run"].clone();
+    processor.kill().unwrap();
+    processor.wait().unwrap();
+
+    let light = queue.landed(&light);
+    assert_ne!(light["run"], light_run);
+    let (shown, _) = queue.at(&["show", light_run.as_str().unwrap()]);
+    assert_eq!(shown["run"]["state"], "cancelled", "{shown}");
+    queue.landed(&heavy);
+    let (shown, _) = queue.at(&["show", heavy_run.as_str().unwrap()]);
+    assert_eq!(shown["run"]["state"], "passed", "{shown}");
+}
+
 /// The kernel's first rule goes on and off with one command.
 #[test]
 fn the_kernel_takes_and_returns_the_mac_turn_by_one_setting() {

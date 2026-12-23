@@ -626,6 +626,19 @@ pub fn pick_batch(queued: &[Queued], cap: usize) -> Vec<usize> {
 /// A waiting entry is light when each check its change needs usually passes within this.
 pub const LIGHT_SECONDS: i64 = 180;
 
+/// A light entry goes beside a heavy batch while the checks both need are quick in total:
+/// the heavy batch passes them again on the moved base. In the week before 23.12 a rule of
+/// no shared check at all would have kept two of three light PRs waiting for `docs.lint`.
+pub const SHARED_SECONDS: i64 = 60;
+
+/// `shared`: the usual seconds of the checks both batches need, `None` when unknown.
+pub fn may_go_beside(shared: &[Option<i64>], bound: i64) -> bool {
+    shared
+        .iter()
+        .try_fold(0, |sum, seconds| seconds.map(|seconds| sum + seconds))
+        .is_some_and(|sum| sum <= bound)
+}
+
 /// What the merge queue checked last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LastBatch {
@@ -715,6 +728,16 @@ mod tests {
         assert_eq!(weight_turn(&[false, false], None), [0, 1]);
         assert_eq!(weight_turn(&[true, true], last(true)), [0, 1]);
         assert!(weight_turn(&[], None).is_empty());
+    }
+
+    #[test]
+    fn a_light_entry_goes_beside_a_heavy_batch_only_while_shared_checks_are_quick() {
+        let beside = |shared: &[Option<i64>]| may_go_beside(shared, SHARED_SECONDS);
+        assert!(beside(&[]));
+        assert!(beside(&[Some(12), Some(3)]));
+        assert!(beside(&[Some(SHARED_SECONDS)]));
+        assert!(!beside(&[Some(SHARED_SECONDS), Some(1)]));
+        assert!(!beside(&[Some(1), None]));
     }
 
     #[test]
