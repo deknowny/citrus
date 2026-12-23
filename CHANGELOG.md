@@ -7,6 +7,9 @@
   request, which GitHub leaves at the base of the PR's last change: 63 of the
   last 69 PRs landed on another base than the checked one, and a conflict
   showed only after the whole check.
+- The lanes' journal keeps what every command used: `memory_mib` (the most its
+  processes held together), `cpu_seconds` and the key of the same command in the
+  same repository. Until now only the resource budget, which is off, wrote it.
 - `citrus stats` shows how long a branch waits to merge (`queue add` to the
   base: average, median, p90, worst), the share of cache hits among the checks
   that were needed, and the time lost: checks passed again on inputs already
@@ -472,6 +475,10 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
 - `citrus add` appends a `check` block to `citrus.ci` (and creates the file).
 - `apply` records a release on a workload that already runs the built image
   without touching its pod template, so nothing restarts for an identical build.
+- Merge queue: light entries (every check their change needs usually passes within three minutes)
+  no longer wait for the builds of heavy ones. Light and heavy batches alternate, so neither
+  starves; `--solo` and Citrus's own fixes still go first. An entry with a release, without a
+  plan or with a check that never passed counts as heavy. What a batch checks is unchanged.
 
 ## 0.3.0 — 2026-10-07
 
