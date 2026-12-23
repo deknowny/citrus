@@ -1583,7 +1583,7 @@ fn more_urgent_waits(priority: i32) -> bool {
 /// CPU seconds used by the processes of a lane's command: its descendants, its
 /// process group and the Bazel servers its clients talk to (the build's
 /// compilers run under the server, not under the client).
-fn command_cpu(leader: i64) -> Option<BTreeMap<i64, f64>> {
+fn command_cpu(leader: i64) -> Option<BTreeMap<i64, crate::progress::Cpu>> {
     let output = Command::new("/bin/ps")
         .args(["-A", "-o", "pid=,ppid=,pgid=,time=,command="])
         .env("LC_ALL", "C")
@@ -1651,7 +1651,13 @@ fn command_cpu(leader: i64) -> Option<BTreeMap<i64, f64>> {
         table
             .iter()
             .filter(|(pid, _)| own(**pid) || under(**pid, &roots))
-            .map(|(pid, row)| (*pid, row.2))
+            .map(|(pid, row)| {
+                let coarse = crate::progress::Cpu {
+                    own: row.2,
+                    reaped: 0.0,
+                };
+                (*pid, crate::progress::process_cpu(*pid).unwrap_or(coarse))
+            })
             .collect(),
     )
 }
@@ -4053,7 +4059,8 @@ mod tests {
             .spawn()
             .unwrap();
         let leader = i64::from(child.id());
-        let total = |cpu: BTreeMap<i64, f64>| cpu.values().sum::<f64>();
+        let total =
+            |cpu: BTreeMap<i64, crate::progress::Cpu>| cpu.values().map(|cpu| cpu.own).sum::<f64>();
         let first = command_cpu(leader).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
         let second = command_cpu(leader).unwrap();

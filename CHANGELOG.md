@@ -14,6 +14,9 @@
   a landed entry no longer differs from its base, so the batch before was taken
   for a light one and heavy batches followed each other. Its weight now comes
   from the checks of its run. `CITRUS_QUEUE_LIGHT_SECONDS` (180) is the bound.
+- A command made of many short processes no longer looks idle at its lane's
+  limit: the time of children that ended between two looks counts, and Linux
+  tells it in hundredths, not whole seconds.
 - The PR queue checks a PR merged with the base as it stands now, and lands it
   only while the base still stands there. It took `base.sha` of the pull
   request, which GitHub leaves at the base of the PR's last change: 63 of the
