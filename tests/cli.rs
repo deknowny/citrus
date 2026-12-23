@@ -883,7 +883,10 @@ fn tasks_say_what_other_worktrees_do_and_need() {
         .clone();
     assert_eq!(second["title"], "Schema change", "{tasks}");
     // Asked of Git for all branches at once: each keeps its own distance.
-    assert_eq!((&second["ahead"], &second["behind"]), (&0.into(), &0.into()));
+    assert_eq!(
+        (&second["ahead"], &second["behind"]),
+        (&0.into(), &0.into())
+    );
     let commit = |root: &Path, message: &str| {
         let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
         let done = Command::new("git")
