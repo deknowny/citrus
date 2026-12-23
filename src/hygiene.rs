@@ -189,6 +189,19 @@ fn may_delete(cache: &Path, target: &Path) -> Option<Option<std::fs::File>> {
     }
 }
 
+/// When a target was last built in. Its own time does not change while Cargo
+/// writes deeper inside (23.12: a slot minutes after its check looked idle for
+/// hours); a claim of its slot touches the slot's lock.
+fn last_use(cache: &Path, target: &Path) -> SystemTime {
+    let lock = slot_of(cache, target).map(|slot| slot.with_extension("lock"));
+    [Some(target.to_path_buf()), lock]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.metadata().ok()?.modified().ok())
+        .max()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 /// Applies the limits; returns the bytes freed. Targets of slots a batch
 /// holds are left alone (they count towards the total all the same).
 pub fn prune(cache: &Path, limits: Limits) -> u64 {
@@ -209,13 +222,8 @@ pub fn prune(cache: &Path, limits: Limits) -> u64 {
         total += bytes;
         sizes.push((target, bytes));
     }
-    // Over the total: the least recently used targets go first (a slot's
-    // directory changes whenever a check builds in it).
-    sizes.sort_by_key(|(path, _)| {
-        path.metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    });
+    // Over the total: the least recently used targets go first.
+    sizes.sort_by_key(|(path, _)| last_use(cache, path));
     for (path, bytes) in sizes {
         if total <= limits.total {
             break;
@@ -224,8 +232,21 @@ pub fn prune(cache: &Path, limits: Limits) -> u64 {
         let Some(_hold) = may_delete(cache, &path) else {
             continue;
         };
+        let used = last_use(cache, &path);
         if std::fs::remove_dir_all(&path).is_ok() {
             let _ = std::fs::create_dir_all(&path);
+            // The next check here builds from nothing: say who emptied it.
+            eprintln!(
+                "citrus agent: emptied {} ({:.1} GiB, last used {} min ago): all build \
+                 directories together held {:.1} GiB of {:.1}",
+                path.display(),
+                bytes as f64 / GIB as f64,
+                SystemTime::now()
+                    .duration_since(used)
+                    .map_or(0, |idle| idle.as_secs() / 60),
+                total as f64 / GIB as f64,
+                limits.total as f64 / GIB as f64,
+            );
             freed += bytes;
             total = total.saturating_sub(bytes);
         }
@@ -386,6 +407,32 @@ mod tests {
         assert!(!a.join("debug/deps/liba.rlib").exists());
         assert!(a.exists(), "the directory itself stays for the next build");
         assert!(b.join("debug/deps/libb.rlib").exists());
+    }
+
+    /// 23.12: a slot's build directory kept its old time through a check that
+    /// built deeper inside, so the slot in use went before the idle one.
+    #[test]
+    fn the_total_cap_empties_the_slot_claimed_longest_ago() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("slots/repo");
+        let used = root.join("0/cache/cargo-target");
+        let idle = root.join("1/cache/cargo-target");
+        file(&used.join("debug/deps/liba.rlib"), 200_000);
+        file(&idle.join("debug/deps/libb.rlib"), 200_000);
+        file(&root.join("0.lock"), 0);
+        file(&root.join("1.lock"), 0);
+        age(&used, 5 * 3600);
+        age(&idle, 2 * 3600);
+        age(&root.join("0.lock"), 60);
+        age(&root.join("1.lock"), 2 * 3600);
+        let one = size(&used).max(size(&idle));
+        let limits = Limits {
+            per_target: one,
+            total: one,
+        };
+        prune_until_removed(dir.path(), limits, &idle.join("debug/deps/libb.rlib"));
+        assert!(!idle.join("debug/deps/libb.rlib").exists());
+        assert!(used.join("debug/deps/liba.rlib").exists());
     }
 
     /// The incident of 28.11: the hourly trim dropped the incremental data of
