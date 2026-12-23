@@ -1765,6 +1765,8 @@ fn serve(
         quick: true,
         ..ClaimFilter::default()
     };
+    let mut idle_cores = crate::admission::IdleCores::default();
+    let mut last_claim = None::<Instant>;
     let quick_free = Arc::new(AtomicUsize::new(QUICK_CHECKS));
     // Docker work that waited behind lane holders for a Mac lease turn.
     let mut docker_turn_filter = ClaimFilter {
@@ -1976,6 +1978,13 @@ fn serve(
             .as_ref()
             .filter(|(at, _)| at.elapsed().as_secs() < crate::sched::RELEASE_STEP_GAP_SECONDS)
             .map(|(_, label)| label.clone());
+        // A check taken a moment ago still fetches its files: the cores it will
+        // use look idle. A build that just took the lock starts slowly too.
+        if locked.is_some() && last_claim.is_none_or(|at| at.elapsed() >= CLAIM_SETTLES) {
+            idle_cores.look();
+        } else {
+            idle_cores = crate::admission::IdleCores::default();
+        }
         let view = crate::sched::AgentView {
             release_building,
             mac,
@@ -2003,6 +2012,7 @@ fn serve(
                 .locked_headroom
                 .map(|headroom| (headroom.idle_cpus, headroom.free_gib)),
             load: load_average(),
+            idle_cores: idle_cores.average(machine.cpus),
             free_memory_gib: available_memory_gib(),
             mac_lease: mac_guard.is_some() || turn_file.is_some(),
             mac_lease_holder: lease_holder,
@@ -2124,6 +2134,10 @@ fn serve(
             }
             let free = if run.quick { &quick_free } else { &free };
             free.fetch_sub(checks.len(), Ordering::SeqCst);
+            // A quick check reads files for seconds: no load to wait for.
+            if !run.quick {
+                last_claim = Some(Instant::now());
+            }
             batches += 1;
             let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
             let own_lock = !lease.is_empty();
@@ -2528,6 +2542,9 @@ struct ClaimFilter {
     /// Only checks [`QUICK_FITS`] knows to be short.
     quick: bool,
 }
+
+/// How long after a claim idle cores say nothing about the check's own use.
+const CLAIM_SETTLES: Duration = Duration::from_secs(60);
 
 /// Checks the quick place takes at once, all of one run.
 const QUICK_CHECKS: usize = 4;

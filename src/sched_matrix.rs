@@ -698,6 +698,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
             workers_lock_lane: running.iter().map(|r| r.own_lock).collect(),
             headroom: c.headroom,
             load: Some(load),
+            idle_cores: None,
             free_memory_gib: Some(available),
             mac_lease: (lease_free && !lane_turn) || turn_now,
             mac_lease_holder: mac_lease.and_then(|h| match h {
