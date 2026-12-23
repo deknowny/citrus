@@ -7475,6 +7475,59 @@ check lint {
 }
 
 #[test]
+fn queue_add_without_a_verdict_in_time_leaves_the_check_to_the_queue() {
+    // 14.12: a submitter waited two hours for its quick checks to get a lane.
+    let project = Project::new(
+        r#"
+#[paths("lint/*")]
+check lint {
+    run!("sh lint.sh")?;
+}
+"#,
+    );
+    let flags = tempfile::tempdir().unwrap();
+    let go = flags.path().join("go");
+    project.write("lint/a", "good\n");
+    project.write(
+        "lint.sh",
+        &format!(
+            "if [ -e lint/slow ]; then i=0; while [ ! -e {0} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; [ -e {0} ]; fi\n",
+            go.display()
+        ),
+    );
+    project.git(&["add", "-A"]);
+    project.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "lint",
+    ]);
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let seed = branch_with(&project, "bseed", "lint/seed", "fine\n");
+    let (ran, code) = citrus_at(&seed, queue_dir.path(), &["run", "lint", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let slow = branch_with(&project, "bslow", "lint/slow", "slow\n");
+    let (added, code) = citrus_at_env(
+        &slow,
+        queue_dir.path(),
+        &["queue", "add"],
+        &[("CITRUS_QUEUE_GATE_SECONDS", "1")],
+    );
+    fs::write(&go, "").unwrap();
+    assert_eq!(code, 0, "{added}");
+    assert_eq!(added["queue"]["state"], "queued", "{added}");
+    // The branch still lands only after its check.
+    let (landed, code) = citrus_at(&slow, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{landed}");
+    assert_eq!(landed["queue"]["state"], "merged", "{landed}");
+}
+
+#[test]
 fn queue_add_runs_the_quick_checks_first_and_queues_nothing_red() {
     let project = Project::new(
         r#"
@@ -8862,6 +8915,9 @@ fn main() -> Result<(), String> {
         // No processor takes the first one before the others wait beside it.
         let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
         lock.lock().unwrap();
+        // Another branch is being submitted all the while: a PR does not wait.
+        let submitting = fs::File::create(state_dir.join("queue-add.lock")).unwrap();
+        submitting.lock().unwrap();
         let ids: Vec<String> = numbers
             .iter()
             .map(|number| {
@@ -8870,6 +8926,7 @@ fn main() -> Result<(), String> {
                 added["queue"]["id"].as_str().unwrap().to_owned()
             })
             .collect();
+        drop(submitting);
         drop(lock);
         ids.iter()
             .map(|id| at(&["queue", "wait", id]).0["queue"].clone())

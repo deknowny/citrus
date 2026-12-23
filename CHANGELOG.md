@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `citrus queue add --pr` no longer waits for another branch being queued: it
+  has no local setup to serialize. `citrus queue add` waits for its quick checks
+  at most 120 s (`CITRUS_QUEUE_GATE_SECONDS`); without a verdict the branch is
+  queued and the queue checks it. A submitter once waited two hours for a lane.
 - The PR queue checks a PR merged with the base as it stands now, and lands it
   only while the base still stands there. It took `base.sha` of the pull
   request, which GitHub leaves at the base of the PR's last change: 63 of the
