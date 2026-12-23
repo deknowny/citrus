@@ -970,6 +970,52 @@ fn tracked_work_and_tasks_do_not_load_the_checks() {
     assert!(refused.contains("no file Missing.Dockerfile"), "{refused}");
 }
 
+/// Whoever compiles a configuration first spares every other worktree of the
+/// clone, until the configuration changes.
+#[test]
+fn a_compiled_configuration_serves_the_release_list_of_every_worktree() {
+    let project = release_project();
+    project.extend_hrs("    ci::image(\"Proof.Dockerfile\", \"app\", \".\")?;\n");
+    project.write("Proof.Dockerfile", "FROM scratch AS app\n");
+    project.commit("an image");
+    let other = project.root().with_extension("other");
+    let path = other.to_str().unwrap();
+    project.git(&["worktree", "add", "-q", "-b", "other", path]);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let list = |dir: &Path| citrus_at(dir, queue_dir.path(), &["release", "list"]);
+
+    let (first, code) = list(project.root());
+    assert_eq!(code, 0, "{first}");
+    assert_eq!(first["releases"][0]["unit"], "app", "{first}");
+    assert!(
+        first["releases"][0]["steps"][0]["name"].is_string(),
+        "{first}"
+    );
+    // Without this file the configuration no longer compiles: nobody does.
+    // Git still lists a file only deleted from the disk.
+    let removed = Command::new("git")
+        .args(["rm", "-q", "Proof.Dockerfile"])
+        .current_dir(&other)
+        .status()
+        .unwrap();
+    assert!(removed.success());
+    assert_eq!(list(&other), (first, 0));
+
+    // A changed configuration is read again, and says what is wrong.
+    let hrs = other.join("citrus.hrs");
+    let text = fs::read_to_string(&hrs).unwrap();
+    fs::write(&hrs, format!("{text}\n// changed\n")).unwrap();
+    let (refused, code) = list(&other);
+    assert_ne!(code, 0, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("no file Proof.Dockerfile"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn tracked_work_carries_the_turn_from_claim_to_close() {
     let project = Project::new("");
