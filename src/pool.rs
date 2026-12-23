@@ -1885,6 +1885,8 @@ fn serve(
         ..ClaimFilter::default()
     };
     let quick_free = Arc::new(AtomicUsize::new(QUICK_CHECKS));
+    let mut overload = crate::sched::Overload::default();
+    let mut relief_batch: Option<String> = None;
     // Docker work that waited behind lane holders for a Mac lease turn.
     let mut docker_turn_filter = ClaimFilter {
         min_age: crate::sched::TURN_WAIT_SECONDS,
@@ -1945,6 +1947,13 @@ fn serve(
                 "citrus agent {}: released the Mac lease after one Docker batch",
                 machine.name
             );
+        }
+        // Before the drain below: a drained machine is told of as well.
+        let at = crate::lanes::now();
+        let long_overload = crate::admission::managed() && overload.look(load_average(), at);
+        if overload.alert(long_overload, at) {
+            let name = machine.name.clone();
+            std::thread::spawn(move || tell_overload(&name));
         }
         // A drained agent can finish a batch but cannot use another turn.
         // Settle a finished lease above even if resume never comes.
@@ -2150,6 +2159,7 @@ fn serve(
             aged_docker_work,
             perf_holder,
             exclusive_holder,
+            overload_relief: long_overload && !alive_batch(&relief_batch),
         };
         let turn = crate::sched::agent_turn(&view);
         if turn.cancel_turns {
@@ -2258,6 +2268,27 @@ fn serve(
             }
             claimed => claimed,
         };
+        let mut relieved = false;
+        let claimed = match (claimed, turn.relief) {
+            (None, Some(classes)) if lease.is_empty() && turn_file.is_none() => {
+                let filter = ClaimFilter {
+                    decline: machine.decline.clone(),
+                    classes: Some(classes),
+                    ..ClaimFilter::default()
+                };
+                let least = crate::lanes::MERGE_QUEUE;
+                let low = turn.low_priority;
+                let one = if let Some(host) = &host {
+                    claim_budgeted(client, machine, least, low, &filter, host)?
+                } else {
+                    claim(client, machine, 1, least, low, &filter)?
+                        .map(|(run, checks)| (run, checks, None))
+                };
+                relieved = one.is_some();
+                one
+            }
+            (claimed, _) => claimed,
+        };
         drop(host);
         drop(pool_claim);
         if let Some((run, checks, reservation)) = claimed {
@@ -2272,6 +2303,9 @@ fn serve(
             }
             batches += 1;
             let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
+            if relieved {
+                relief_batch = Some(batch.clone());
+            }
             let own_lock = !lease.is_empty();
             if own_lock {
                 handoff.running = true;
@@ -2350,6 +2384,53 @@ fn serve(
     }
     running.store(0, Ordering::SeqCst);
     result
+}
+
+/// The busiest processes of `ps -Aceo pid=,pcpu=,comm= -r`. Names only: an
+/// argument may hold a secret.
+fn busiest(listing: &str) -> String {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (pid, cpu) = (words.next()?, words.next()?);
+            let name = words.collect::<Vec<_>>().join(" ");
+            (!name.is_empty()).then(|| format!("{name} (pid {pid}) {cpu}% CPU"))
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Tell the machine's keeper: the program `~/.config/citrus/on-overload` gets
+/// the text on stdin. Without it the agent's log has it alone.
+fn tell_overload(machine: &str) {
+    let listing = Command::new("/bin/ps")
+        .args(["-Aceo", "pid=,pcpu=,comm=", "-r"])
+        .env("LC_ALL", "C")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let text = format!(
+        "{machine}: load {:.0}, over {:.0} for 10 minutes; heavy work waits, the merge queue gets one check at a time. Busiest: {}",
+        load_average().unwrap_or_default(),
+        crate::sched::LOAD_LIMIT,
+        busiest(&listing)
+    );
+    eprintln!("citrus agent {text}");
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let program = Path::new(&home).join(".config/citrus/on-overload");
+    if program.is_file()
+        && let Err(error) = crate::budget::run_command(
+            &[program.to_string_lossy().into_owned()],
+            Some(&text),
+            Duration::from_secs(60),
+        )
+    {
+        eprintln!("citrus agent {machine}: {}: {error:#}", program.display());
+    }
 }
 
 /// One claimed batch on its own connection. Its slots come back as its
@@ -5162,6 +5243,16 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_busiest_processes_are_named_without_arguments() {
+        let listing =
+            "  501  310.5 swift-frontend\n 7 99.0 Google Chrome He\n  8 12.0 node\n 9 1.0 ps\n";
+        assert_eq!(
+            busiest(listing),
+            "swift-frontend (pid 501) 310.5% CPU, Google Chrome He (pid 7) 99.0% CPU, node (pid 8) 12.0% CPU"
+        );
+    }
 
     #[test]
     fn idle_citrus_versions_go_except_the_last_two_and_the_needed() {

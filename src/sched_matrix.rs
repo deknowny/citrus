@@ -727,6 +727,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                 && aged(Some(&["docker"][..]), i64::from(sched::TURN_WAIT_SECONDS)),
             exclusive_holder: None,
             release_building: None,
+            overload_relief: false,
             perf_holder: waiters
                 .iter()
                 .find(|w| {
