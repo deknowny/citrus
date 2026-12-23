@@ -10,6 +10,11 @@
 - A `merge-queue` command in `heavy` may run two hours, like a release (a cold
   Android bundle needs more than one). Other commands sweeping the lane keep
   that limit too: they ended any command, a release included, at minute 62.
+- `heavy` has one more place for commands known to be short: at least three of
+  the last ten runs with the same label passed and none took over a minute.
+  Such a command waits for no build and no idle core, only for memory and disk.
+  The place stays closed while a release runs or waits in a Mac lane and beside
+  a `--perf` measurement; commands that need the Mac lock do not use it.
 - `heavy` starts a command when more than two cores stood idle on average over
   the last 10-15 seconds, not only by the load average (23.12: load 40-59
   beside an Android build kept its second place empty, also with a fifth of the

@@ -168,6 +168,13 @@ pub struct Entry {
     /// sat in heavy for 3 h 44 min).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release: String,
+    /// Its last runs were short ([`known_short`]): it may take the lane's
+    /// place for short commands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
+    /// It runs in that place, beside the lane's capacity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_place: bool,
 }
 
 /// The longest a `--perf` command keeps the pool from new checks (14.12:
@@ -190,6 +197,9 @@ pub struct Finished {
     pub resource_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak: Option<crate::resource_budget::Profile>,
+    /// It ran in the lane's place for short commands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_place: bool,
 }
 
 pub fn root() -> PathBuf {
@@ -466,6 +476,7 @@ impl Queue {
                 ended: at,
                 resource_key: None,
                 peak: None,
+                short_place: entry.short_place,
             });
         }
     }
@@ -488,7 +499,7 @@ impl Queue {
         let running = self
             .entries
             .iter()
-            .filter(|entry| entry.started.is_some())
+            .filter(|entry| entry.started.is_some() && !entry.short_place)
             .count();
         let free = capacity.max(1).saturating_sub(running);
         waiting_order(&self.lane, &self.entries, now())
@@ -496,6 +507,19 @@ impl Queue {
             .filter(|entry| eligible(entry))
             .take(free)
             .any(|entry| entry.id == id)
+    }
+
+    /// Whether `id` may take the place for short commands: one at a time, in
+    /// the lane's order among those known to be short.
+    fn may_take_short_place(&self, id: &str, at: f64, eligible: impl Fn(&Entry) -> bool) -> bool {
+        !self
+            .entries
+            .iter()
+            .any(|entry| entry.started.is_some() && entry.short_place)
+            && waiting_order(&self.lane, &self.entries, at)
+                .into_iter()
+                .find(|entry| entry.short && eligible(entry))
+                .is_some_and(|entry| entry.id == id)
     }
 
     /// [`Queue::may_start`] for a command that does not need the Mac lock: a
@@ -519,7 +543,7 @@ impl Queue {
         let running = self
             .entries
             .iter()
-            .filter(|entry| entry.started.is_some())
+            .filter(|entry| entry.started.is_some() && !entry.short_place)
             .count();
         let mut free = capacity.saturating_sub(running);
         let mut kept = false;
@@ -542,6 +566,38 @@ impl Queue {
         }
         false
     }
+}
+
+/// A command is known to be short when this many of its last runs passed and
+/// none of them, whatever its end, took longer than [`SHORT_SECONDS`].
+const SHORT_RUNS: usize = 3;
+const SHORT_SECONDS: f64 = 60.0;
+/// How many last runs are looked at.
+const SHORT_LOOK: usize = 10;
+
+/// Whether the lane's journal (oldest first) shows that `label` is short. A
+/// failure proves nothing by being quick: a test that does not compile ends at
+/// once and runs for minutes when it does.
+fn known_short(history: &[Finished], lane: &str, label: &str) -> bool {
+    let runs: Vec<&Finished> = history
+        .iter()
+        .rev()
+        .filter(|run| run.lane == lane && run.label == label)
+        .filter(|run| {
+            matches!(run.outcome.as_str(), "passed" | "failed") || run.run > SHORT_SECONDS
+        })
+        .take(SHORT_LOOK)
+        .collect();
+    runs.iter().all(|run| run.run <= SHORT_SECONDS)
+        && runs.iter().filter(|run| run.outcome == "passed").count() >= SHORT_RUNS
+}
+
+/// Nothing opens the place for short commands beside a release of a Mac lane,
+/// running or waiting, or beside a `--perf` measurement.
+fn short_place_closed(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.priority >= RELEASE || entry.perf && entry.started.is_some())
 }
 
 /// From this wait on, a waiter for the Mac lock keeps one place of its lane.
@@ -1772,6 +1828,16 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let profiles = budgeted.then(crate::resource_budget::Profiles::load);
     let declared = crate::resource_budget::declared_jobs(workload);
     let mut monitor = crate::resource_budget::Monitor::default();
+    // Commands that end within a minute waited twenty for builds of an hour
+    // (23.12: 212 of 522 in three days ran under 30 s).
+    let short = parallel_heavy
+        && cfg!(target_os = "macos")
+        && !needs_mac_lease
+        && !budgeted
+        && !request.exclusive
+        && !request.perf
+        && known_short(&history(enqueued - 30.0 * 86400.0), request.lane, &label);
+    let in_short_place = std::cell::Cell::new(false);
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
@@ -1797,6 +1863,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             perf: request.perf,
             release_local,
             release: release.clone(),
+            short,
+            short_place: in_short_place.get(),
         });
         queue.save()?;
     }
@@ -1816,6 +1884,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 ended: at,
                 resource_key: resource_key.clone(),
                 peak,
+                short_place: in_short_place.get(),
             });
         }
     };
@@ -1896,6 +1965,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let release_building = (competes && priority < OWNER_BUILD)
             .then(release_building)
             .flatten();
+        let short_closed = short
+            && MAC_LANES
+                .iter()
+                .any(|lane| entries(lane).map_or(true, |entries| short_place_closed(&entries)));
         let mut queue = Queue::open(request.lane)?;
         let capacity = policy.capacity;
         if queue.find(&id).is_none() {
@@ -1917,6 +1990,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 perf: request.perf,
                 release_local,
                 release: release.clone(),
+                short,
+                short_place: in_short_place.get(),
             });
         }
         let release_block = if mac {
@@ -1940,6 +2015,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         } else {
             queue.may_start(&id, capacity, eligible)
         };
+        let by_short_place =
+            short && !short_closed && queue.may_take_short_place(&id, at, eligible);
+        let first = first || by_short_place;
         let yield_to = if first && needs_mac_lease && exclusive_lane {
             let other = if request.lane == "mac-sim" {
                 "mac-xcode"
@@ -2001,7 +2079,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     .iter()
                     .any(|entry| entry.started.is_some_and(|started| at - started < 15.0));
                 let idle = if fresh { &not_measured } else { &idle_cores };
-                match heavy_headroom(&here, priority, budgeted, idle) {
+                // A minute of one more command does not hold up a busy Mac;
+                // its memory and the disk are still looked at.
+                match heavy_headroom(&here, priority, budgeted || by_short_place, idle) {
                     Some(why) if why.starts_with("disk") => view.disk_short = true,
                     Some(_) if parallel_heavy && none_running && waited >= 1200.0 => {}
                     Some(_) => view.cpu_short = true,
@@ -2136,6 +2216,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             entry.beat = at;
             entry.note = blocked.unwrap_or_default().into();
             if go {
+                in_short_place.set(by_short_place);
+                entry.short_place = by_short_place;
                 record_heavy_turn(request.lane, entry, at);
                 entry.started = Some(at);
             }
@@ -2337,6 +2419,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                         perf: request.perf,
                         release_local,
                         release: release.clone(),
+                        short,
+                        short_place: in_short_place.get(),
                     });
                 }
                 let _ = queue.save();
@@ -3570,6 +3654,8 @@ mod tests {
             perf: false,
             release_local: false,
             release: String::new(),
+            short: false,
+            short_place: false,
         }
     }
 
@@ -3646,6 +3732,81 @@ mod tests {
         }
         assert!(yields_mac_lease(&xcode[0], &sim, 1600.0, Some(true)));
         assert!(!yields_mac_lease(&sim[0], &xcode, 1600.0, Some(false)));
+    }
+
+    #[test]
+    fn short_commands_are_known_by_their_last_passes() {
+        let run = |label: &str, outcome: &str, run: f64| Finished {
+            lane: "heavy".into(),
+            priority: 0,
+            label: label.into(),
+            wait: 0.0,
+            run,
+            exit: None,
+            outcome: outcome.into(),
+            ended: 0.0,
+            resource_key: None,
+            peak: None,
+            short_place: false,
+        };
+        let mut history = vec![run("types", "passed", 20.0), run("types", "passed", 5.0)];
+        assert!(!known_short(&history, "heavy", "types"), "two are too few");
+        history.push(run("types", "failed", 1.0));
+        assert!(!known_short(&history, "heavy", "types"), "a quick failure");
+        history.push(run("types", "passed", 60.0));
+        assert!(known_short(&history, "heavy", "types"));
+        assert!(!known_short(&history, "mac-sim", "types"));
+        assert!(!known_short(&history, "heavy", "other"));
+        // One long run, also one that was stopped, and it is short no more.
+        history.push(run("types", "cancelled", 600.0));
+        assert!(!known_short(&history, "heavy", "types"));
+        // Until ten newer ones say otherwise.
+        history.extend((0..10).map(|_| run("types", "passed", 4.0)));
+        assert!(known_short(&history, "heavy", "types"));
+    }
+
+    #[test]
+    fn one_short_command_runs_beside_a_full_lane() {
+        let short = |id: &str, at: f64| Entry {
+            short: true,
+            ..entry(id, 0, at, false)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue {
+            lane: "heavy".into(),
+            entries: vec![
+                entry("build-1", OWNER_BUILD, 0.0, true),
+                entry("build-2", OWNER_BUILD, 1.0, true),
+                entry("build-3", OWNER_BUILD, 2.0, false),
+                short("types", 3.0),
+                short("lint", 4.0),
+            ],
+            ttl: 0,
+            path: dir.path().join("heavy.json"),
+            _lock: File::create(dir.path().join("lock")).unwrap(),
+        };
+        let all = |_: &Entry| true;
+        let may = |queue: &Queue, id: &str| queue.may_take_short_place(id, 5.0, all);
+        assert!(may(&queue, "types"));
+        assert!(!may(&queue, "lint"), "one at a time, by arrival");
+        assert!(!may(&queue, "build-3"), "not known to be short");
+        let types = queue.find("types").unwrap();
+        (types.started, types.short_place) = (Some(5.0), true);
+        assert!(!may(&queue, "lint"));
+        // It takes no place of the lane: a build ends, the next one starts.
+        assert!(!queue.may_start_without_lock("build-3", 2, 5.0, all));
+        queue.entries.retain(|entry| entry.id != "build-1");
+        assert!(queue.may_start_without_lock("build-3", 2, 5.0, all));
+        // Never beside a release or a measurement.
+        assert!(!short_place_closed(&queue.entries));
+        let release = entry("release", RELEASE, 6.0, false);
+        assert!(short_place_closed(&[release]));
+        let perf = |started| Entry {
+            perf: true,
+            ..entry("calls", 0, 6.0, started)
+        };
+        assert!(short_place_closed(&[perf(true)]));
+        assert!(!short_place_closed(&[perf(false)]));
     }
 
     #[test]
