@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::exec::Context;
@@ -138,6 +138,73 @@ pub fn closing_issues(body: &str, repo: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// What outside us a deferred task waits for (OD-496: a deadline is now, a
+/// later day only for an outside reason named at once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Because {
+    /// Apple: a review, a build in processing.
+    Apple,
+    /// Google: a review, a verification.
+    Google,
+    /// A bank or a payment provider.
+    Bank,
+    /// A limit of a platform (Telegram, GitHub, an ad network).
+    PlatformLimit,
+    /// The owner's answer to a question already asked.
+    OwnerAnswer,
+    /// A client's answer to a question already asked.
+    ClientAnswer,
+    /// Something else outside us: name it.
+    External,
+    /// For the dispatcher: the session holding the task sleeps until then.
+    #[value(hide = true)]
+    Sleep,
+    /// For the board sync: a date someone set on the GitHub board.
+    #[value(hide = true)]
+    BoardDate,
+}
+
+/// The reason a task is put off for as it is kept (`kind: reason`), or why it
+/// cannot be. A time later today needs no kind.
+pub fn put_off(
+    because: Option<Because>,
+    reason: &str,
+    until: Option<i64>,
+    at: i64,
+    zone: &crate::tz::Zone,
+) -> Result<String> {
+    use clap::ValueEnum;
+    let reason = reason.trim();
+    let day = |time: i64| zone.local(time).div_euclid(86400);
+    let Some(because) = because else {
+        ensure!(
+            until.is_some_and(|until| day(until) == day(at)),
+            "a task is put off past today only for a reason outside us: --because apple, google, bank, platform-limit, owner-answer, client-answer or external. Our queue, load or spare time is no reason: do it now, or `citrus work wait <task> --after <other>` for another task"
+        );
+        return Ok(reason.to_owned());
+    };
+    let ours = |word: &&str| {
+        ["очеред", "нагрузк"]
+            .iter()
+            .any(|own| word.starts_with(own))
+            || ["queue", "load"].contains(word)
+    };
+    let lower = reason.to_lowercase();
+    if because == Because::External
+        && let Some(word) = lower.split(|c: char| !c.is_alphanumeric()).find(ours)
+    {
+        bail!(
+            "«{word}» is ours, not an outside reason: do it now, or `citrus work wait <task> --after <other>` for another task"
+        );
+    }
+    ensure!(
+        until.is_some() || !matches!(because, Because::Sleep | Because::BoardDate),
+        "say until when: --until"
+    );
+    let kind = because.to_possible_value().context("a kind has a name")?;
+    Ok(format!("{}: {reason}", kind.get_name()))
 }
 
 pub fn check_text(value: &str) -> Result<()> {
@@ -1248,6 +1315,34 @@ pub fn describe(task: &WorkTask) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_is_put_off_past_today_only_for_an_outside_reason() {
+        // 23.12.2026 22:00 in Madrid.
+        let zone = crate::tz::Zone::Fixed(3600);
+        let at = parse_date("2026-12-23").unwrap() * 86400 + 21 * 3600;
+        let off = |because, reason: &str, hours: Option<i64>| {
+            put_off(because, reason, hours.map(|h| at + h * 3600), at, &zone)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(off(None, " спит ", Some(1)).unwrap(), "спит");
+        for until in [Some(3), None] {
+            assert!(off(None, "позже", until).unwrap_err().contains("--because"));
+        }
+        assert_eq!(
+            off(Some(Because::ClientAnswer), "ждём чек", None).unwrap(),
+            "client-answer: ждём чек"
+        );
+        let ours = off(Some(Because::External), "Ждёт очередь пула", Some(9));
+        assert!(ours.unwrap_err().contains("«очередь» is ours"));
+        let limit = off(Some(Because::PlatformLimit), "очередь Telegram", Some(9));
+        assert_eq!(limit.unwrap(), "platform-limit: очередь Telegram");
+        assert_eq!(
+            off(Some(Because::Sleep), "x спит до 02:09", Some(4)).unwrap(),
+            "sleep: x спит до 02:09"
+        );
+        assert!(off(Some(Because::BoardDate), "дата с доски", None).is_err());
+    }
 
     #[test]
     fn issues_are_owner_repo_number() {

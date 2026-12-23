@@ -1220,9 +1220,13 @@ enum WorkAction {
     Show { task: String },
     /// Put a task off on purpose: it leaves the open work (`works`, the
     /// board's open list, the budget, `works --stuck`) until `undefer` or
-    /// its `--until`.
+    /// its `--until`. Past today only for a reason outside us (`--because`):
+    /// our own queue or load is no reason; for another task use `work wait`.
     Defer {
         task: String,
+        /// What outside us it waits for.
+        #[arg(long, value_enum, value_name = "KIND")]
+        because: Option<work::Because>,
         /// Why, in a line.
         #[arg(required = true, value_name = "REASON")]
         reason: Vec<String>,
@@ -5083,6 +5087,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
         }
         WorkAction::Defer {
             task,
+            because,
             reason,
             until,
         } => {
@@ -5093,11 +5098,12 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             let until = until
                 .map(|until| work::parse_until(&until, at))
                 .transpose()?;
+            let reason = work::put_off(because, &reason, until, at, &tz::Zone::here())?;
             let id = context.board()?.work_resolve(&task)?.id;
             context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
                 task.deferred = Some(at);
-                task.deferred_reason = reason.trim().to_owned();
+                task.deferred_reason.clone_from(&reason);
                 task.deferred_until = until;
                 Ok(match until {
                     Some(until) => format!(

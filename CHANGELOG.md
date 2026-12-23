@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `citrus work defer` past today needs `--because` (apple, google, bank,
+  platform-limit, owner-answer, client-answer, external): a task is put off only
+  for a reason outside us. Our own queue or load is refused.
 - A queue processor takes its lock before it compiles the configuration, so a
   second one leaves at once. Each waiter started one every 5 seconds until the
   first had compiled: 38 at once on a busy Mac.

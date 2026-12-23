@@ -17,7 +17,7 @@ citrus work close t-weekly-left
 citrus works                     # as stored; --all with closed ones
 citrus works --turn lead2        # whose turn it is
 citrus works --stuck --exit-code # what nobody moves (JSON for a watcher; 1 when any)
-citrus work defer t-weekly-left "after the store release" --until 2027-01-15
+citrus work defer t-weekly-left --because apple "after the store review" --until 2027-01-15
 citrus work wait t-weekly-left --after t-weekly-api
 citrus works --deferred          # --waiting: what waits for what
 ```
@@ -66,7 +66,7 @@ entries release (`queue add --release`).
 ## Held work: deferred and waiting
 
 ```sh
-citrus work defer t-android "OD-337: iOS only for now" [--until 2027-03-01|11:00|9h]
+citrus work defer t-android --because owner-answer "OD-337: iOS only for now" [--until 2027-03-01|11:00|9h]
 citrus work undefer t-android
 citrus work wait t-store-submit --after t-relay-build,t-picker-flicker
 citrus work wait t-store-submit --clear
@@ -81,7 +81,9 @@ it out, the budget does not propose it, `works --stuck` does not name it
 `waiting_for` (the tasks it still waits for): a board draws its
 «Отложено» and «Ждут» lists from them.
 
-- **Deferred** (`work defer`): put off on purpose, with a reason; `defer`
+- **Deferred** (`work defer`): put off on purpose, past today only for a reason
+  outside us (`--because apple|google|bank|platform-limit|owner-answer|client-answer|external`;
+  our own queue or load is refused); `defer`
   again changes the reason or date. `--until` takes a date (midnight UTC),
   a time of day (`11:00`: the next one in this machine's zone), a date and
   time (`2026-12-09T11:00`, `Z` for UTC) or a duration from now (`9h`,
