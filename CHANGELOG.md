@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Over the cache limit the pool agent empties the slot claimed longest ago. It
+  went by the time of the build directory, which a build deeper inside does not
+  change, and could empty a slot minutes after its check. It now names each
+  directory it empties, with its size and last use.
 - `citrus queue add --pr` no longer waits for another branch being queued: it
   has no local setup to serialize. `citrus queue add` waits for its quick checks
   at most 120 s (`CITRUS_QUEUE_GATE_SECONDS`); without a verdict the branch is
