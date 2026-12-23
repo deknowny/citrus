@@ -482,6 +482,10 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
   no longer wait for the builds of heavy ones. Light and heavy batches alternate, so neither
   starves; `--solo` and Citrus's own fixes still go first. An entry with a release, without a
   plan or with a check that never passed counts as heavy. What a batch checks is unchanged.
+- The merge queue reports branches that land one by one to the command the clone
+  names, `git config citrus.notify '["program", "argument"]'`, and to nobody
+  without it. It took a relay it found on the machine, so any repository, the
+  tests' temporary ones included, alerted the real lead.
 
 ## 0.3.0 — 2026-10-07
 
