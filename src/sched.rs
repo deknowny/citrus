@@ -626,6 +626,20 @@ pub fn pick_batch(queued: &[Queued], cap: usize) -> Vec<usize> {
 /// A waiting entry is light when each check its change needs usually passes within this.
 pub const LIGHT_SECONDS: i64 = 180;
 
+/// A light entry goes beside a heavy batch while the checks the heavy one then passes again
+/// on the moved base are quick in total: those both need, and those of the heavy batch whose
+/// passes are never reused. In the week before 23.12 a bound of zero would have kept four of
+/// five such PRs waiting for `docs.lint`.
+pub const REPEAT_SECONDS: i64 = 60;
+
+/// `repeated`: the usual seconds of the checks to pass again, `None` when unknown.
+pub fn may_go_beside(repeated: &[Option<i64>], bound: i64) -> bool {
+    repeated
+        .iter()
+        .try_fold(0, |sum, seconds| seconds.map(|seconds| sum + seconds))
+        .is_some_and(|sum| sum <= bound)
+}
+
 /// What the merge queue checked last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LastBatch {
@@ -715,6 +729,16 @@ mod tests {
         assert_eq!(weight_turn(&[false, false], None), [0, 1]);
         assert_eq!(weight_turn(&[true, true], last(true)), [0, 1]);
         assert!(weight_turn(&[], None).is_empty());
+    }
+
+    #[test]
+    fn a_light_entry_goes_beside_a_heavy_batch_only_while_repeated_checks_are_quick() {
+        let beside = |repeated: &[Option<i64>]| may_go_beside(repeated, REPEAT_SECONDS);
+        assert!(beside(&[]));
+        assert!(beside(&[Some(12), Some(3)]));
+        assert!(beside(&[Some(REPEAT_SECONDS)]));
+        assert!(!beside(&[Some(REPEAT_SECONDS), Some(1)]));
+        assert!(!beside(&[Some(1), None]));
     }
 
     #[test]

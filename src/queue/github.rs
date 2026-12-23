@@ -4,10 +4,14 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 
-use super::{check, finish_landed, git_in, log, tree_at};
+use std::path::{Path, PathBuf};
+
+use super::{SavedBatch, check, finish_landed, git_in, log, side::Side, tree_at};
 use crate::{exec::Context, state::QueueEntry};
 
 pub(super) const BASE_PREFIX: &str = "github-pr:";
+/// The checkout PRs are merged and checked in.
+const TREE: &str = "queue-pr";
 const QUEUE_CONTEXT: &str = "Citrus / merge queue";
 const CHECK_CONTEXT: &str = "Citrus / checks";
 
@@ -189,7 +193,7 @@ fn fetch_base(context: &Context, base: &str) {
 /// thing: GitHub keeps the base as it was when the PR last changed. 23.12: the
 /// queue checked merges with that old base, so a PR that waited landed on a
 /// base nobody had checked it with, and a conflict showed only after the check.
-fn base_tip(context: &Context, base: &str) -> Result<String> {
+pub(super) fn base_tip(context: &Context, base: &str) -> Result<String> {
     let base_ref = format!("refs/heads/{base}");
     let listed = git_in(
         &context.repo.root,
@@ -346,7 +350,7 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
         }
     }
 
-    for _ in 0..super::PUSH_ATTEMPTS {
+    for round in 0..super::PUSH_ATTEMPTS {
         if batch.len() < 2 {
             return Ok(if batch.is_empty() {
                 Together::Done
@@ -366,9 +370,18 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
         fetch.extend(refs.iter().map(String::as_str));
         git_in(root, &fetch)?;
 
-        let tree = tree_at(context, "queue-pr", &tip)?;
+        let own: Vec<QueueEntry> = batch.iter().map(|(_, entry)| (*entry).clone()).collect();
+        let saved = saved_check(context, &tip, &own)?;
+        let tree = match &saved {
+            Some((tree, _)) => tree.clone(),
+            None => tree_at(context, TREE, &tip)?,
+        };
         let mut merged = Vec::new();
         for (github, entry) in batch {
+            if saved.is_some() {
+                merged.push((github, entry));
+                continue;
+            }
             if git_in(&tree, &["merge", "--no-edit", "--quiet", &entry.commit]).is_ok() {
                 merged.push((github, entry));
                 continue;
@@ -402,9 +415,12 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        let head = git_in(&tree, &["rev-parse", "HEAD"])?;
-        let saved = super::SavedBatch::new(&tip, head, &own);
+        let saved = match saved {
+            Some((_, saved)) => saved,
+            None => save_check(context, &tree, &tip, &own)?,
+        };
         for (github, entry) in &batch {
+            context.store.queue_set(&entry.id, "batch", &saved.id)?;
             github.status(
                 &entry.commit,
                 CHECK_CONTEXT,
@@ -412,7 +428,8 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
                 "Citrus проверяет результат слияния",
             )?;
         }
-        let outcome = check(context, None, &tree, &saved, &[], &own, None)?;
+        let meanwhile = Side::beside(context, base, &own, round);
+        let outcome = check(context, meanwhile, &tree, &saved, &[], &own, None)?;
         if outcome.state != "passed" {
             log(&format!(
                 "PR batch run {} {}: halving",
@@ -440,52 +457,154 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
             continue;
         }
 
-        let expected_tree = git_in(&tree, &["rev-parse", "HEAD^{tree}"])?;
-        let mut parent = tip;
-        let mut chained = true;
-        let mut landed: Vec<&QueueEntry> = Vec::new();
-        let mut failure = None;
-        for (github, entry) in &batch {
-            github.status(
-                &entry.commit,
-                CHECK_CONTEXT,
-                "success",
-                "Проверки Citrus прошли",
-            )?;
-            match merge_pull(github, entry, base) {
-                Ok(sha) => {
-                    let commit =
-                        api::<GitCommit>(&format!("repos/{}/git/commits/{sha}", github.repo), &[]);
-                    chained &= commit.is_ok_and(|commit| {
-                        commit.parents.first().is_some_and(|p| p.sha == parent)
-                            && (landed.len() + 1 < batch.len() || commit.tree.sha == expected_tree)
-                    });
-                    parent = sha;
-                    landed.push(entry);
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
-        fetch_base(context, base);
-        let note = if chained && failure.is_none() {
-            format!("merged through GitHub with {} PRs", landed.len())
-        } else {
-            "GitHub merged the PR; the landed base and tree could not be verified".to_owned()
-        };
-        for entry in &landed {
-            // The last merge carries the whole batch: one release takes it all.
-            finish_landed(context, entry, &parent, &note)?;
-            super::publish_pr_status(context, entry);
-        }
-        return match failure {
-            Some(error) => Err(error),
-            None => Ok(Together::Done),
-        };
+        let pairs: Vec<(&GitHub, &QueueEntry)> = batch
+            .iter()
+            .map(|(github, entry)| (github, *entry))
+            .collect();
+        merge_checked(context, base, &tree, &tip, &pairs)?;
+        return Ok(Together::Done);
     }
     bail!("GitHub PR base kept moving under the batch")
+}
+
+/// Merge the PRs of a checked tree one after another; the last merge must be that tree.
+fn merge_checked(
+    context: &Context,
+    base: &str,
+    tree: &Path,
+    tip: &str,
+    batch: &[(&GitHub, &QueueEntry)],
+) -> Result<()> {
+    let expected_tree = git_in(tree, &["rev-parse", "HEAD^{tree}"])?;
+    let mut parent = tip.to_owned();
+    let mut chained = true;
+    let mut landed: Vec<&QueueEntry> = Vec::new();
+    let mut failure = None;
+    for (github, entry) in batch {
+        github.status(
+            &entry.commit,
+            CHECK_CONTEXT,
+            "success",
+            "Проверки Citrus прошли",
+        )?;
+        match merge_pull(github, entry, base) {
+            Ok(sha) => {
+                let commit =
+                    api::<GitCommit>(&format!("repos/{}/git/commits/{sha}", github.repo), &[]);
+                chained &= commit.is_ok_and(|commit| {
+                    commit.parents.first().is_some_and(|p| p.sha == parent)
+                        && (landed.len() + 1 < batch.len() || commit.tree.sha == expected_tree)
+                });
+                parent = sha;
+                landed.push(entry);
+            }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    fetch_base(context, base);
+    let note = if chained && failure.is_none() {
+        format!("merged through GitHub with {} PRs", landed.len())
+    } else {
+        "GitHub merged the PR; the landed base and tree could not be verified".to_owned()
+    };
+    for entry in &landed {
+        // The last merge carries the whole batch: one release takes it all.
+        finish_landed(context, entry, &parent, &note)?;
+        super::publish_pr_status(context, entry);
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Land a batch checked beside another one. `false`: its base or a head moved, nothing landed.
+pub(super) fn land_checked(
+    context: &Context,
+    base: &str,
+    tree: &Path,
+    batch: &SavedBatch,
+    entries: &[QueueEntry],
+) -> Result<bool> {
+    let mut pulls = Vec::new();
+    for entry in entries {
+        let github = for_entry(context, entry)?;
+        if still_matches(&github.pull()?, entry, base).is_err() {
+            return Ok(false);
+        }
+        pulls.push((github, entry));
+    }
+    if git_in(tree, &["rev-parse", "HEAD"])? != batch.head || base_tip(context, base)? != batch.tip
+    {
+        return Ok(false);
+    }
+    let pairs: Vec<(&GitHub, &QueueEntry)> = pulls
+        .iter()
+        .map(|(github, entry)| (github, *entry))
+        .collect();
+    merge_checked(context, base, tree, &batch.tip, &pairs)?;
+    Ok(true)
+}
+
+/// The base and the heads of the entries' PRs, local before they are merged.
+pub(super) fn fetch_heads(context: &Context, base: &str, entries: &[QueueEntry]) -> Result<()> {
+    let mut refs = vec![format!("refs/heads/{base}")];
+    for entry in entries {
+        refs.push(format!(
+            "refs/pull/{}/head",
+            for_entry(context, entry)?.number
+        ));
+    }
+    let mut fetch = vec!["fetch", "--quiet", "--", "origin"];
+    fetch.extend(refs.iter().map(String::as_str));
+    git_in(&context.repo.root, &fetch).map(|_| ())
+}
+
+/// The check a stopped processor left for exactly these entries on this base: followed, not
+/// started anew. A check of anything else nobody waits for any more: cancelled (23.12: such
+/// a run held the pool for an hour beside the one that replaced it).
+fn saved_check(
+    context: &Context,
+    tip: &str,
+    entries: &[QueueEntry],
+) -> Result<Option<(PathBuf, SavedBatch)>> {
+    let tree = super::dir(context).join(TREE);
+    let Some(batch) = super::read_batch(context, &tree)? else {
+        return Ok(None);
+    };
+    let Some(run) = context.store.run_by_key(&batch.run_key())? else {
+        return Ok(None);
+    };
+    let run = context.reconcile(run)?;
+    let same = batch.tip == tip
+        && batch
+            .entries
+            .iter()
+            .eq(entries.iter().map(|entry| &entry.id))
+        && git_in(&tree, &["rev-parse", "HEAD"]).is_ok_and(|head| head == batch.head);
+    if same && (!run.finished() || run.state == "passed") {
+        log(&format!("{}: following run {}", batch.id, run.id));
+        return Ok(Some((tree, batch)));
+    }
+    if !run.finished() {
+        log(&format!("{}: cancelling its run {}", batch.id, run.id));
+        context.cancel(&run)?;
+    }
+    Ok(None)
+}
+
+/// The merged tree is saved with its entries before its check starts.
+fn save_check(
+    context: &Context,
+    tree: &Path,
+    tip: &str,
+    entries: &[QueueEntry],
+) -> Result<SavedBatch> {
+    let batch = SavedBatch::new(tip, git_in(tree, &["rev-parse", "HEAD"])?, entries);
+    context
+        .store
+        .set_fact(&super::batch_key(tree), &serde_json::to_string(&batch)?)?;
+    Ok(batch)
 }
 
 /// Merge a checked PR through GitHub: the merge commit.
@@ -550,7 +669,7 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
     }
     publish(context, entry)?;
 
-    for _ in 0..super::PUSH_ATTEMPTS {
+    for round in 0..super::PUSH_ATTEMPTS {
         let pull = github.pull()?;
         still_matches(&pull, entry, base)?;
         let tip = &base_tip(context, base)?;
@@ -562,8 +681,15 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             &["fetch", "--quiet", "--", "origin", &base_ref, &pr_ref],
         )?;
 
-        let tree = tree_at(context, "queue-pr", tip)?;
-        if git_in(&tree, &["merge", "--no-edit", "--quiet", &entry.commit]).is_err() {
+        let entries = std::slice::from_ref(entry);
+        let saved = saved_check(context, tip, entries)?;
+        let tree = match &saved {
+            Some((tree, _)) => tree.clone(),
+            None => tree_at(context, TREE, tip)?,
+        };
+        if saved.is_none()
+            && git_in(&tree, &["merge", "--no-edit", "--quiet", &entry.commit]).is_err()
+        {
             let _ = git_in(&tree, &["merge", "--abort"]);
             context.store.queue_move(
                 &entry.id,
@@ -573,16 +699,26 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             )?;
             return Ok(());
         }
-        let head = git_in(&tree, &["rev-parse", "HEAD"])?;
-        let entries = std::slice::from_ref(entry);
-        let batch = super::SavedBatch::new(tip, head, entries);
+        let batch = match saved {
+            Some((_, saved)) => saved,
+            None => save_check(context, &tree, tip, entries)?,
+        };
+        context.store.queue_set(&entry.id, "batch", &batch.id)?;
         github.status(
             &entry.commit,
             CHECK_CONTEXT,
             "pending",
             "Citrus проверяет результат слияния",
         )?;
-        let outcome = match check(context, None, &tree, &batch, &[], entries, None) {
+        let outcome = match check(
+            context,
+            Side::beside(context, base, entries, round),
+            &tree,
+            &batch,
+            &[],
+            entries,
+            None,
+        ) {
             Ok(outcome) => outcome,
             Err(error) => {
                 let _ = github.status(
