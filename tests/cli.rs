@@ -992,7 +992,13 @@ fn a_compiled_configuration_serves_the_release_list_of_every_worktree() {
         "{first}"
     );
     // Without this file the configuration no longer compiles: nobody does.
-    fs::remove_file(other.join("Proof.Dockerfile")).unwrap();
+    // Git still lists a file only deleted from the disk.
+    let removed = Command::new("git")
+        .args(["rm", "-q", "Proof.Dockerfile"])
+        .current_dir(&other)
+        .status()
+        .unwrap();
+    assert!(removed.success());
     assert_eq!(list(&other), (first, 0));
 
     // A changed configuration is read again, and says what is wrong.
