@@ -8920,7 +8920,7 @@ fn a_pull_request_is_checked_on_the_main_it_lands_on() {
 fn main() -> Result<(), String> {
     let check = ci::check("check")?;
     ci::paths(check, vec!["src/**".to_string()])?;
-    ci::command(check, "test ! -e src/one.txt || test ! -e src/two.txt")?;
+    ci::command(check, "sh -c 'test ! -e src/one.txt || test ! -e src/two.txt'")?;
     Ok(())
 }
 "#,
