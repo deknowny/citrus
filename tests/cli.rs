@@ -9410,9 +9410,11 @@ fn a_light_pull_request_waits_for_a_heavy_one_that_repeats_a_long_check() {
         light["batch"].as_str().unwrap().starts_with("b-"),
         "{light}"
     );
-    // Run ids sort by time.
-    let run = |entry: &Value| entry["run"].as_str().unwrap().to_owned();
-    assert!(run(&heavy) < run(&light), "{heavy} {light}");
+    let merged = |entry: &Value| entry["merged"].as_str().unwrap().to_owned();
+    assert!(
+        landed_before(&queue.project, &merged(&heavy), &merged(&light)),
+        "{heavy} {light}"
+    );
 }
 
 /// 23.12: a replaced processor's run went on for an hour beside the one that replaced it.
