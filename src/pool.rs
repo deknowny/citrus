@@ -3544,6 +3544,49 @@ fn with_prepare(prepare: &[String], exe: &str, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// Citrus builds of other versions no run used for this long go.
+const BINARY_IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The most recently used versions stay whatever their age.
+const BINARIES_KEPT: usize = 2;
+
+/// Marks a version as used now: `prune_binaries` goes by this time.
+fn touch_binary(version_dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(version_dir) {
+        let _ = dir.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Removes the Citrus versions under `bin` idle for `idle`, except the
+/// `BINARIES_KEPT` used last and those in `needed`; returns the removed ones.
+/// A version needed again comes back from the pool or is built once more.
+fn prune_binaries(bin: &Path, needed: &BTreeSet<String>, idle: Duration) -> Vec<String> {
+    let mut versions: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Locks and builds in progress start with a dot.
+            (!name.starts_with('.')).then_some(())?;
+            Some((entry.metadata().ok()?.modified().ok()?, name))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.cmp(a));
+    versions
+        .into_iter()
+        .skip(BINARIES_KEPT)
+        .filter(|(used, name)| {
+            !needed.contains(name) && used.elapsed().is_ok_and(|elapsed| elapsed > idle)
+        })
+        .filter_map(|(_, name)| {
+            std::fs::remove_dir_all(bin.join(&name))
+                .is_ok()
+                .then_some(name)
+        })
+        .collect()
+}
+
 /// A Citrus binary of `version` for this machine, or (`linux`) for its containers.
 fn executor(
     machine: &Machine,
@@ -3575,6 +3618,7 @@ fn executor(
     let dir = machine.cache.join("bin").join(version).join(&platform);
     let binary = dir.join("bin/citrus");
     if binary.exists() {
+        touch_binary(&machine.cache.join("bin").join(version));
         return Ok(binary);
     }
     if let Some(url) = url()
@@ -5064,6 +5108,18 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
             crate::slots::remove_idle_with_volumes(&repo.path(), crate::slots::IDLE_DAYS);
         }
     }
+    let mut needed: BTreeSet<String> = client
+        .query(
+            "select distinct version from citrus.runs where state = 'open'",
+            &[],
+        )?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    needed.insert(VERSION.to_owned());
+    for version in prune_binaries(&machine.cache.join("bin"), &needed, BINARY_IDLE) {
+        eprintln!("citrus agent: removed Citrus {version}: no run used it for a week");
+    }
     let work = machine.cache.join("work");
     let Ok(entries) = std::fs::read_dir(&work) else {
         return Ok(());
@@ -5104,6 +5160,36 @@ fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_citrus_versions_go_except_the_last_two_and_the_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        let day = Duration::from_secs(24 * 3600);
+        for (name, days) in [("aa", 9), ("bb", 10), ("cc", 11), ("dd", 12), ("ee", 13)] {
+            std::fs::create_dir_all(bin.join(name).join("macos-aarch64/bin")).unwrap();
+            std::fs::File::open(bin.join(name))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - days * day)
+                .unwrap();
+        }
+        std::fs::create_dir(bin.join(".ff-macos-aarch64-1")).unwrap();
+        std::fs::write(bin.join(".aa-macos-aarch64.lock"), "").unwrap();
+        let needed = BTreeSet::from(["dd".to_owned()]);
+        assert_eq!(prune_binaries(bin, &needed, 14 * day), Vec::<String>::new());
+        // A run takes `ee`: it is no longer the oldest.
+        touch_binary(&bin.join("ee"));
+        assert_eq!(prune_binaries(bin, &needed, 7 * day), vec!["bb", "cc"]);
+        for name in [
+            "aa",
+            "dd",
+            "ee",
+            ".ff-macos-aarch64-1",
+            ".aa-macos-aarch64.lock",
+        ] {
+            assert!(bin.join(name).exists(), "{name}");
+        }
+    }
 
     #[test]
     fn budget_claim_skips_a_peak_that_does_not_fit_and_prefers_macbook() {

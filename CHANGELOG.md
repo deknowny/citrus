@@ -11,6 +11,8 @@
   device states, AVDs and simulators, in `citrus device gc`, `citrus disk --trim`
   and `citrus device migrate`. Without a readable list the first two delete no
   state or simulator, and `migrate` stops.
+- The pool agent removes Citrus builds of other versions that no run used for a
+  week, except the last two and those open runs need. They piled up forever.
 - A clean lease no longer wipes an emulator that has saved states but not the
   snapshot of its first clean boot: the wipe took the states too. Another
   emulator of the kind is leased, or the lease is refused with the reason.
