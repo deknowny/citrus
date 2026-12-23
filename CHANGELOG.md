@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The lanes' journal keeps what every command used: `memory_mib` (the most its
+  processes held together), `cpu_seconds` and the key of the same command in the
+  same repository. Until now only the resource budget, which is off, wrote it.
 - `citrus stats` shows how long a branch waits to merge (`queue add` to the
   base: average, median, p90, worst), the share of cache hits among the checks
   that were needed, and the time lost: checks passed again on inputs already

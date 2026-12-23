@@ -206,6 +206,28 @@ pub struct Finished {
     /// It ran in the lane's place for short commands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub short_place: bool,
+    /// The most memory its processes held together, by a look every
+    /// [`MEMORY_LOOK`] (none for a command that ended sooner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// Processor time of the command and what it waited for; not of servers it
+    /// talked to (Bazel, sccache) or left running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds: Option<f64>,
+}
+
+/// Processor seconds of this process's ended children and theirs.
+fn children_cpu() -> f64 {
+    // SAFETY: getrusage fills the zeroed struct it is given.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) != 0 {
+            return 0.0;
+        }
+        usage
+    };
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+    seconds(usage.ru_utime) + seconds(usage.ru_stime)
 }
 
 pub fn root() -> PathBuf {
@@ -263,17 +285,20 @@ fn stop_group(leader: i64) {
 /// How often a running command's memory is measured.
 const MEMORY_LOOK: Duration = Duration::from_secs(2);
 
-/// Why the command must stop for its memory (`kernel::rules::memory_ceiling`),
-/// and its processes. `CITRUS_LANE_MEMORY_MIB` can only lower the ceiling.
-fn over_memory(child: i64, class: &str, priority: i32) -> Option<(String, Vec<i32>)> {
+/// The command's memory (MiB), and why it must stop for it
+/// (`kernel::rules::memory_ceiling`) with its processes. `CITRUS_LANE_MEMORY_MIB` can only lower the ceiling.
+fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, Vec<i32>)>) {
     use crate::kernel::rules;
-    let (used, pids) = crate::admission::tree_footprint(i32::try_from(child).ok()?);
+    let Ok(child) = i32::try_from(child) else {
+        return (0, None);
+    };
+    let (used, pids) = crate::admission::tree_footprint(child);
     let own = std::env::var("CITRUS_LANE_MEMORY_MIB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
     if let Some(own) = own.filter(|own| used > *own) {
         let why = format!("uses {used} MiB, over its own CITRUS_LANE_MEMORY_MIB={own}");
-        return Some((why, pids));
+        return (used, Some((why, pids)));
     }
     let reserved = crate::admission::reserved_gib(class);
     // The system sample costs three commands: only a command well over its
@@ -283,7 +308,8 @@ fn over_memory(child: i64, class: &str, priority: i32) -> Option<(String, Vec<i3
         .flatten()
         .map(|memory| memory.pressure_free_percent);
     let total = crate::admission::total_gib();
-    rules::memory_ceiling(used, reserved, total, free, priority).map(|why| (why, pids))
+    let why = rules::memory_ceiling(used, reserved, total, free, priority);
+    (used, why.map(|why| (why, pids)))
 }
 
 pub(crate) fn alive(pid: i64) -> bool {
@@ -537,6 +563,8 @@ impl Queue {
                 resource_key: None,
                 peak: None,
                 short_place: entry.short_place,
+                memory_mib: None,
+                cpu_seconds: None,
             });
         }
     }
@@ -2220,14 +2248,12 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
     let enqueued = now();
-    let resource_key = budgeted.then(|| {
-        crate::resource_budget::key(
-            &crate::resource_budget::local_repo(&here),
-            request.lane,
-            &label,
-            class,
-        )
-    });
+    let resource_key = Some(crate::resource_budget::key(
+        &crate::resource_budget::local_repo(&here),
+        request.lane,
+        &label,
+        class,
+    ));
     let profiles = budgeted.then(crate::resource_budget::Profiles::load);
     let declared = crate::resource_budget::declared_jobs(workload);
     let mut monitor = crate::resource_budget::Monitor::default();
@@ -2241,6 +2267,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         && !request.perf
         && known_short(&history(enqueued - 30.0 * 86400.0), request.lane, &label);
     let in_short_place = std::cell::Cell::new(false);
+    let memory_mib = std::cell::Cell::new(None::<u64>);
+    let cpu_before = std::cell::Cell::new(None::<f64>);
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
@@ -2289,6 +2317,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 resource_key: resource_key.clone(),
                 peak,
                 short_place: in_short_place.get(),
+                memory_mib: memory_mib.get(),
+                cpu_seconds: cpu_before
+                    .get()
+                    .map(|before| (children_cpu() - before).max(0.0)),
             });
         }
     };
@@ -2769,6 +2801,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     if let Some(reservation) = &reservation {
         reservation.configure(&mut command);
     }
+    let cpu_at_start = children_cpu();
     let mut child = match command
         .args(&argv[1..])
         .env("CITRUS_LANE", lanes.join(","))
@@ -2803,6 +2836,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         leave("failed", Some(started), Some(127), None);
         return Err(error);
     }
+    cpu_before.set(Some(cpu_at_start));
     let mut progress = crate::progress::Progress::new(policy.ttl as f64);
     let mut extended = false;
     let mut last_beat = std::time::Instant::now() - BEAT;
@@ -2866,7 +2900,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         if last_memory.elapsed() >= MEMORY_LOOK {
             last_memory = std::time::Instant::now();
             // Two looks in a row: a short peak of a linker is not a runaway.
-            let found = over_memory(child_pid, command_class, request.priority);
+            let (used, found) = over_memory(child_pid, command_class, request.priority);
+            if used > 0 {
+                memory_mib.set(memory_mib.get().max(Some(used)));
+            }
             over = if found.is_some() { over + 1 } else { 0 };
             if let Some((why, pids)) = found
                 && over >= 2
@@ -4392,6 +4429,8 @@ mod tests {
             resource_key: None,
             peak: None,
             short_place: false,
+            memory_mib: None,
+            cpu_seconds: None,
         };
         let mut history = vec![run("types", "passed", 20.0), run("types", "passed", 5.0)];
         assert!(!known_short(&history, "heavy", "types"), "two are too few");
