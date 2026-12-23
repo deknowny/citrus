@@ -4746,6 +4746,7 @@ fn execute(
             ended: crate::lanes::now(),
             resource_key: Some(check.key.clone()),
             peak: (!in_container).then_some(usage.peak),
+            short_place: false,
         });
         if let Some(line) = usage.report(&check.label) {
             emit(client, &run.id, &machine.name, &[line])?;

@@ -13,6 +13,15 @@
   kernel and its shadow. `citrus lane shadow` counts such differences as
   `heavy-lock-wait`, those where no rule of the lanes decides as
   `first-to-poll`, and the rest as `unexplained`.
+- `heavy` has one more place for commands known to be short: at least three of
+  the last ten runs with the same label passed and none took over a minute.
+  Such a command waits for no build and no idle core, only for memory and disk.
+  The place stays closed while a release runs or waits in a Mac lane and beside
+  a `--perf` measurement; commands that need the Mac lock do not use it.
+- `heavy` starts a command when more than two cores stood idle on average over
+  the last 10-15 seconds, not only by the load average (23.12: load 40-59
+  beside an Android build kept its second place empty, also with a fifth of the
+  processor idle). Memory, swap and disk are checked as before.
 - An old check in `heavy` takes turns with owner builds (23.12): from two hours
   of waiting, one such check starts for every two owner builds. It was half an
   hour, after which every old check went before every owner build.

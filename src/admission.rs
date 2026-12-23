@@ -356,6 +356,49 @@ fn cpu_ticks() -> Option<[u32; 4]> {
     None
 }
 
+/// The average of idle cores is taken over at least this long.
+const IDLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// A longer gap (the process was suspended) says nothing about now.
+const IDLE_WINDOW_MAX: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Cores of this Mac that stood idle on average over the last 10-15 seconds.
+/// The load average counts every thread that wants to run, also a crowd of
+/// short ones; this counts time in which a core had nothing to do.
+#[derive(Default)]
+pub struct IdleCores(std::collections::VecDeque<(std::time::Instant, [u32; 4])>);
+
+impl IdleCores {
+    /// Look at the counters; call it on every poll.
+    pub fn look(&mut self) {
+        if let Some(ticks) = cpu_ticks() {
+            self.add(std::time::Instant::now(), ticks);
+        }
+    }
+
+    fn add(&mut self, at: std::time::Instant, ticks: [u32; 4]) {
+        self.0.push_back((at, ticks));
+        // Keep one look that is old enough, and everything after it.
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(second, _)| at.duration_since(*second) >= IDLE_WINDOW)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    /// None until the looks cover the window.
+    pub fn average(&self, cpus: usize) -> Option<f64> {
+        let ((from, old), (to, new)) = (self.0.front()?, self.0.back()?);
+        if !(IDLE_WINDOW..=IDLE_WINDOW_MAX).contains(&to.duration_since(*from)) {
+            return None;
+        }
+        let ticks = std::array::from_fn::<_, 4, _>(|i| u64::from(new[i].wrapping_sub(old[i])));
+        let total: u64 = ticks.iter().sum();
+        (total > 0).then(|| cpus as f64 * ticks[2] as f64 / total as f64)
+    }
+}
+
 pub fn sample() -> Option<Memory> {
     if !managed() {
         return None;
@@ -470,6 +513,30 @@ pub fn status() -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_cores_are_an_average_over_ten_seconds() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut idle = IdleCores::default();
+        assert_eq!(idle.average(11), None);
+        // User, system, idle, nice: a quarter of the time idle, then none.
+        idle.add(at(0), [u32::MAX - 100, 0, 0, 0]);
+        idle.add(at(5), [274, 0, 125, 0]);
+        assert_eq!(idle.average(11), None, "five seconds are too few");
+        idle.add(at(10), [649, 0, 250, 0]);
+        assert_eq!(idle.average(12), Some(3.0));
+        idle.add(at(15), [1149, 0, 250, 0]);
+        assert_eq!(
+            idle.average(12),
+            Some(1.5),
+            "the first look left the window"
+        );
+        idle.add(at(20), [1649, 0, 250, 0]);
+        assert_eq!(idle.average(12), Some(0.0));
+        idle.add(at(60), [1649, 0, 9000, 0]);
+        assert_eq!(idle.average(12), None, "a gap says nothing about now");
+    }
     #[test]
     fn mac_samples_and_boundaries() {
         assert_eq!(
