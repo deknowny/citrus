@@ -1880,6 +1880,10 @@ fn serve(
     };
     let mut idle_cores = crate::admission::IdleCores::default();
     let mut last_claim = None::<Instant>;
+    let any_filter = ClaimFilter {
+        decline: machine.decline.clone(),
+        ..ClaimFilter::default()
+    };
     let quick_free = Arc::new(AtomicUsize::new(QUICK_CHECKS));
     // Docker work that waited behind lane holders for a Mac lease turn.
     let mut docker_turn_filter = ClaimFilter {
@@ -2239,12 +2243,13 @@ fn serve(
         // The slots took nothing: seconds of file reading need no slot. Memory,
         // a measurement window and a drain (above) still hold it.
         let claimed = match claimed {
-            None if mac
+            None if cfg!(target_os = "macos")
                 && lease.is_empty()
                 && turn_file.is_none()
                 && view.perf_holder.is_none()
+                && view.exclusive_holder.is_none()
                 && quick_free.load(Ordering::SeqCst) == QUICK_CHECKS
-                && memory.as_ref().is_some_and(|m| m.blocked().is_none()) =>
+                && (!mac || memory.as_ref().is_some_and(|m| m.blocked().is_none())) =>
             {
                 claim(client, machine, QUICK_CHECKS, 0, false, &quick_filter)?
                     .map(|(run, checks)| (run, checks, None))
@@ -2325,6 +2330,9 @@ fn serve(
         if workers.is_empty()
             && let Some(limit) = options.idle_exit
             && idle_since.elapsed() >= Duration::from_secs(limit)
+            // Work held back (memory, a lock, a measurement) is not idleness:
+            // its run would wait for an agent that left.
+            && !aged_work(client, machine, &any_filter)?
         {
             break Ok(0);
         }

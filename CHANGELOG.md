@@ -13,6 +13,9 @@
   kernel and its shadow. `citrus lane shadow` counts such differences as
   `heavy-lock-wait`, those where no rule of the lanes decides as
   `first-to-poll`, and the rest as `unexplained`.
+- An agent with `--idle-exit` stays while work it could do waits behind its
+  memory, a lock or a measurement. It left, and the run waited for nobody.
+- The quick place stays closed beside an exclusive Mac lane, like the slots.
 - Beside a held Xcode lock the pool agent takes one more check when at least
   `--locked-min-idle-cpus` cores stood idle on average for ten seconds, not only
   by the load average; the next one a minute later at the earliest.
