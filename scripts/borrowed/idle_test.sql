@@ -68,6 +68,25 @@ begin
     select string_agg(check_name||'='||state||'/'||coalesce(result,'-'),' ' order by check_name) into t
         from citrus.jobs where run in ('r-8','r-9');
     if t<>'mthell.unit=queued/- rust.fmt=done/failed' then raise exception 'verdicts: %', t; end if;
+
+    -- 5. A label the project declared is kept: the MacBook's failure ends the check. A hold
+    -- of ours is not a declaration, and Home still gives its second opinion.
+    delete from citrus.jobs;
+    update citrus.agents set load=3 where name='machome';
+    insert into citrus.jobs(run,check_name,requires,resource_class) values
+        ('r-1','mthell.unit','{borrowed}','cargo'),('r-2','mthell.unit','{borrowed}','cargo');
+    insert into borrowed.preference(run,check_name,original,until_at) values
+        ('r-2','mthell.unit','{}',now()+interval '10 minutes')
+        on conflict (run,check_name) do update set until_at=excluded.until_at;
+    insert into borrowed.offers(run,check_name,pack,exe) values ('r-1','mthell.unit','p','e'),('r-2','mthell.unit','p','e');
+    for i in 0..1 loop
+        got:=borrowed.take_slot(8,2,i,false,'v',false,false);
+        if got is null then raise exception 'declared label: slot % took nothing', i; end if;
+        perform borrowed.report_slot(got->>'ticket','fail',30,8,2);
+    end loop;
+    select string_agg(run||'='||state||'/'||coalesce(result,'-')||'/'||array_to_string(requires,','),' ' order by run) into t
+        from citrus.jobs where run in ('r-1','r-2');
+    if t<>'r-1=done/failed/borrowed r-2=queued/-/' then raise exception 'declared label: %', t; end if;
 end $$;
 rollback;
 \echo idle.sql: all scenarios passed
