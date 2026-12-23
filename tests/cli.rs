@@ -7531,11 +7531,13 @@ check light {
 
 #[test]
 fn a_branch_keeps_its_place_in_the_queue_when_its_commit_changes() {
-    let project = Project::new(
+    let project = Project::hrs(
         r#"
-#[paths("src/*")]
-check check {
-    run!("true")?;
+fn main() -> Result<(), String> {
+    let check = ci::check("check")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "true")?;
+    Ok(())
 }
 "#,
     );
