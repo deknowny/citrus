@@ -793,11 +793,16 @@ fn a_quick_check_has_a_place_beside_the_slots() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let work = tempfile::tempdir().unwrap();
     let cache = work.path().join("agents");
+    // The long checks end when the test says so, not by a clock a busy Mac outruns.
+    let done = work.path().join("done");
+    let long = format!("while ! test -e {}; do sleep 0.2; done", done.display());
     let project = project_with(
         work.path(),
-        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck long-a {\n    run!(\"sleep 40\")?;\n}\n\n\
-         #[paths(\"src/**\")]\ncheck long-b {\n    run!(\"sleep 40\")?;\n}\n\n\
-         #[paths(\"src/**\")]\ncheck short {\n    run!(\"true\")?;\n}\n",
+        &format!(
+            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck long-a {{\n    run!(\"{long}\")?;\n}}\n\n\
+             #[paths(\"src/**\")]\ncheck long-b {{\n    run!(\"{long}\")?;\n}}\n\n\
+             #[paths(\"src/**\")]\ncheck short {{\n    run!(\"true\")?;\n}}\n"
+        ),
     );
     let mut agent = agent(&project, &pool, &cache.join("one"), "one", "plain");
     // The pool learns that `short` is short.
@@ -835,21 +840,38 @@ fn a_quick_check_has_a_place_beside_the_slots() {
     };
     while running() < 2 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
+            started.elapsed() < std::time::Duration::from_secs(120),
             "the long checks did not start"
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    let second = citrus(
+    let mut second = citrus(
         &project,
         &pool,
         &cache,
         &["run", "short", "--remote", "--force", "--json"],
     )
-    .output()
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
     .unwrap();
+    let asked = std::time::Instant::now();
+    while second.try_wait().unwrap().is_none()
+        && asked.elapsed() < std::time::Duration::from_secs(120)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let beside = second.try_wait().unwrap().is_some();
+    let still = running();
+    fs::write(&done, "").unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(
+        beside,
+        "the short check waited for a slot: {}",
+        json(&second)
+    );
     assert_eq!(second.status.code(), Some(0), "{}", json(&second));
-    assert_eq!(running(), 2, "the short check waited for a slot");
+    assert_eq!(still, 2, "the long checks still ran");
     let output = long.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", json(&output));
     assert!(agent.wait().unwrap().success());
