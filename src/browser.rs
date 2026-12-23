@@ -258,6 +258,7 @@ pub fn hold(label: Option<&str>, minutes: u64, url: Option<&str>, priority: i32)
         quiet: false,
         perf: false,
         exclusive: false,
+        device: false,
     })
 }
 
