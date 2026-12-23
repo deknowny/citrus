@@ -8747,7 +8747,8 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
 }
 
 /// GitHub for the PR queue: `gh api` over a bare repository, and an ssh that
-/// reaches the same repository under a github.com address.
+/// reaches the same repository under a github.com address. Like GitHub, a PR
+/// names the base commit it was made on, however far the base has moved on.
 fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>) {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
@@ -8780,7 +8781,7 @@ case "$end" in
     merged=true; state=closed; sha="\"$(cat "{state}/merged-$n")\""
   fi
   r='{{"full_name":"o/r"}}'
-  echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(g rev-parse main)\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
+  echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(g merge-base main "refs/pull/$n/head")\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
 */git/commits/*)
   c=${{end##*/}}
   echo "{{\"tree\":{{\"sha\":\"$(g rev-parse "$c^{{tree}}")\"}},\"parents\":[{{\"sha\":\"$(g rev-parse "$c^1")\"}}]}}" ;;
@@ -8832,7 +8833,8 @@ fn main() -> Result<(), String> {
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let queue_dir = tempfile::tempdir().unwrap();
     let pull = |number: u32, path: &str| {
-        let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+        let text = format!("{number}\n");
+        let tree = branch_with(&project, &format!("pr-{number}"), path, &text);
         let pushed = Command::new("git")
             .args(["push", "-q", origin.to_str().unwrap()])
             .arg(format!("HEAD:refs/pull/{number}/head"))
@@ -8847,6 +8849,8 @@ fn main() -> Result<(), String> {
         (3, "src/three.txt"),
         (4, "src/four.txt"),
         (5, "src/red.txt"),
+        (6, "src/same.txt"),
+        (7, "src/same.txt"),
     ] {
         pull(number, path);
     }
@@ -8896,6 +8900,60 @@ fn main() -> Result<(), String> {
         assert!(files.contains(&format!("src/{path}.txt")), "{files}");
     }
     assert!(!files.contains("red"), "{files}");
+
+    // The second meets the base the first moved: its conflict shows before a
+    // check, not in GitHub's refusal after one.
+    let same = land(&[6, 7]);
+    assert_eq!(same[0]["state"], "merged", "{}", same[0]);
+    let note = same[0]["note"].as_str().unwrap();
+    assert!(note.starts_with("merged through"), "{note}");
+    assert_eq!(same[1]["state"], "conflict", "{}", same[1]);
+    assert_eq!(same[1]["run"], "", "{}", same[1]);
+}
+
+/// 23.12: GitHub still named the main from before the previous merge as the PR's base, so the
+/// PR was checked without that merge and landed on it.
+#[test]
+fn a_pull_request_is_checked_on_the_main_it_lands_on() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("check")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "sh -c 'test ! -e src/one.txt || test ! -e src/two.txt'")?;
+    Ok(())
+}
+"#,
+    );
+    let origin = with_origin(&project);
+    let (_github, env) = fake_github(&origin);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let queue_dir = tempfile::tempdir().unwrap();
+    // Both start from the same main: each is green alone, together they are red.
+    for (number, path) in [(1, "src/one.txt"), (2, "src/two.txt")] {
+        let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+        let pushed = Command::new("git")
+            .args(["push", "-q", origin.to_str().unwrap()])
+            .arg(format!("HEAD:refs/pull/{number}/head"))
+            .current_dir(&tree)
+            .status()
+            .unwrap();
+        assert!(pushed.success());
+    }
+    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    let land = |number: &str| -> Value {
+        let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
+        let (added, code) = at(&["queue", "add", "--pr", number]);
+        assert_eq!(code, 0, "{added}");
+        let id = added["queue"]["id"].as_str().unwrap();
+        at(&["queue", "wait", id]).0["queue"].clone()
+    };
+    let first = land("1");
+    assert_eq!(first["state"], "merged", "{first}");
+    let note = first["note"].as_str().unwrap();
+    assert!(note.starts_with("merged through"), "{first}");
+    let second = land("2");
+    assert_eq!(second["state"], "failed", "{second}");
 }
 
 /// The kernel's first rule goes on and off with one command.
