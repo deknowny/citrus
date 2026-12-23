@@ -13,6 +13,7 @@
 //! 17.12 the agents had created 11 named simulators (24 GiB) and kept 9 booted:
 //! the host ran out of processes (fork failed) and disk.
 
+use crate::protected::Protected;
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -56,7 +57,8 @@ pub struct Config {
     /// Devices of a platform booted at once (each booted simulator is ~300 processes).
     pub max_booted_ios: usize,
     pub max_booted_android: usize,
-    /// Saved states above this size go, least recently used first.
+    /// Saved states above this size go, least recently used first; protected
+    /// ones (`crate::protected`) stay whatever the size.
     pub states_gib: u64,
 }
 
@@ -483,6 +485,37 @@ fn has_android_state(device: &str, state: &str) -> bool {
     avd_dir(device).join("snapshots").join(state).is_dir()
 }
 
+/// Saved states a clean boot of this AVD would destroy: without the snapshot of
+/// its first clean boot it starts with `-wipe-data`, and the disk half of every
+/// snapshot lives in the data image that option recreates.
+fn lost_by_clean_boot(snapshots: &Path) -> Vec<String> {
+    if snapshots.join(CLEAN_SNAPSHOT).is_dir() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = std::fs::read_dir(snapshots)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "default_boot")
+        .collect();
+    names.sort();
+    names
+}
+
+fn refuse_wipe(device: &str) -> Result<()> {
+    let lost = lost_by_clean_boot(&avd_dir(device).join("snapshots"));
+    if !lost.is_empty() {
+        bail!(
+            "{device} has no `{CLEAN_SNAPSHOT}` snapshot: a clean boot would wipe its data and \
+             the saved states with it ({}). Lease it with --state or --keep",
+            lost.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn platform_lock(platform: &Platform) -> Option<File> {
     let _ = std::fs::create_dir_all(state_root());
     let file = OpenOptions::new()
@@ -511,6 +544,7 @@ fn acquire(
     kind: &Kind,
     count: usize,
     state: Option<&str>,
+    keep: bool,
     label: &str,
 ) -> Result<Vec<(String, File)>> {
     let max = match kind.platform {
@@ -543,6 +577,27 @@ fn acquire(
         let mut candidates: Vec<String> = (1..=kind.count)
             .map(|index| device_name(&kind.name, index))
             .collect();
+        if kind.platform == Platform::Android && !keep {
+            // Devices a clean boot would rob of their saved states are not for it.
+            let mut refused = None;
+            candidates.retain(|device| {
+                if state.is_some_and(|state| has_android_state(device, state)) {
+                    return true;
+                }
+                match refuse_wipe(device) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        refused = Some(error);
+                        false
+                    }
+                }
+            });
+            if candidates.len() < count
+                && let Some(error) = refused
+            {
+                return Err(error);
+            }
+        }
         if kind.platform == Platform::Android
             && let Some(state) = state
         {
@@ -725,6 +780,9 @@ fn start_emulator(
     state: Option<&str>,
     keep: bool,
 ) -> Result<(String, std::process::Child)> {
+    if state.is_none() && !keep {
+        refuse_wipe(device)?;
+    }
     for pid in emulator_pids(device) {
         // SAFETY: a stray emulator of a pool AVD this lease now owns.
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -924,6 +982,7 @@ pub fn run(request: &RunRequest, raw: &[String]) -> Result<i32> {
         &kind,
         request.count,
         request.state.as_deref(),
+        request.keep,
         &label,
     )?;
     let id = format!("{}-{}", crate::lanes::host(), std::process::id());
@@ -1498,12 +1557,21 @@ pub fn print_inventory(inventory: &Inventory) {
 /// Remove simulators and AVDs outside the pool. Booted ones stay unless `force`
 /// (someone may be using one now); `keep` names stay always.
 pub fn migrate(apply: bool, force: bool, keep: &[String]) -> Result<i32> {
+    let protected = Protected::load()?;
     let inventory = inventory(true);
     let mut freed = 0;
     let mut skipped = 0;
     for row in &inventory.foreign {
         if keep.iter().any(|name| name == &row.name) {
             println!("keep     {}", row.name);
+            continue;
+        }
+        let safe = match row.platform {
+            Platform::Ios => protected.simulator(&row.name),
+            Platform::Android => protected.covers(&avd_dir(&row.name)),
+        };
+        if safe {
+            println!("protected {} (~/.config/citrus/protected-paths)", row.name);
             continue;
         }
         if row.booted && !force {
@@ -1547,8 +1615,8 @@ pub fn migrate(apply: bool, force: bool, keep: &[String]) -> Result<i32> {
             skipped += 1;
         }
     }
-    if apply && cfg!(target_os = "macos") {
-        let _ = simctl(&["delete", "unavailable"]);
+    if apply {
+        delete_unavailable(&protected);
     }
     println!(
         "{} {}; {skipped} left",
@@ -1558,8 +1626,21 @@ pub fn migrate(apply: bool, force: bool, keep: &[String]) -> Result<i32> {
     Ok(if skipped > 0 { 1 } else { 0 })
 }
 
+/// Simulators whose runtime is gone, except the protected ones.
+fn delete_unavailable(protected: &Protected) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    for sim in sims() {
+        if !sim.available && !protected.simulator(&sim.name) {
+            let _ = simctl(&["delete", &sim.udid]);
+        }
+    }
+}
+
 /// States to drop so the rest fit `cap` bytes: least recently used first.
-pub fn over_cap(states: &[StateRow], cap: u64) -> Vec<usize> {
+/// Protected states count towards the total and are never dropped.
+pub fn over_cap(states: &[StateRow], cap: u64, protected: &Protected) -> Vec<usize> {
     let mut order: Vec<usize> = (0..states.len()).collect();
     order.sort_by(|a, b| states[*a].used.total_cmp(&states[*b].used));
     let mut total: u64 = states.iter().map(|state| state.bytes).sum();
@@ -1568,6 +1649,9 @@ pub fn over_cap(states: &[StateRow], cap: u64) -> Vec<usize> {
         if total <= cap {
             break;
         }
+        if protected.covers(&states[index].path) {
+            continue;
+        }
         total -= states[index].bytes;
         drop.push(index);
     }
@@ -1575,7 +1659,8 @@ pub fn over_cap(states: &[StateRow], cap: u64) -> Vec<usize> {
 }
 
 /// Shut down pool devices nobody holds, drop states over the cap (LRU) and
-/// unavailable simulators. Run by `citrus disk --trim` and `citrus device gc`.
+/// unavailable simulators, except the protected ones: without a readable list
+/// nothing is deleted. Run by `citrus disk --trim` and `citrus device gc`.
 pub fn gc(quiet: bool) -> u64 {
     let config = config();
     let mut freed = 0;
@@ -1595,8 +1680,15 @@ pub fn gc(quiet: bool) -> u64 {
             println!("shut down {} (booted, not leased)", row.name);
         }
     }
+    let protected = match Protected::load() {
+        Ok(protected) => protected,
+        Err(error) => {
+            eprintln!("citrus device: no saved state or simulator deleted: {error:#}");
+            return freed;
+        }
+    };
     let states = inventory.states;
-    for index in over_cap(&states, config.states_gib << 30) {
+    for index in over_cap(&states, config.states_gib << 30, &protected) {
         let state = &states[index];
         if let Some(device) = &state.device
             && holder(device).is_some()
@@ -1615,9 +1707,7 @@ pub fn gc(quiet: bool) -> u64 {
             }
         }
     }
-    if cfg!(target_os = "macos") {
-        let _ = simctl(&["delete", "unavailable"]);
-    }
+    delete_unavailable(&protected);
     freed
 }
 
@@ -1745,9 +1835,41 @@ mod tests {
             row("old", 4, 100.0),
             row("mid", 4, 200.0),
         ];
-        assert_eq!(over_cap(&states, 12 << 30), Vec::<usize>::new());
-        assert_eq!(over_cap(&states, 8 << 30), vec![1]);
-        assert_eq!(over_cap(&states, 3 << 30), vec![1, 2, 0]);
+        let none = Protected::default();
+        assert_eq!(over_cap(&states, 12 << 30, &none), Vec::<usize>::new());
+        assert_eq!(over_cap(&states, 8 << 30, &none), vec![1]);
+        assert_eq!(over_cap(&states, 3 << 30, &none), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn a_protected_state_stays_over_the_cap() {
+        let row = |name: &str, used: f64| StateRow {
+            kind: "iphone".into(),
+            name: name.into(),
+            device: None,
+            bytes: 4 << 30,
+            used,
+            path: Path::new("/home/me/states").join(name),
+        };
+        let states = vec![row("login", 100.0), row("probe", 200.0)];
+        let one = Protected::parse("states/login", Path::new("/home/me")).unwrap();
+        assert_eq!(over_cap(&states, 4 << 30, &one), vec![1]);
+        assert_eq!(over_cap(&states, 0, &one), vec![1]);
+        let all = Protected::parse("states", Path::new("/home/me")).unwrap();
+        assert_eq!(over_cap(&states, 0, &all), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_clean_boot_that_would_wipe_saved_states_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let lost = || lost_by_clean_boot(dir.path());
+        assert_eq!(lost(), Vec::<String>::new());
+        std::fs::create_dir(dir.path().join("default_boot")).unwrap();
+        assert_eq!(lost(), Vec::<String>::new());
+        std::fs::create_dir(dir.path().join("login")).unwrap();
+        assert_eq!(lost(), vec!["login".to_owned()]);
+        std::fs::create_dir(dir.path().join(CLEAN_SNAPSHOT)).unwrap();
+        assert_eq!(lost(), Vec::<String>::new());
     }
 
     #[test]

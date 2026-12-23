@@ -40,6 +40,7 @@ mod pool;
 mod ports;
 mod postgres;
 mod progress;
+mod protected;
 mod queue;
 mod quiet;
 mod release;
@@ -914,7 +915,8 @@ enum DeviceAction {
         #[arg(long)]
         keep: Vec<String>,
     },
-    /// Shut down booted pool devices nobody leases; drop states over the cap (LRU).
+    /// Shut down booted pool devices nobody leases; drop states over the cap (LRU),
+    /// except those in ~/.config/citrus/protected-paths (no list: none are dropped).
     Gc,
     /// Exit 0 when ID (udid, serial, device name or `booted`) is leased now (the xcrun shim asks).
     #[command(hide = true)]

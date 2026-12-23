@@ -6,6 +6,14 @@
   went by the time of the build directory, which a build deeper inside does not
   change, and could empty a slot minutes after its check. It now names each
   directory it empties, with its size and last use.
+- Cleanup never deletes what `~/.config/citrus/protected-paths` lists (a path from
+  the home directory per line, `*` for one name, `simulator <name>`): saved
+  device states, AVDs and simulators, in `citrus device gc`, `citrus disk --trim`
+  and `citrus device migrate`. Without a readable list the first two delete no
+  state or simulator, and `migrate` stops.
+- A clean lease no longer wipes an emulator that has saved states but not the
+  snapshot of its first clean boot: the wipe took the states too. Another
+  emulator of the kind is leased, or the lease is refused with the reason.
 - `citrus queue add --pr` no longer waits for another branch being queued: it
   has no local setup to serialize. `citrus queue add` waits for its quick checks
   at most 120 s (`CITRUS_QUEUE_GATE_SECONDS`); without a verdict the branch is
