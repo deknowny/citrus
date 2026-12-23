@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- Merge queue: light entries (every check their change needs usually passes within three minutes)
-  no longer wait for the builds of heavy ones. Light and heavy batches alternate, so neither
-  starves; `--solo` and Citrus's own fixes still go first. An entry with a release, without a
-  plan or with a check that never passed counts as heavy. What a batch checks is unchanged.
+- `citrus stats` shows how long a branch waits to merge (`queue add` to the
+  base: average, median, p90, worst), the share of cache hits among the checks
+  that were needed, and the time lost: checks passed again on inputs already
+  proven in the period, and checks finished in a cancelled or lost run that no
+  later run reused.
 - Looking at the lanes (`citrus lane status`, opening a window) no longer ends a
   quiet window: its state file was read as a lane's queue and set aside.
 - A command of a quiet window no longer waits in its lane behind commands the
@@ -466,6 +467,10 @@ Breaking: `citrus.ci` is the only configuration. Citrus no longer reads
 - `citrus add` appends a `check` block to `citrus.ci` (and creates the file).
 - `apply` records a release on a workload that already runs the built image
   without touching its pod template, so nothing restarts for an identical build.
+- Merge queue: light entries (every check their change needs usually passes within three minutes)
+  no longer wait for the builds of heavy ones. Light and heavy batches alternate, so neither
+  starves; `--solo` and Citrus's own fixes still go first. An entry with a release, without a
+  plan or with a check that never passed counts as heavy. What a batch checks is unchanged.
 
 ## 0.3.0 — 2026-10-07
 

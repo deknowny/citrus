@@ -502,6 +502,28 @@ fn stats_count_reuse_and_saved_time() {
     );
     assert!(stats["stats"]["saved_seconds"].as_i64().unwrap() >= 0);
     assert_eq!(stats["stats"]["runs_by_agent"][0][0], "test");
+    let losses = &stats["stats"]["losses"];
+    assert_eq!(losses["repeated"], 0, "reuse is not a repeat: {stats}");
+    // The same inputs proved a second time are.
+    project.json(&["run", "ok", "--force"]);
+    let (stats, _) = project.json(&["stats"]);
+    assert_eq!(stats["stats"]["losses"]["repeated"], 1, "{stats}");
+    assert_eq!(stats["stats"]["losses"]["discarded"], 0, "{stats}");
+}
+
+#[test]
+fn stats_of_an_empty_history_are_zero() {
+    let project = Project::new("");
+    let (stats, code) = project.json(&["stats"]);
+    assert_eq!(code, 0, "{stats}");
+    assert_eq!(
+        stats["stats"]["merge_wait"],
+        serde_json::json!({"landed": 0, "average": 0, "median": 0, "p90": 0, "worst": 0})
+    );
+    assert_eq!(
+        stats["stats"]["losses"],
+        serde_json::json!({"repeated": 0, "repeated_seconds": 0, "discarded": 0, "discarded_seconds": 0})
+    );
 }
 
 #[test]
@@ -6732,6 +6754,14 @@ fn the_queue_lands_a_batch_and_leaves_out_the_branch_that_breaks_it() {
     assert!(landed.contains("qb\n"), "{landed}\n{status}");
     assert!(!landed.contains("qc"), "{landed}\n{status}");
     assert!(landed.contains("Merge qb into main"), "{landed}\n{status}");
+
+    // Two of the three reached main; the failed one is not a merge wait.
+    let (stats, _) = citrus_at(&a, queue_dir.path(), &["stats"]);
+    let wait = &stats["stats"]["merge_wait"];
+    assert_eq!(wait["landed"], 2, "{stats}");
+    let seconds = |key: &str| wait[key].as_i64().unwrap();
+    assert!(seconds("median") <= seconds("p90"), "{stats}");
+    assert!(seconds("p90") <= seconds("worst"), "{stats}");
 }
 
 #[test]

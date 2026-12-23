@@ -184,7 +184,7 @@ their results shared, reusable and short.
 | `citrus pool status` | Machines, slots, memory and the longest wait of each class |
 | `citrus` | What can be done here: Citrus commands plus the project's own `commands` |
 | `citrus targets` | Declared checks and when they last passed |
-| `citrus stats` | Runs, reuse rate, time not spent thanks to reuse |
+| `citrus stats` | Runs, cache hits, time saved and time lost, how long branches wait to merge |
 | `citrus doctor` | Is this repository set up so the answers can be trusted |
 | `citrus cancel <run>` | Stop a run and everything it started |
 
