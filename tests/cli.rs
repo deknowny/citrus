@@ -8958,6 +8958,17 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
     assert!(marker.exists());
 }
 
+/// A name of its own for each test: clones of one GitHub repository share their state, and
+/// tests side by side would take each other's PRs.
+fn github_name(github: &tempfile::TempDir) -> String {
+    let name = github.path().file_name().unwrap().to_string_lossy();
+    name.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+fn github_url(github: &tempfile::TempDir) -> String {
+    format!("git@github.com:o/{}.git", github_name(github))
+}
+
 /// GitHub for the PR queue: `gh api` over a bare repository, and an ssh that
 /// reaches the same repository under a github.com address. Like GitHub, a PR
 /// names the base commit it was made on, however far the base has moved on.
@@ -8972,6 +8983,7 @@ fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>
     };
     let repo = origin.display();
     let state = dir.path().display().to_string();
+    let name = github_name(&dir);
     script(
         "gh",
         format!(
@@ -8992,7 +9004,7 @@ case "$end" in
   if test -f "{state}/merged-$n"; then
     merged=true; state=closed; sha="\"$(cat "{state}/merged-$n")\""
   fi
-  r='{{"full_name":"o/r"}}'
+  r='{{"full_name":"o/{name}"}}'
   echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(g merge-base main "refs/pull/$n/head")\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
 */git/commits/*)
   c=${{end##*/}}
@@ -9041,7 +9053,7 @@ fn main() -> Result<(), String> {
 "#,
     );
     let origin = with_origin(&project);
-    let (_github, env) = fake_github(&origin);
+    let (github, env) = fake_github(&origin);
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let queue_dir = tempfile::tempdir().unwrap();
     let pull = |number: u32, path: &str| {
@@ -9066,7 +9078,7 @@ fn main() -> Result<(), String> {
     ] {
         pull(number, path);
     }
-    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    project.git(&["remote", "set-url", "origin", &github_url(&github)]);
     let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
     let state_dir = project.root().join(".git/citrus");
     fs::create_dir_all(&state_dir).unwrap();
@@ -9142,7 +9154,7 @@ fn main() -> Result<(), String> {
 "#,
     );
     let origin = with_origin(&project);
-    let (_github, env) = fake_github(&origin);
+    let (github, env) = fake_github(&origin);
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let queue_dir = tempfile::tempdir().unwrap();
     // Both start from the same main: each is green alone, together they are red.
@@ -9156,7 +9168,7 @@ fn main() -> Result<(), String> {
             .unwrap();
         assert!(pushed.success());
     }
-    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+    project.git(&["remote", "set-url", "origin", &github_url(&github)]);
     let land = |number: &str| -> Value {
         let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
         let (added, code) = at(&["queue", "add", "--pr", number]);
@@ -9176,7 +9188,7 @@ fn main() -> Result<(), String> {
 struct SideQueue {
     project: Project,
     origin: PathBuf,
-    _github: tempfile::TempDir,
+    github: tempfile::TempDir,
     env: Vec<(&'static str, String)>,
     queue_dir: tempfile::TempDir,
 }
@@ -9210,10 +9222,13 @@ fn main() -> Result<(), String> {
         let queue = Self {
             project,
             origin,
-            _github: github,
+            github,
             env,
             queue_dir: tempfile::tempdir().unwrap(),
         };
+        // The state belongs to the origin's address: before anything is on record.
+        let url = github_url(&queue.github);
+        queue.project.git(&["remote", "set-url", "origin", &url]);
         // A pass of each on record: their usual time is known.
         let seed = branch_with(&queue.project, "side-seed", "heavy/seed", "1\n");
         for dir in ["wide", "docs"] {
@@ -9325,8 +9340,6 @@ fn a_light_pull_request_lands_while_a_heavy_one_is_checked() {
     queue.pull(1, &["heavy", "wide", "docs"]);
     queue.pull(2, &["wide"]);
     queue.pull(3, &["docs"]);
-    let project = &queue.project;
-    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
     let heavy = queue.add(1);
     let first = queue.until_checked(&heavy);
     // Queued before the other, but the heavy one would repeat its six seconds.
@@ -9363,7 +9376,6 @@ fn a_stopped_queue_goes_on_with_its_heavy_check_and_leaves_no_run_behind() {
     queue.pull(1, &["heavy"]);
     queue.pull(2, &["wide"]);
     let project = &queue.project;
-    project.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
     let state_dir = project.root().join(".git/citrus");
     let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
     lock.lock().unwrap();
