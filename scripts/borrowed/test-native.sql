@@ -49,11 +49,11 @@ declare a text; b text; c text;
 begin
     assert not has_function_privilege('borrowed.expire_slots()','execute');
     assert borrowed.take_slot(4,2,0,false,'v') is null;
-    assert borrowed.take_slot(8,3,0,false,'v') is null;
-    assert borrowed.take_slot(13,4,0,false,'v') is null;
+    assert borrowed.take_slot(8,4,0,false,'v') is null;
+    assert borrowed.take_slot(13,5,0,false,'v') is null;
     assert borrowed.take_slot(13,3,3,false,'v') is null;
-    assert borrowed.take_slot(13,5,4,false,'v') is null;
-    assert borrowed.take_slot(8,4,3,false,'v') is null;
+    assert borrowed.take_slot(13,4,4,false,'v') is null;
+    assert borrowed.take_slot(8,3,3,false,'v') is null;
     a:=borrowed.take_slot(8,2,0,false,'v')->>'ticket';
     assert a is not null;
     assert borrowed.take_slot(8,2,0,false,'v') is null;
