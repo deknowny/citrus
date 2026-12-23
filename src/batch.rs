@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::{Context, QUICK_SECONDS};
@@ -261,12 +261,30 @@ impl Singles {
     }
 }
 
+/// Who is told: the command of this clone, `git config citrus.notify '["program", "argument"]'`.
+/// Nothing on the machine is looked for, so a clone without the setting tells nobody. 23.12:
+/// the relay was found in the home directory and the tests' repositories alerted a real lead.
+fn notify_command(context: &Context) -> Result<Option<Vec<String>>> {
+    let Ok(value) = context
+        .repo
+        .git(&["config", "--local", "--get", "citrus.notify"])
+    else {
+        return Ok(None);
+    };
+    let command: Vec<String> = serde_json::from_str(value.trim())
+        .context("git config citrus.notify is a JSON list: the program and its arguments")?;
+    Ok((!command.is_empty()).then_some(command))
+}
+
 /// Observe the product makeup of a batch before its first check. The queue
 /// processor holds its lock, and retries and bisection reuse the first decision.
 pub fn observe(context: &Context, base: &str, entries: &[QueueEntry]) -> Result<()> {
     if entries.iter().any(|entry| !entry.batch.is_empty()) {
         return Ok(());
     }
+    let Some(notify) = notify_command(context)? else {
+        return Ok(());
+    };
     let scope = Scope::new(context)?;
     let mut by_product = BTreeMap::<String, Vec<&QueueEntry>>::new();
     for entry in entries {
@@ -309,23 +327,8 @@ pub fn observe(context: &Context, base: &str, entries: &[QueueEntry]) -> Result<
     if alerts.is_empty() {
         return Ok(());
     }
-    let home_relay = std::env::var_os("HOME")
-        .map(|home| Path::new(&home).join("garvis-owner/relay/bin/owner-hub-relay"));
-    let relay = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|path| path.join("owner-hub-relay"))
-        .chain(home_relay)
-        .find(|path| path.is_file())
-        .map_or_else(
-            || "owner-hub-relay".to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
     let sent = crate::budget::run_command(
-        &[
-            relay,
-            "alert".into(),
-            "--source".into(),
-            "citrus-batch".into(),
-        ],
+        &notify,
         Some(&format!("{}\n", alerts.join("\n"))),
         Duration::from_secs(10),
     );
