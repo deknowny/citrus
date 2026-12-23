@@ -6601,6 +6601,18 @@ fn main() -> Result<(), String> {
     );
 }
 
+/// The base had `first` before `second`. The next check starts beside the one that lands, so
+/// two runs may start in the same second and their ids do not tell the order.
+fn landed_before(project: &Project, first: &str, second: &str) -> bool {
+    first != second
+        && Command::new("git")
+            .args(["merge-base", "--is-ancestor", first, second])
+            .current_dir(project.root())
+            .status()
+            .unwrap()
+            .success()
+}
+
 /// A worktree of `project` on a new branch with one committed change.
 fn branch_with(project: &Project, name: &str, path: &str, content: &str) -> PathBuf {
     let dir = project.root().with_extension(name);
@@ -7565,7 +7577,7 @@ check light {
     let landed = |tree: &Path, id: &str| {
         let (value, _) = at(tree, &["queue", "wait", id]);
         assert_eq!(value["queue"]["state"], "merged", "{value}");
-        value["queue"]["run"].as_str().unwrap().to_owned()
+        value["queue"]["merged"].as_str().unwrap().to_owned()
     };
     let first = branch_with(&project, "turn-first", "heavy/first", "1\n");
     let id = add(&first);
@@ -7580,8 +7592,10 @@ check light {
     let (heavy_id, light_id) = (add(&heavy), add(&light));
     drop(lock);
     let (light, heavy) = (landed(&light, &light_id), landed(&heavy, &heavy_id));
-    // Run ids sort by time.
-    assert!(light < heavy, "light {light}, heavy {heavy}");
+    assert!(
+        landed_before(&project, &light, &heavy),
+        "light {light}, heavy {heavy}"
+    );
 }
 
 #[test]
@@ -7626,11 +7640,13 @@ fn main() -> Result<(), String> {
     let landed = |tree: &Path, id: &str| {
         let (value, _) = citrus_at_env(tree, queue_dir.path(), &["queue", "wait", id], &env);
         assert_eq!(value["queue"]["state"], "merged", "{value}");
-        value["queue"]["run"].as_str().unwrap().to_owned()
+        value["queue"]["merged"].as_str().unwrap().to_owned()
     };
-    // Run ids sort by time.
     let (later, fixed) = (landed(&second, &later), landed(&first, &fixed));
-    assert!(fixed < later, "fixed {fixed}, later {later}");
+    assert!(
+        landed_before(&project, &fixed, &later),
+        "fixed {fixed}, later {later}"
+    );
 }
 
 #[test]
