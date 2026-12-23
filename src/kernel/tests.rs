@@ -1101,6 +1101,23 @@ fn the_shadow_uses_the_lanes_own_capacity() {
     assert_eq!(turn(&[("heavy", 1)]).as_deref(), Some("check"));
 }
 
+/// 21.12: a release build was stopped at minute 60, almost done.
+#[test]
+fn a_release_and_the_merge_queue_build_for_two_hours() {
+    let config = Config::citrus();
+    let limit = |lane: &str, priority| {
+        let work = Work {
+            ttl: 60 * MINUTE,
+            ..work("build", lane, "cargo", priority)
+        };
+        rules::ttl(&config, &work)
+    };
+    assert_eq!(limit("heavy", RELEASE), 120 * MINUTE);
+    assert_eq!(limit("heavy", MERGE_QUEUE), 120 * MINUTE);
+    assert_eq!(limit("heavy", OWNER_BUILD), 60 * MINUTE);
+    assert_eq!(limit("mac-xcode", RELEASE), 60 * MINUTE);
+}
+
 /// 18.12: a release waited 2 h 26 min for a Docker agent the pool no longer had.
 #[test]
 fn work_no_agent_can_do_is_refused_at_once() {

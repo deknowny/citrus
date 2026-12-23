@@ -505,11 +505,14 @@ impl Queue {
         let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|entry| {
+                // The limit the holder itself keeps, not the lane's: a two-hour
+                // build must not be ended here at minute 62.
+                let ttl = effective_ttl(&self.lane, entry.priority, self.ttl, false);
                 let stale = at - entry.beat > STALE
-                    || (self.ttl > 0
+                    || (ttl > 0
                         && entry
                             .started
-                            .is_some_and(|started| at - started > self.ttl as f64 + STALE));
+                            .is_some_and(|started| at - started > ttl as f64 + STALE));
                 let dead = entry.host == here && !alive(entry.pid) && !alive(entry.child);
                 stale || dead
             });
@@ -1504,7 +1507,7 @@ fn effective_ttl(lane: &str, priority: i32, ttl: u64, contended: bool) -> u64 {
         } else {
             ttl.min(SIM_AGENT_TTL)
         }
-    } else if lane == "heavy" && priority >= RELEASE && ttl > 0 {
+    } else if lane == "heavy" && priority >= MERGE_QUEUE && ttl > 0 {
         ttl.max(crate::sched::RELEASE_TTL_SECONDS)
     } else {
         ttl
@@ -4033,6 +4036,9 @@ mod tests {
         assert_eq!(effective_ttl("heavy", 0, 3600, true), 3600);
         // 21.12: a release build was stopped at minute 60, almost done.
         assert_eq!(effective_ttl("heavy", RELEASE, 3600, false), 7200);
+        // 23.12: a cold Android bundle for the store needs more than an hour.
+        assert_eq!(effective_ttl("heavy", MERGE_QUEUE, 3600, false), 7200);
+        assert_eq!(effective_ttl("heavy", OWNER_BUILD, 3600, false), 3600);
         assert_eq!(effective_ttl("heavy", RELEASE, 0, false), 0);
     }
 
@@ -4799,6 +4805,36 @@ mod tests {
             .filter(|item| item.lane == "x" && item.outcome == "lost")
             .count();
         assert_eq!(lost, 2);
+    }
+
+    #[test]
+    fn the_sweep_keeps_a_command_to_its_own_limit() {
+        isolate();
+        let dir = tempfile::tempdir().unwrap();
+        // 70 minutes in: past the lane's hour, inside a release's two.
+        let running = |id: &str, priority: i32| {
+            let mut entry = entry(id, priority, 1.0, true);
+            entry.started = Some(now() - 4200.0);
+            entry
+        };
+        let mut queue = Queue {
+            lane: "heavy".into(),
+            ttl: 3600,
+            path: dir.path().join("heavy.json"),
+            _lock: File::create(dir.path().join("heavy.lock")).unwrap(),
+            entries: vec![
+                running("release", RELEASE),
+                running("bundle", MERGE_QUEUE),
+                running("check", 0),
+            ],
+        };
+        queue.prune();
+        let left: Vec<&str> = queue
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(left, ["release", "bundle"]);
     }
 
     #[test]

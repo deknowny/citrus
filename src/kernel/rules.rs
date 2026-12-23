@@ -131,6 +131,8 @@ pub fn ttl(config: &Config, work: &Work) -> Ms {
         } else {
             ttl.min(SIM_AGENT_TTL)
         }
+    } else if work.lane == "heavy" && work.priority >= MERGE_QUEUE && ttl > 0 {
+        ttl.max(crate::sched::RELEASE_TTL_SECONDS as Ms * SECOND)
     } else {
         ttl
     }
