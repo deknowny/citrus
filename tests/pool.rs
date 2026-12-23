@@ -101,6 +101,11 @@ fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
                 .map_or_else(|| cache.join("files"), |dir| dir.join("files")),
         )
         .env("CITRUS_AGENT", "test")
+        // Neither this machine's lanes nor its memory: 23.12 a busy Mac held
+        // the fixtures' agents back and the suite hung for twenty minutes.
+        .env("CITRUS_LANES_DIR", cache.join("lanes"))
+        .env("GITHUB_ACTIONS", "true")
+        .env("RUNNER_ENVIRONMENT", "github-hosted")
         .env_remove("CODEX_THREAD_ID")
         .env_remove("CLAUDECODE");
     command
