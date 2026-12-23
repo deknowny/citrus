@@ -13,9 +13,9 @@ if [ "$tool" = citrus ] && [ -n "$agent${CITRUS_POOL_RUN:-}" ]; then
             lane)
                 # ~/.config/citrus/lane-offload may run the lane's command on a
                 # pool machine (75: run it here). It sees the whole command line.
-                if [ -z "${CITRUS_OFFLOADING:-}" ] && [ -x "$HOME/.config/citrus/lane-offload" ]; then
+                if [ -z "${CITRUS_OFFLOADING:-}" ] && [ -x "${HOME:-}/.config/citrus/lane-offload" ]; then
                     status=0
-                    CITRUS_OFFLOADING=1 "$HOME/.config/citrus/lane-offload" "$PWD" citrus "$@" || status=$?
+                    CITRUS_OFFLOADING=1 "${HOME:-}/.config/citrus/lane-offload" "$PWD" citrus "$@" || status=$?
                     [ "$status" = 75 ] || exit "$status"
                 fi
                 CITRUS_NO_PIN=1 exec "$shim_dir/../citrus" "$@" ;;
@@ -212,9 +212,9 @@ if lane=$(needs_lane "$@"); then
     # A host may hand heavy work to an idle pool machine (18.12): the executable
     # ~/.config/citrus/lane-offload gets the directory and the command, runs it
     # elsewhere and returns its verdict, or exits 75 to leave it to the lane.
-    if [ "$lane" = heavy ] && [ -x "$HOME/.config/citrus/lane-offload" ]; then
+    if [ "$lane" = heavy ] && [ -x "${HOME:-}/.config/citrus/lane-offload" ]; then
         status=0
-        "$HOME/.config/citrus/lane-offload" "$PWD" "$tool" "$@" || status=$?
+        "${HOME:-}/.config/citrus/lane-offload" "$PWD" "$tool" "$@" || status=$?
         [ "$status" = 75 ] || exit "$status"
     fi
     if [ -z "${CITRUS_NO_PIN:-}" ]; then
