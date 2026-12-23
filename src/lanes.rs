@@ -554,32 +554,165 @@ impl Queue {
             .take(free)
             .any(|entry| entry.id == id)
     }
+
+    /// [`Queue::may_start`] for a command that does not need the Mac lock: a
+    /// waiter ahead whose only obstacle is that lock does not hold it back.
+    /// 22.12: a `swift test` waited for the Xcode build, and behind it fourteen
+    /// commands stood for over an hour with both places of `heavy` empty.
+    ///
+    /// The lock's waiter keeps its place in line: it looks first at every
+    /// place that frees, and after [`LOCK_WAIT_KEEPS_PLACE`] one place stays
+    /// empty for it, so a stream of such commands cannot fill the lane each
+    /// time the lock is free. A lane with one place keeps none: that place
+    /// would stand empty for as long as the build runs.
+    fn may_start_without_lock(
+        &self,
+        id: &str,
+        capacity: usize,
+        at: f64,
+        eligible: impl Fn(&Entry) -> bool,
+    ) -> bool {
+        let capacity = capacity.max(1);
+        let running = self
+            .entries
+            .iter()
+            .filter(|entry| entry.started.is_some())
+            .count();
+        let mut free = capacity.saturating_sub(running);
+        let mut kept = false;
+        for entry in waiting_order(&self.lane, &self.entries, at) {
+            if free == 0 {
+                return false;
+            }
+            if !eligible(entry) {
+                continue;
+            }
+            if entry.id == id {
+                return true;
+            }
+            if !waits_for_mac_lock(entry) {
+                free -= 1;
+            } else if !kept && capacity > 1 && at - entry.enqueued >= LOCK_WAIT_KEEPS_PLACE {
+                kept = true;
+                free -= 1;
+            }
+        }
+        false
+    }
 }
 
-/// In the ad hoc queue, stop letting fresh builds overtake checks
-/// after half an hour. This rank never propagates to the iOS lock or
-/// the pool, and merge and release work still takes precedence.
-fn rank(lane: &str, entry: &Entry, at: f64) -> i32 {
-    if lane == "heavy" && entry.priority <= 10 && at - entry.enqueued >= 1800.0 {
-        OWNER_BUILD
-    } else {
-        entry.priority
-    }
+/// From this wait on, a waiter for the Mac lock keeps one place of its lane.
+/// The same wait gives it the pool's turn on the lease.
+const LOCK_WAIT_KEEPS_PLACE: f64 = 1200.0;
+
+/// Everything but the Mac lock (or the old scripts' lock) lets it start, by
+/// its last look: the gate reads memory, CPU and disk before the locks.
+fn waits_for_mac_lock(entry: &Entry) -> bool {
+    entry.started.is_none()
+        && (entry.note.starts_with(MAC_BUSY) || entry.note.starts_with(LEGACY_WAIT))
+}
+
+/// A check that waited this long in the ad hoc queue takes turns with owner
+/// builds (owner's lead 23.12). It was half an hour and then every old check
+/// went before every build: seven owner builds stood behind an hour of them.
+const AGED_CHECK: f64 = 7200.0;
+
+/// Owner builds that start between two aged checks.
+const BUILDS_PER_AGED_CHECK: u32 = 2;
+
+fn aged(lane: &str, entry: &Entry, at: f64) -> bool {
+    lane == "heavy" && entry.priority <= 10 && at - entry.enqueued >= AGED_CHECK
 }
 
 /// Waiters in the order they start, with one timestamp for the whole sort.
 fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry> {
+    let turn = entries
+        .iter()
+        .any(|entry| entry.started.is_none() && aged(lane, entry, at));
+    order_after(
+        lane,
+        entries,
+        at,
+        if turn { builds_since_aged() } else { 0 },
+    )
+}
+
+/// [`waiting_order`] once `builds` owner builds started after the last aged
+/// check. Merge and release work goes before both, fresh checks after both;
+/// the turns never reach the iOS lock or the pool.
+fn order_after<'a>(lane: &str, entries: &'a [Entry], at: f64, builds: u32) -> Vec<&'a Entry> {
     let mut waiting: Vec<&Entry> = entries
         .iter()
         .filter(|entry| entry.started.is_none())
         .collect();
     waiting.sort_by(|left, right| {
-        rank(lane, right, at)
-            .cmp(&rank(lane, left, at))
+        right
+            .priority
+            .cmp(&left.priority)
             .then(left.enqueued.total_cmp(&right.enqueued))
             .then(left.id.cmp(&right.id))
     });
-    waiting
+    let (mut old, rest): (Vec<&Entry>, Vec<&Entry>) =
+        waiting.into_iter().partition(|entry| aged(lane, entry, at));
+    if old.is_empty() {
+        return rest;
+    }
+    // Priorities 0 and 10 age alike: the longest wait first.
+    old.sort_by(|left, right| {
+        left.enqueued
+            .total_cmp(&right.enqueued)
+            .then(left.id.cmp(&right.id))
+    });
+    let mut old = old.into_iter();
+    let mut order = Vec::new();
+    let mut builds = builds;
+    let mut rest = rest.into_iter().peekable();
+    while let Some(entry) = rest.next_if(|entry| entry.priority > OWNER_BUILD) {
+        order.push(entry);
+    }
+    while let Some(entry) = rest.next_if(|entry| entry.priority == OWNER_BUILD) {
+        if builds >= BUILDS_PER_AGED_CHECK {
+            if let Some(entry) = old.next() {
+                order.push(entry);
+            }
+            builds = 0;
+        }
+        order.push(entry);
+        builds += 1;
+    }
+    order.extend(old);
+    order.extend(rest);
+    order
+}
+
+fn builds_since_aged() -> u32 {
+    std::fs::read_to_string(root().join("heavy.builds-since-aged"))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The count after `entry` started at `at`; None when it does not change.
+fn turn_after(lane: &str, entry: &Entry, at: f64, builds: u32) -> Option<u32> {
+    if aged(lane, entry, at) {
+        Some(0)
+    } else if lane == "heavy" && entry.priority == OWNER_BUILD {
+        Some(builds.saturating_add(1).min(BUILDS_PER_AGED_CHECK))
+    } else {
+        None
+    }
+}
+
+/// Called with the lane's queue locked.
+fn record_heavy_turn(lane: &str, entry: &Entry, at: f64) {
+    let Some(builds) = turn_after(lane, entry, at, builds_since_aged()) else {
+        return;
+    };
+    let path = root().join("heavy.builds-since-aged");
+    let tmp = root().join(format!("heavy.builds-since-aged.{}", std::process::id()));
+    if std::fs::write(&tmp, builds.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// Which exclusive Mac lane started work last (mac-sim or mac-xcode).
@@ -711,7 +844,55 @@ fn kernel_pair_turn<'a>(
     let pair = peers
         .into_iter()
         .filter(|(lane, _)| TURN_LANES.contains(lane));
-    crate::kernel::shadow::mac_turn(&host(), &kernel_waiters(id, pair), &[], last_turn, None, at)
+    crate::kernel::shadow::mac_turn(
+        &host(),
+        &kernel_waiters(id, pair),
+        &[],
+        last_turn,
+        0,
+        None,
+        at,
+    )
+}
+
+/// Why the kernel may name `pick` for the Mac lock where the lanes started
+/// `id`, when the reason is known. `first-to-poll`: no rule of the lanes
+/// decides between the two, so the first to look takes the lock.
+/// `heavy-lock-wait`: the kernel's own rule (`rules::HEAVY_LOCK_WAIT`).
+fn known_difference(
+    id: &str,
+    pick: Option<&str>,
+    peers: &[(&'static str, Entry)],
+    last_turn: Option<&str>,
+    at: f64,
+) -> Option<&'static str> {
+    let find = |want: &str| peers.iter().find(|(_, entry)| entry.id == want);
+    let (lane, entry) = find(id)?;
+    let (pick_lane, pick) = find(pick?)?;
+    if lane == pick_lane {
+        return None;
+    }
+    let lock_wait = crate::kernel::rules::HEAVY_LOCK_WAIT as f64 / 1000.0;
+    if *pick_lane == "heavy"
+        && pick.priority <= 10
+        && entry.priority < OWNER_BUILD
+        && at - pick.enqueued >= lock_wait
+    {
+        return Some("heavy-lock-wait");
+    }
+    let yields = |lane: &str, entry: &Entry, other: &str| {
+        let others = peers
+            .iter()
+            .filter(|(peer, _)| *peer == other)
+            .map(|(_, peer)| peer);
+        yields_mac_lease(entry, others, at, last_turn.map(|last| last == lane))
+    };
+    let undecided = if TURN_LANES.contains(lane) && TURN_LANES.contains(pick_lane) {
+        !yields(lane, entry, pick_lane) && !yields(pick_lane, pick, lane)
+    } else {
+        entry.priority == pick.priority
+    };
+    undecided.then_some("first-to-poll")
 }
 
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
@@ -722,6 +903,7 @@ fn shadow_mac_turn(
     id: &str,
     peers: &[(&'static str, Entry)],
     last_turn: Option<&str>,
+    heavy_builds: u32,
     at: f64,
 ) {
     // What runs beside the waiters takes places of its lane.
@@ -743,12 +925,23 @@ fn shadow_mac_turn(
     let waiters = kernel_waiters(id, peers.iter().chain(&running));
     let memory =
         crate::admission::sample().map(|memory| (memory.pressure_free_percent, memory.swapping()));
-    let kernel =
-        crate::kernel::shadow::mac_turn(&host(), &waiters, &capacities, last_turn, memory, at);
+    let kernel = crate::kernel::shadow::mac_turn(
+        &host(),
+        &waiters,
+        &capacities,
+        last_turn,
+        heavy_builds,
+        memory,
+        at,
+    );
     // The rule that moves first, by itself: mac-sim against mac-xcode.
-    let turn_agree = TURN_LANES
+    let turn = TURN_LANES
         .contains(&lane)
-        .then(|| kernel_pair_turn(id, peers, last_turn, at).as_deref() == Some(id));
+        .then(|| kernel_pair_turn(id, peers, last_turn, at));
+    let turn_agree = turn.as_ref().map(|turn| turn.as_deref() == Some(id));
+    let turn_known = turn
+        .flatten()
+        .and_then(|pick| known_difference(id, Some(&pick), peers, last_turn, at));
     let label_of = |want: &str| {
         peers
             .iter()
@@ -788,11 +981,14 @@ fn shadow_mac_turn(
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
         "agree": agree,
+        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at),
         "turn_agree": turn_agree,
+        "turn_known": turn_known,
         "kernel_turn": kernel_turn(),
         "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
         "saw": saw,
         "last_turn": last_turn,
+        "heavy_builds": heavy_builds,
     });
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
@@ -822,15 +1018,32 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
             .filter(|line| line["turn_agree"] == serde_json::Value::Bool(agree))
             .count()
     };
+    // Differences whose reason is known, by reason ([`known_difference`]).
+    let known = |agree: &str, reason: &str| {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for line in &lines {
+            if line[agree] == serde_json::Value::Bool(false)
+                && let Some(reason) = line[reason].as_str()
+            {
+                *counts.entry(reason).or_default() += 1;
+            }
+        }
+        counts
+    };
+    let (known, turn_known) = (known("agree", "known"), known("turn_agree", "turn_known"));
     serde_json::json!({
         "mac_turn": {
             "decided_by": if kernel_turn() { "kernel" } else { "lanes" },
             "agree": turn(true),
             "differ": turn(false),
+            "known": turn_known,
+            "unexplained": turn(false) - turn_known.values().sum::<usize>(),
         },
         "turns": lines.len(),
         "agree": lines.len() - differ.len(),
         "differ": differ.len(),
+        "known": known,
+        "unexplained": differ.len() - known.values().sum::<usize>(),
         "last_differences": differ.iter().rev().take(10).collect::<Vec<_>>(),
     })
 }
@@ -2093,7 +2306,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         } else {
             None
         };
-        let eligible = |entry: &Entry| !mac || !skip_release(request.lane, entry);
+        let quiet_window = crate::quiet::mine(request.perf, &cwd);
+        let eligible = |entry: &Entry| {
+            (!mac || !skip_release(request.lane, entry))
+                && (entry.id == id
+                    || quiet_window.as_ref().is_none_or(|window| {
+                        !crate::quiet::keeps_out(window, entry.perf, &entry.cwd)
+                    }))
+        };
         let first = if inherited_budget {
             true
         } else if budgeted && (!heavy || request.lane == "heavy") {
@@ -2102,6 +2322,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 .filter(|entry| eligible(entry))
                 .find(|entry| crate::resource_budget::heavy(&entry.class) == heavy)
                 .is_some_and(|entry| entry.id == id)
+        } else if parallel_heavy {
+            queue.may_start_without_lock(&id, capacity, at, eligible)
         } else {
             queue.may_start(&id, capacity, eligible)
         };
@@ -2301,10 +2523,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 )
             })
             .collect();
+        // For the shadow, before this start is counted.
+        let heavy_builds = if go { builds_since_aged() } else { 0 };
         if let Some(entry) = queue.find(&id) {
             entry.beat = at;
             entry.note = blocked.unwrap_or_default().into();
             if go {
+                record_heavy_turn(request.lane, entry, at);
                 entry.started = Some(at);
             }
         }
@@ -2317,7 +2542,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
         drop(queue);
         if go && needs_mac_lease {
-            shadow_mac_turn(request.lane, &id, &peers, last_turn.as_deref(), at);
+            shadow_mac_turn(
+                request.lane,
+                &id,
+                &peers,
+                last_turn.as_deref(),
+                heavy_builds,
+                at,
+            );
         }
         if go {
             _mac_guard = guard;
@@ -3991,10 +4223,15 @@ mod tests {
                         let turn = turn.expect("a ready waiter gets the free Mac");
                         // Where neither yields, the first to poll the lock wins
                         // in the lanes; the kernel names the one that came first.
+                        let other = if turn == "sim" { "xcode" } else { "sim" };
+                        let known = known_difference(other, Some(&turn), &peers, last, at);
                         if sim_yields != xcode_yields {
                             decided += 1;
                             let lanes = if sim_yields { "xcode" } else { "sim" };
                             assert_eq!(turn, lanes, "{peers:?} last={last:?}");
+                            assert_eq!(known, None, "{peers:?} last={last:?}");
+                        } else {
+                            assert_eq!(known, Some("first-to-poll"), "{peers:?}");
                         }
                     }
                 }
@@ -4004,28 +4241,115 @@ mod tests {
     }
 
     #[test]
+    fn the_kernels_own_rule_for_an_old_heavy_command_is_a_known_difference() {
+        let known = |waited: f64, priority| {
+            let peers = [
+                ("heavy", entry("old", 0, 9000.0 - waited, false)),
+                ("mac-sim", entry("sim", priority, 8990.0, false)),
+            ];
+            known_difference("sim", Some("old"), &peers, None, 9000.0)
+        };
+        assert_eq!(known(1800.0, 0), Some("heavy-lock-wait"));
+        assert_eq!(known(1799.0, 0), Some("first-to-poll"));
+        // The kernel naming it before an owner build has no known reason.
+        assert_eq!(known(1800.0, OWNER_BUILD), None);
+    }
+
+    #[test]
     fn harness_heavy_aging_is_local_and_preserves_delivery_priority() {
         let entries = vec![
-            entry("owner", OWNER_BUILD, 1799.0, false),
+            entry("owner", OWNER_BUILD, 7199.0, false),
             entry("old", 0, 0.0, false),
-            entry("new", 0, 1790.0, false),
-            entry("merge", MERGE_QUEUE, 1800.0, false),
-            entry("release", RELEASE, 1800.0, false),
+            entry("new", 0, 7190.0, false),
+            entry("merge", MERGE_QUEUE, 7200.0, false),
+            entry("release", RELEASE, 7200.0, false),
         ];
-        let order = |lane: &str, at| {
-            waiting_order(lane, &entries, at)
+        let order = |lane: &str, at, builds| {
+            order_after(lane, &entries, at, builds)
                 .into_iter()
                 .map(|e| e.id.as_str())
                 .collect::<Vec<_>>()
         };
         let normal = ["release", "merge", "owner", "old", "new"];
-        assert_eq!(order("heavy", 1799.0), normal);
-        assert_eq!(order("mac-xcode", 1800.0), normal);
+        // Under two hours a check waits behind owner builds, whatever the count.
+        assert_eq!(order("heavy", 7199.0, 2), normal);
+        assert_eq!(order("mac-xcode", 7200.0, 2), normal);
+        assert_eq!(order("heavy", 7200.0, 0), normal);
         assert_eq!(
-            order("heavy", 1800.0),
+            order("heavy", 7200.0, 2),
             ["release", "merge", "old", "owner", "new"]
         );
         assert_eq!(entries[1].priority, 0);
+    }
+
+    #[test]
+    fn one_aged_check_goes_for_every_two_owner_builds() {
+        // 23.12: checks one to two hours old all went before seven owner builds.
+        let at = 9000.0;
+        let mut entries = vec![
+            entry("old1", 0, 0.0, false),
+            entry("old2", 10, 1.0, false),
+            entry("old3", 0, 2.0, false),
+            entry("fresh", 0, 8000.0, false),
+        ];
+        entries.extend(
+            ["b1", "b2", "b3", "b4", "b5"]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| entry(id, OWNER_BUILD, 8500.0 + i as f64, false)),
+        );
+        // Starting one at a time follows the line shown at the start.
+        let shown: Vec<String> = order_after("heavy", &entries, at, 0)
+            .into_iter()
+            .map(|e| e.id.clone())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "b1", "b2", "old1", "b3", "b4", "old2", "b5", "old3", "fresh"
+            ]
+        );
+        let mut all = entries.clone();
+        all.push(entry("merge", MERGE_QUEUE, 8600.0, false));
+        all.push(entry("release", RELEASE, 8700.0, false));
+        all.push(entry("integrate", 10, 8800.0, false));
+        let mut builds = 0;
+        let mut started = Vec::new();
+        while !entries.is_empty() {
+            let next = order_after("heavy", &entries, at, builds)[0].id.clone();
+            let index = entries.iter().position(|e| e.id == next).unwrap();
+            let entry = entries.remove(index);
+            builds = turn_after("heavy", &entry, at, builds).unwrap_or(builds);
+            started.push(next);
+        }
+        assert_eq!(started, shown);
+        // The kernel gives the same line and the same count.
+        for at in [7199.0, 7200.0, 7202.0, 9000.0, 15_200.0] {
+            for builds in 0..=2 {
+                let line: Vec<&str> = order_after("heavy", &all, at, builds)
+                    .into_iter()
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                let mut arrival: Vec<&Entry> = all.iter().collect();
+                arrival.sort_by(|a, b| a.enqueued.total_cmp(&b.enqueued));
+                let waiting = arrival
+                    .into_iter()
+                    .map(|entry| (entry.id.as_str(), entry.priority, aged("heavy", entry, at)))
+                    .collect();
+                assert_eq!(crate::kernel::rules::heavy_turns(waiting, builds), line);
+                for entry in &all {
+                    let old = aged("heavy", entry, at);
+                    assert_eq!(
+                        crate::kernel::rules::builds_after(entry.priority, old, builds),
+                        turn_after("heavy", entry, at, builds).unwrap_or(builds)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            turn_after("mac-xcode", &entry("x", 0, 0.0, false), at, 1),
+            None
+        );
     }
 
     #[test]
@@ -4044,6 +4368,81 @@ mod tests {
             "a running check is never interrupted"
         );
         assert!(queue.may_start("owner", 2, |_| true));
+    }
+
+    #[test]
+    fn a_waiter_for_the_mac_lock_holds_back_only_those_who_need_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue {
+            lane: "heavy".into(),
+            ttl: 0,
+            path: dir.path().join("heavy.json"),
+            _lock: File::create(dir.path().join("heavy.lock")).unwrap(),
+            entries: vec![
+                entry("swift-1", 0, 0.0, false),
+                entry("swift-2", 0, 1.0, false),
+                entry("vitest", 0, 2.0, false),
+                entry("tsc", 0, 3.0, false),
+            ],
+        };
+        let free = |queue: &Queue, id: &str, at| queue.may_start_without_lock(id, 2, at, |_| true);
+        // Before their first look nobody knows what they wait for.
+        assert!(!free(&queue, "vitest", 10.0));
+        for swift in ["swift-1", "swift-2"] {
+            queue.find(swift).unwrap().note = MAC_BUSY.into();
+        }
+        assert!(free(&queue, "vitest", 10.0));
+        assert!(free(&queue, "tsc", 10.0));
+        // Those who need the lock too stay in line behind them.
+        assert!(!queue.may_start("vitest", 2, |_| true));
+        // Another obstacle stops everybody: the line holds.
+        queue.find("swift-1").unwrap().note = "CPU headroom".into();
+        queue.find("swift-2").unwrap().note = "CPU headroom".into();
+        assert!(!free(&queue, "vitest", 10.0));
+    }
+
+    #[test]
+    fn a_waiter_for_the_mac_lock_gets_a_place_when_the_lock_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue {
+            lane: "heavy".into(),
+            ttl: 0,
+            path: dir.path().join("heavy.json"),
+            _lock: File::create(dir.path().join("heavy.lock")).unwrap(),
+            entries: vec![
+                entry("swift", 0, 0.0, false),
+                entry("vitest", 0, 1.0, false),
+                entry("tsc", 0, 2.0, false),
+            ],
+        };
+        queue.find("swift").unwrap().note = MAC_BUSY.into();
+        let late = LOCK_WAIT_KEEPS_PLACE;
+        // After twenty minutes one place is for it: one command passes, not two.
+        assert!(queue.may_start_without_lock("tsc", 2, late - 1.0, |_| true));
+        assert!(queue.may_start_without_lock("vitest", 2, late, |_| true));
+        assert!(!queue.may_start_without_lock("tsc", 2, late, |_| true));
+        queue.find("vitest").unwrap().started = Some(late);
+        assert!(!queue.may_start_without_lock("tsc", 2, late + 1.0, |_| true));
+        // The lock is free: its place is there, whatever still runs.
+        assert!(queue.may_start("swift", 2, |_| true));
+
+        // A young waiter meets a full lane; the place that frees is offered to
+        // it first, because a full lane cleared its note.
+        queue.entries = vec![
+            entry("swift", 0, 0.0, false),
+            entry("a", 0, 1.0, true),
+            entry("next", 0, 2.0, false),
+        ];
+        assert!(!queue.may_start_without_lock("next", 2, 60.0, |_| true));
+        assert!(queue.may_start("swift", 2, |_| true));
+
+        // With one place the lane does not stand empty for the whole build.
+        queue.entries = vec![
+            entry("swift", 0, 0.0, false),
+            entry("vitest", 0, 1.0, false),
+        ];
+        queue.find("swift").unwrap().note = MAC_BUSY.into();
+        assert!(queue.may_start_without_lock("vitest", 1, late, |_| true));
     }
 
     #[test]

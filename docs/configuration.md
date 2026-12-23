@@ -145,6 +145,11 @@ when the check is not cached, or when it reads a changed file the failure names
 The others run on: their pass is reused after the fix. An agent of an older
 build finishes a check it already runs.
 
+A command in `heavy` that waits only for the Mac lock (Xcode, the simulator)
+does not hold back those behind it that do not need the lock. It keeps its
+place in line. After 20 minutes one place of the lane stays free for it, unless
+the lane has only one.
+
 
 Use `ci::task(name)` to declare a task for `citrus do`. Checks and tasks can
 mix `ci::command(handle, text)` and `ci::body(handle, path, seconds)` calls.

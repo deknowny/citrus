@@ -103,6 +103,8 @@ struct Outcome {
     stops: Vec<(usize, Ms, String)>,
     /// Longest time a machine ran nothing while a waiter could have used it.
     idle: BTreeMap<String, Ms>,
+    /// Longest time the Mac lock was free while mac-xcode or mac-sim waited.
+    lock_idle: Ms,
     unfinished: Vec<Id>,
     /// Turned away without running: row, reason.
     refused: Vec<(usize, String)>,
@@ -206,6 +208,7 @@ fn replay(
     };
     let mut started: BTreeMap<usize, Ms> = BTreeMap::new();
     let mut idle_since: BTreeMap<String, Ms> = BTreeMap::new();
+    let mut lock_idle_since: Option<Ms> = None;
     let last = rows.iter().map(|row| row.at).max().unwrap_or(0);
     let index = |id: &str| id.trim_start_matches('w').parse::<usize>().unwrap();
     while let Some((at, next)) = agenda.next() {
@@ -272,6 +275,18 @@ fn replay(
                 }
             }
             kernel.check().unwrap();
+        }
+        let locked = kernel.tasks.values().any(|task| {
+            task.running_on().is_some() && rules::needs_mac_lock(&kernel.config, &task.work)
+        });
+        let lock_wanted = kernel.tasks.values().any(|task| {
+            task.waiting() && matches!(task.work.lane.as_str(), "mac-xcode" | "mac-sim")
+        });
+        if locked || !lock_wanted {
+            lock_idle_since = None;
+        } else {
+            let since = *lock_idle_since.get_or_insert(at);
+            outcome.lock_idle = outcome.lock_idle.max(at - since);
         }
         for (name, machine) in &kernel.machines {
             let busy = kernel
@@ -444,7 +459,43 @@ fn night_1221_old_swap_does_not_stop_the_pool() {
         assert!(!inside || wait.is_none() || row.priority >= RELEASE);
     }
     assert!(outcome.unfinished.is_empty(), "{:?}", outcome.unfinished);
-    assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+    // The hour leaves a queue for the Mac lock, and before it is through two
+    // merge-queue builds (99 and 150 min) take the lock one after the other.
+    // Agent checks behind them reach the four hours of the lanes' limit. That
+    // is right only while the lock is never free: nobody else is turned away,
+    // and from the end of the pressure to each refusal the lock is held.
+    let needs_lock = |row: &Row| {
+        matches!(row.lane.as_str(), "mac-xcode" | "mac-sim")
+            || rules::XCODE_CLASSES.contains(&row.class.as_str())
+    };
+    let mut held: Vec<(Ms, Ms)> = rows
+        .iter()
+        .zip(&outcome.waits)
+        .filter(|(row, _)| needs_lock(row))
+        .filter_map(|(row, wait)| {
+            let start = row.at + (*wait)?;
+            Some((start, start + run_time(row)))
+        })
+        .collect();
+    held.sort_unstable();
+    for (i, reason) in &outcome.refused {
+        let row = &rows[*i];
+        assert!(
+            row.priority < rules::OWNER_BUILD && needs_lock(row),
+            "{i}: {reason}"
+        );
+        let mut busy_until = 120 * MINUTE;
+        for (start, end) in &held {
+            if *start <= busy_until + SECOND {
+                busy_until = busy_until.max(*end);
+            }
+        }
+        assert!(
+            busy_until >= row.at + rules::WAIT_LIMIT,
+            "{i} was turned away beside a lock free at {} min",
+            busy_until / MINUTE
+        );
+    }
 }
 
 /// 17 and 18.12, the two days with most waits over half an hour: mac-sim
@@ -452,12 +503,17 @@ fn night_1221_old_swap_does_not_stop_the_pool() {
 /// The MacBook is there all day here; on those days it came and went, so part of
 /// the shorter wait is its.
 ///
-/// Known and open: on 18.12 the Mac lanes wait LONGER here than they did (p50
-/// about 31 min against 14, p90 about 124 against 92). Most of that day ran
-/// before the lanes took turns (ca9cdf6, 15:26): 4 h 37 min into the window
-/// two 4-minute simulator checks went before a 70-minute build, and here the
-/// build has the turn. Without turns the kernel is still slower that day, so
-/// this does not explain all of it. The numbers are printed, not asserted.
+/// On 18.12 the Mac lanes wait longer here than they did (p50 about 31 min
+/// against 14, mean 48 against 39), with the same work under one lock that is
+/// never free while somebody waits (`lock_idle`, asserted). What differs is the
+/// order. That day simulator checks of a few minutes mostly went before builds
+/// of half an hour and more (their mean wait 29 min, the builds' 51); most of
+/// it ran before the lanes took turns (ca9cdf6, 15:26). Plain arrival order
+/// gives p50 29, p90 119, mean 47, about what the kernel gives. So its waits
+/// for the Mac on that day are printed, not held against the old ones. Why the
+/// short ones went first is not in the journal.
+/// A model of the lanes' present rules (6691a44, 200 random poll orders) on the
+/// same day waits as long as the kernel, within 4% in both Mac lanes.
 #[test]
 fn days_1217_and_1218_nobody_starves() {
     for (name, text) in [
@@ -502,6 +558,11 @@ fn days_1217_and_1218_nobody_starves() {
                 );
             }
         }
+        assert!(
+            outcome.lock_idle <= SECOND,
+            "{name}: the Mac lock stood free {} s beside a waiter",
+            outcome.lock_idle / SECOND
+        );
         // Nobody more is turned away than gave up on the day itself.
         let gave_up = rows.iter().filter(|row| row.outcome == "expired").count();
         assert!(
@@ -515,5 +576,45 @@ fn days_1217_and_1218_nobody_starves() {
             "{name}: {} min",
             longest / MINUTE
         );
+    }
+}
+
+/// The Mac lanes' waits (p50 and p90, minutes) on three days. A model of the
+/// kernel gave the same numbers beside a model of the lanes' rules of 22.12
+/// (6691a44), and the kernel's Mac turn was accepted on them: 14 of 16 numbers
+/// within 10%, two above it but inside the spread of the lanes' own rules,
+/// where the first to poll takes the lock (mac-xcode p50 on 17.12: 62 min
+/// against 52, 5-95% of the runs 52 to 68; the other on 22.12, not kept here).
+/// The turns of `heavy` from 23.12 (`rules::heavy_turns`) left them as they were.
+/// A change of a number is a change of the order: compare the rules again.
+#[test]
+fn the_mac_lanes_wait_as_long_as_the_accepted_model() {
+    for (name, text, sim, xcode) in [
+        (
+            "day-1217",
+            include_str!("replay/day-1217.tsv"),
+            [44, 138],
+            [62, 125],
+        ),
+        (
+            "day-1218",
+            include_str!("replay/day-1218.tsv"),
+            [34, 122],
+            [15, 124],
+        ),
+        (
+            "day-1221",
+            include_str!("replay/day-1221.tsv"),
+            [0, 0],
+            [0, 6],
+        ),
+    ] {
+        let rows = rows(text);
+        let outcome = replay(&rows, &["machome", "macbook"], Vec::new(), nothing_measured);
+        for (lane, expected) in [("mac-sim", sim), ("mac-xcode", xcode)] {
+            let waits: Vec<_> = outcome.waits_of(&rows, |row| row.lane == lane).collect();
+            let got = [50, 90].map(|percent| percentile(waits.iter().map(|w| w.1), percent));
+            assert_eq!(got, expected, "{name} {lane}");
+        }
     }
 }

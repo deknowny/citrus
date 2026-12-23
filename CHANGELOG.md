@@ -6,7 +6,25 @@
   no longer wait for the builds of heavy ones. Light and heavy batches alternate, so neither
   starves; `--solo` and Citrus's own fixes still go first. An entry with a release, without a
   plan or with a check that never passed counts as heavy. What a batch checks is unchanged.
-
+- Looking at the lanes (`citrus lane status`, opening a window) no longer ends a
+  quiet window: its state file was read as a lane's queue and set aside.
+- A command of a quiet window no longer waits in its lane behind commands the
+  window holds back: each waited for the other until the window ended.
+- The scheduling kernel follows the two `heavy` rules below. It differs from the
+  lanes in one: from 30 minutes of waiting its `heavy` agent check goes for the
+  Mac lock before the agent checks of other lanes, never before an owner build;
+  the lanes give the lock to the first that looks. This order exists only in the
+  kernel and its shadow. `citrus lane shadow` counts such differences as
+  `heavy-lock-wait`, those where no rule of the lanes decides as
+  `first-to-poll`, and the rest as `unexplained`.
+- An old check in `heavy` takes turns with owner builds (23.12): from two hours
+  of waiting, one such check starts for every two owner builds. It was half an
+  hour, after which every old check went before every owner build.
+- A command in `heavy` that waits only for the Mac lock (an Xcode or simulator
+  command beside a running build) no longer holds back the commands behind it
+  that do not need the lock. It keeps its place in line, and after 20 minutes
+  one place of the lane stays free for it. 22.12: fourteen commands stood
+  behind a `swift test` for over an hour with the lane empty.
 - `citrus browser hold|release|status` (owner 20.12): Safari on the Mac as a
   shared resource. A lease waits in the `browser` lane (two at once, memory
   admission like a build), opens one window and closes it on release, at
