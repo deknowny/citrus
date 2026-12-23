@@ -7475,6 +7475,61 @@ check lint {
 }
 
 #[test]
+fn light_entries_have_their_turn_after_a_heavy_one_landed() {
+    let project = Project::new(
+        r#"
+#[paths("heavy/*")]
+check heavy {
+    run!("sleep 6")?;
+}
+#[paths("light/*")]
+check light {
+    run!("true")?;
+}
+"#,
+    );
+    with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let env = [
+        ("CITRUS_QUEUE_LIGHT_SECONDS", "4"),
+        ("CITRUS_QUEUE_GATE", "0"),
+    ];
+    let at = |tree: &Path, args: &[&str]| citrus_at_env(tree, queue_dir.path(), args, &env);
+    // A pass of each on record: their usual time is known.
+    let seed = branch_with(&project, "turn-seed", "light/seed", "1\n");
+    fs::create_dir_all(seed.join("heavy")).unwrap();
+    fs::write(seed.join("heavy/seed"), "1\n").unwrap();
+    let (ran, code) = at(&seed, &["run", "heavy", "light", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+
+    let add = |tree: &Path| {
+        let (added, code) = at(tree, &["queue", "add"]);
+        assert_eq!(code, 0, "{added}");
+        added["queue"]["id"].as_str().unwrap().to_owned()
+    };
+    let landed = |tree: &Path, id: &str| {
+        let (value, _) = at(tree, &["queue", "wait", id]);
+        assert_eq!(value["queue"]["state"], "merged", "{value}");
+        value["queue"]["run"].as_str().unwrap().to_owned()
+    };
+    let first = branch_with(&project, "turn-first", "heavy/first", "1\n");
+    let id = add(&first);
+    landed(&first, &id);
+
+    // Another processor takes over: all it knows is in the store.
+    let lock_path = project.root().join(".git/citrus/queue.lock");
+    let lock = fs::OpenOptions::new().write(true).open(lock_path).unwrap();
+    lock.lock().unwrap();
+    let heavy = branch_with(&project, "turn-heavy", "heavy/second", "1\n");
+    let light = branch_with(&project, "turn-light", "light/second", "1\n");
+    let (heavy_id, light_id) = (add(&heavy), add(&light));
+    drop(lock);
+    let (light, heavy) = (landed(&light, &light_id), landed(&heavy, &heavy_id));
+    // Run ids sort by time.
+    assert!(light < heavy, "light {light}, heavy {heavy}");
+}
+
+#[test]
 fn a_branch_keeps_its_place_in_the_queue_when_its_commit_changes() {
     let project = Project::new(
         r#"

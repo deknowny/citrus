@@ -10,6 +10,10 @@
   waiting one, or fixes one that failed or conflicted: its place is that of its
   first attempt since it last landed, for a week. It went to the end each time.
   `--retry` of the same commit already kept it.
+- After a heavy batch the merge queue turns to the light entries, as intended:
+  a landed entry no longer differs from its base, so the batch before was taken
+  for a light one and heavy batches followed each other. Its weight now comes
+  from the checks of its run. `CITRUS_QUEUE_LIGHT_SECONDS` (180) is the bound.
 - The PR queue checks a PR merged with the base as it stands now, and lands it
   only while the base still stands there. It took `base.sha` of the pull
   request, which GitHub leaves at the base of the PR's last change: 63 of the

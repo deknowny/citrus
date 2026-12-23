@@ -808,6 +808,13 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
     })
 }
 
+fn light_seconds() -> i64 {
+    std::env::var("CITRUS_QUEUE_LIGHT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(crate::sched::LIGHT_SECONDS)
+}
+
 /// The weight of the batch checked last, from the entries' runs: run ids sort by time, and a
 /// processor that took over (another build) reads the same answer.
 fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::LastBatch> {
@@ -816,8 +823,17 @@ fn last_batch(context: &Context, queued: &[QueueEntry]) -> Option<crate::sched::
         .iter()
         .filter(|entry| !entry.run.is_empty())
         .max_by(|a, b| a.run.cmp(&b.run))?;
+    // By what its run checked: once it landed, its own diff to the base is empty
+    // and any entry looks light (23.12: two heavy batches in a row).
+    let light = context.store.targets(&last.run).is_ok_and(|targets| {
+        !targets.is_empty()
+            && targets.iter().all(|target| {
+                matches!(context.store.typical_seconds(&target.target),
+                    Ok(Some(seconds)) if seconds <= light_seconds())
+            })
+    });
     Some(crate::sched::LastBatch {
-        light: is_light(context, last),
+        light,
         interrupted: (0..queued.len())
             .filter(|index| queued[*index].run == last.run)
             .collect(),
@@ -862,7 +878,7 @@ fn is_light(context: &Context, entry: &QueueEntry) -> bool {
         let plan = crate::plan::for_paths(&context.repo, &context.manifest, &paths, &fork)?;
         for target in &plan.targets {
             match context.store.typical_seconds(target)? {
-                Some(seconds) if seconds <= crate::sched::LIGHT_SECONDS => {}
+                Some(seconds) if seconds <= light_seconds() => {}
                 _ => return Ok(false),
             }
         }
