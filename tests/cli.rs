@@ -6811,6 +6811,52 @@ fn urgent_entry_lands_alone_before_waiting_regular_entries() {
     assert_eq!(status.code(), Some(1), "regular entry landed before urgent");
 }
 
+/// `src/*.txt` is checked by `ok`, which has passed quickly; `heavy/**` by a check without a pass.
+#[test]
+fn a_light_entry_does_not_wait_for_a_heavy_one_queued_before_it() {
+    let project =
+        Project::new("#[paths(\"heavy/**\")]\ncheck unproven {\n    run!(\"true\")?;\n}\n");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let light = branch_with(&project, "light", "src/light.txt", "light\n");
+    let heavy = branch_with(&project, "heavy", "heavy/x.txt", "heavy\n");
+    // The history that makes `ok` a quick check.
+    let (run, code) = citrus_at(&light, queue_dir.path(), &["run", "--local"]);
+    assert_eq!(code, 0, "{run}");
+
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    for dir in [&heavy, &light] {
+        let (added, code) = citrus_at_env(
+            dir,
+            queue_dir.path(),
+            &["queue", "add"],
+            &[("CITRUS_QUEUE_GATE", "0")],
+        );
+        assert_eq!(code, 0, "{added}");
+    }
+    drop(lock);
+
+    let (light, code) = citrus_at(&light, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{light}");
+    let (heavy, code) = citrus_at(&heavy, queue_dir.path(), &["queue", "wait"]);
+    assert_eq!(code, 0, "{heavy}");
+    assert_ne!(light["queue"]["batch"], heavy["queue"]["batch"]);
+    let status = Command::new("git")
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            heavy["queue"]["commit"].as_str().unwrap(),
+            light["queue"]["merged"].as_str().unwrap(),
+        ])
+        .current_dir(project.root())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "the heavy entry landed first");
+}
+
 #[test]
 fn the_queue_processor_hands_over_to_the_build_its_base_pins() {
     // 14.12: waiters on older builds started the processor three times in a

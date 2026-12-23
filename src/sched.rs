@@ -623,6 +623,36 @@ pub fn pick_batch(queued: &[Queued], cap: usize) -> Vec<usize> {
     picked
 }
 
+/// A waiting entry is light when each check its change needs usually passes within this.
+pub const LIGHT_SECONDS: i64 = 180;
+
+/// What the merge queue checked last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastBatch {
+    pub light: bool,
+    /// Its entries that wait again without a verdict (its processor stopped).
+    pub interrupted: Vec<usize>,
+}
+
+/// Which waiting entries the next batch is picked from (`light[i]`: entry i needs only quick
+/// checks). Light entries do not wait for the builds of heavy ones: they go first and among
+/// themselves, then a heavy batch has its turn, so neither side starves. An interrupted batch
+/// goes on with the same entries: what it proved may have changed their weight meanwhile.
+/// 22.12: 50 light PRs waited 39 minutes (p90 six hours) for 3 minutes of checks.
+pub fn weight_turn(light: &[bool], last: Option<LastBatch>) -> Vec<usize> {
+    let turn = match last {
+        Some(last) if !last.interrupted.is_empty() => return last.interrupted,
+        Some(last) => !last.light,
+        None => true,
+    };
+    let picked: Vec<usize> = (0..light.len()).filter(|i| light[*i] == turn).collect();
+    if picked.is_empty() {
+        (0..light.len()).collect()
+    } else {
+        picked
+    }
+}
+
 /// After a red batch: the one entry to eject without halving, when exactly one
 /// entry's changes select the failed checks (`touches[i]`: the checks entry i
 /// selects on its own). `None`: halve as before (several or none touch them,
@@ -664,6 +694,28 @@ pub fn transient_store_error(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_entries_go_first_and_then_heavy_ones_have_their_turn() {
+        let stopped = |light, interrupted: &[usize]| {
+            Some(LastBatch {
+                light,
+                interrupted: interrupted.to_vec(),
+            })
+        };
+        let last = |light| stopped(light, &[]);
+        let mixed = [false, true, false, true];
+        assert_eq!(weight_turn(&mixed, None), [1, 3]);
+        assert_eq!(weight_turn(&mixed, last(false)), [1, 3]);
+        assert_eq!(weight_turn(&mixed, last(true)), [0, 2]);
+        // A stopped processor resumes the batch it was checking, whatever its entries weigh now.
+        assert_eq!(weight_turn(&mixed, stopped(false, &[0, 1])), [0, 1]);
+        assert_eq!(weight_turn(&mixed, stopped(true, &[0, 1])), [0, 1]);
+        // Nothing of that weight waits: whoever does.
+        assert_eq!(weight_turn(&[false, false], None), [0, 1]);
+        assert_eq!(weight_turn(&[true, true], last(true)), [0, 1]);
+        assert!(weight_turn(&[], None).is_empty());
+    }
 
     #[test]
     fn an_exclusive_mac_lane_pauses_all_new_pool_claims() {
