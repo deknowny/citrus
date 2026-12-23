@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `citrus stats` shows how long a branch waits to merge (`queue add` to the
+  base: average, median, p90, worst), the share of cache hits among the checks
+  that were needed, and the time lost: checks passed again on inputs already
+  proven in the period, and checks finished in a cancelled or lost run that no
+  later run reused.
 - Looking at the lanes (`citrus lane status`, opening a window) no longer ends a
   quiet window: its state file was read as a lane's queue and set aside.
 - A command of a quiet window no longer waits in its lane behind commands the
