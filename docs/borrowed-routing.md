@@ -84,6 +84,10 @@ MacBook was ready at load 0.1. Causes and fixes:
   after a second return a MacBook-only check ends as cancelled (the caller runs it locally).
 - `rust.fmt`, `docs.lint` and `docs.features` failures on the MacBook are final: Home had failed
   all 26 of them too (13–21.12). Compiled and database checks still get Home's second opinion.
+- 23.12, issue 155: two more failures are final. `lint` of Citrus itself (Home failed all 9
+  finished repeats), and any check whose `borrowed` label the project declared: the repeat
+  used to drop the label and land on Home. Clippy of the products keeps its second opinion:
+  Home passed one of the two repeats of `userbot.clippy` and of `misc.clippy`.
 - `telenok.server` got its admission back: its three strikes of 18.12 were zray's submodules.
   They were still there at 22:38 on 21.12, in `telenok/server/Cargo.lock`, not the root one. The
   stager now reads that lockfile too (`OWN_LOCKS` in stage-native.py) and leaves the check on Home

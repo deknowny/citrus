@@ -35,7 +35,7 @@ pub const AGED_CAP: i32 = MERGE_QUEUE - 1;
 pub const LANE_WAIT_LIMIT_SECONDS: f64 = 4.0 * 3600.0;
 /// The heavy lane's time limit when the project sets none (seconds).
 pub const HEAVY_TTL_SECONDS: u64 = 3600;
-/// A release build's limit in the heavy lane: a slow Mac must not throw away an
+/// A release or merge-queue command's limit in the heavy lane: a slow Mac must not throw away an
 /// almost finished build (21.12: `garvis-backend` was stopped at minute 60).
 pub const RELEASE_TTL_SECONDS: u64 = 2 * HEAVY_TTL_SECONDS;
 /// While a release builds on this Mac nothing heavy starts beside it, at most
@@ -129,6 +129,9 @@ pub struct AgentView {
     /// `--locked-min-idle-cpus`, `--locked-min-free-gib`.
     pub headroom: Option<(u32, u64)>,
     pub load: Option<f64>,
+    /// Cores that stood idle on average for ten seconds beside the held lock,
+    /// none of them taken by a check of the last minute.
+    pub idle_cores: Option<f64>,
     pub free_memory_gib: Option<u64>,
     /// The agent holds the Mac lease (taken for this turn or by its turn).
     pub mac_lease: bool,
@@ -308,15 +311,26 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         if pressure.is_none() && !v.handoff_pending && v.aged_lock_work && limit > 0 {
             turn.queue_lock = true;
         }
+        let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
         let cpu_ok = v.resource_budget
             || v.headroom.is_none_or(|(idle, free_gib)| {
                 v.load.is_some_and(|load| {
                     load.is_finite() && load >= 0.0 && v.cpus as f64 - load >= f64::from(idle)
                 }) && v.free_memory_gib.is_some_and(|free| free >= free_gib)
             });
-        if !cpu_ok {
+        // 23.12: at a load of 35-50 the line above never holds, also with cores
+        // idle. One more check at a time: the next one waits for a new look.
+        let idle_ok = v.headroom.is_some_and(|(idle, free_gib)| {
+            v.idle_cores.is_some_and(|cores| cores >= f64::from(idle))
+                && v.free_memory_gib.is_some_and(|free| free >= free_gib)
+        });
+        if !cpu_ok && idle_ok && extra > 0 {
+            limit = limit.min(1);
+            why.push(format!(
+                "{path} is held: Xcode checks wait, others start one by one on idle cores"
+            ));
+        } else if !cpu_ok {
             // One check always goes on beside the lock; more need idle CPUs.
-            let extra = v.workers_lock_lane.iter().filter(|own| !**own).count();
             limit = limit.min(1usize.saturating_sub(extra));
             why.push(format!(
                 "{path} is held: Xcode checks wait, one other check at a time (CPU busy)"
@@ -727,6 +741,42 @@ mod tests {
             .limit
                 > 0
         );
+    }
+
+    #[test]
+    fn idle_cores_let_one_more_check_run_beside_the_xcode_lock() {
+        let view = AgentView {
+            mac: true,
+            cpus: 11,
+            slots: 4,
+            free: 3,
+            allowed: 4,
+            memory: Some(Memory {
+                available_gib: 12,
+                total_gib: 18,
+                free_percent: 60,
+                ..Memory::default()
+            }),
+            lock_held: Some("/tmp/xc.lock".into()),
+            workers_lock_lane: vec![false],
+            headroom: Some((6, 3)),
+            load: Some(45.0),
+            free_memory_gib: Some(12),
+            ..AgentView::default()
+        };
+        let limit = |idle_cores, free_memory_gib| {
+            agent_turn(&AgentView {
+                idle_cores,
+                free_memory_gib: Some(free_memory_gib),
+                ..view.clone()
+            })
+            .limit
+        };
+        assert_eq!(limit(None, 12), 0, "not measured: the load decides");
+        assert_eq!(limit(Some(5.9), 12), 0);
+        assert_eq!(limit(Some(6.0), 12), 1);
+        assert_eq!(limit(Some(9.0), 12), 1, "one by one");
+        assert_eq!(limit(Some(9.0), 2), 0, "memory is asked as before");
     }
 
     /// 21.12: `garvis-backend` built for 64 minutes beside pool checks.

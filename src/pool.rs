@@ -1856,6 +1856,7 @@ fn serve(
             .collect(),
         defer_macos: false,
         classes: None,
+        quick: false,
     };
     let mut normal_filter = ClaimFilter {
         decline: machine.decline.clone(),
@@ -1868,7 +1869,22 @@ fn serve(
         decline: handoff_filter.decline.clone(),
         defer_macos: false,
         classes: Some(crate::sched::LOCK_CLASSES.to_vec()),
+        quick: false,
     };
+    // One place beside the slots for checks of a few seconds (23.12: checks of
+    // one second waited three minutes at the median and 35 at p90 for a slot).
+    let quick_filter = ClaimFilter {
+        decline: machine.decline.clone(),
+        quick: true,
+        ..ClaimFilter::default()
+    };
+    let mut idle_cores = crate::admission::IdleCores::default();
+    let mut last_claim = None::<Instant>;
+    let any_filter = ClaimFilter {
+        decline: machine.decline.clone(),
+        ..ClaimFilter::default()
+    };
+    let quick_free = Arc::new(AtomicUsize::new(QUICK_CHECKS));
     // Docker work that waited behind lane holders for a Mac lease turn.
     let mut docker_turn_filter = ClaimFilter {
         min_age: crate::sched::TURN_WAIT_SECONDS,
@@ -2091,6 +2107,13 @@ fn serve(
             .as_ref()
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(15))
             .map(|(_, label)| label.clone());
+        // A check taken a moment ago still fetches its files: the cores it will
+        // use look idle. A build that just took the lock starts slowly too.
+        if locked.is_some() && last_claim.is_none_or(|at| at.elapsed() >= CLAIM_SETTLES) {
+            idle_cores.look();
+        } else {
+            idle_cores = crate::admission::IdleCores::default();
+        }
         let view = crate::sched::AgentView {
             release_building,
             mac,
@@ -2118,6 +2141,7 @@ fn serve(
                 .locked_headroom
                 .map(|headroom| (headroom.idle_cpus, headroom.free_gib)),
             load: load_average(),
+            idle_cores: idle_cores.average(machine.cpus),
             free_memory_gib: available_memory_gib(),
             mac_lease: mac_guard.is_some() || turn_file.is_some(),
             mac_lease_holder: lease_holder,
@@ -2216,13 +2240,34 @@ fn serve(
         } else {
             None
         };
+        // The slots took nothing: seconds of file reading need no slot. Memory,
+        // a measurement window and a drain (above) still hold it.
+        let claimed = match claimed {
+            None if cfg!(target_os = "macos")
+                && lease.is_empty()
+                && turn_file.is_none()
+                && view.perf_holder.is_none()
+                && view.exclusive_holder.is_none()
+                && quick_free.load(Ordering::SeqCst) == QUICK_CHECKS
+                && (!mac || memory.as_ref().is_some_and(|m| m.blocked().is_none())) =>
+            {
+                claim(client, machine, QUICK_CHECKS, 0, false, &quick_filter)?
+                    .map(|(run, checks)| (run, checks, None))
+            }
+            claimed => claimed,
+        };
         drop(host);
         drop(pool_claim);
         if let Some((run, checks, reservation)) = claimed {
             if !run.heavy_lease {
                 mac_guard = None;
             }
+            let free = if run.quick { &quick_free } else { &free };
             free.fetch_sub(checks.len(), Ordering::SeqCst);
+            // A quick check reads files for seconds: no load to wait for.
+            if !run.quick {
+                last_claim = Some(Instant::now());
+            }
             batches += 1;
             let batch = format!("{}-{}-{batches}", run.id, &process[..6]);
             let own_lock = !lease.is_empty();
@@ -2285,6 +2330,9 @@ fn serve(
         if workers.is_empty()
             && let Some(limit) = options.idle_exit
             && idle_since.elapsed() >= Duration::from_secs(limit)
+            // Work held back (memory, a lock, a measurement) is not idleness:
+            // its run would wait for an agent that left.
+            && !aged_work(client, machine, &any_filter)?
         {
             break Ok(0);
         }
@@ -2603,6 +2651,8 @@ struct RunRow {
     priority: i32,
     low_priority: bool,
     heavy_lease: bool,
+    /// Taken by the agent's quick place, outside its slots.
+    quick: bool,
 }
 
 // Older requesters have no class. Keep their images and platform
@@ -2622,7 +2672,21 @@ struct ClaimFilter {
     decline: Vec<String>,
     defer_macos: bool,
     classes: Option<Vec<&'static str>>,
+    /// Only checks [`QUICK_FITS`] knows to be short.
+    quick: bool,
 }
+
+/// How long after a claim idle cores say nothing about the check's own use.
+const CLAIM_SETTLES: Duration = Duration::from_secs(60);
+
+/// Checks the quick place takes at once, all of one run.
+const QUICK_CHECKS: usize = 4;
+
+/// A check whose recent runs took seconds and whose longest in a month did not
+/// hold a machine: it reads files and starts no build. Unknown checks are not.
+const QUICK_FITS: &str = "(d.seconds <= 30 and d.longest <= 120 and r.image is null
+    and not (j.requires && array['docker','macos']::text[])
+    and coalesce(j.resource_class,'heavy') not in ('sim','swift'))";
 
 fn aged_work(client: &mut Client, machine: &Machine, filter: &ClaimFilter) -> Result<bool> {
     Ok(client.query_one(
@@ -2652,7 +2716,9 @@ fn claim(
     let query = format!(
         "with oldest as (
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
+             left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.state = 'queued' and r.state = 'open' and ({priority}) >= $7 and {CLAIM_FITS}
+               and (not $13 or {QUICK_FITS})
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
@@ -2662,6 +2728,7 @@ fn claim(
              select j.run, j.check_name, ({JOB_CLASS}) as class from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
+               and (not $13 or {QUICK_FITS})
                and not (j.check_name like any($8::text[]))
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
@@ -2688,6 +2755,7 @@ fn claim(
                 &filter.build_locks,
                 &filter.defer_macos,
                 &filter.classes,
+                &filter.quick,
             ],
         )
     })?;
@@ -2713,6 +2781,7 @@ fn claim(
         prepare: row.get(7),
         priority: row.get(8),
         low_priority,
+        quick: filter.quick,
         heavy_lease: rows.iter().any(|row| row.get::<_, String>(2) == "docker"),
     };
     Ok(Some((run, checks)))
@@ -2865,6 +2934,7 @@ fn claim_budgeted(
         prepare: row.get(7),
         priority: row.get(8),
         low_priority,
+        quick: false,
         heavy_lease: crate::resource_budget::heavy(&class),
     };
     let mut reservation = host.reserve(crate::resource_budget::Profile {
@@ -4081,9 +4151,17 @@ fn execute(
         ],
     )?;
     // A tree of its own for the batch, at a path that stays the same between runs.
+    // The quick place keeps its own: both ordinary trees are in long checks.
+    let trees = short_hash(&run.repo);
     let slot = crate::slots::claim(
-        &machine.cache.join("slots").join(short_hash(&run.repo)),
-        if cfg!(target_os = "macos") && run.image.is_none() {
+        &machine.cache.join("slots").join(if run.quick {
+            format!("{trees}-quick")
+        } else {
+            trees
+        }),
+        if run.quick {
+            1
+        } else if cfg!(target_os = "macos") && run.image.is_none() {
             machine.slots.min(2)
         } else {
             machine.slots
@@ -4746,6 +4824,7 @@ fn execute(
             ended: crate::lanes::now(),
             resource_key: Some(check.key.clone()),
             peak: (!in_container).then_some(usage.peak),
+            short_place: false,
         });
         if let Some(line) = usage.report(&check.label) {
             emit(client, &run.id, &machine.name, &[line])?;

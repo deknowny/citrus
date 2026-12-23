@@ -42,7 +42,7 @@ declare
     final_fail boolean;
 begin
     perform pg_advisory_xact_lock(74658);
-    select j.run,j.check_name,r.state,r.repo into job from citrus.jobs j
+    select j.run,j.check_name,r.state,r.repo,'borrowed'=any(j.requires) as declared into job from citrus.jobs j
       join borrowed.inputs i using(run,check_name) join citrus.runs r on r.id=j.run
       where i.ticket=token::uuid and j.agent=a and j.state='claimed'
       for update of j;
@@ -62,7 +62,13 @@ begin
         (select from citrus.agents where name=a and seen>now()-interval '120 seconds') then
         -- Text checks without a build or network: 26 of 26 MacBook failures were
         -- failures on Home too (13-21.12), so Home does not run them again.
-        final_fail:=job.repo like 'local:%' or job.check_name in ('rust.fmt','docs.lint','docs.features');
+        final_fail:=job.repo like 'local:%' or job.check_name in ('rust.fmt','docs.lint','docs.features')
+            -- Citrus's own lint: 9 of 9 finished repeats failed on Home too (to 23.12).
+            or (job.check_name='lint' and job.repo like '%/citrus.git')
+            -- A label the project declared itself (no hold of ours behind it) stays:
+            -- Home was not asked for, so the MacBook's verdict stands (issue 155).
+            or (job.declared and not exists(select from borrowed.preference p
+                where p.run=job.run and p.check_name=job.check_name));
         if action='fail' then
             insert into borrowed.unreliable(run,check_name,ticket,agent,seconds,retry_on_home)
                 values(job.run,job.check_name,token::uuid,a,elapsed,not final_fail)

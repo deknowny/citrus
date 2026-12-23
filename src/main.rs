@@ -1800,11 +1800,21 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
 
 fn print_lanes(states: &[lanes::LaneState]) {
     for state in states {
+        let short = state
+            .running
+            .iter()
+            .filter(|entry| entry.short_place)
+            .count();
         println!(
-            "lane {} · {}/{} running · {} waiting{}",
+            "lane {} · {}/{} running{} · {} waiting{}",
             state.lane,
-            state.running.len(),
+            state.running.len() - short,
             state.capacity,
+            if short > 0 {
+                format!(" + {short} short")
+            } else {
+                String::new()
+            },
             state.waiting.len(),
             if state.about.is_empty() {
                 String::new()
