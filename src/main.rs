@@ -1376,6 +1376,7 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
                     quiet: json,
                     perf: false,
                     exclusive: false,
+                    device: false,
                 });
             }
             let jobs = jobs.unwrap_or_else(|| {
@@ -1655,6 +1656,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 quiet: *quiet,
                 perf: *perf,
                 exclusive: *exclusive,
+                device: false,
             })
         }
         LaneAction::Status { days } => {
@@ -2361,6 +2363,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     quiet: json,
                     perf: false,
                     exclusive: false,
+                    device: false,
                 });
             }
             let jobs = jobs
@@ -6432,6 +6435,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
                 quiet: json,
                 perf: false,
                 exclusive: false,
+                device: false,
             },
             &workload,
         );

@@ -603,6 +603,8 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                     cpu_short: lane == "heavy"
                         && w.priority < RELEASE
                         && load > (c.cpus - 2) as f64,
+                    load: Some(load),
+                    device_wait: None,
                     disk_short: lane == "heavy" && c.disk_free < sched::HEAVY_DISK_GIB,
                     owner_waiting,
                     mac_lease_free: lease_free,
@@ -725,6 +727,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                 && aged(Some(&["docker"][..]), i64::from(sched::TURN_WAIT_SECONDS)),
             exclusive_holder: None,
             release_building: None,
+            overload_relief: false,
             perf_holder: waiters
                 .iter()
                 .find(|w| {

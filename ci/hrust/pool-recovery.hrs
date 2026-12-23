@@ -1,0 +1,4 @@
+mod postgres;
+fn main() -> Result<(), String> {
+    postgres::tests("pool-recovery")
+}

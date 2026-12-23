@@ -50,8 +50,7 @@ pub fn default_profile(class: &str, cpus: usize) -> Profile {
         "light" => (1536, 2),
         "cargo" => (4 * MIB, cpus),
         "docker" => (6 * MIB, cpus),
-        "sim" => (3 * MIB, 2),
-        "swift" => (5 * MIB, cpus),
+        "sim" | "swift" => (5 * MIB, cpus),
         _ => (3 * MIB, cpus),
     };
     Profile {
