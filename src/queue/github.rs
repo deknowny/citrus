@@ -185,6 +185,24 @@ fn fetch_base(context: &Context, base: &str) {
     }
 }
 
+/// The commit the base stands on now. `base.sha` of a pull request is no such
+/// thing: GitHub keeps the base as it was when the PR last changed. 23.12: the
+/// queue checked merges with that old base, so a PR that waited landed on a
+/// base nobody had checked it with, and a conflict showed only after the check.
+fn base_tip(context: &Context, base: &str) -> Result<String> {
+    let base_ref = format!("refs/heads/{base}");
+    let listed = git_in(
+        &context.repo.root,
+        &["ls-remote", "--exit-code", "--", "origin", &base_ref],
+    )?;
+    let sha = listed.split_whitespace().next().unwrap_or_default();
+    ensure!(
+        sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()),
+        "origin returned no commit for {base}"
+    );
+    Ok(sha.to_owned())
+}
+
 fn for_entry(context: &Context, entry: &QueueEntry) -> Result<GitHub> {
     let number = entry
         .worktree
@@ -337,7 +355,7 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
             });
         }
         let root = &context.repo.root;
-        let tip = batch[0].0.pull()?.base.sha;
+        let tip = base_tip(context, base)?;
         let mut refs = vec![format!("refs/heads/{base}")];
         refs.extend(
             batch
@@ -403,10 +421,9 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
             return Ok(Together::Split);
         }
         // The check took a while: only the checked commits on the checked base land.
-        let (mut moved, mut kept) = (false, Vec::new());
+        let (mut moved, mut kept) = (base_tip(context, base)? != tip, Vec::new());
         for (github, entry) in batch {
             let latest = github.pull()?;
-            moved |= latest.base.sha != tip;
             if let Err(error) = still_matches(&latest, entry, base) {
                 moved = true;
                 context
@@ -536,7 +553,7 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
     for _ in 0..super::PUSH_ATTEMPTS {
         let pull = github.pull()?;
         still_matches(&pull, entry, base)?;
-        let tip = &pull.base.sha;
+        let tip = &base_tip(context, base)?;
         let root = &context.repo.root;
         let base_ref = format!("refs/heads/{base}");
         let pr_ref = format!("refs/pull/{}/head", github.number);
@@ -589,7 +606,7 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
         }
         let latest = github.pull()?;
         still_matches(&latest, entry, base)?;
-        if latest.base.sha != *tip {
+        if base_tip(context, base)? != *tip {
             log("GitHub PR base moved; checking again");
             continue;
         }

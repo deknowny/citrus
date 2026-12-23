@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The PR queue checks a PR merged with the base as it stands now, and lands it
+  only while the base still stands there. It took `base.sha` of the pull
+  request, which GitHub leaves at the base of the PR's last change: 63 of the
+  last 69 PRs landed on another base than the checked one, and a conflict
+  showed only after the whole check.
 - `citrus stats` shows how long a branch waits to merge (`queue add` to the
   base: average, median, p90, worst), the share of cache hits among the checks
   that were needed, and the time lost: checks passed again on inputs already

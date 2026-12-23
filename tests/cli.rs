@@ -8677,7 +8677,8 @@ fn a_quiet_window_keeps_lanes_out_and_ends_with_its_command() {
 }
 
 /// GitHub for the PR queue: `gh api` over a bare repository, and an ssh that
-/// reaches the same repository under a github.com address.
+/// reaches the same repository under a github.com address. Like GitHub, a PR
+/// keeps the base commit of its first look, however far the base moves on.
 fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>) {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
@@ -8709,8 +8710,9 @@ case "$end" in
   if test -f "{state}/merged-$n"; then
     merged=true; state=closed; sha="\"$(cat "{state}/merged-$n")\""
   fi
+  test -f "{state}/base-$n" || g rev-parse main > "{state}/base-$n"
   r='{{"full_name":"o/r"}}'
-  echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(g rev-parse main)\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
+  echo "{{\"head\":{{\"ref\":\"pr-$n\",\"sha\":\"$(g rev-parse "refs/pull/$n/head")\",\"repo\":$r}},\"base\":{{\"ref\":\"main\",\"sha\":\"$(cat "{state}/base-$n")\",\"repo\":$r}},\"state\":\"$state\",\"draft\":false,\"merged\":$merged,\"merge_commit_sha\":$sha}}" ;;
 */git/commits/*)
   c=${{end##*/}}
   echo "{{\"tree\":{{\"sha\":\"$(g rev-parse "$c^{{tree}}")\"}},\"parents\":[{{\"sha\":\"$(g rev-parse "$c^1")\"}}]}}" ;;
@@ -8762,7 +8764,8 @@ fn main() -> Result<(), String> {
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let queue_dir = tempfile::tempdir().unwrap();
     let pull = |number: u32, path: &str| {
-        let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+        let text = format!("{number}\n");
+        let tree = branch_with(&project, &format!("pr-{number}"), path, &text);
         let pushed = Command::new("git")
             .args(["push", "-q", origin.to_str().unwrap()])
             .arg(format!("HEAD:refs/pull/{number}/head"))
@@ -8777,6 +8780,8 @@ fn main() -> Result<(), String> {
         (3, "src/three.txt"),
         (4, "src/four.txt"),
         (5, "src/red.txt"),
+        (6, "src/same.txt"),
+        (7, "src/same.txt"),
     ] {
         pull(number, path);
     }
@@ -8826,6 +8831,15 @@ fn main() -> Result<(), String> {
         assert!(files.contains(&format!("src/{path}.txt")), "{files}");
     }
     assert!(!files.contains("red"), "{files}");
+
+    // The second meets the base the first moved: its conflict shows before a
+    // check, not in GitHub's refusal after one.
+    let same = land(&[6, 7]);
+    assert_eq!(same[0]["state"], "merged", "{}", same[0]);
+    let note = same[0]["note"].as_str().unwrap();
+    assert!(note.starts_with("merged through"), "{note}");
+    assert_eq!(same[1]["state"], "conflict", "{}", same[1]);
+    assert_eq!(same[1]["run"], "", "{}", same[1]);
 }
 
 /// The kernel's first rule goes on and off with one command.
