@@ -2438,6 +2438,15 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     } else {
         None
     };
+    if matches!(
+        command,
+        Some(Command::Queue {
+            action: Some(QueueAction::Work)
+        })
+    ) && !queue::claim(&repo::Repo::discover()?)?
+    {
+        return Ok(0);
+    }
     let state_read = matches!(
         command,
         Some(Command::Release {

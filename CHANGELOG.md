@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A queue processor takes its lock before it compiles the configuration, so a
+  second one leaves at once. Each waiter started one every 5 seconds until the
+  first had compiled: 38 at once on a busy Mac.
 - Above a 1-minute load of 60 a Mac starts no new command of the `heavy` lane and
   its pool agent takes no new check, also with cores idle; releases go on. The
   reason is shown: `load 85 > 60`. After 10 minutes of it the agent lets through

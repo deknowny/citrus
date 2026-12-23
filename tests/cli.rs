@@ -7787,6 +7787,29 @@ fn main() -> Result<(), String> {
 }
 
 #[test]
+fn a_second_queue_processor_leaves_before_it_compiles_the_configuration() {
+    // It would fail on this configuration, had it read it.
+    let project = Project::hrs("fn main() -> Result<(), String> { nonsense }\n");
+    let queue_dir = tempfile::tempdir().unwrap();
+    let work = || {
+        citrus_command()
+            .args(["queue", "work"])
+            .current_dir(project.root())
+            .env("CITRUS_QUEUE_DIR", queue_dir.path())
+            .status()
+            .unwrap()
+            .code()
+    };
+    let state_dir = project.root().join(".git/citrus");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(work(), Some(0));
+    drop(lock);
+    assert_ne!(work(), Some(0));
+}
+
+#[test]
 fn queue_add_without_a_verdict_in_time_leaves_the_check_to_the_queue() {
     // 14.12: a submitter waited two hours for its quick checks to get a lane.
     let project = Project::new(
