@@ -976,7 +976,7 @@ fn tracked_work_and_tasks_do_not_load_the_checks() {
 fn a_compiled_configuration_serves_the_release_list_of_every_worktree() {
     let project = release_project();
     project.extend_hrs(
-        "    ci::image(\"Proof.Dockerfile\", \"app\", \".\")?;\n    let body = ci::check(\"body\")?;\n    ci::body(body, \"body.hrs\", 5)?;\n",
+        "    ci::image(\"Proof.Dockerfile\", \"app\", \".\")?;\n    let body = ci::check(\"body\")?;\n    ci::paths(body, vec![\"src/*.txt\".to_string()])?;\n    ci::body(body, \"body.hrs\", 5)?;\n",
     );
     project.write("body.hrs", "fn main() {}\n");
     project.write("Proof.Dockerfile", "FROM scratch AS app\n");
