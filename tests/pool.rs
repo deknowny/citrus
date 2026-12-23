@@ -111,7 +111,33 @@ fn citrus(dir: &Path, pool: &str, cache: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn agent(dir: &Path, pool: &str, cache: &Path, name: &str, labels: &str) -> Child {
+/// An agent that ends with its test: left behind by a failed one, it took the
+/// checks of the next test (23.12: one failure showed as two).
+struct Agent(Child);
+
+impl std::ops::Deref for Agent {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Agent {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn agent(dir: &Path, pool: &str, cache: &Path, name: &str, labels: &str) -> Agent {
     agent_with(dir, pool, cache, name, labels, &[])
 }
 
@@ -122,7 +148,7 @@ fn agent_with(
     name: &str,
     labels: &str,
     env: &[(&str, &str)],
-) -> Child {
+) -> Agent {
     let child = citrus(
         dir,
         pool,
@@ -145,6 +171,7 @@ fn agent_with(
     .stderr(Stdio::null())
     .spawn()
     .unwrap();
+    let child = Agent(child);
     wait_for_agent(pool, name);
     child
 }
@@ -802,8 +829,8 @@ fn a_quick_check_has_a_place_beside_the_slots() {
     let project = project_with(
         work.path(),
         &format!(
-            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck long-a {{\n    run!(\"{long}\")?;\n}}\n\n\
-             #[paths(\"src/**\")]\ncheck long-b {{\n    run!(\"{long}\")?;\n}}\n\n\
+            "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck longa {{\n    run!(\"{long}\")?;\n}}\n\n\
+             #[paths(\"src/**\")]\ncheck longb {{\n    run!(\"{long}\")?;\n}}\n\n\
              #[paths(\"src/**\")]\ncheck short {{\n    run!(\"true\")?;\n}}\n"
         ),
     );
@@ -823,7 +850,7 @@ fn a_quick_check_has_a_place_beside_the_slots() {
         &project,
         &pool,
         &cache,
-        &["run", "long-a", "long-b", "--remote", "--force", "--json"],
+        &["run", "longa", "longb", "--remote", "--force", "--json"],
     )
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
