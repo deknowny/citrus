@@ -975,7 +975,10 @@ fn tracked_work_and_tasks_do_not_load_the_checks() {
 #[test]
 fn a_compiled_configuration_serves_the_release_list_of_every_worktree() {
     let project = release_project();
-    project.extend_hrs("    ci::image(\"Proof.Dockerfile\", \"app\", \".\")?;\n");
+    project.extend_hrs(
+        "    ci::image(\"Proof.Dockerfile\", \"app\", \".\")?;\n    let body = ci::check(\"body\")?;\n    ci::body(body, \"body.hrs\", 5)?;\n",
+    );
+    project.write("body.hrs", "fn main() {}\n");
     project.write("Proof.Dockerfile", "FROM scratch AS app\n");
     project.commit("an image");
     let other = project.root().with_extension("other");
@@ -999,6 +1002,17 @@ fn a_compiled_configuration_serves_the_release_list_of_every_worktree() {
         .status()
         .unwrap();
     assert!(removed.success());
+    assert_eq!(list(&other), (first.clone(), 0));
+
+    // A sparse worktree without a check's body cannot compile it, and what it
+    // keeps for the board must not replace the units.
+    let sparse = project.root().with_extension("sparse");
+    let path = sparse.to_str().unwrap();
+    project.git(&["worktree", "add", "-q", "-b", "sparse", path]);
+    fs::remove_file(sparse.join("body.hrs")).unwrap();
+    assert_ne!(list(&sparse).1, 0);
+    let (works, code) = citrus_at(&sparse, queue_dir.path(), &["works"]);
+    assert_eq!(code, 0, "{works}");
     assert_eq!(list(&other), (first, 0));
 
     // A changed configuration is read again, and says what is wrong.

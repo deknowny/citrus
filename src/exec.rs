@@ -114,14 +114,20 @@ impl BoardConfig {
 
     /// One file per content of the entry file and Citrus version, shared by
     /// every worktree: whoever compiles a configuration first spares the rest.
-    fn cache(repo: &Repo) -> std::path::PathBuf {
+    /// The `whole` one, with the release units, is apart: a sparse worktree
+    /// lacks sources of the checks, and would replace it with less.
+    fn cache(repo: &Repo, whole: bool) -> std::path::PathBuf {
         let entry = fs::read(repo.root.join(crate::lang::hrust_config::FILE)).unwrap_or_default();
         let name = Self::digest(format!("{} {}", crate::pool::VERSION, Self::digest(entry)));
-        repo.state_dir().join("board-config").join(name)
+        let part = if whole { "-units" } else { "" };
+        repo.state_dir()
+            .join("board-config")
+            .join(format!("{name}{part}"))
     }
 
-    fn cached(repo: &Repo) -> Option<Self> {
-        let config: Self = serde_json::from_slice(&fs::read(Self::cache(repo)).ok()?).ok()?;
+    fn cached(repo: &Repo, whole: bool) -> Option<Self> {
+        let config: Self =
+            serde_json::from_slice(&fs::read(Self::cache(repo, whole)).ok()?).ok()?;
         config.current(&repo.root).then_some(config)
     }
 
@@ -165,7 +171,12 @@ impl BoardConfig {
         };
         // A source edited while it was read must not be kept.
         if config.current(&repo.root) {
-            let _ = config.write(&Self::cache(repo));
+            if whole {
+                let _ = config.write(&Self::cache(repo, true));
+            }
+            if !whole || Self::cached(repo, false).is_none() {
+                let _ = config.write(&Self::cache(repo, false));
+            }
         }
         config
     }
@@ -192,7 +203,7 @@ impl BoardConfig {
     }
 
     fn load(repo: &Repo) -> Result<Option<Self>> {
-        if let Some(config) = Self::cached(repo) {
+        if let Some(config) = Self::cached(repo, false) {
             return Ok(Some(config));
         }
         let root_file = repo.root.join(crate::lang::hrust_config::FILE);
@@ -211,7 +222,7 @@ impl BoardConfig {
 /// The declared release units, without compiling the configuration when any
 /// worktree already compiled this content.
 pub fn release_views(repo: &Repo) -> Result<std::collections::BTreeMap<String, ReleaseView>> {
-    if let Some(units) = BoardConfig::cached(repo).and_then(|config| config.releases) {
+    if let Some(units) = BoardConfig::cached(repo, true).and_then(|config| config.releases) {
         return Ok(units);
     }
     let loaded = crate::model::load(&repo.root).map_err(anyhow::Error::msg)?;
@@ -272,7 +283,7 @@ impl Context {
             // `citrus.ci` is the whole configuration; without it, generic defaults.
             Some((project, sources)) => {
                 // Spare the commands that only need the board or the units.
-                if BoardConfig::cached(&repo).is_none_or(|config| config.releases.is_none()) {
+                if BoardConfig::cached(&repo, true).is_none() {
                     BoardConfig::keep(&repo, &project, &sources, true);
                 }
                 if let Some(base) = &project.base {
