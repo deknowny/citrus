@@ -149,9 +149,9 @@ begin
         update borrowed.inputs set last_beat=now() where ticket=token::uuid;
     end if;
     -- A lost lane is not an executor failure. Allow one fresh ticket for
-    -- this snapshot after a 3 -> 2/1 or 2 -> 1 contraction. Never re-offer
+    -- this snapshot after a contraction to fewer slots. Never re-offer
     -- on a pause, expiry, ordinary failure or invalid capacity report.
-    if ok and action='return' and (cpus_in,slots_in) in ((2,1),(4,1),(6,1),(8,1),(8,2),(13,1),(13,2)) then
+    if ok and action='return' and (cpus_in,slots_in) in ((2,1),(4,1),(6,1),(8,1),(8,2),(8,3),(13,1),(13,2),(13,3)) then
         with retry as (
             update borrowed.offers o set capacity_retry=true
             from borrowed.inputs i join citrus.jobs j using(run,check_name)
@@ -164,7 +164,7 @@ begin
         where i.run=r.run and i.check_name=r.check_name and i.ticket=token::uuid;
     end if;
     -- A drop can leave all remaining slots busy, with no poll to publish capacity.
-    if ok and (cpus_in,slots_in) in ((0,0),(2,1),(4,1),(6,1),(8,1),(8,2),(13,1),(13,2),(13,3)) then
+    if ok and (cpus_in,slots_in) in ((0,0),(2,1),(4,1),(6,1),(8,1),(8,2),(8,3),(13,1),(13,2),(13,3),(13,4)) then
         update citrus.agents set share=cpus_in,budget=cpus_in,slots=slots_in where name='macbook';
     end if;
     update citrus.agents set running=(select count(*) from citrus.jobs
@@ -183,7 +183,7 @@ declare
 begin
     if cpus_in is null or cpus_in not in (0,2,4,6,8,13) or slots_in is null or lane is null
        or slots_in < (cpus_in>0)::int or slots_in > (case cpus_in
-          when 13 then 3 when 8 then 2 when 0 then 0 else 1 end)
+          when 13 then 4 when 8 then 3 when 0 then 0 else 1 end)
        or lane < -1 or (lane=-1 and slots_in>1) or lane >= greatest(1,slots_in) then return null; end if;
     if web and exists(select from borrowed.admissions where label='web') then
         tags:=tags || '{web,node,pnpm}'::text[];

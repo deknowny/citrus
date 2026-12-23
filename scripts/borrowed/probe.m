@@ -61,6 +61,16 @@ static const char *memoryHold(struct MemorySample memory, unsigned long long lim
     return NULL;
 }
 
+// The owner always keeps OWNER_GIB of the physical memory (lead, 23.12). The signed
+// limits only lower the ceilings.
+#define OWNER_GIB 12
+static int memoryCap(unsigned long long physical, bool full, int gib) {
+    int cap = full ? 36 : 24;
+    if (gib > 0 && gib < cap) cap = gib;
+    int spare = physical > OWNER_GIB ? (int)physical - OWNER_GIB : 1;
+    return spare < cap ? spare : cap;
+}
+
 static const char *reason = "unknown";
 static int blocked(const char *why) { reason = why; return 0; }
 
@@ -273,9 +283,8 @@ static int ready(int group) {
     // The fixed probe reads the signed limits from its environment and owns
     // the RSS check. The sandboxed condition need not enumerate processes.
     if (!conditionOnly) {
-        int cap = full ? 18 : 14;
-        int gib = setting(full ? "CITRUS_IDLE_GIB" : "CITRUS_ACTIVE_GIB");
-        if (gib > 0 && gib < cap) cap = gib;
+        int cap = memoryCap(info.physicalMemory >> 30, full,
+                            setting(full ? "CITRUS_IDLE_GIB" : "CITRUS_ACTIVE_GIB"));
         unsigned long long limit = (unsigned long long)cap << 20;
         struct MemorySample memory = serviceMemory();
         fprintf(stderr, "memory rss_kib=%llu limit_kib=%llu sample=%s\n", memory.kib, limit,
@@ -320,6 +329,9 @@ int main(int argc, char **argv) {
             if (!memoryHold((struct MemorySample){0}, 100, false)) return 1;
             if (memoryHold((struct MemorySample){.kib = 83, .partial = true}, 100, true)) return 1;
             if (!memoryHold((struct MemorySample){.kib = 101, .partial = true}, 100, true)) return 1;
+            if (memoryCap(24, false, 24) != 12 || memoryCap(24, true, 36) != 12) return 1;
+            if (memoryCap(36, false, 24) != 24 || memoryCap(48, true, 36) != 36) return 1;
+            if (memoryCap(48, true, 18) != 18 || memoryCap(8, true, 36) != 1) return 1;
             puts("CITRUS_CONDITION_READY");
             return 0;
         }

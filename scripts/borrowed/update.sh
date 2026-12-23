@@ -16,12 +16,12 @@ settings() {
         case "$k" in
             CITRUS_BATTERY_MIN_PERCENT) ((v>=50 && v<=100)) || return 1 ;;
             CITRUS_BATTERY_CORE_PERCENT) ((v==25 || v==50)) || return 1 ;;
-            CITRUS_ACTIVE_JOBS) ((v>=2 && v<=8)) || return 1 ;;
+            CITRUS_ACTIVE_JOBS) ((v>=2 && v<=9)) || return 1 ;;
             CITRUS_IDLE_JOBS) ((v>=3 && v<=13)) || return 1 ;;
-            CITRUS_ACTIVE_SLOTS) ((v<=2)) || return 1 ;;
-            CITRUS_IDLE_SLOTS) ((v<=3)) || return 1 ;;
-            CITRUS_ACTIVE_GIB) ((v<=14)) || return 1 ;;
-            CITRUS_IDLE_GIB) ((v<=18)) || return 1 ;;
+            CITRUS_ACTIVE_SLOTS) ((v<=3)) || return 1 ;;
+            CITRUS_IDLE_SLOTS) ((v<=4)) || return 1 ;;
+            CITRUS_ACTIVE_GIB) ((v<=24)) || return 1 ;;
+            CITRUS_IDLE_GIB) ((v<=36)) || return 1 ;;
             *) return 1 ;;
         esac
         export "$k=$v" || return 1

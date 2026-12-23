@@ -449,7 +449,7 @@ fn guarded(
 
 pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
     ensure!(
-        (1..=3).contains(&slots) && (8..=13).contains(&share),
+        (1..=native::MAX_SLOTS).contains(&slots) && (8..=13).contains(&share),
         "invalid slot budget"
     );
     let url = pool::url().context("missing borrowed credentials")?;

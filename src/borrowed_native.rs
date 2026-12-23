@@ -16,7 +16,8 @@ struct Native {
     profile: String,
 }
 
-// Keep the first two lanes at four jobs during a 13 -> 8 transition.
+// 23.12: four lanes while the owner is away, three beside the owner. The first
+// three keep three jobs during a 13 -> 8 transition, so only the last one stops.
 // Only the last lane receives the remainder. No running task can gain threads.
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
@@ -31,12 +32,12 @@ impl Slot {
         let slots = match total {
             0 => 0,
             1..=6 => 1,
-            8 => 2,
-            _ => 3,
+            8 => 3,
+            _ => MAX_SLOTS,
         };
         let configured = match total {
-            13 => setting("CITRUS_IDLE_SLOTS", 3),
-            8 => setting("CITRUS_ACTIVE_SLOTS", 2),
+            13 => setting("CITRUS_IDLE_SLOTS", MAX_SLOTS),
+            8 => setting("CITRUS_ACTIVE_SLOTS", 3),
             _ => slots,
         };
         (total, slots.min(self.limit).min(configured))
@@ -48,7 +49,7 @@ impl Slot {
         }
         let total = match total {
             13 => setting("CITRUS_IDLE_JOBS", 13),
-            8 => setting("CITRUS_ACTIVE_JOBS", 8),
+            8 => setting("CITRUS_ACTIVE_JOBS", 9),
             _ => total,
         };
         // Distribute the remainder starting with the last slot.
@@ -58,6 +59,8 @@ impl Slot {
         probe(group).map(|p| self.budget(p))
     }
 }
+
+pub(super) const MAX_SLOTS: i32 = 4;
 
 fn setting(name: &str, maximum: i32) -> i32 {
     std::env::var(name)
@@ -487,20 +490,20 @@ mod tests {
     #[test]
     fn shares_fit_and_extra_slots_stop_on_a_drop() {
         let shares = |raw| {
-            [0, 1, 2].map(|index| {
+            [0, 1, 2, 3].map(|index| {
                 Slot {
                     index,
-                    limit: 3,
+                    limit: MAX_SLOTS,
                     share: 13,
                 }
                 .budget(raw)
             })
         };
-        assert_eq!(shares(13), [4, 4, 5]);
-        assert_eq!(shares(8), [4, 4, 0]);
-        assert_eq!(shares(4), [4, 0, 0]);
-        assert_eq!(shares(0), [0, 0, 0]);
-        for limit in 1..=3 {
+        assert_eq!(shares(13), [3, 3, 3, 4]);
+        assert_eq!(shares(8), [3, 3, 3, 0]);
+        assert_eq!(shares(4), [4, 0, 0, 0]);
+        assert_eq!(shares(0), [0, 0, 0, 0]);
+        for limit in 1..=MAX_SLOTS {
             for raw in [0, 2, 4, 6, 8, 13] {
                 let sum: i32 = (0..limit)
                     .map(|index| {
@@ -512,7 +515,7 @@ mod tests {
                         .budget(raw)
                     })
                     .sum();
-                assert_eq!(sum, raw);
+                assert_eq!(sum, if raw == 8 { 9 } else { raw });
             }
         }
     }
