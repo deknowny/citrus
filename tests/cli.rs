@@ -937,7 +937,8 @@ fn tracked_work_and_tasks_do_not_load_the_checks() {
     let fails = |args: &[&str]| {
         let output = project.citrus(args);
         assert!(!output.status.success(), "{args:?}");
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        // Without a terminal the error is JSON on stdout.
+        String::from_utf8_lossy(&output.stdout).into_owned()
     };
     // The whole configuration does not compile.
     assert!(fails(&["status"]).contains("no file Missing.Dockerfile"));
