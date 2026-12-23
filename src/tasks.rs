@@ -1,6 +1,7 @@
 //! Every worktree of the clone as a task: where it is, what it runs, what it
 //! is doing and what blocks it (`citrus task`).
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::Result;
@@ -32,6 +33,69 @@ pub struct Task {
     pub current: bool,
 }
 
+/// Commits a head has that the base does not, and the reverse.
+type Distance = (Option<u64>, Option<u64>);
+
+/// The distance of every branch from `base`, by commit, in one walk of the
+/// history: two Git processes per worktree took minutes on a loaded machine.
+/// Empty when Git cannot say (before 2.41): each head is then asked alone.
+fn distances(repo: &crate::repo::Repo, base: &str, refs: &[&str]) -> HashMap<String, Distance> {
+    // Without a pattern Git would list every reference there is.
+    if refs.is_empty() {
+        return HashMap::new();
+    }
+    let format = format!("--format=%(objectname) %(ahead-behind:{base})");
+    let mut args = vec!["for-each-ref", &format];
+    args.extend(refs);
+    repo.git(&args)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let commit = parts.next()?.to_owned();
+            let ahead = parts.next()?.parse().ok()?;
+            let behind = parts.next()?.parse().ok()?;
+            Some((commit, (Some(ahead), Some(behind))))
+        })
+        .collect()
+}
+
+fn distance(repo: &crate::repo::Repo, base: &str, head: &str) -> Distance {
+    let range = format!("{head}...{base}");
+    let Ok(counts) = repo.git(&["rev-list", "--left-right", "--count", &range]) else {
+        return (None, None);
+    };
+    let mut parts = counts.split_whitespace().map(|part| part.parse().ok());
+    (parts.next().flatten(), parts.next().flatten())
+}
+
+/// When each commit was made. A commit Git no longer has fails the whole call:
+/// the others are then asked one by one.
+fn commit_times(repo: &crate::repo::Repo, heads: &BTreeSet<&str>) -> HashMap<String, i64> {
+    let ask = |heads: &[&str]| {
+        let mut args = vec!["log", "--no-walk", "--format=%H %ct"];
+        args.extend(heads);
+        args.push("--");
+        repo.git(&args)
+    };
+    let all: Vec<&str> = heads.iter().copied().collect();
+    if all.is_empty() {
+        return HashMap::new();
+    }
+    let text = ask(&all).unwrap_or_else(|_| {
+        all.iter()
+            .filter_map(|head| ask(&[head]).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    text.lines()
+        .filter_map(|line| {
+            let (commit, time) = line.split_once(' ')?;
+            Some((commit.to_owned(), time.trim().parse().ok()?))
+        })
+        .collect()
+}
+
 pub fn list(context: &Context, base: &str) -> Result<Vec<Task>> {
     let repo = &context.repo;
     let listing = repo.git(&["worktree", "list", "--porcelain"])?;
@@ -43,6 +107,22 @@ pub fn list(context: &Context, base: &str) -> Result<Vec<Task>> {
     let base_commit = repo
         .git(&["rev-parse", "--verify", "--quiet", base])
         .unwrap_or_default();
+    let refs: Vec<&str> = listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("branch "))
+        .collect();
+    // An unborn branch has no commit: Git names it with zeros.
+    let heads: BTreeSet<&str> = listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("HEAD "))
+        .filter(|head| head.bytes().any(|byte| byte != b'0'))
+        .collect();
+    let times = commit_times(repo, &heads);
+    let mut known = if base_commit.is_empty() {
+        HashMap::new()
+    } else {
+        distances(repo, &base_commit, &refs)
+    };
     let mut tasks = Vec::new();
     for block in listing.split("\n\n") {
         let mut path = None;
@@ -60,27 +140,15 @@ pub fn list(context: &Context, base: &str) -> Result<Vec<Task>> {
             }
         }
         let Some(path) = path else { continue };
-        let (mut ahead, mut behind) = (None, None);
-        if !base_commit.is_empty()
-            && !head.is_empty()
-            && let Ok(counts) = repo.git(&[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("{head}...{base_commit}"),
-            ])
-        {
-            let mut parts = counts
-                .split_whitespace()
-                .map(|part| part.parse::<u64>().ok());
-            ahead = parts.next().flatten();
-            behind = parts.next().flatten();
-        }
-        let idle = repo
-            .git(&["log", "-1", "--format=%ct", &head])
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .map(|time| now() as i64 - time);
+        // Detached heads, and a branch that moved since the listing.
+        let (ahead, behind) = if base_commit.is_empty() || !times.contains_key(&head) {
+            (None, None)
+        } else {
+            *known
+                .entry(head.clone())
+                .or_insert_with(|| distance(repo, &base_commit, &head))
+        };
+        let idle = times.get(&head).map(|time| now() as i64 - time);
         let info = infos.iter().find(|info| info.worktree == path).cloned();
         let run = runs.iter().find(|run| run.worktree == path);
         tasks.push(Task {

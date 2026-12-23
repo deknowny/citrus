@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `citrus work …`, `citrus works --stuck` and `citrus tasks` no longer compile the
+  project's checks: they read the board, Git and the database. A card took 4 s
+  of CPU, and dozens of agents ask at once. Only `--unit` still loads them, to
+  check the name. `citrus tasks` asks Git once for all branches, not twice per
+  worktree.
 - Over the cache limit the pool agent empties the slot claimed longest ago. It
   went by the time of the build directory, which a build deeper inside does not
   change, and could empty a slot minutes after its check. It now names each

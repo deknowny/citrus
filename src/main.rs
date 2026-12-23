@@ -2452,7 +2452,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     let mut context = if state_read && !explicit_profile {
         // These views use only the repository's persisted queue and release state.
         Context::open_waiter(None)?
-    } else if matches!(command, Some(Command::Works { stuck: false, .. })) {
+    } else if command.as_ref().is_some_and(board_only) {
         Context::open_board(profile)?
     } else {
         Context::open(profile)?
@@ -4697,6 +4697,20 @@ fn ensure_open(task: &state::WorkTask) -> Result<()> {
         task.id
     );
     Ok(())
+}
+
+/// Commands that read tracked work, Git and the database, never the project's
+/// checks: compiling the whole configuration cost each call seconds of CPU, and
+/// agents make dozens at once. Naming a release unit does need it.
+fn board_only(command: &Command) -> bool {
+    match command {
+        Command::Works { .. } | Command::Tasks { .. } => true,
+        Command::Work { action } => match action {
+            WorkAction::New { units, .. } | WorkAction::Link { units, .. } => units.is_empty(),
+            _ => true,
+        },
+        _ => false,
+    }
 }
 
 fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<i32> {

@@ -882,6 +882,41 @@ fn tasks_say_what_other_worktrees_do_and_need() {
         .unwrap()
         .clone();
     assert_eq!(second["title"], "Schema change", "{tasks}");
+    // Asked of Git for all branches at once: each keeps its own distance.
+    assert_eq!(
+        (&second["ahead"], &second["behind"]),
+        (&0.into(), &0.into())
+    );
+    let commit = |root: &Path, message: &str| {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let done = Command::new("git")
+            .args(identity)
+            .args(["commit", "-q", "--allow-empty", "-m", message])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    commit(&other, "one");
+    commit(&other, "two");
+    commit(project.root(), "base moves");
+    let detached = project.root().with_extension("detached");
+    let path = detached.to_str().unwrap();
+    project.git(&["worktree", "add", "-q", "--detach", path, "second~1"]);
+    let (tasks, _) = project.json(&["tasks", "--all", "--base", "main"]);
+    let distance = |branch: &str| {
+        let task = tasks["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["branch"] == branch)
+            .unwrap();
+        assert!(task["idle"].as_i64().unwrap() < 3600, "{task}");
+        (task["ahead"].as_u64(), task["behind"].as_u64())
+    };
+    assert_eq!(distance("main"), (Some(0), Some(0)), "{tasks}");
+    assert_eq!(distance("second"), (Some(2), Some(1)), "{tasks}");
+    assert_eq!(distance("(detached)"), (Some(1), Some(1)), "{tasks}");
     assert_eq!(second["scope"], "migrations");
     assert_eq!(second["needs"], "owner approval");
     assert_eq!(second["agent"], "agent-b");
@@ -891,6 +926,48 @@ fn tasks_say_what_other_worktrees_do_and_need() {
     let (status, _) = project.json(&["status"]);
     assert_eq!(status["tasks"][0]["blocked"], "", "{status}");
     assert_eq!(status["tasks"][0]["title"], "Schema change");
+}
+
+/// Dozens of agents ask about their cards at once: that must not compile the
+/// project's checks, yet it follows the declared base and checks unit names.
+#[test]
+fn tracked_work_and_tasks_do_not_load_the_checks() {
+    let project = Project::new("");
+    project.git(&["checkout", "-q", "-b", "trunk"]);
+    project.extend_hrs(
+        "    ci::project_string(\"main\", \"trunk\")?;\n    ci::image(\"Missing.Dockerfile\", \"app\", \".\")?;\n",
+    );
+    let fails = |args: &[&str]| {
+        let output = project.citrus(args);
+        assert!(!output.status.success(), "{args:?}");
+        // Without a terminal the error is JSON on stdout.
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    // The whole configuration does not compile.
+    assert!(fails(&["status"]).contains("no file Missing.Dockerfile"));
+
+    let (created, code) = project.json(&["work", "new", "Cheap", "--id", "cheap"]);
+    assert_eq!(code, 0, "{created}");
+    // `trunk` is the base: a claim from it links no branch.
+    let (claimed, code) = project.json(&["work", "claim", "cheap", "--as", "agent-c"]);
+    assert_eq!(code, 0, "{claimed}");
+    assert_eq!(claimed["links"], serde_json::json!([]), "{claimed}");
+    for args in [
+        &["work", "report", "cheap", "half"][..],
+        &["work", "link", "cheap", "--branch", "trunk"],
+        &["work", "show", "cheap"],
+        &["works", "--stuck"],
+        &["work", "close", "cheap"],
+    ] {
+        let (answer, code) = project.json(args);
+        assert_eq!(code, 0, "{args:?}: {answer}");
+    }
+    let (tasks, code) = project.json(&["tasks", "--all"]);
+    assert_eq!((code, &tasks["base"]), (0, &"trunk".into()), "{tasks}");
+
+    // A release unit is a name of the configuration: that one is loaded.
+    let refused = fails(&["work", "new", "Unit", "--id", "unit", "--unit", "app"]);
+    assert!(refused.contains("no file Missing.Dockerfile"), "{refused}");
 }
 
 #[test]

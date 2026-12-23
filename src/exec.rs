@@ -63,13 +63,15 @@ pub struct Context {
     pub board: std::cell::OnceCell<Store>,
 }
 
-/// A board listing only needs the routing and profile declarations. Keep the
-/// database live and cache only the configuration that selects it.
+/// Tracked work and the task list only need the routing, base and profile
+/// declarations. Keep the database live and cache only the configuration that
+/// selects it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BoardConfig {
     version: String,
     sources: std::collections::BTreeMap<std::path::PathBuf, String>,
     work_board: Option<String>,
+    base: Option<String>,
     profiles: Vec<String>,
     source: String,
 }
@@ -129,6 +131,7 @@ impl BoardConfig {
                 .map(|(path, text)| (path, Self::digest(text)))
                 .collect(),
             work_board: project.work_board,
+            base: project.base,
             profiles: project.profiles,
         };
         // The cache is optional. Write through a temporary file so concurrent
@@ -150,6 +153,9 @@ impl Context {
         let mut repo = Repo::discover()?;
         let project = BoardConfig::load(&repo)?
             .map(|config| {
+                if let Some(base) = config.base {
+                    repo.config.plan.base = base;
+                }
                 let requested = profile.or_else(|| {
                     std::env::var("CITRUS_PROFILE")
                         .ok()
@@ -1987,6 +1993,7 @@ mod tests {
             .into_iter()
             .collect(),
             work_board: Some("citrus_test".into()),
+            base: None,
             profiles: vec![],
             source: entry.into(),
         };

@@ -694,11 +694,20 @@ pub fn load_board(root: &Path) -> Result<(Project, Sources), String> {
             project.profiles.push(compile::dash(&declaration.name));
         }
     }
-    for attr in registry
-        .options
-        .iter()
-        .filter(|attr| attr.name == "work_board")
-    {
+    for attr in &registry.options {
+        if attr.name == "main" {
+            // `ci::project_string` supplies one string literal.
+            let [(_, Expr::Str(parts, _))] = attr.args.as_slice() else {
+                unreachable!("project string host signature");
+            };
+            let [StrPart::Lit(value)] = parts.as_slice() else {
+                unreachable!("project string host literal");
+            };
+            project.base = Some(value.clone());
+        }
+        if attr.name != "work_board" {
+            continue;
+        }
         // The ci::work_board host function supplies one named string literal.
         let [(Some(key), Expr::Str(parts, _))] = attr.args.as_slice() else {
             unreachable!("work board host signature");
