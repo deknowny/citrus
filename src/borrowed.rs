@@ -447,6 +447,9 @@ fn guarded(
     })
 }
 
+/// Most leases the native broker runs at once; the command line accepts no more.
+pub const MAX_SLOTS: i32 = native::MAX_SLOTS;
+
 pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
     ensure!(
         (1..=native::MAX_SLOTS).contains(&slots) && (8..=13).contains(&share),

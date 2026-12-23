@@ -997,7 +997,7 @@ enum PoolAction {
         #[arg(long, default_value_t = 13, value_parser = clap::value_parser!(i32).range(8..=13))]
         share: i32,
         /// Maximum native leases sharing the CPU and RSS budgets.
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=3))]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=i64::from(borrowed::MAX_SLOTS)))]
         slots: i32,
         /// Verify the restricted pool connection without claiming a job.
         #[arg(long)]
@@ -5543,6 +5543,15 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_slots_are_accepted_up_to_the_native_ceiling() {
+        let parse = |slots: i32| {
+            Cli::try_parse_from(["citrus", "pool", "borrowed", "--slots", &slots.to_string()])
+        };
+        assert!(parse(borrowed::MAX_SLOTS).is_ok());
+        assert!(parse(borrowed::MAX_SLOTS + 1).is_err());
+    }
 
     #[test]
     fn locked_admission_requires_a_lock_and_a_memory_threshold() {
