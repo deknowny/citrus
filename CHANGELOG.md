@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `citrus release list` no longer compiles the project's checks either. What these
+  commands need of a configuration is kept once per its content for all
+  worktrees, and written by whoever compiles it first, such as the merge queue.
+  Each worktree read it again after every change.
 - `citrus work …`, `citrus works --stuck` and `citrus tasks` no longer compile the
   project's checks: they read the board, Git and the database. A card took 4 s
   of CPU, and dozens of agents ask at once. Only `--unit` still loads them, to

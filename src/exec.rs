@@ -74,6 +74,17 @@ struct BoardConfig {
     base: Option<String>,
     profiles: Vec<String>,
     source: String,
+    /// The release units, when the whole configuration was compiled.
+    releases: Option<std::collections::BTreeMap<String, ReleaseView>>,
+}
+
+/// What `citrus release list` says of a unit.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReleaseView {
+    pub description: String,
+    pub environment: String,
+    /// Step names, and whether each changes production.
+    pub steps: Vec<(String, bool)>,
 }
 
 impl BoardConfig {
@@ -101,24 +112,26 @@ impl BoardConfig {
             })
     }
 
-    fn load(repo: &Repo) -> Result<Option<Self>> {
-        let state = repo.state_dir().join("board-config");
-        let cache = state.join(Self::digest(repo.root.as_os_str().as_encoded_bytes()));
-        if let Ok(bytes) = fs::read(&cache)
-            && let Ok(config) = serde_json::from_slice::<Self>(&bytes)
-            && config.current(&repo.root)
-        {
-            return Ok(Some(config));
-        }
-        let root_file = repo.root.join(crate::lang::hrust_config::FILE);
-        let loaded = if root_file.exists() {
-            crate::lang::hrust_config::load_board(&repo.root).map(Some)
-        } else {
-            crate::model::load(&repo.root)
-        };
-        let Some((project, sources)) = loaded.map_err(anyhow::Error::msg)? else {
-            return Ok(None);
-        };
+    /// One file per content of the entry file and Citrus version, shared by
+    /// every worktree: whoever compiles a configuration first spares the rest.
+    fn cache(repo: &Repo) -> std::path::PathBuf {
+        let entry = fs::read(repo.root.join(crate::lang::hrust_config::FILE)).unwrap_or_default();
+        let name = Self::digest(format!("{} {}", crate::pool::VERSION, Self::digest(entry)));
+        repo.state_dir().join("board-config").join(name)
+    }
+
+    fn cached(repo: &Repo) -> Option<Self> {
+        let config: Self = serde_json::from_slice(&fs::read(Self::cache(repo)).ok()?).ok()?;
+        config.current(&repo.root).then_some(config)
+    }
+
+    /// Keep what `project` declares; the file is optional.
+    fn keep(
+        repo: &Repo,
+        project: &crate::model::Project,
+        sources: &crate::lang::Sources,
+        whole: bool,
+    ) -> Self {
         let config = Self {
             version: crate::pool::VERSION.to_owned(),
             source: sources.files.first().map_or_else(
@@ -127,25 +140,84 @@ impl BoardConfig {
             ),
             sources: sources
                 .files
-                .into_iter()
-                .map(|(path, text)| (path, Self::digest(text)))
+                .iter()
+                .map(|(path, text)| (path.clone(), Self::digest(text)))
                 .collect(),
-            work_board: project.work_board,
-            base: project.base,
-            profiles: project.profiles,
+            work_board: project.work_board.clone(),
+            base: project.base.clone(),
+            profiles: project.profiles.clone(),
+            releases: whole.then(|| {
+                let view = |unit: &crate::release::Unit| ReleaseView {
+                    description: unit.description.clone(),
+                    environment: unit.environment.clone(),
+                    steps: unit
+                        .steps
+                        .iter()
+                        .map(|step| (step.name.clone(), step.production))
+                        .collect(),
+                };
+                project
+                    .releases
+                    .iter()
+                    .map(|(name, unit)| (name.clone(), view(unit)))
+                    .collect()
+            }),
         };
-        // The cache is optional. Write through a temporary file so concurrent
-        // board readers see one complete configuration.
-        let write = || -> Result<()> {
-            crate::repo::private_dir(&state)?;
-            let mut file = tempfile::NamedTempFile::new_in(&state)?;
-            serde_json::to_writer(&mut file, &config)?;
-            file.persist(&cache)?;
-            Ok(())
-        };
-        let _ = write();
-        Ok(Some(config))
+        // A source edited while it was read must not be kept.
+        if config.current(&repo.root) {
+            let _ = config.write(&Self::cache(repo));
+        }
+        config
     }
+
+    /// Through a temporary file, so concurrent readers see one complete
+    /// configuration; those no longer written for a month go.
+    fn write(&self, cache: &std::path::Path) -> Result<()> {
+        let state = cache.parent().context("the cache has a directory")?;
+        crate::repo::private_dir(state)?;
+        let mut file = tempfile::NamedTempFile::new_in(state)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.persist(cache)?;
+        let month = std::time::Duration::from_secs(30 * 86400);
+        for entry in fs::read_dir(state)?.flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > month));
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn load(repo: &Repo) -> Result<Option<Self>> {
+        if let Some(config) = Self::cached(repo) {
+            return Ok(Some(config));
+        }
+        let root_file = repo.root.join(crate::lang::hrust_config::FILE);
+        let whole = !root_file.exists();
+        let loaded = if whole {
+            crate::model::load(&repo.root)
+        } else {
+            crate::lang::hrust_config::load_board(&repo.root).map(Some)
+        };
+        Ok(loaded
+            .map_err(anyhow::Error::msg)?
+            .map(|(project, sources)| Self::keep(repo, &project, &sources, whole)))
+    }
+}
+
+/// The declared release units, without compiling the configuration when any
+/// worktree already compiled this content.
+pub fn release_views(repo: &Repo) -> Result<std::collections::BTreeMap<String, ReleaseView>> {
+    if let Some(units) = BoardConfig::cached(repo).and_then(|config| config.releases) {
+        return Ok(units);
+    }
+    let loaded = crate::model::load(&repo.root).map_err(anyhow::Error::msg)?;
+    Ok(loaded
+        .and_then(|(project, sources)| BoardConfig::keep(repo, &project, &sources, true).releases)
+        .unwrap_or_default())
 }
 
 impl Context {
@@ -199,6 +271,10 @@ impl Context {
         {
             // `citrus.ci` is the whole configuration; without it, generic defaults.
             Some((project, sources)) => {
+                // Spare the commands that only need the board or the units.
+                if BoardConfig::cached(&repo).is_none_or(|config| config.releases.is_none()) {
+                    BoardConfig::keep(&repo, &project, &sources, true);
+                }
                 if let Some(base) = &project.base {
                     repo.config.plan.base = base.clone();
                 }
@@ -1996,6 +2072,7 @@ mod tests {
             base: None,
             profiles: vec![],
             source: entry.into(),
+            releases: None,
         };
         assert!(config.current(root));
         fs::write(root.join("board.hrs"), "other board").unwrap();

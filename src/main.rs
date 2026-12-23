@@ -4699,12 +4699,16 @@ fn ensure_open(task: &state::WorkTask) -> Result<()> {
     Ok(())
 }
 
-/// Commands that read tracked work, Git and the database, never the project's
+/// Commands that read tracked work, releases, Git and the database, never the project's
 /// checks: compiling the whole configuration cost each call seconds of CPU, and
 /// agents make dozens at once. Naming a release unit does need it.
 fn board_only(command: &Command) -> bool {
     match command {
-        Command::Works { .. } | Command::Tasks { .. } => true,
+        Command::Works { .. }
+        | Command::Tasks { .. }
+        | Command::Release {
+            action: None | Some(ReleaseAction::List),
+        } => true,
         Command::Work { action } => match action {
             WorkAction::New { units, .. } | WorkAction::Link { units, .. } => units.is_empty(),
             _ => true,
@@ -5747,9 +5751,9 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
     let here = context.worktree();
     match action {
         ReleaseAction::List => {
-            let units = release::Releases::load(context)?;
+            let units = exec::release_views(&context.repo)?;
             let mut rows = Vec::new();
-            for (name, unit) in &units.releases {
+            for (name, unit) in &units {
                 let last = context.store.releases_of(name, 1)?.into_iter().next();
                 let last = last
                     .map(|item| release::reconcile(context, item))
@@ -5763,7 +5767,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                     .map(|(name, unit, last, holder)| {
                         json!({
                             "unit": name, "description": unit.description, "environment": unit.environment,
-                            "steps": unit.steps.iter().map(|step| json!({"name": step.name, "production": step.production})).collect::<Vec<_>>(),
+                            "steps": unit.steps.iter().map(|(name, production)| json!({"name": name, "production": production})).collect::<Vec<_>>(),
                             "last": last, "environment_holder": holder,
                         })
                     })
@@ -5781,12 +5785,8 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                 let steps: Vec<String> = unit
                     .steps
                     .iter()
-                    .map(|step| {
-                        if step.production {
-                            format!("{}*", step.name)
-                        } else {
-                            step.name.clone()
-                        }
+                    .map(|(name, production)| {
+                        format!("{name}{}", if *production { "*" } else { "" })
                     })
                     .collect();
                 println!("{name:<16} {}", unit.description);
