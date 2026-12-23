@@ -88,6 +88,13 @@ one serves; proven checks are reused) and fast-forwards the base. A red batch
 is halved until the branch that breaks it is found; the others land. A branch
 that conflicts with the base is set aside as `conflict`.
 
+When a check of merged PRs is red, it first runs on the target branch alone. Red
+there too, the target itself is broken: the PRs wait again unblamed, no batch
+starts on it, and `~/.config/citrus/on-red-base` gets the checks and the commit on
+stdin, once. Queue the fix with `--solo`: it is checked at once, and when it lands
+the queue goes on. A target that moved, or that passes when checked again every 15
+minutes, also lets it go on.
+
 Entries whose checks all usually pass within three minutes form batches of
 their own and take turns with the heavy ones; the merge checks are the same.
 

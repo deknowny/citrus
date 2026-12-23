@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A red target branch stops its PR queue instead of throwing PRs out. A check that is
+  red on merged PRs runs on the target alone before the batch is halved. Red there
+  too: the PRs wait unblamed, `~/.config/citrus/on-red-base` gets the checks and the
+  commit once, and an entry added with `--solo` (the fix) is checked first.
 - `citrus work defer` past today needs `--because` (apple, google, bank,
   platform-limit, owner-answer, client-answer, external): a task is put off only
   for a reason outside us. Our own queue or load is refused.

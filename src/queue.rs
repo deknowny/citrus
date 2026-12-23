@@ -29,6 +29,7 @@ use crate::manifest::now;
 use crate::state::QueueEntry;
 
 mod github;
+mod red;
 mod side;
 
 /// Branches merged into one batch at most.
@@ -689,8 +690,13 @@ pub fn work(context: &Context) -> Result<()> {
     }
     loop {
         let releasing = advance_releases(context)?;
-        let queued = context.store.queue_in(&["queued"])?;
+        let waiting = context.store.queue_in(&["queued"])?;
+        let queued = red::may_go(context, &waiting)?;
         let Some((base, batch)) = pick_batch(context, &queued) else {
+            if !waiting.is_empty() {
+                red::wait();
+                continue;
+            }
             if releasing {
                 std::thread::sleep(Duration::from_secs(15));
                 continue;
