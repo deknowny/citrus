@@ -2,9 +2,18 @@
 
 ## Unreleased
 
+- The pool agent on a Mac has one place beside its slots for checks known to
+  take seconds (30 s on average, never over two minutes in a month; no image,
+  no Xcode). 23.12: checks of one second waited 3 minutes at the median and 35
+  at p90 for a slot. They run up to four at once in a tree of their own.
+  Memory pressure, a measurement window and a drain still hold them.
 - A `merge-queue` command in `heavy` may run two hours, like a release (a cold
   Android bundle needs more than one). Other commands sweeping the lane keep
   that limit too: they ended any command, a release included, at minute 62.
+- `heavy` starts a command when more than two cores stood idle on average over
+  the last 10-15 seconds, not only by the load average (23.12: load 40-59
+  beside an Android build kept its second place empty, also with a fifth of the
+  processor idle). Memory, swap and disk are checked as before.
 - An old check in `heavy` takes turns with owner builds (23.12): from two hours
   of waiting, one such check starts for every two owner builds. It was half an
   hour, after which every old check went before every owner build.

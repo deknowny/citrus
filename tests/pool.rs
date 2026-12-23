@@ -775,6 +775,81 @@ fn a_long_check_does_not_hold_the_agent() {
     assert!(agent.wait().unwrap().success());
 }
 
+/// Both slots are in long checks; a check known to take seconds does not wait for them.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_quick_check_has_a_place_beside_the_slots() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let cache = work.path().join("agents");
+    let project = project_with(
+        work.path(),
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck long-a {\n    run!(\"sleep 40\")?;\n}\n\n\
+         #[paths(\"src/**\")]\ncheck long-b {\n    run!(\"sleep 40\")?;\n}\n\n\
+         #[paths(\"src/**\")]\ncheck short {\n    run!(\"true\")?;\n}\n",
+    );
+    let mut agent = agent(&project, &pool, &cache.join("one"), "one", "plain");
+    // The pool learns that `short` is short.
+    let first = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "short", "--remote", "--force", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(first.status.code(), Some(0), "{}", json(&first));
+    let started = std::time::Instant::now();
+    let long = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "long-a", "long-b", "--remote", "--force", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let running = || -> usize {
+        json(
+            &citrus_command()
+                .args(["pool", "--json"])
+                .env("CITRUS_POOL", &pool)
+                .output()
+                .unwrap(),
+        )["pool"]["running"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    while running() < 2 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the long checks did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let second = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "short", "--remote", "--force", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(second.status.code(), Some(0), "{}", json(&second));
+    assert_eq!(running(), 2, "the short check waited for a slot");
+    let output = long.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", json(&output));
+    assert!(agent.wait().unwrap().success());
+}
+
 /// A run whose check no live agent can take (a fork's macOS build beside a Linux pool) stays
 /// here and says why, instead of waiting in the pool for an agent that is not there; the queue
 /// and release gates ask for `--remote` whenever the pool has any agent.

@@ -1481,8 +1481,22 @@ fn needs_cpu_headroom(github_hosted: bool, priority: i32) -> bool {
     !github_hosted && priority < RELEASE
 }
 
+/// Two cores are free: by the load average, or because more than two stood
+/// idle on average for ten seconds. 23.12: beside an Android build the load
+/// stayed at 40-59 and the second place of `heavy` stood empty for hours, also
+/// while a fifth of the processor was idle.
+fn cpu_headroom(cpus: usize, load: Option<f64>, idle: Option<f64>) -> bool {
+    load.is_some_and(|load| load <= cpus.saturating_sub(2).max(1) as f64)
+        || idle.is_some_and(|idle| idle > 2.0)
+}
+
 /// Sample only for the first eligible waiter. Missing safety metrics keep the gate closed.
-fn heavy_headroom(cwd: &Path, priority: i32, budgeted: bool) -> Option<&'static str> {
+fn heavy_headroom(
+    cwd: &Path,
+    priority: i32,
+    budgeted: bool,
+    idle: &crate::admission::IdleCores,
+) -> Option<&'static str> {
     let github_hosted = std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
         && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted");
     // A GitHub-hosted VM serves one job and has no co-located release queue.
@@ -1491,9 +1505,11 @@ fn heavy_headroom(cwd: &Path, priority: i32, budgeted: bool) -> Option<&'static 
         let Ok(cpus) = std::thread::available_parallelism() else {
             return Some("CPU count unavailable");
         };
-        if !crate::pool::load_average()
-            .is_some_and(|load| load <= cpus.get().saturating_sub(2).max(1) as f64)
-        {
+        if !cpu_headroom(
+            cpus.get(),
+            crate::pool::load_average(),
+            idle.average(cpus.get()),
+        ) {
             return Some("CPU headroom (needs two idle cores on the Mac)");
         }
     }
@@ -1814,6 +1830,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // heavy for 35 minutes).
     let mut lease_turn: Option<File> = None;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
+    let mut idle_cores = crate::admission::IdleCores::default();
+    let not_measured = crate::admission::IdleCores::default();
     let _mac_guard;
     let _exclusive_guard;
     let mut reservation;
@@ -1828,6 +1846,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 eprintln!("{}", never_started(request.lane, &label, now() - enqueued));
             }
             return Ok(130);
+        }
+        if gate_heavy {
+            idle_cores.look();
         }
         let peers = if mac { mac_waiters()? } else { Vec::new() };
         let pool = pool_probe.poll(
@@ -1974,7 +1995,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             }
             if gate_heavy && (!budgeted || heavy) {
                 let none_running = !queue.entries.iter().any(|entry| entry.started.is_some());
-                match heavy_headroom(&here, priority, budgeted) {
+                // What started a moment ago does not show in the average yet.
+                let fresh = queue
+                    .entries
+                    .iter()
+                    .any(|entry| entry.started.is_some_and(|started| at - started < 15.0));
+                let idle = if fresh { &not_measured } else { &idle_cores };
+                match heavy_headroom(&here, priority, budgeted, idle) {
                     Some(why) if why.starts_with("disk") => view.disk_short = true,
                     Some(_) if parallel_heavy && none_running && waited >= 1200.0 => {}
                     Some(_) => view.cpu_short = true,
@@ -3619,6 +3646,16 @@ mod tests {
         }
         assert!(yields_mac_lease(&xcode[0], &sim, 1600.0, Some(true)));
         assert!(!yields_mac_lease(&sim[0], &xcode, 1600.0, Some(false)));
+    }
+
+    #[test]
+    fn two_idle_cores_open_heavy_whatever_the_load() {
+        // Mac Home has 11 cores.
+        assert!(cpu_headroom(11, Some(9.0), None));
+        assert!(!cpu_headroom(11, Some(9.1), None));
+        assert!(cpu_headroom(11, Some(48.0), Some(2.4)));
+        assert!(!cpu_headroom(11, Some(48.0), Some(2.0)));
+        assert!(!cpu_headroom(11, None, None), "no measurement: closed");
     }
 
     #[test]
