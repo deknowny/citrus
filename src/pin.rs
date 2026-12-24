@@ -36,11 +36,22 @@ fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Lanes and devices belong to the machine: every project goes by the rules of the
+/// installed build. 23.12: `device run` in a checkout with an older pin took the
+/// simulator lane by that build's rules: 26 of the day's 98 kernel shadow records.
+fn of_the_machine(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.find(|arg| arg != "--json" && arg != "--text")
+        .is_some_and(|command| command == "lane" || command == "device")
+}
+
 /// Hand the command over to the pinned build unless this is it. Returns
 /// only when this process should run the command itself.
 pub fn handover() -> Result<()> {
     use std::os::unix::process::CommandExt;
     if std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty()) {
+        return Ok(());
+    }
+    if of_the_machine(std::env::args_os().skip(1)) {
         return Ok(());
     }
     let own = std::env::current_exe()?;

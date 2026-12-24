@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `citrus lane` and `citrus device` always run the installed build, also in a
+  checkout that pins another one: the lanes and devices are the machine's.
+- `citrus lane shadow` names one more known difference: `heavy` and `mac-sim`
+  have no rule between them below the merge queue, the first to look goes.
 - `citrus queue pause <reason>` holds the merge queue until `citrus queue resume`:
   `status`, `queue add` and `queue wait` start no processor then, and a running one
   leaves after its batch. A processor stopped by hand came back with the next `status`.

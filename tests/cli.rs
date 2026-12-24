@@ -7110,6 +7110,33 @@ fn a_light_entry_does_not_wait_for_a_heavy_one_queued_before_it() {
 }
 
 #[test]
+fn lanes_and_devices_stay_with_the_installed_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::new("");
+    let pin = "0123456789abcdef0123456789abcdef01234567";
+    fs::create_dir_all(project.root().join(".citrus")).unwrap();
+    fs::write(project.root().join(".citrus/pin"), format!("{pin}\n")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let fake = cache.path().join(format!("citrus-{pin}"));
+    fs::write(&fake, "#!/bin/sh\necho pinned\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let pinned = |args: &[&str]| {
+        let output = citrus_command()
+            .args(args)
+            .current_dir(project.root())
+            .env_remove("CITRUS_NO_PIN")
+            .env_remove("CITRUS_BIN")
+            .env("CITRUS_CACHE_DIR", cache.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim() == "pinned"
+    };
+    assert!(pinned(&["status"]));
+    assert!(!pinned(&["device", "--help"]));
+    assert!(!pinned(&["--json", "lane", "--help"]));
+}
+
+#[test]
 fn the_queue_processor_hands_over_to_the_build_its_base_pins() {
     // 14.12: waiters on older builds started the processor three times in a
     // night, and batches ran with an older Citrus than main pinned.
