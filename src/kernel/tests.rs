@@ -882,6 +882,46 @@ fn a_command_waits_for_the_memory_it_reserves() {
     assert!(start(0, 40, 0), "too big for the Mac: it runs alone");
 }
 
+/// A large check of the pool among a stream of small ones: each small one fits
+/// where the last ended, the large one never would.
+#[test]
+fn a_large_command_is_not_passed_forever() {
+    let mut k = kernel();
+    let small = |n: Ms| Work {
+        cores: 4,
+        ..work(&format!("small{n}"), "pool", "light", 0)
+    };
+    k.step(0, Event::Submit(small(0)));
+    k.step(1, Event::Submit(small(1)));
+    k.step(
+        2,
+        Event::Submit(Work {
+            cores: 10,
+            ..work("large", "pool", "light", 0)
+        }),
+    );
+    // A new small one every ten minutes, each runs twenty.
+    for n in 2..12 {
+        let at = (n - 1) * 10 * MINUTE;
+        k.step(at, Event::Submit(small(n)));
+        k.step(
+            at + 1,
+            Event::Finished {
+                id: format!("small{}", n - 2),
+                ok: true,
+            },
+        );
+        for task in k.tasks.values_mut() {
+            task.beat = at + 1;
+        }
+        if k.tasks["large"].running_on().is_some() {
+            assert!(at <= rules::ROOM_WAIT + 30 * MINUTE, "started at {at}");
+            return;
+        }
+    }
+    panic!("passed by small commands for two hours");
+}
+
 /// 21.12 19:00: one PyTorch command of `heavy` (3 GiB reserved) grew to 48 GiB
 /// on the 18 GiB Mac beside ordinary builds; 6 minutes later the Mac panicked.
 #[test]

@@ -1262,6 +1262,11 @@ impl Kernel {
                             *slot = (*slot).max(rank);
                         }
                     }
+                    if let Some(machine) = &blocker.short_of_room
+                        && now - task.enqueued >= rules::ROOM_WAIT
+                    {
+                        usage.keep_room(machine, task);
+                    }
                     if rules::waits_for_mac_lock(&lane, task, &blocker)
                         && let Some(host) = &task.work.host
                     {
