@@ -1920,7 +1920,9 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             }
         })
     };
-    let compile_cache = {
+    // Nobody waits for this thread: a `ps` that hangs must not hold the agent's
+    // end, and it has nothing to lose.
+    {
         let (stop, name) = (stop.clone(), machine.name.clone());
         std::thread::spawn(move || {
             let mut watch = crate::compile_cache::Watch::default();
@@ -1931,8 +1933,8 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                     std::thread::sleep(Duration::from_millis(500));
                 }
             }
-        })
-    };
+        });
+    }
     let heartbeat = {
         let (url, name) = (url.clone(), machine.name.clone());
         let (stop, draining, running) = (stop.clone(), draining.clone(), running.clone());
@@ -1976,7 +1978,6 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
     stop.store(true, Ordering::SeqCst);
     let _ = heartbeat.join();
     let _ = hygiene.join();
-    let _ = compile_cache.join();
     if let Some(governor) = governor {
         let _ = governor.join();
     }

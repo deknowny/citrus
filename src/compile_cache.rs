@@ -3,9 +3,10 @@
 //! The server lends the tokens of its own jobserver to the compilers it runs;
 //! a compiler that is killed returns none. After several cancelled runs none
 //! is left: clients wait, no compiler runs and nothing says why (Mac Home,
-//! 23.12). The server is ended; its keeper or the next client starts another,
-//! and the clients that waited compile without it
-//! (`compiling locally instead`), so no build fails.
+//! 23.12). The server is ended; its keeper or the next client starts another.
+//! A client whose compile the server had accepted goes on without it
+//! (`compiling locally instead`). One that still waited for the server to look
+//! at its compiler fails; it would have waited forever.
 
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -50,7 +51,10 @@ fn sccache(command: &str) -> Option<Vec<&str>> {
 }
 
 /// The server that runs no compiler, and the clients that have waited for it
-/// for a minute. Of several servers it cannot tell whose the clients are.
+/// for a minute. A client with a process of its own does not wait: what the
+/// server does not cache (binaries, tests, links) and what it left behind when
+/// it ended, the client compiles itself. Of several servers it cannot tell
+/// whose the clients are.
 fn stuck(processes: &[Process]) -> Option<(i64, Vec<i64>)> {
     let mut servers = processes
         .iter()
@@ -60,9 +64,11 @@ fn stuck(processes: &[Process]) -> Option<(i64, Vec<i64>)> {
     if servers.next().is_some() || crate::budget::is_stopped(&server.state) {
         return None;
     }
-    let works = processes
-        .iter()
-        .any(|process| process.parent == server.pid && !process.state.starts_with('Z'));
+    let works = |pid: i64| {
+        processes
+            .iter()
+            .any(|process| process.parent == pid && !process.state.starts_with('Z'))
+    };
     let clients: Vec<i64> = processes
         .iter()
         .filter(|process| {
@@ -70,10 +76,11 @@ fn stuck(processes: &[Process]) -> Option<(i64, Vec<i64>)> {
                 && !process.state.starts_with(['T', 't', 'Z'])
                 && sccache(&process.command)
                     .is_some_and(|words| words.first().is_some_and(|word| !word.starts_with('-')))
+                && !works(process.pid)
         })
         .map(|process| process.pid)
         .collect();
-    (!works && !clients.is_empty()).then_some((server.pid, clients))
+    (!works(server.pid) && !clients.is_empty()).then_some((server.pid, clients))
 }
 
 /// What the looks in a row had in common.
@@ -123,7 +130,7 @@ impl Watch {
         };
         let text = match crate::budget::terminate(server) {
             Ok(()) => format!(
-                "{machine}: the sccache server (pid {server}) was stuck: {waiting} compilers waited for over a minute and it ran none. Ended it; they compile without the cache, the next ones with a new server"
+                "{machine}: the sccache server (pid {server}) was stuck: {waiting} compilers waited for over a minute and it ran none. Ended it; the next ones get a new server"
             ),
             Err(error) => format!(
                 "{machine}: the sccache server (pid {server}) is stuck, {waiting} compilers wait, and it cannot be ended: {error:#}"
@@ -174,6 +181,8 @@ mod tests {
         for other in [
             // It compiles for someone: the client waits its turn.
             "55074 62247 05:06 R /rust/bin/rustc --crate-name x\n",
+            // The client compiles by itself.
+            "55074 49848 05:06 R /rust/bin/rustc --crate-name x\n",
             // Two servers: whose is the client?
             "700 1 01:00:00 S sccache\n",
         ] {
@@ -214,6 +223,15 @@ mod tests {
         let works = "55074 62247 05:06 R rustc\n";
         assert_eq!(watch.look(&seen(&[SERVER, CLIENT, works])), None);
         assert_eq!(watch.look(&stuck()), None);
+
+        // The clients of the server that was ended compile by themselves for
+        // minutes: the new, idle one stays.
+        let next = "700 1 02:00 S /opt/homebrew/bin/sccache\n";
+        let mut watch = Watch::default();
+        for _ in 0..10 {
+            let own = "55074 49848 02:00 R rustc\n";
+            assert_eq!(watch.look(&seen(&[next, CLIENT, own])), None);
+        }
 
         // Other clients each time: the server answers them.
         let mut watch = Watch::default();

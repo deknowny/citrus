@@ -1028,14 +1028,14 @@ pub fn is_stopped(state: &str) -> bool {
     state.starts_with(['T', 't'])
 }
 
-/// Ask a process to end.
+/// Ask a process to end; one that is gone has ended.
 pub fn terminate(pid: i64) -> Result<()> {
     // SAFETY: kill with a pid and a signal number; no memory is shared.
     let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let error = std::io::Error::last_os_error();
     ensure!(
-        result == 0,
-        "signal {pid}: {}",
-        std::io::Error::last_os_error()
+        result == 0 || error.raw_os_error() == Some(libc::ESRCH),
+        "signal {pid}: {error}"
     );
     Ok(())
 }
