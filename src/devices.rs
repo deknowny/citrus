@@ -412,6 +412,25 @@ pub struct Holder {
     pub cwd: String,
     #[serde(default)]
     pub state: Option<String>,
+    /// The agent session that took the lease (none: a person or a plain script).
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// The agent session this command runs in.
+fn session() -> Option<String> {
+    ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|id| !id.is_empty()))
+}
+
+/// Whether `caller` may drive the device of this lease at once. Only another known
+/// session is kept out: a lease or a caller without one is not guessed about.
+fn drives(holder: &Holder, caller: Option<&str>) -> bool {
+    match (holder.session.as_deref(), caller) {
+        (Some(owner), Some(caller)) => owner == caller,
+        _ => true,
+    }
 }
 
 fn lock_path(device: &str) -> PathBuf {
@@ -1002,6 +1021,7 @@ pub fn run(request: &RunRequest, raw: &[String]) -> Result<i32> {
             label: label.clone(),
             cwd: cwd.clone(),
             state: request.state.clone(),
+            session: session(),
         });
         leases.push(Lease {
             device,
@@ -1183,19 +1203,27 @@ pub fn release(devices: &[String]) -> Result<i32> {
     Ok(code)
 }
 
-/// Is `id` (a udid, an emulator serial, a pool device name, or `booted`) leased now?
+/// Is `id` (a udid, an emulator serial, a pool device name, or `booted`) leased now
+/// by the session that asks? The lease of another session is not: its command waits in the
+/// lane. `booted` names whatever runs, so every leased device must be the caller's.
 pub fn leased(id: &str) -> bool {
     let config = config();
     let mut devices = pool_devices(&config, &Platform::Ios);
     devices.extend(pool_devices(&config, &Platform::Android));
-    let held: Vec<String> = devices
+    let caller = session();
+    let holders: Vec<Holder> = devices.iter().filter_map(|device| holder(device)).collect();
+    if id == "booted" {
+        return !holders.is_empty() && holders.iter().all(|h| drives(h, caller.as_deref()));
+    }
+    let held: Vec<String> = holders
         .into_iter()
-        .filter(|device| holder(device).is_some())
+        .filter(|holder| drives(holder, caller.as_deref()))
+        .map(|holder| holder.device)
         .collect();
     if held.is_empty() {
         return false;
     }
-    if id == "booted" || held.iter().any(|device| device == id) {
+    if held.iter().any(|device| device == id) {
         return true;
     }
     if id.starts_with("emulator-") {
@@ -1871,6 +1899,21 @@ mod tests {
         assert_eq!(lost(), vec!["login".to_owned()]);
         std::fs::create_dir(dir.path().join(CLEAN_SNAPSHOT)).unwrap();
         assert_eq!(lost(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_the_session_of_a_lease_drives_its_device_at_once() {
+        let of = |session: Option<&str>| Holder {
+            session: session.map(str::to_owned),
+            ..Holder::default()
+        };
+        assert!(drives(&of(Some("a")), Some("a")));
+        assert!(!drives(&of(Some("a")), Some("b")));
+        // A person at the terminal, a lease written by an older Citrus.
+        assert!(drives(&of(Some("a")), None));
+        assert!(drives(&of(None), Some("b")));
+        let old = r#"{"device":"citrus-ipad-1","kind":"ipad","id":"X","pid":1,"since":1.0,"label":"l","cwd":"/"}"#;
+        assert_eq!(serde_json::from_str::<Holder>(old).unwrap().session, None);
     }
 
     #[test]
