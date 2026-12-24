@@ -2068,6 +2068,19 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     for (run, check, agent) in &overview.running {
         println!("  {run} {check} on {agent}");
     }
+    for w in &overview.waiting {
+        println!(
+            "  waiting {} {} ({}, {}m){}",
+            w.run,
+            w.check,
+            w.class,
+            (w.waited_seconds / 60.0) as i64,
+            w.why
+                .as_deref()
+                .map(|why| format!(" · {why}"))
+                .unwrap_or_default()
+        );
+    }
     for line in combine::status_lines() {
         println!("{line}");
     }
