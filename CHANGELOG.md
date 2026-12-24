@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `CITRUS_LANE_NORMAL_PRIORITY=1` (macOS, off by default): `citrus lane run` of
+  priority `owner-build` or `release` in a session that launchd runs at low
+  priority has its command started by a launchd job of normal priority. On a busy
+  Mac one process got 17% of a core in such a session and all of it in the job.
 - `citrus lane` and `citrus device` always run the installed build, also in a
   checkout that pins another one: the lanes and devices are the machine's.
 - `citrus lane shadow` names one more known difference: `heavy` and `mac-sim`
