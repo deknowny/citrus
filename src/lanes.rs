@@ -988,6 +988,17 @@ fn known_difference(
     undecided.then_some("first-to-poll")
 }
 
+/// Whether both mac-sim and mac-xcode had a command waiting: only then there
+/// was a turn to decide, and an agreement says something about the kernel.
+fn contested(peers: &[(&'static str, Entry)]) -> bool {
+    let here = host();
+    TURN_LANES.iter().all(|lane| {
+        peers
+            .iter()
+            .any(|(peer, entry)| peer == lane && entry.host == here && entry.started.is_none())
+    })
+}
+
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
 /// takes the free Mac lock, ask the kernel whom it would have given the lock
 /// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
@@ -1078,6 +1089,7 @@ fn shadow_mac_turn(
         "known": known_difference(id, kernel.as_deref(), peers, last_turn, at),
         "turn_agree": turn_agree,
         "turn_known": turn_known,
+        "contested": contested(peers),
         "kernel_turn": kernel_turn(),
         "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
         "saw": saw,
@@ -1112,6 +1124,10 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
             .filter(|line| line["turn_agree"] == serde_json::Value::Bool(agree))
             .count()
     };
+    let contested = lines
+        .iter()
+        .filter(|line| line["contested"] == true && line["turn_agree"].is_boolean())
+        .count();
     // Differences whose reason is known, by reason ([`known_difference`]).
     let known = |agree: &str, reason: &str| {
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -1130,6 +1146,8 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
             "decided_by": if kernel_turn() { "kernel" } else { "lanes" },
             "agree": turn(true),
             "differ": turn(false),
+            // Turns both lanes waited for (written since 24.12).
+            "contested": contested,
             "known": turn_known,
             "unexplained": turn(false) - turn_known.values().sum::<usize>(),
         },
@@ -4461,6 +4479,19 @@ mod tests {
             }
         }
         assert!(decided > 300, "{decided}");
+    }
+
+    #[test]
+    fn a_turn_is_contested_when_both_lanes_wait() {
+        let here = |id: &str, started: bool| Entry {
+            host: host(),
+            ..entry(id, 0, 1.0, started)
+        };
+        let sim = ("mac-sim", here("sim", false));
+        assert!(!contested(std::slice::from_ref(&sim)));
+        assert!(!contested(&[sim.clone(), ("heavy", here("h", false))]));
+        assert!(!contested(&[sim.clone(), ("mac-xcode", here("x", true))]));
+        assert!(contested(&[sim, ("mac-xcode", here("x", false))]));
     }
 
     #[test]
