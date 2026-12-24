@@ -870,7 +870,11 @@ fn shadow_batch(context: &Context, queued: &[QueueEntry], base: &str, batch: &[Q
         .iter()
         .map(|entry| (entry.id.clone(), crate::lanes::MERGE_QUEUE))
         .collect();
-    let mut kernel = crate::kernel::asks::batch(&ids, batch_size());
+    let Some(mut kernel) =
+        crate::shadow::guarded(|| crate::kernel::asks::batch(&ids, batch_size()))
+    else {
+        return;
+    };
     let mut did: Vec<String> = batch.iter().map(|entry| entry.id.clone()).collect();
     // One run checks them all: the order inside a batch is not a decision.
     kernel.sort();

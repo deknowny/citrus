@@ -536,6 +536,14 @@ impl Overload {
     }
 }
 
+/// Whether a device with this note waits only for a running Xcode build. That
+/// build holds the Mac lock, so the device is next for the lock like any other
+/// waiter of a Mac lane; behind a release or a load it is not.
+pub fn waits_for_build(note: &str) -> bool {
+    note.strip_prefix(DEVICE_WAIT)
+        .is_some_and(|why| !why.starts_with("release ") && !why.starts_with("load "))
+}
+
 /// Why a simulator or an emulator does not boot now: a release, an Xcode
 /// build, another heavy command, or the load.
 pub fn device_wait(

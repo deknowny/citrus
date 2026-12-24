@@ -854,6 +854,9 @@ const MAC_TURN_WAIT: f64 = 900.0;
 /// `had_last_turn`: Some(true) when the current lane took the last Mac turn,
 /// Some(false) when the other lane did, None when unknown. Both heads must
 /// reach the same answer, or each yields to the other and neither starts.
+///
+/// A peer its own lane passes over (a booking, a device behind a release or a
+/// load) is no head of that lane.
 fn yields_mac_lease<'a>(
     current: &Entry,
     peers: impl IntoIterator<Item = &'a Entry>,
@@ -862,7 +865,7 @@ fn yields_mac_lease<'a>(
 ) -> bool {
     let Some(peer) = peers
         .into_iter()
-        .filter(|entry| entry.started.is_none())
+        .filter(|entry| entry.started.is_none() && !passed_over(entry))
         .min_by(|left, right| {
             right
                 .priority
@@ -873,7 +876,8 @@ fn yields_mac_lease<'a>(
     else {
         return false;
     };
-    if peer.note.starts_with("waiting for ") || peer.note.starts_with("delivery queue unavailable")
+    if (peer.note.starts_with("waiting for ") && !device_waits(peer))
+        || peer.note.starts_with("delivery queue unavailable")
     {
         return false;
     }
@@ -891,6 +895,13 @@ fn yields_mac_lease<'a>(
             .total_cmp(&current.enqueued)
             .then(peer.id.cmp(&current.id))
             .is_lt()
+}
+
+/// A waiter that cannot take the Mac lock when it frees: it waits for a booking
+/// to end, or its device waits for a release or for the load to fall.
+fn passed_over(entry: &Entry) -> bool {
+    entry.note.starts_with(crate::booking::NOTE)
+        || (device_waits(entry) && !crate::sched::waits_for_build(&entry.note))
 }
 
 /// The two lanes whose turn on the Mac the kernel can decide.
@@ -1142,7 +1153,11 @@ fn shadow_disk(cwd: &Path, lane: &str, class: &str, priority: i32, go: bool) {
         .unwrap_or(0);
     let mut machine = crate::kernel::asks::bare_machine(&host());
     machine.disk_free_gib = free >> 30;
-    let refused = crate::kernel::asks::disk(&machine, lane, class, priority);
+    let Some(refused) =
+        crate::shadow::guarded(|| crate::kernel::asks::disk(&machine, lane, class, priority))
+    else {
+        return;
+    };
     let word = |go: bool| serde_json::json!(if go { "start" } else { "wait" });
     crate::shadow::record(
         "disk",
@@ -2549,6 +2564,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 *lane == "mac-xcode"
                     && entry.priority > priority
                     && !skip_release(lane, entry)
+                    && !passed_over(entry)
                     && !entry.note.starts_with("waiting for ")
                     && !entry.note.starts_with("delivery queue unavailable")
             });
@@ -2804,8 +2820,19 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         // legacy lock) stops this waiter: waiting for disk, memory or a
         // release, it lets the pool and the release go (13.12: a merge-queue
         // build waiting for disk held it 20 minutes).
-        if !matches!(&gate, crate::sched::Gate::Wait(why)
-            if why == "Mac build or simulator active" || why == LEGACY_WAIT)
+        // A device that waits for an Xcode build waits for the same lock.
+        let after_build = first
+            && needs_mac_lease
+            && !view.release_waiting_elsewhere
+            && view.backlog.is_none()
+            && (request.exclusive || priority >= OWNER_BUILD || waited >= 1200.0)
+            && matches!(&gate, crate::sched::Gate::Wait(why) if crate::sched::waits_for_build(why));
+        if after_build && lease_turn.is_none() {
+            lease_turn = take_lease_turn();
+        }
+        if !after_build
+            && !matches!(&gate, crate::sched::Gate::Wait(why)
+                if why == "Mac build or simulator active" || why == LEGACY_WAIT)
         {
             drop(lease_turn.take());
         }
@@ -3540,13 +3567,17 @@ fn build_outside(command: &str) -> Option<String> {
     calls(command).iter().find_map(|call| {
         let base = call.base();
         let rest: Vec<&str> = call.words.iter().skip(1).map(String::as_str).collect();
-        let verb = rest
-            .iter()
-            .find(|word| !word.starts_with(['-', '+']))
-            .copied()
-            .unwrap_or("");
+        let gradle = matches!(base, "gradlew" | "gradle");
+        let verb = if gradle {
+            gradle_work(&rest)
+        } else {
+            rest.iter()
+                .find(|word| !word.starts_with(['-', '+']))
+                .copied()
+        }
+        .unwrap_or("");
         let heavy = match base {
-            "gradlew" | "gradle" => !verb.is_empty() && !matches!(verb, "help" | "tasks"),
+            "gradlew" | "gradle" => !verb.is_empty(),
             "ninja" => {
                 let asks = |word: &&str| matches!(*word, "--version" | "-h" | "--help" | "-t");
                 !rest.iter().any(asks)
@@ -3576,6 +3607,43 @@ fn build_outside(command: &str) -> Option<String> {
         };
         heavy.then(|| format!("{base} {verb}").trim_end().to_owned())
     })
+}
+
+/// The first task of a Gradle call that does work: not a value of an option,
+/// not a report about the project.
+fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match *word {
+            "-p" | "--project-dir" | "-b" | "--build-file" | "-c" | "--settings-file" | "-g"
+            | "--gradle-user-home" | "-I" | "--init-script" | "-x" | "--exclude-task"
+            | "--console" | "--warning-mode" | "--max-workers" | "--priority" | "--task"
+            | "--group" | "--configuration" | "--dependency" => {
+                words.next();
+            }
+            "-v" | "--version" | "-h" | "-?" | "--help" | "--stop" | "--status" => return None,
+            // A redirection ends the arguments.
+            word if word.contains(['<', '>']) => return None,
+            word if word.starts_with('-') => {}
+            word => {
+                let task = word.rsplit(':').next().unwrap_or(word);
+                if !matches!(
+                    task,
+                    "help"
+                        | "tasks"
+                        | "projects"
+                        | "properties"
+                        | "dependencies"
+                        | "dependencyInsight"
+                        | "buildEnvironment"
+                        | "javaToolchains"
+                ) {
+                    return Some(word);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A command in command position of a shell line.
@@ -3630,6 +3698,14 @@ fn calls(command: &str) -> Vec<Call> {
                 continue;
             }
             match base {
+                // `command -v ninja` asks where it is.
+                "command"
+                    if words
+                        .get(index + 1)
+                        .is_some_and(|word| matches!(word.as_str(), "-v" | "-V")) =>
+                {
+                    index = words.len();
+                }
                 "env" | "exec" | "time" | "nice" | "nohup" | "caffeinate" | "command" | "sudo" => {
                     index += 1;
                     while words.get(index).is_some_and(|word| word.starts_with('-')) {
@@ -4705,6 +4781,52 @@ mod tests {
     }
 
     #[test]
+    fn a_booked_waiter_is_no_head_of_its_lane() {
+        // Both lanes are booked; an owner's build outside the booking waits in
+        // mac-xcode. The booking's own check in mac-sim must not yield to it.
+        let booked = || Entry {
+            note: format!("{} until 23:50: calls (b-1)", crate::booking::NOTE),
+            ..entry("outsider", OWNER_BUILD, 0.0, false)
+        };
+        let own = entry("calls", 0, 1000.0, false);
+        assert!(!yields_mac_lease(&own, &[booked()], 2000.0, None));
+        // It does not hide the one behind it that is ready.
+        let ready = entry("release", RELEASE, 1500.0, false);
+        assert!(yields_mac_lease(&own, &[booked(), ready], 2000.0, None));
+    }
+
+    #[test]
+    fn a_device_behind_a_build_keeps_its_turn_for_the_mac() {
+        // 24.12: with the wait of a device for every command of mac-sim, one
+        // Xcode build after another passed a simulator that waited longer.
+        let at = 100.0 + MAC_TURN_WAIT + 1.0;
+        let next_build = entry("next", 0, 0.0, false);
+        let sim = |release, build, load| Entry {
+            note: crate::sched::device_wait(release, build, load).unwrap(),
+            ..entry("shots", 0, 100.0, false)
+        };
+        let behind_build = sim(None, Some("app in mac-xcode"), None);
+        assert!(yields_mac_lease(
+            &next_build,
+            &[behind_build.clone()],
+            at,
+            Some(true)
+        ));
+        for elsewhere in [
+            sim(Some("garvis"), Some("app in mac-xcode"), None),
+            sim(None, None, Some(84.0)),
+        ] {
+            assert!(!yields_mac_lease(&next_build, &[elsewhere], at, Some(true)));
+        }
+        // The kernel's shadow reads the note the same way.
+        let peers = [("mac-xcode", next_build), ("mac-sim", behind_build)];
+        assert_eq!(
+            kernel_pair_turn("next", &peers, Some("mac-xcode"), at).as_deref(),
+            Some("shots")
+        );
+    }
+
+    #[test]
     fn mac_lanes_alternate_when_the_other_waited_fifteen_minutes() {
         // An Xcode build chain enqueued first keeps the lease by age alone.
         let xcode = [entry("appstore-build", 0, 0.0, false)];
@@ -5272,6 +5394,12 @@ mod tests {
                 "gradlew :app:test",
             ),
             ("gradle build", "gradle build"),
+            (
+                "./gradlew -p android assembleRelease",
+                "gradlew assembleRelease",
+            ),
+            ("./gradlew tasks assembleDebug", "gradlew assembleDebug"),
+            ("command ninja -C out", "ninja out"),
             ("~/.cargo/bin/cargo +1.98 test -p x", "cargo test"),
             (
                 "PATH=/usr/bin:$HOME/.cargo/bin cargo clippy",
@@ -5291,6 +5419,11 @@ mod tests {
             "./gradlew --version",
             "./gradlew --stop",
             "./gradlew tasks",
+            "./gradlew -p android tasks",
+            "./gradlew -q :app:dependencies --configuration releaseRuntimeClasspath",
+            "./gradlew tasks --group build > tasks.txt 2>&1 | head",
+            "command -v ninja",
+            "command -v gradle ninja",
             "~/.cargo/bin/cargo fmt --all --check",
             "ninja --version",
             "cmake -S . -B out",

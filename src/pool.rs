@@ -2926,6 +2926,7 @@ const JOB_CLASS: &str = "case when r.image is not null or 'docker'=any(j.require
 const CLAIM_FITS: &str = "((case when r.image is null then j.requires <@ $1::text[]
     else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)
     and not exists (select 1 from citrus.holds h where h.until > now()
+        and not ('borrowed' = any($1::text[]))
         and j.check_name like any(h.checks) and r.priority < 50
         and not (r.id like any(h.keep) or r.ref_name like any(h.keep))
         and (select count(*) from citrus.jobs b join citrus.agents a on a.name = b.agent
@@ -3301,7 +3302,9 @@ fn shadow_claim(
         })
         .collect();
     let here = crate::kernel::asks::bare_machine(&machine.name);
-    let kernel = crate::kernel::asks::claim(&here, &queued);
+    let Some(kernel) = crate::shadow::guarded(|| crate::kernel::asks::claim(&here, &queued)) else {
+        return Ok(());
+    };
     let ahead: Vec<_> = queued
         .iter()
         .filter(|check| Some(&check.run) == kernel.as_ref() || check.run == run.id)

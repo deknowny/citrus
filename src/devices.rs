@@ -669,7 +669,10 @@ fn shadow_device(kind: &str, offered: &[String], taken: &str) {
         .filter(|device| *device != taken && holder(device).is_some())
         .cloned()
         .collect();
-    let kernel = crate::kernel::asks::device(kind, offered, &held);
+    let Some(kernel) = crate::shadow::guarded(|| crate::kernel::asks::device(kind, offered, &held))
+    else {
+        return;
+    };
     crate::shadow::record(
         "device",
         &serde_json::json!(taken),
