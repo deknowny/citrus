@@ -918,7 +918,7 @@ enum DeviceAction {
     /// Shut down booted pool devices nobody leases; drop states over the cap (LRU),
     /// except those in ~/.config/citrus/protected-paths (no list: none are dropped).
     Gc,
-    /// Exit 0 when ID (udid, serial, device name or `booted`) is leased now (the xcrun shim asks).
+    /// Exit 0 when ID (udid, serial, device name or `booted`) is leased now by this session (the xcrun shim asks).
     #[command(hide = true)]
     Leased { id: String },
 }
