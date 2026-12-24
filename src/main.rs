@@ -1748,7 +1748,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             Ok(0)
         }
         LaneAction::Status { days } => {
-            let states = lanes::states();
+            let mut states = lanes::states();
+            lanes::explain(&mut states);
             let bookings = booking::open()?;
             let times = lanes::times(manifest::now() as f64 - days * 86400.0);
             if json {

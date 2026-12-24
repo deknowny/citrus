@@ -7624,6 +7624,77 @@ fn a_booked_lane_runs_only_its_task() {
     assert!(file("other").exists());
 }
 
+/// 24.12: a command queued before the limit was raised kept waiting under the
+/// old one, and `lane status` did not say for what.
+#[test]
+fn a_raised_lane_limit_lets_in_a_command_that_already_waits() {
+    let lanes = tempfile::tempdir().unwrap();
+    let limit = |capacity: usize| {
+        fs::write(
+            lanes.path().join("policy.json"),
+            serde_json::json!({"places-test": {"name": "places-test", "capacity": capacity}})
+                .to_string(),
+        )
+        .unwrap();
+    };
+    limit(1);
+    let command = |args: &[&str]| {
+        let mut command = citrus_command();
+        command
+            .current_dir(lanes.path())
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .args(["lane"])
+            .args(args);
+        command
+    };
+    let lane = || {
+        let output = command(&["status", "--json"]).output().unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let lanes = status["lanes"].as_array().unwrap().clone();
+        lanes
+            .into_iter()
+            .find(|lane| lane["lane"] == "places-test")
+            .unwrap_or_default()
+    };
+    let until = |what: &str, ready: &dyn Fn(&Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = lane();
+            if ready(&state) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {state}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let open = lanes.path().join("open");
+    let hold = "while [ ! -e \"$1\" ]; do sleep 0.05; done";
+    let start = |label: &str| {
+        command(&["run", "places-test", "--label", label, "--"])
+            .args(["sh", "-c", hold, "sh"])
+            .arg(&open)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start("first");
+    until("first never ran", &|lane| {
+        lane["running"][0]["label"] == "first"
+    });
+    let mut second = start("second");
+    until("the wait has no reason", &|lane| {
+        lane["waiting"][0]["note"] == "1 of 1 places taken: first"
+    });
+    limit(2);
+    until("second kept the old limit", &|lane| {
+        lane["running"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 2)
+    });
+    fs::write(&open, "").unwrap();
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+}
+
 #[test]
 fn queue_preflight_runs_between_a_waiting_release_and_agent_check() {
     let project = Project::hrs(
