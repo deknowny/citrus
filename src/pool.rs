@@ -2402,8 +2402,7 @@ fn busiest(listing: &str) -> String {
         .join(", ")
 }
 
-/// Tell the machine's keeper: the program `~/.config/citrus/on-overload` gets
-/// the text on stdin. Without it the agent's log has it alone.
+/// Without `~/.config/citrus/on-overload` the agent's log has it alone.
 fn tell_overload(machine: &str) {
     let listing = Command::new("/bin/ps")
         .args(["-Aceo", "pid=,pcpu=,comm=", "-r"])
@@ -2418,18 +2417,23 @@ fn tell_overload(machine: &str) {
         busiest(&listing)
     );
     eprintln!("citrus agent {text}");
+    tell_keeper("on-overload", &text);
+}
+
+/// Tell the machine's keeper: the program `~/.config/citrus/<name>` gets the text on stdin.
+pub(crate) fn tell_keeper(name: &str, text: &str) {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    let program = Path::new(&home).join(".config/citrus/on-overload");
+    let program = Path::new(&home).join(".config/citrus").join(name);
     if program.is_file()
         && let Err(error) = crate::budget::run_command(
             &[program.to_string_lossy().into_owned()],
-            Some(&text),
+            Some(text),
             Duration::from_secs(60),
         )
     {
-        eprintln!("citrus agent {machine}: {}: {error:#}", program.display());
+        eprintln!("citrus: {}: {error:#}", program.display());
     }
 }
 

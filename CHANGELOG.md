@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `citrus lane` and `citrus device` always run the installed build, also in a
+  checkout that pins another one: the lanes and devices are the machine's.
+- `citrus lane shadow` names one more known difference: `heavy` and `mac-sim`
+  have no rule between them below the merge queue, the first to look goes.
+- `citrus queue pause <reason>` holds the merge queue until `citrus queue resume`:
+  `status`, `queue add` and `queue wait` start no processor then, and a running one
+  leaves after its batch. A processor stopped by hand came back with the next `status`.
+- A red target branch stops its PR queue instead of throwing PRs out. A check that is
+  red on merged PRs runs on the target alone before the batch is halved. Red there
+  too: the PRs wait unblamed, `~/.config/citrus/on-red-base` gets the checks and the
+  commit once, and an entry added with `--solo` (the fix) is checked first.
 - `citrus work defer` past today needs `--because` (apple, google, bank,
   platform-limit, owner-answer, client-answer, external): a task is put off only
   for a reason outside us. Our own queue or load is refused.

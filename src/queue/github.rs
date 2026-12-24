@@ -431,6 +431,9 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
         let meanwhile = Side::beside(context, base, &own, round);
         let outcome = check(context, meanwhile, &tree, &saved, &[], &own, None)?;
         if outcome.state != "passed" {
+            if super::red::stops(context, base, &tip, &own, &outcome.failed)? {
+                return Ok(Together::Done);
+            }
             log(&format!(
                 "PR batch run {} {}: halving",
                 outcome.run, outcome.state
@@ -732,6 +735,9 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
         };
         context.store.queue_set(&entry.id, "run", &outcome.run)?;
         if outcome.state != "passed" {
+            if super::red::stops(context, base, tip, entries, &outcome.failed)? {
+                return Ok(());
+            }
             github.status(
                 &entry.commit,
                 CHECK_CONTEXT,

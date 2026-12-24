@@ -7110,6 +7110,33 @@ fn a_light_entry_does_not_wait_for_a_heavy_one_queued_before_it() {
 }
 
 #[test]
+fn lanes_and_devices_stay_with_the_installed_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::new("");
+    let pin = "0123456789abcdef0123456789abcdef01234567";
+    fs::create_dir_all(project.root().join(".citrus")).unwrap();
+    fs::write(project.root().join(".citrus/pin"), format!("{pin}\n")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let fake = cache.path().join(format!("citrus-{pin}"));
+    fs::write(&fake, "#!/bin/sh\necho pinned\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let pinned = |args: &[&str]| {
+        let output = citrus_command()
+            .args(args)
+            .current_dir(project.root())
+            .env_remove("CITRUS_NO_PIN")
+            .env_remove("CITRUS_BIN")
+            .env("CITRUS_CACHE_DIR", cache.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim() == "pinned"
+    };
+    assert!(pinned(&["status"]));
+    assert!(!pinned(&["device", "--help"]));
+    assert!(!pinned(&["--json", "lane", "--help"]));
+}
+
+#[test]
 fn the_queue_processor_hands_over_to_the_build_its_base_pins() {
     // 14.12: waiters on older builds started the processor three times in a
     // night, and batches ran with an older Citrus than main pinned.
@@ -7855,6 +7882,46 @@ fn a_second_queue_processor_leaves_before_it_compiles_the_configuration() {
     assert_eq!(work(), Some(0));
     drop(lock);
     assert_ne!(work(), Some(0));
+}
+
+#[test]
+fn a_paused_queue_starts_no_processor_until_it_is_resumed() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let tree = branch_with(&project, "paused", "src/paused.txt", "a\n");
+    let at = |args: &[&str]| citrus_at(&tree, queue_dir.path(), args);
+    let (paused, code) = at(&["queue", "pause", "calls", "are", "tested"]);
+    assert_eq!(code, 0, "{paused}");
+    assert_eq!(paused["paused"], "calls are tested");
+
+    let (added, code) = at(&["queue", "add"]);
+    assert_eq!(code, 0, "{added}");
+    let id = added["queue"]["id"].as_str().unwrap().to_owned();
+    // Each of these started one before.
+    assert_eq!(at(&["status"]).0["queue"]["paused"], "calls are tested");
+    let work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(&tree)
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .output()
+        .unwrap();
+    assert!(work.status.success());
+    let said = String::from_utf8_lossy(&work.stdout).into_owned();
+    assert!(
+        said.contains("the queue is paused: calls are tested"),
+        "{said}"
+    );
+    let (list, _) = at(&["queue"]);
+    assert_eq!(list["processing"], false, "{list}");
+    assert_eq!(list["queue"][0]["state"], "queued", "{list}");
+    assert!(!queue_dir.path().join("queue.log").exists());
+
+    let (resumed, code) = at(&["queue", "resume"]);
+    assert_eq!(code, 0, "{resumed}");
+    assert!(resumed["paused"].is_null(), "{resumed}");
+    let landed = at(&["queue", "wait", &id]).0;
+    assert_eq!(landed["queue"]["state"], "merged", "{landed}");
 }
 
 #[test]
@@ -9361,6 +9428,101 @@ fn main() -> Result<(), String> {
     assert!(note.starts_with("merged through"), "{note}");
     assert_eq!(same[1]["state"], "conflict", "{}", same[1]);
     assert_eq!(same[1]["run"], "", "{}", same[1]);
+}
+
+/// 23.12: main itself was red, and every batch was halved down to branches that broke nothing.
+#[test]
+fn a_red_base_stops_the_queue_until_its_fix_lands_first() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    let check = ci::check("check")?;
+    ci::paths(check, vec!["src/**".to_string()])?;
+    ci::command(check, "sh -c '! grep -q red src/state.txt'")?;
+    Ok(())
+}
+"#,
+    );
+    fs::create_dir_all(project.root().join("src")).unwrap();
+    fs::write(project.root().join("src/state.txt"), "red\n").unwrap();
+    project.git(&["add", "src/state.txt"]);
+    project.git(&["commit", "-q", "-m", "break main"]);
+    let origin = with_origin(&project);
+    let (github, mut env) = fake_github(&origin);
+    // The keeper's program, in a home of its own.
+    let home = tempfile::tempdir().unwrap();
+    let told = home.path().join("told");
+    let program = home.path().join(".config/citrus/on-red-base");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(
+        &program,
+        format!("#!/bin/sh\ncat >> '{0}'; echo >> '{0}'\n", told.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    env.push(("HOME", home.path().display().to_string()));
+    for (name, value) in [("NAME", "t"), ("EMAIL", "t@t")] {
+        for who in ["AUTHOR", "COMMITTER"] {
+            let key: &'static str = format!("GIT_{who}_{name}").leak();
+            env.push((key, value.to_owned()));
+        }
+    }
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let queue_dir = tempfile::tempdir().unwrap();
+    for (number, path, text) in [
+        (1, "src/one.txt", "x\n"),
+        (2, "src/two.txt", "x\n"),
+        (3, "src/state.txt", "green\n"),
+    ] {
+        let tree = branch_with(&project, &format!("pr-{number}"), path, text);
+        let pushed = Command::new("git")
+            .args(["push", "-q", origin.to_str().unwrap()])
+            .arg(format!("HEAD:refs/pull/{number}/head"))
+            .current_dir(&tree)
+            .status()
+            .unwrap();
+        assert!(pushed.success());
+    }
+    project.git(&["remote", "set-url", "origin", &github_url(&github)]);
+    let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
+    let add = |args: &[&str]| -> String {
+        let (added, code) = at(&[&["queue", "add", "--pr"][..], args].concat());
+        assert_eq!(code, 0, "{added}");
+        added["queue"]["id"].as_str().unwrap().to_owned()
+    };
+
+    let innocent = [add(&["1"]), add(&["2"])];
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !told.is_file() {
+        assert!(Instant::now() < deadline, "{}", at(&["queue"]).0);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let fix = add(&["3", "--solo"]);
+    assert_eq!(
+        at(&["queue", "wait", &fix]).0["queue"]["state"],
+        "merged",
+        "the fix lands on a red base"
+    );
+    for id in &innocent {
+        let entry = at(&["queue", "wait", id]).0["queue"].clone();
+        assert_eq!(entry["state"], "merged", "{entry}");
+    }
+    let merges = Command::new("git")
+        .args(["log", "--first-parent", "--reverse", "--format=%s", "main"])
+        .current_dir(&origin)
+        .output()
+        .unwrap();
+    let merges = String::from_utf8_lossy(&merges.stdout).into_owned();
+    let merges: Vec<&str> = merges
+        .lines()
+        .filter(|line| line.starts_with("PR "))
+        .collect();
+    assert_eq!(merges.first(), Some(&"PR 3"), "{merges:?}");
+    assert_eq!(merges.len(), 3, "{merges:?}");
+    let told = fs::read_to_string(&told).unwrap();
+    assert_eq!(told.matches("main is red at").count(), 1, "{told}");
+    assert!(told.contains("break main: check."), "{told}");
 }
 
 /// 23.12: GitHub still named the main from before the previous merge as the PR's base, so the

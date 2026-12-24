@@ -979,7 +979,11 @@ fn known_difference(
     let undecided = if TURN_LANES.contains(lane) && TURN_LANES.contains(pick_lane) {
         !yields(lane, entry, pick_lane) && !yields(pick_lane, pick, lane)
     } else {
+        // Between `heavy` and another Mac lane only this holds a waiter back: merge and
+        // release work elsewhere, and for `heavy` a more urgent mac-xcode. An owner's
+        // simulator run and an old check race for the lock (23.12 22:09).
         entry.priority == pick.priority
+            || pick.priority < MERGE_QUEUE && (*lane, *pick_lane) != ("heavy", "mac-xcode")
     };
     undecided.then_some("first-to-poll")
 }
@@ -4470,8 +4474,32 @@ mod tests {
         };
         assert_eq!(known(1800.0, 0), Some("heavy-lock-wait"));
         assert_eq!(known(1799.0, 0), Some("first-to-poll"));
-        // The kernel naming it before an owner build has no known reason.
-        assert_eq!(known(1800.0, OWNER_BUILD), None);
+        // The lanes let an owner build and an old check race.
+        assert_eq!(known(1800.0, OWNER_BUILD), Some("first-to-poll"));
+    }
+
+    #[test]
+    fn a_race_of_heavy_with_another_mac_lane_is_a_known_difference() {
+        let known = |started: &'static str, lane: &'static str, priority| {
+            let peers = [
+                (started, entry("started", 0, 1000.0, false)),
+                (lane, entry("pick", priority, 9000.0, false)),
+            ];
+            known_difference("started", Some("pick"), &peers, None, 10_000.0)
+        };
+        // 23.12 22:09: an old check started before the owner's simulator run.
+        assert_eq!(
+            known("heavy", "mac-sim", OWNER_BUILD),
+            Some("first-to-poll")
+        );
+        assert_eq!(
+            known("mac-xcode", "heavy", OWNER_BUILD),
+            Some("first-to-poll")
+        );
+        // Here the lanes have a rule, and a difference is one.
+        assert_eq!(known("heavy", "mac-xcode", OWNER_BUILD), None);
+        assert_eq!(known("heavy", "mac-sim", MERGE_QUEUE), None);
+        assert_eq!(known("mac-xcode", "heavy", RELEASE), None);
     }
 
     #[test]

@@ -29,6 +29,8 @@ use crate::manifest::now;
 use crate::state::QueueEntry;
 
 mod github;
+pub mod pause;
+mod red;
 mod side;
 
 /// Branches merged into one batch at most.
@@ -212,6 +214,10 @@ static CLAIMED: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None)
 /// processor runs. Compiling takes a busy Mac up to a minute, and every waiter
 /// that saw no lock meanwhile started one more (23.12: 38 at once).
 pub fn claim(repo: &crate::repo::Repo) -> Result<bool> {
+    if let Some(reason) = pause::reason(&repo.state_dir()) {
+        log(&format!("the queue is paused: {reason}"));
+        return Ok(false);
+    }
     let lock = try_lock(&repo.state_dir().join("queue.lock"))?;
     let claimed = lock.is_some();
     *CLAIMED
@@ -244,9 +250,15 @@ pub fn processing(context: &Context) -> bool {
     matches!(try_lock(&lock_path(context)), Ok(None))
 }
 
-/// Start a processor unless one runs; it leaves when nothing is left to do.
+/// Why the queue is paused (`citrus queue pause`).
+pub fn paused(context: &Context) -> Option<String> {
+    pause::reason(&context.repo.state_dir())
+}
+
+/// Start a processor unless one runs or the queue is paused; it leaves when nothing is left
+/// to do.
 pub fn ensure_processor(context: &Context) -> Result<()> {
-    if processing(context) {
+    if paused(context).is_some() || processing(context) {
         return Ok(());
     }
     let log = dir(context).join("queue.log");
@@ -572,7 +584,10 @@ pub fn wait(context: &Context, id: &str, releases: bool) -> Result<QueueEntry> {
         if done {
             return Ok(entry);
         }
-        let line = format!("{} {}", entry.state, entry.note);
+        let mut line = format!("{} {}", entry.state, entry.note);
+        if let Some(reason) = paused(context) {
+            line.push_str(&format!(" (the queue is paused: {reason})"));
+        }
         if line != last_note {
             eprintln!("citrus: {id} {line}");
             last_note = line;
@@ -689,8 +704,17 @@ pub fn work(context: &Context) -> Result<()> {
     }
     loop {
         let releasing = advance_releases(context)?;
-        let queued = context.store.queue_in(&["queued"])?;
+        // Paused: no next batch. What was merged is still followed to its release.
+        let waiting = match paused(context) {
+            Some(_) => Vec::new(),
+            None => context.store.queue_in(&["queued"])?,
+        };
+        let queued = red::may_go(context, &waiting)?;
         let Some((base, batch)) = pick_batch(context, &queued) else {
+            if !waiting.is_empty() {
+                red::wait();
+                continue;
+            }
             if releasing {
                 std::thread::sleep(Duration::from_secs(15));
                 continue;
@@ -1582,6 +1606,7 @@ fn check(
         if let Meanwhile::Next(base) = meanwhile
             && !next_started
             && !timed_out
+            && paused(context).is_none()
         {
             next_started = match check_next(context, base, &batch.head, tree) {
                 Ok(started) => started,

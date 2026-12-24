@@ -1092,6 +1092,14 @@ enum QueueAction {
     },
     /// Take a waiting entry (default: this worktree's) out of the queue.
     Cancel { entry: Option<String> },
+    /// Start no more batches until `resume`, whoever asks; the running one ends.
+    Pause {
+        /// Why, for those who wait.
+        #[arg(required = true)]
+        reason: Vec<String>,
+    },
+    /// Let a paused queue go on.
+    Resume,
     /// The queue processor (started by `queue add`).
     #[command(hide = true)]
     Work,
@@ -2455,6 +2463,8 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         command,
         Some(Command::Release {
             action: Some(ReleaseAction::History { .. }),
+        }) | Some(Command::Queue {
+            action: Some(QueueAction::Pause { .. } | QueueAction::Resume),
         })
     ) || json
         && matches!(
@@ -3218,6 +3228,7 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
             "pool_locks": pool_locks,
             "queue": {
                 "entries": queued, "mine": own_entry, "processing": queue::processing(context),
+                "paused": queue::paused(context),
                 "oldest_wait_seconds": oldest.map(|(_, seconds)| seconds),
                 "oldest_entry_id": oldest.map(|(entry, _)| &entry.id),
             },
@@ -3313,11 +3324,7 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
         println!(
             "merge queue ({} waiting or checked, processor {}):",
             queued.len(),
-            if queue::processing(context) {
-                "working"
-            } else {
-                "idle"
-            }
+            processor_text(context)
         );
         if let Some((entry, seconds)) = oldest {
             println!(
@@ -4181,6 +4188,32 @@ fn queue_exit_code(entry: &state::QueueEntry) -> i32 {
     }
 }
 
+/// The processor in a word; paused, also why.
+fn processor_text(context: &Context) -> String {
+    let working = if queue::processing(context) {
+        "working"
+    } else {
+        "idle"
+    };
+    match queue::paused(context) {
+        Some(reason) => format!("{working}, paused: {reason}"),
+        None => working.to_owned(),
+    }
+}
+
+fn print_queue_state(context: &Context, json: bool) -> Result<i32> {
+    if json {
+        let value = json!({
+            "schema": SCHEMA, "processing": queue::processing(context),
+            "paused": queue::paused(context),
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("queue · processor {}", processor_text(context));
+    }
+    Ok(0)
+}
+
 fn queue_command(
     context: &mut Context,
     action: Option<QueueAction>,
@@ -4335,18 +4368,15 @@ fn queue_command(
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
-                        "schema": SCHEMA, "processing": processing, "queue": entries,
+                        "schema": SCHEMA, "processing": processing, "paused": queue::paused(context),
+                        "queue": entries,
                         "oldest_wait_seconds": oldest.map(|(_, seconds)| seconds),
                         "oldest_entry_id": oldest.map(|(entry, _)| &entry.id),
                     }))?
                 );
                 return Ok(0);
             }
-            println!(
-                "queue · {} · processor {}",
-                base,
-                if processing { "working" } else { "idle" }
-            );
+            println!("queue · {} · processor {}", base, processor_text(context));
             for entry in &entries {
                 println!(
                     "  {}{}",
@@ -4389,6 +4419,17 @@ fn queue_command(
             queue::publish_pr_status(context, &entry);
             emit_queue(&entry, Vec::new(), json)?;
             Ok(0)
+        }
+        QueueAction::Pause { reason } => {
+            queue::pause::set(&context.repo.state_dir(), &reason.join(" "))?;
+            print_queue_state(context, json)
+        }
+        QueueAction::Resume => {
+            queue::pause::clear(&context.repo.state_dir())?;
+            if !context.store.queue_in(queue::READY_STATES)?.is_empty() {
+                queue::ensure_processor(context)?;
+            }
+            print_queue_state(context, json)
         }
         QueueAction::Work => {
             queue::work(context)?;
