@@ -4547,14 +4547,10 @@ fn queue_command(
         }
         QueueAction::Cancel { entry } => {
             let entry = entry_of(context, entry)?;
-            if !context.store.queue_move(
-                &entry.id,
-                &["queued"],
-                "cancelled",
-                "cancelled by its owner",
-            )? {
+            if !queue::cancel(context, &entry.id)? {
+                let entry = entry_of(context, Some(entry.id))?;
                 anyhow::bail!(
-                    "{} is {}: only a waiting entry leaves the queue",
+                    "{} is {}: only a waiting entry leaves the queue, or one whose processor stopped",
                     entry.id,
                     entry.state
                 );

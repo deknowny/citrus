@@ -255,6 +255,43 @@ pub fn paused(context: &Context) -> Option<String> {
     pause::reason(&context.repo.state_dir())
 }
 
+/// Take an entry out of the queue. A processor lands what it checks, so an entry being
+/// checked leaves only when none runs: one stopped in a paused queue leaves its batch
+/// `checking`, and until `resume` nobody puts it back (24.12). False: it does not leave.
+pub fn cancel(context: &Context, id: &str) -> Result<bool> {
+    const NOTE: &str = "cancelled by its owner";
+    if context
+        .store
+        .queue_move(id, &["queued"], "cancelled", NOTE)?
+    {
+        return Ok(true);
+    }
+    // Held until the entry is out: a processor that starts now would land it.
+    let Some(lock) = try_lock(&lock_path(context))? else {
+        return Ok(false);
+    };
+    let cancelled = context
+        .store
+        .queue_move(id, &["queued", "checking"], "cancelled", NOTE)?;
+    // Without this entry its batch is another one, so nobody reads its run's verdict.
+    let run = match context.store.queue_entry(id)? {
+        Some(entry) if cancelled && !entry.run.is_empty() => context.store.run(&entry.run)?,
+        _ => None,
+    };
+    if let Some(run) = run {
+        let run = context.reconcile(run)?;
+        if !run.finished() {
+            context.cancel(&run)?;
+        }
+    }
+    drop(lock);
+    // One that found the lock taken has left.
+    if !context.store.queue_in(&["queued", "checking"])?.is_empty() {
+        ensure_processor(context)?;
+    }
+    Ok(cancelled)
+}
+
 /// Start a processor unless one runs or the queue is paused; it leaves when nothing is left
 /// to do.
 pub fn ensure_processor(context: &Context) -> Result<()> {
