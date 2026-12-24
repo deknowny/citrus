@@ -487,6 +487,7 @@ impl World {
                             && t.work.host == first.work.host
                             && t.work.device == first.work.device
                             && t.work.cores <= first.work.cores
+                            && t.work.ram_gib <= first.work.ram_gib
                             && t.work.priority >= first.work.priority
                             && (t.enqueued, t.seq) < (first.enqueued, first.seq)
                     })
