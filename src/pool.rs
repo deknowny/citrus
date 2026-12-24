@@ -2296,6 +2296,7 @@ fn serve(
             allowed: allowed.load(Ordering::SeqCst),
             disk_short: short.clone(),
             heavy_disk_waiting: mac && crate::lanes::heavy_disk_waiting(),
+            own_disk_waiting: mac && crate::lanes::own_disk_waiting(),
             disk_free_gib: crate::disk::free_bytes(&machine.cache).map(|bytes| bytes >> 30),
             release_waiting,
             memory: memory.as_ref().map(crate::sched::Memory::of),

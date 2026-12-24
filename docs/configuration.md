@@ -251,8 +251,10 @@ citrus lane run mac-xcode --disk-free 22 --disk-stop 15 -- <command>
   nothing. Over `--disk-free` it is a usage error; alone it is the floor for the start too.
 
 The floor of `heavy` stays, so the larger of the two decides. The limits are about this
-machine: such a command is not handed to the pool. Inside a lane already held they do nothing,
-and the command says so; give them to the outer one.
+machine: such a command is not handed to the pool. Inside a lane already held or a pool job
+they are refused, because the wait would hold it; give them to the outer `citrus lane run`.
+While a command of a Mac lane waits this way, the pool agent there trims its idle caches, as
+it does under 20 GiB. If that is not enough, somebody has to free the space.
 
 ## Mac resource admission
 

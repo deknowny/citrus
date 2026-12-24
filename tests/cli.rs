@@ -7602,6 +7602,22 @@ fn a_lane_command_keeps_its_own_disk_limits() {
         said.contains("--disk-stop 22 is over --disk-free 15"),
         "{said}"
     );
+    // Waiting inside a lane or a pool job would hold what others need.
+    for (name, inside) in [
+        ("CITRUS_LANE", "the lane work"),
+        ("CITRUS_POOL_RUN", "a pool job"),
+    ] {
+        let refused = citrus(&["run", "bench", "--disk-free", "22", "--", "true"])
+            .env(name, "work")
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2));
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            said.contains(&format!("do not work inside {inside}")),
+            "{said}"
+        );
+    }
 
     free("18");
     let mut build = citrus(&["run", "bench", "--disk-free", "22", "--disk-stop", "15"])

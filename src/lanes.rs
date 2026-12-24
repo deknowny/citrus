@@ -759,6 +759,10 @@ fn waiting_order<'a>(lane: &str, entries: &'a [Entry], at: f64) -> Vec<&'a Entry
 /// [`waiting_order`] once `builds` owner builds started after the last aged
 /// check. Merge and release work goes before both, fresh checks after both;
 /// the turns never reach the iOS lock or the pool.
+///
+/// Who is [`kept_out`] keeps the place of its priority but takes no part in
+/// the turns: an old check without disk would use up the turn of a ready one
+/// behind it, and the count would never move.
 fn order_after<'a>(lane: &str, entries: &'a [Entry], at: f64, builds: u32) -> Vec<&'a Entry> {
     let mut waiting: Vec<&Entry> = entries
         .iter()
@@ -771,8 +775,9 @@ fn order_after<'a>(lane: &str, entries: &'a [Entry], at: f64, builds: u32) -> Ve
             .then(left.enqueued.total_cmp(&right.enqueued))
             .then(left.id.cmp(&right.id))
     });
-    let (mut old, rest): (Vec<&Entry>, Vec<&Entry>) =
-        waiting.into_iter().partition(|entry| aged(lane, entry, at));
+    let (mut old, rest): (Vec<&Entry>, Vec<&Entry>) = waiting
+        .into_iter()
+        .partition(|entry| aged(lane, entry, at) && !kept_out(entry));
     if old.is_empty() {
         return rest;
     }
@@ -790,6 +795,10 @@ fn order_after<'a>(lane: &str, entries: &'a [Entry], at: f64, builds: u32) -> Ve
         order.push(entry);
     }
     while let Some(entry) = rest.next_if(|entry| entry.priority == OWNER_BUILD) {
+        if kept_out(entry) {
+            order.push(entry);
+            continue;
+        }
         if builds >= BUILDS_PER_AGED_CHECK {
             if let Some(entry) = old.next() {
                 order.push(entry);
@@ -900,9 +909,11 @@ fn yields_mac_lease<'a>(
             .is_lt()
 }
 
-/// A waiter that a booking or a quiet window keeps out.
+/// A waiter that a booking, a quiet window or its own `--disk-free` keeps out.
 fn kept_out(entry: &Entry) -> bool {
-    entry.note.starts_with(crate::booking::NOTE) || entry.note.starts_with(crate::quiet::NOTE)
+    entry.note.starts_with(crate::booking::NOTE)
+        || entry.note.starts_with(crate::quiet::NOTE)
+        || disk_waits(entry)
 }
 
 /// A waiter that cannot take the Mac lock when it frees: it is kept out, or its
@@ -943,6 +954,8 @@ pub fn set_kernel_turn(on: bool) -> Result<()> {
 
 /// `entries` as the kernel sees them when `id` could start now: it has passed
 /// every gate, so its note from an earlier look does not count (21.12 16:09).
+/// Waiters their lane passes over stay out: to the kernel a held one closes
+/// its whole lane, also for the ready one behind it.
 fn kernel_waiters<'a>(
     id: &str,
     entries: impl IntoIterator<Item = &'a (&'static str, Entry)>,
@@ -951,6 +964,7 @@ fn kernel_waiters<'a>(
     entries
         .into_iter()
         .filter(|(_, entry)| entry.host == here)
+        .filter(|(_, entry)| entry.id == id || entry.started.is_some() || !passed_over(entry))
         .map(|(lane, entry)| crate::kernel::shadow::Waiter {
             lane: (*lane).to_owned(),
             id: entry.id.clone(),
@@ -1606,6 +1620,13 @@ pub fn heavy_disk_waiting() -> bool {
             .iter()
             .any(|e| e.started.is_none() && e.note.starts_with("disk headroom"))
     })
+}
+
+/// A command of a Mac lane is short of the space it asked for (`--disk-free`).
+pub fn own_disk_waiting() -> bool {
+    MAC_LANES
+        .iter()
+        .any(|lane| entries(lane).is_ok_and(|entries| entries.iter().any(disk_waits)))
 }
 
 /// Delivery work waiting on a lease gets a turn ahead of regular checks.
@@ -2357,20 +2378,24 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     {
         bail!("mac-sim and mac-xcode cannot nest");
     }
-    // In place nobody waits for this command or watches it.
-    let in_place = || {
-        if request.disk.any() {
-            eprintln!(
-                "citrus lane {}: runs inside a lane already held; --disk-free and --disk-stop work only on the outer command",
-                request.lane
-            );
-        }
+    // Its wait would hold what is taken already: a lane, a slot of the pool.
+    let disk_inside = |what: &str| {
+        anyhow::anyhow!(
+            "--disk-free and --disk-stop do not work inside {what}: waiting for disk here would hold it; give them to the outer `citrus lane run`"
+        )
     };
+    if request.disk.any() {
+        if !held.is_empty() {
+            return Err(disk_inside(&format!("the lane {}", held.join(", "))));
+        }
+        if std::env::var_os("CITRUS_POOL_RUN").is_some_and(|run| !run.is_empty()) {
+            return Err(disk_inside("a pool job"));
+        }
+    }
     if held
         .iter()
         .any(|name| name == request.lane || (mac && MAC_LANES.contains(&name.as_str())))
     {
-        in_place();
         // Already inside this lane: run in place. Xcode and the simulator
         // still need the Xcode lock when the outer lane did not take it (a
         // heavy command that is not an Xcode build, `xcode_lock_class`).
@@ -2430,7 +2455,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         if request.exclusive {
             bail!("start the exclusive Mac lane before taking the legacy Xcode lock");
         }
-        in_place();
+        if request.disk.any() {
+            return Err(disk_inside(&format!("a script that holds {path}")));
+        }
         let mut lanes = held.clone();
         lanes.push(request.lane.to_owned());
         let error = Command::new(&argv[0])
@@ -3014,19 +3041,15 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     leave("cancelled", None, None, None);
                     return Ok(130);
                 }
-                // The space may have gone since the turn came.
-                let no_room = own_disk(&request.disk, &here);
-                if no_room.is_none()
-                    && let Some(file) = try_flock(path)
-                {
+                if let Some(file) = try_flock(path) {
                     legacy = Some(file);
                     break;
                 }
                 if !said && !request.quiet {
-                    let what = no_room
-                        .clone()
-                        .unwrap_or_else(|| format!("waiting for {path} (build or pool turn)"));
-                    eprintln!("citrus lane {}: {what}", request.lane);
+                    eprintln!(
+                        "citrus lane {}: waiting for {path} (build or pool turn)",
+                        request.lane
+                    );
                     said = true;
                 }
                 // While this holder waits, the marker makes old scripts hand
@@ -3035,17 +3058,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 if let Ok(mut queue) = Queue::open(request.lane) {
                     if let Some(entry) = queue.find(&id) {
                         entry.beat = now();
-                        entry.note = no_room
-                            .clone()
-                            .unwrap_or_else(|| format!("{LEGACY_WAIT} {path}"));
+                        entry.note = format!("{LEGACY_WAIT} {path}");
                     }
                     let _ = queue.save();
                 }
                 // Short polls: a blocked lockf wakes at once when the lock frees.
                 for _ in 0..5 {
-                    if no_room.is_none()
-                        && let Some(file) = try_flock(path)
-                    {
+                    if let Some(file) = try_flock(path) {
                         legacy = Some(file);
                         break;
                     }
@@ -4880,6 +4899,45 @@ mod tests {
         }
     }
 
+    /// The note of a command short of the space it asked for.
+    fn no_disk() -> String {
+        crate::sched::DiskLimits::new(Some(22), None)
+            .unwrap()
+            .wait([Some(0), Some(0)])
+            .unwrap()
+    }
+
+    #[test]
+    fn a_command_without_disk_does_not_hide_the_ready_one_behind_it() {
+        // mac-sim had the last turn, and X in mac-xcode waited long enough for
+        // the next one. Before it in its lane stands a build without disk.
+        let at = 2000.0;
+        let sim = entry("s", 0, 200.0, false);
+        let ready = entry("x", 0, 100.0, false);
+        let short = |priority| Entry {
+            note: no_disk(),
+            ..entry("d", priority, 0.0, false)
+        };
+        for priority in [0, OWNER_BUILD, RELEASE] {
+            let short = short(priority);
+            assert!(yields_mac_lease(&sim, [&short, &ready], at, Some(true)));
+            assert!(!yields_mac_lease(&sim, [&short], at, Some(true)));
+            // The kernel says the same, in its own turn and in the shadow's.
+            let mut peers = vec![("mac-xcode", short), ("mac-sim", sim.clone())];
+            let turn =
+                |peers: &[(&'static str, Entry)]| kernel_pair_turn("s", peers, Some("mac-sim"), at);
+            assert_eq!(turn(&peers).as_deref(), Some("s"));
+            peers.push(("mac-xcode", ready.clone()));
+            assert_eq!(turn(&peers).as_deref(), Some("x"));
+        }
+        // Its own note is from an earlier look, and what runs is always seen.
+        let mut peers = [("mac-xcode", short(0)), ("mac-sim", sim)];
+        assert_eq!(kernel_waiters("d", &peers).len(), 2);
+        assert_eq!(kernel_waiters("s", &peers).len(), 1);
+        peers[0].1.started = Some(1.0);
+        assert_eq!(kernel_waiters("s", &peers).len(), 2);
+    }
+
     #[test]
     fn a_device_behind_a_build_keeps_its_turn_for_the_mac() {
         // 24.12: with the wait of a device for every command of mac-sim, one
@@ -5187,10 +5245,7 @@ mod tests {
         };
         assert!(!may(&queue, "check"));
         assert!(short_place_closed(&queue.entries));
-        queue.find("ios").unwrap().note = crate::sched::DiskLimits::new(Some(22), None)
-            .unwrap()
-            .wait([Some(0), Some(0)])
-            .unwrap();
+        queue.find("ios").unwrap().note = no_disk();
         assert!(may(&queue, "check"));
         assert!(!short_place_closed(&queue.entries));
         // The Mac's turn passes it by, also in builds that do not know the note.
@@ -5237,6 +5292,41 @@ mod tests {
             ["release", "merge", "old", "owner", "new"]
         );
         assert_eq!(entries[1].priority, 0);
+    }
+
+    #[test]
+    fn an_old_check_that_is_kept_out_leaves_its_turn_to_the_next() {
+        let first = |entries: &[Entry], builds| {
+            order_after("heavy", entries, 9000.0, builds)
+                .into_iter()
+                .find(|entry| !kept_out(entry))
+                .map(|entry| entry.id.clone())
+                .unwrap()
+        };
+        for note in [
+            no_disk(),
+            format!("{} until 23:50: calls", crate::booking::NOTE),
+            format!("{}: calls", crate::quiet::NOTE),
+        ] {
+            let held = |id: &str, priority, enqueued| Entry {
+                note: note.clone(),
+                ..entry(id, priority, enqueued, false)
+            };
+            let mut entries = vec![
+                held("d", 0, 0.0),
+                entry("a", 0, 1.0, false),
+                entry("b1", OWNER_BUILD, 8500.0, false),
+                entry("b2", OWNER_BUILD, 8501.0, false),
+            ];
+            assert_eq!(first(&entries, 2), "a", "{note}");
+            assert_eq!(first(&entries, 0), "b1");
+            // A build that is kept out does not count as one that went.
+            entries.push(held("b0", OWNER_BUILD, 8400.0));
+            assert_eq!(first(&entries, 1), "b1");
+            assert_eq!(first(&entries, 2), "a");
+            // Everybody stays in the line that is shown.
+            assert_eq!(order_after("heavy", &entries, 9000.0, 2).len(), 5);
+        }
     }
 
     #[test]

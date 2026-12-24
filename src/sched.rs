@@ -132,6 +132,8 @@ pub struct AgentView {
     pub disk_short: Option<String>,
     /// A heavy-lane waiter is short of [`HEAVY_DISK_GIB`].
     pub heavy_disk_waiting: bool,
+    /// A command of a Mac lane is short of the space it asked for itself.
+    pub own_disk_waiting: bool,
     /// Free space on the cache disk (GiB).
     pub disk_free_gib: Option<u64>,
     /// Label of a release waiting in a Mac lane.
@@ -228,6 +230,9 @@ pub fn agent_turn(v: &AgentView) -> Turn {
         why.push(format!(
             "heavy lane needs {HEAVY_DISK_GIB} GiB free; trimming caches"
         ));
+    } else if v.own_disk_waiting {
+        turn.trim = true;
+        why.push("a lane command waits for the disk it asked for; trimming caches".into());
     } else if v.disk_free_gib.is_some_and(|free| free < TRIM_BELOW_GIB) {
         turn.trim = true;
         why.push(format!(
@@ -1228,6 +1233,25 @@ mod tests {
             error.contains("--disk-stop 16 is over --disk-free 15"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_pool_trims_for_a_command_that_waits_for_its_disk() {
+        let turn = |own_disk_waiting| {
+            agent_turn(&AgentView {
+                own_disk_waiting,
+                // Above the agent's own threshold.
+                disk_free_gib: Some(TRIM_BELOW_GIB + 1),
+                slots: 2,
+                free: 2,
+                allowed: 2,
+                ..AgentView::default()
+            })
+        };
+        assert!(!turn(false).trim);
+        assert!(turn(true).trim);
+        assert!(turn(true).status.contains("waits for the disk"));
+        assert_eq!(turn(true).limit, turn(false).limit, "checks go on");
     }
 
     #[test]
