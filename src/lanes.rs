@@ -2047,19 +2047,22 @@ fn takes_lock(command: &str, path: &str) -> bool {
     command.contains("lockf") && command.contains(path)
 }
 
+/// What `lsof` finds; its exit status says nothing (1 also when only one of
+/// the pids is gone). One that hangs must not hang `citrus status` or a lane.
+fn lsof(program: &str, args: &[&str]) -> String {
+    let mut command = Command::new(program);
+    command.args(args);
+    crate::budget::output_within(command, None, Duration::from_secs(15))
+        .map(|(_, out, _)| out)
+        .unwrap_or_default()
+}
+
 /// Processes that have `path` open (a lock holder keeps it open).
 fn holders(path: &str) -> Vec<i64> {
-    Command::new("lsof")
-        .args(["-t", "--", path])
-        .stderr(Stdio::null())
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .split_whitespace()
-                .filter_map(|pid| pid.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    lsof("lsof", &["-t", "--", path])
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect()
 }
 
 /// Whether an ancestor of this process holds `path`: an old script took the
@@ -3734,10 +3737,12 @@ fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
             | "--console" | "--warning-mode" | "--max-workers" | "--priority" | "--task"
             | "--group" | "--configuration" | "--dependency" => {
                 // The rest of `-p $(pwd)/app build` is cut off: taken for a build.
-                if let Some(value) = words.next().filter(|value| value.contains('$')) {
+                if let Some(value) = words.next().filter(|value| value.ends_with('$')) {
                     return Some(value);
                 }
             }
+            // The same of `-Pversion=${V} build`: what follows is not seen.
+            word if word.starts_with('-') && word.ends_with('$') => return Some(word),
             "-v" | "--version" | "-h" | "-?" | "--help" | "--stop" | "--status" => return None,
             // A redirection, with its file apart or not.
             word if word.contains(['<', '>']) => {
@@ -4023,24 +4028,16 @@ fn bazel_client_connections(clients: &[i64]) -> String {
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    Command::new(if cfg!(target_os = "macos") {
+    let program = if cfg!(target_os = "macos") {
         "/usr/sbin/lsof"
     } else {
         "lsof"
-    })
-    .args([
-        "-nP",
-        "-a",
-        "-p",
-        &pids,
-        "-iTCP",
-        "-sTCP:ESTABLISHED",
-        "-Fn",
-    ])
-    .stderr(Stdio::null())
-    .output()
-    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-    .unwrap_or_default()
+    };
+    let established = "-sTCP:ESTABLISHED";
+    lsof(
+        program,
+        &["-nP", "-a", "-p", &pids, "-iTCP", established, "-Fn"],
+    )
 }
 
 /// Process titles can become generic (Node) or survive their clients (Bazel).
@@ -5656,6 +5653,10 @@ mod tests {
                 "gradlew assembleDebug",
             ),
             ("./gradlew -p $(pwd)/android assembleRelease", "gradlew $"),
+            (
+                "./gradlew -Pversion=${V} assembleRelease",
+                "gradlew -Pversion=$",
+            ),
             ("~/.cargo/bin/cargo +1.98 test -p x", "cargo test"),
             (
                 "PATH=/usr/bin:$HOME/.cargo/bin cargo clippy",

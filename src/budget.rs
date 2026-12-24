@@ -16,7 +16,7 @@
 //! ~/.config/citrus/budget.json), see docs/budget.md.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -850,8 +850,25 @@ pub fn plan(
 /// Run a short command; its stdout (stdin optional), killed after `limit`.
 pub fn run_command(argv: &[String], input: Option<&str>, limit: Duration) -> Result<String> {
     let (program, args) = argv.split_first().context("an empty command")?;
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    let (status, out, err) = output_within(command, input, limit)?;
+    let err: Vec<char> = err.trim().chars().collect();
+    let tail: String = err[err.len().saturating_sub(300)..].iter().collect();
+    ensure!(status.success(), "{program} exited with {status}: {tail}");
+    Ok(out)
+}
+
+/// The exit status, stdout and stderr of a command that has `limit` for them.
+/// They are read while it runs: one that fills a pipe nobody reads never ends.
+pub fn output_within(
+    mut command: Command,
+    input: Option<&str>,
+    limit: Duration,
+) -> Result<(std::process::ExitStatus, String, String)> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let started = Instant::now();
+    let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -861,35 +878,16 @@ pub fn run_command(argv: &[String], input: Option<&str>, limit: Duration) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("start {program}"))?;
+    let out = child.stdout.take().map(read_aside);
+    let err = child.stderr.take().map(read_aside);
     if let Some(input) = input
         && let Some(mut stdin) = child.stdin.take()
     {
         stdin.write_all(input.as_bytes())?;
     }
-    let started = Instant::now();
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            let mut out = String::new();
-            let mut err = String::new();
-            if let Some(mut stdout) = child.stdout.take() {
-                stdout.read_to_string(&mut out)?;
-            }
-            if let Some(mut stderr) = child.stderr.take() {
-                stderr.read_to_string(&mut err)?;
-            }
-            ensure!(
-                status.success(),
-                "{program} exited with {status}: {}",
-                err.trim()
-                    .chars()
-                    .rev()
-                    .take(300)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
-            );
-            return Ok(out);
+            break status;
         }
         if started.elapsed() > limit {
             let _ = child.kill();
@@ -897,7 +895,31 @@ pub fn run_command(argv: &[String], input: Option<&str>, limit: Duration) -> Res
             bail!("{program} did not answer within {}s", limit.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    // A process it left behind may keep the pipes open for hours.
+    let text = |from: Option<std::sync::mpsc::Receiver<Vec<u8>>>| -> Result<String> {
+        let left = limit
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(1));
+        let bytes = from
+            .context("no pipe")?
+            .recv_timeout(left)
+            .ok()
+            .with_context(|| format!("{program} ended and left its output open"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    Ok((status, text(out)?, text(err)?))
+}
+
+/// Read a pipe to its end on a thread of its own.
+fn read_aside(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    receive
 }
 
 /// A usage command's answer.
@@ -1583,6 +1605,23 @@ mod tests {
     use super::*;
 
     const HOUR: i64 = 3600;
+
+    #[test]
+    fn a_short_command_may_say_much_and_must_not_hang() {
+        let shell = |text: &str| ["sh", "-c", text].map(str::to_owned);
+        let run =
+            |text: &str, seconds| run_command(&shell(text), None, Duration::from_secs(seconds));
+        // More than a pipe holds.
+        let much = "head -c 300000 /dev/zero | tr '\\0' x";
+        assert_eq!(run(much, 30).unwrap().len(), 300_000);
+        let error = run("echo why >&2; exit 3", 30).unwrap_err().to_string();
+        assert!(error.contains("why"), "{error}");
+        let started = Instant::now();
+        assert!(run("sleep 60", 1).is_err());
+        // It ended, but what it started keeps the output open.
+        assert!(run("sleep 8 & echo started", 2).is_err());
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
 
     fn config() -> Config {
         serde_json::from_str(

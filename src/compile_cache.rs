@@ -8,7 +8,7 @@
 //! (`compiling locally instead`). One that still waited for the server to look
 //! at its compiler fails; it would have waited forever.
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// How often the agent looks.
@@ -145,7 +145,8 @@ impl Watch {
 fn processes() -> Option<Vec<Process>> {
     // SAFETY: getuid has no arguments and cannot fail.
     let user = unsafe { libc::getuid() }.to_string();
-    let output = Command::new("ps")
+    let mut command = Command::new("ps");
+    command
         .args([
             "-ww",
             "-U",
@@ -153,14 +154,9 @@ fn processes() -> Option<Vec<Process>> {
             "-o",
             "pid=,ppid=,etime=,state=,command=",
         ])
-        .env("LC_ALL", "C")
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| parse(&String::from_utf8_lossy(&output.stdout)))
+        .env("LC_ALL", "C");
+    let (status, listing, _) = crate::budget::output_within(command, None, LOOK_EVERY).ok()?;
+    status.success().then(|| parse(&listing))
 }
 
 #[cfg(test)]
