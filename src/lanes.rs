@@ -300,7 +300,10 @@ fn stop_group(leader: i64) {
     // SAFETY: plain signal delivery to a process group this lane started.
     unsafe { libc::kill(-(leader as libc::pid_t), libc::SIGTERM) };
     for _ in 0..50 {
-        if !alive(leader) {
+        // The group, not its leader: launchd's job reaps a leader at once
+        // (`lift`) while a worker that ignores SIGTERM lives on.
+        // SAFETY: signal 0 only checks for existence.
+        if unsafe { libc::kill(-(leader as libc::pid_t), 0) } != 0 {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2011,6 +2014,17 @@ fn ancestor_takes(table: &BTreeMap<i64, (i64, String)>, path: &str) -> bool {
     false
 }
 
+/// Whether an old script above this process holds the lock of any lane. What it
+/// runs finds that out by its ancestors, so it has to stay below the script.
+pub(crate) fn under_legacy_lock() -> bool {
+    let paths: std::collections::BTreeSet<String> = policies()
+        .into_values()
+        .filter_map(|lane| lane.legacy_lock)
+        .collect();
+    let table = processes();
+    paths.iter().any(|path| ancestor_takes(&table, path))
+}
+
 /// Whether a descendant of `root_pid` waits for or holds `path` with `lockf`.
 fn descendant_takes(table: &BTreeMap<i64, (i64, String)>, root_pid: i64, path: &str) -> bool {
     table.iter().any(|(pid, (_, command))| {
@@ -3018,7 +3032,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         .process_group(0);
     let mut child = match crate::lift::spawn(&mut command, request.lane, request.priority, &SIGNAL)
     {
-        Ok(child) => child,
+        Ok(Some(child)) => child,
+        Ok(None) => {
+            leave("cancelled", None, None, None);
+            return Ok(130);
+        }
         Err(error) => {
             leave("failed", Some(started), Some(127), None);
             bail!("run {}: {error}", argv[0]);

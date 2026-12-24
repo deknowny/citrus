@@ -137,11 +137,11 @@ fn same_as_direct(lift: &str, left: &dyn Fn(u32) -> bool) {
 
 /// A command with a worker that ignores SIGTERM. Its output is not a pipe of
 /// the test: a survivor would keep that open.
-fn stubborn(dir: &Path, lift: &str) -> (Child, Vec<i32>) {
+fn stubborn(dir: &Path, lift: Option<&str>) -> (Child, Vec<i32>) {
     let started = dir.join("started");
     let _ = fs::remove_file(&started);
     let script = "sh -c 'trap \"\" TERM; exec sleep 120' & echo $$ $! > new; mv new started; wait";
-    let child = lane(dir, Some(lift))
+    let child = lane(dir, lift)
         .args(["sh", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -171,7 +171,7 @@ fn stops_with_the_lane(lift: &str, left: &dyn Fn(u32) -> bool) {
     assert!(!left(child.id()));
 
     // Killed: nobody is there to stop the command but the job.
-    let (mut child, group) = stubborn(dir.path(), lift);
+    let (mut child, group) = stubborn(dir.path(), Some(lift));
     assert_eq!(group.len(), 2);
     assert!(group.iter().all(|pid| alive(*pid)));
     child.kill().unwrap();
@@ -180,6 +180,89 @@ fn stops_with_the_lane(lift: &str, left: &dyn Fn(u32) -> bool) {
         !group.iter().any(|pid| alive(*pid))
     });
     wait_until("the job outlived its lane", &|| !left(child.id()));
+}
+
+/// Past the lane's limit the whole group is gone before the lane is free, also
+/// a worker that ignores SIGTERM after its leader ended.
+fn stops_at_the_limit(lift: Option<&str>, left: &dyn Fn(u32) -> bool) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("lanes")).unwrap();
+    fs::write(
+        dir.path().join("lanes/policy.json"),
+        r#"{"lift-test": {"name": "lift-test", "capacity": 1, "ttl": 3}}"#,
+    )
+    .unwrap();
+    let (mut child, group) = stubborn(dir.path(), lift);
+    assert_eq!(group.len(), 2);
+    assert_eq!(child.wait().unwrap().code(), Some(124));
+    // SIGKILL is sent; the system may need a moment to bury the worker.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!group.iter().any(|pid| alive(*pid)), "a worker is left");
+    assert!(!left(child.id()));
+}
+
+#[test]
+fn a_command_past_the_limit_ends_with_its_workers() {
+    stops_at_the_limit(None, &|_| false);
+}
+
+#[test]
+fn a_command_started_by_another_process_ends_at_the_limit() {
+    stops_at_the_limit(Some("test-own"), &|_| false);
+}
+
+#[test]
+fn a_lane_cancelled_before_its_job_comes_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = lane(dir.path(), Some("test-stuck"))
+        .args(["touch", "ran"])
+        .spawn()
+        .unwrap();
+    let queue = dir.path().join("lanes/lift-test.json");
+    wait_until("the lane never took its turn", &|| {
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&queue).unwrap_or_default())
+            .is_ok_and(|entries| entries[0]["started"].is_f64())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // SAFETY: a signal to this test's own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(!dir.path().join("ran").exists());
+    let history = fs::read_to_string(dir.path().join("lanes/history.jsonl")).unwrap();
+    assert!(history.contains("\"outcome\":\"cancelled\""), "{history}");
+}
+
+/// A nested lane looks for the holder of an old lock among its ancestors.
+#[test]
+fn a_command_under_an_old_lock_stays_below_its_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("old.lock");
+    fs::create_dir(dir.path().join("lanes")).unwrap();
+    fs::write(
+        dir.path().join("lanes/policy.json"),
+        serde_json::json!({"other": {"name": "other", "capacity": 1, "legacy_lock": lock}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut inner = lane(dir.path(), Some("test-own"));
+    inner.args(["sh", "-c", "echo ran"]);
+    // Its command line is that of a script under `lockf <lock>`.
+    let mut outer = Command::new("sh");
+    outer
+        .args(["-c", "shift 2; \"$@\"; exit $?", "sh", "lockf"])
+        .arg(&lock)
+        .arg(inner.get_program())
+        .args(inner.get_args())
+        .current_dir(dir.path());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
+        };
+    }
+    let (code, said, error) = text(&run(outer, "").0);
+    assert_eq!((code, said.as_str()), (Some(0), "ran\n"), "{error}");
+    assert!(error.contains("a script above holds the lock"), "{error}");
 }
 
 #[test]
@@ -232,6 +315,11 @@ mod launchd {
 
     fn no_session() -> bool {
         let missing = launchctl(&["print", &domain()]).is_none();
+        // Not a silent pass where these tests are the only proof.
+        assert!(
+            !missing || std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "no gui domain of launchd on this runner"
+        );
         if missing {
             eprintln!("skipped: no gui domain of launchd here");
         }
@@ -253,6 +341,13 @@ mod launchd {
     }
 
     #[test]
+    fn a_command_started_by_launchd_ends_at_the_limit() {
+        if !no_session() {
+            stops_at_the_limit(Some("1"), &|pid| job(pid).is_some());
+        }
+    }
+
+    #[test]
     fn launchd_gives_the_normal_priority_and_sees_no_environment() {
         if no_session() {
             return;
@@ -268,7 +363,7 @@ mod launchd {
         let (low, normal) = (priority(None), priority(Some("1")));
         assert!(low <= 20 && normal > 20, "{low} {normal}");
 
-        let (mut child, group) = stubborn(dir.path(), "1");
+        let (mut child, group) = stubborn(dir.path(), Some("1"));
         let label = job(child.id()).expect("no job of the lane");
         let shown = launchctl(&["print", &format!("{}/{label}", domain())]).unwrap();
         assert!(!shown.contains(SECRET), "{shown}");

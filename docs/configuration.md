@@ -255,7 +255,9 @@ What differs:
   the terminal the session runs in.
 - It needs the user logged in at the Mac (the `gui` domain of launchd).
 - A server that already runs (Bazel, Gradle, sccache) keeps the priority it was started with, and
-  so do its compilers: stop it once after switching this on.
+  so do its compilers: stop it once after switching this on. The other way round, a Gradle or
+  Bazel daemon born in the job keeps the normal priority for whoever uses it later.
+- Under an old script that holds a lane's legacy lock the command starts as before.
 
 ## Mac resource admission
 

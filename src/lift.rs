@@ -21,13 +21,15 @@
 //!   the job stops the group and takes itself out of launchd.
 //! - Until the whole order is delivered nothing has started, so any failure up
 //!   to there starts the command the usual way. After it, never again.
+//! - Under an old script that holds a lane's legacy lock the command stays this
+//!   process's child: a nested `citrus lane run` looks for the script above it.
 
 // The types of the system calls differ between Linux and macOS.
 #![allow(clippy::unnecessary_cast)]
 
 use std::ffi::OsString;
 use std::fs::{File, Permissions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -45,7 +47,12 @@ pub const COMMAND: &str = "__lane-command";
 const SWITCH: &str = "CITRUS_LANE_NORMAL_PRIORITY";
 /// The binary may be replaced between the two starts.
 const PROTOCOL: &str = "1";
+/// For the tests: a job that never comes.
+const STUCK: &str = "stuck";
 const LABEL: &str = "local.citrus.lane.";
+/// Then the pid of the lane, `-` and random letters.
+const DIRECTORY: &str = "citrus-lane-";
+const DIRECTORIES: &str = "/tmp";
 const SOCKET: &str = "s";
 const PLIST: &str = "job.plist";
 const LAUNCHCTL: &str = "/bin/launchctl";
@@ -100,6 +107,7 @@ fn starter(switch: Option<&str>, priority: &str, qos: i32) -> Option<Starter> {
         "1" if cfg!(target_os = "macos") && qos == UTILITY => Some(Starter::Launchd),
         "test-own" if cfg!(debug_assertions) => Some(Starter::Own(PROTOCOL)),
         "test-refused" if cfg!(debug_assertions) => Some(Starter::Own("0")),
+        "test-stuck" if cfg!(debug_assertions) => Some(Starter::Own(STUCK)),
         _ => None,
     }
 }
@@ -140,20 +148,21 @@ impl Running {
 
 /// Start the command, at normal priority if that is asked for and missing.
 /// `command` has to lead its own process group; `cancelled` is not 0 once a
-/// signal came.
+/// signal came. None: it came before the command started.
 pub fn spawn(
     command: &mut Command,
     lane: &str,
     priority: i32,
     cancelled: &AtomicI32,
-) -> io::Result<Running> {
+) -> io::Result<Option<Running>> {
     let switch = std::env::var(SWITCH).ok();
     let priority = crate::lanes::priority_name(priority);
     if let Some(starter) = starter(switch.as_deref(), priority, qos()) {
         match lift(command, starter, cancelled) {
-            Ok(started) => return started.map(Running::Lifted),
-            // The usual start passes the signal on.
-            Err(_) if cancelled.load(Ordering::SeqCst) != 0 => {}
+            // A signal from now on is passed to the command.
+            Ok(Ok(lifted)) => return Ok(Some(Running::Lifted(lifted))),
+            _ if cancelled.load(Ordering::SeqCst) != 0 => return Ok(None),
+            Ok(Err(error)) => return Err(error),
             Err(why) => {
                 eprintln!(
                     "citrus lane {lane}: the command keeps the session's low priority: {why:#}"
@@ -161,21 +170,25 @@ pub fn spawn(
             }
         }
     }
-    command.spawn().map(Running::Direct)
+    command.spawn().map(|child| Some(Running::Direct(child)))
 }
 
 /// The outer error: nothing was started. The inner one: the command could not
 /// be started, or nobody knows whether it was; it must not be tried again.
 fn lift(command: &Command, starter: Starter, cancelled: &AtomicI32) -> Result<io::Result<Lifted>> {
+    ensure!(
+        !crate::lanes::under_legacy_lock(),
+        "a script above holds the lock of a lane"
+    );
     let order = Order::of(command);
     ensure!(order.extra.len() <= MOST_FDS, "too many open descriptors");
     let here = File::open(".").context("open the working directory")?;
     let exe = std::env::current_exe().context("find this binary")?;
     // Not $TMPDIR: the path of a socket has at most 103 bytes.
     let dir = tempfile::Builder::new()
-        .prefix("citrus-lane-")
+        .prefix(&format!("{DIRECTORY}{}-", std::process::id()))
         .permissions(Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
+        .tempdir_in(DIRECTORIES)
         .context("make a directory in /tmp")?;
     let listener = UnixListener::bind(dir.path().join(SOCKET)).context("open a socket")?;
     listener.set_nonblocking(true)?;
@@ -183,7 +196,7 @@ fn lift(command: &Command, starter: Starter, cancelled: &AtomicI32) -> Result<io
     let mut socket = accept(&listener, &mut job, cancelled)?;
     drop(listener);
     drop(dir);
-    let hello = Frame::read(&mut socket).context("no word from the job")?;
+    let hello = answer(&mut socket, cancelled, Some(ANSWER)).context("no word from the job")?;
     ensure!(
         hello.kind == HELLO && (hello.value >= NORMAL || starter != Starter::Launchd),
         "the job runs at low priority too"
@@ -198,7 +211,8 @@ fn lift(command: &Command, starter: Starter, cancelled: &AtomicI32) -> Result<io
     socket
         .write_all(&message)
         .context("pass the command to the job")?;
-    Ok(match Frame::read(&mut socket) {
+    // However long it takes: a job that dies closes the socket.
+    Ok(match answer(&mut socket, cancelled, None) {
         Ok(frame) if frame.kind == STARTED => Ok(Lifted {
             leader: frame.value,
             socket,
@@ -354,11 +368,14 @@ fn bootout(label: &str) {
     let _ = launchctl(&["bootout", &format!("{}/{label}", domain())]);
 }
 
-fn launchctl(args: &[&str]) -> Result<()> {
+/// What launchctl printed, if it was content and took no longer than [`START`].
+fn launchctl(args: &[&str]) -> Result<String> {
+    // A file: a pipe nobody reads yet would stop a long list.
+    let mut printed = tempfile::tempfile()?;
     let mut child = Command::new(LAUNCHCTL)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(printed.try_clone()?)
         .stderr(Stdio::null())
         .spawn()
         .context("run launchctl")?;
@@ -366,7 +383,10 @@ fn launchctl(args: &[&str]) -> Result<()> {
     loop {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "launchctl {}: {status}", args[0]);
-            return Ok(());
+            let mut text = Vec::new();
+            printed.rewind()?;
+            printed.read_to_end(&mut text)?;
+            return Ok(String::from_utf8_lossy(&text).into_owned());
         }
         if since.elapsed() > START {
             let _ = child.kill();
@@ -377,15 +397,48 @@ fn launchctl(args: &[&str]) -> Result<()> {
     }
 }
 
-/// Jobs whose both ends were killed stay in launchd's list, not running.
+/// Jobs whose both ends were killed stay in launchd's list, not running, and
+/// the directory of a lane killed before its job came stays too.
 fn sweep() {
-    let Ok(output) = Command::new(LAUNCHCTL).arg("list").output() else {
+    sweep_directories(Path::new(DIRECTORIES), crate::lanes::alive);
+    let Ok(list) = launchctl(&["list"]) else {
         return;
     };
-    let list = String::from_utf8_lossy(&output.stdout);
     for label in left_over(&list, crate::lanes::alive) {
         bootout(&label);
     }
+}
+
+/// Only this user's, of a lane that is gone, and only the files of a lane.
+fn sweep_directories(root: &Path, alive: impl Fn(i64) -> bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: getuid has no preconditions.
+    let user = unsafe { libc::getuid() };
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name.to_str().and_then(|name| {
+            name.strip_prefix(DIRECTORY)?
+                .split_once('-')?
+                .0
+                .parse()
+                .ok()
+        });
+        // Not through a link: `DirEntry::metadata` looks at the entry itself.
+        if owner.is_some_and(|pid| !alive(pid))
+            && entry
+                .metadata()
+                .is_ok_and(|found| found.is_dir() && found.uid() == user)
+        {
+            remove_directory(&entry.path());
+        }
+    }
+}
+
+fn remove_directory(dir: &Path) {
+    for name in [SOCKET, PLIST] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// From `launchctl list` (pid, status, label): our jobs that do not run and
@@ -401,6 +454,7 @@ fn left_over(list: &str, alive: impl Fn(i64) -> bool) -> Vec<String> {
         .collect()
 }
 
+/// `ExitTimeOut`: the job takes over 5 s to end a group that ignores SIGTERM.
 fn plist(label: &str, args: &[&str]) -> String {
     let string = |text: &str| {
         let text = text
@@ -419,6 +473,7 @@ fn plist(label: &str, args: &[&str]) -> String {
          <key>ProgramArguments</key><array>{args}</array>\n\
          <key>ProcessType</key><string>Interactive</string>\n\
          <key>RunAtLoad</key><true/>\n\
+         <key>ExitTimeOut</key><integer>30</integer>\n\
          </dict></plist>\n",
         string(label)
     )
@@ -437,13 +492,14 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> i32 {
     let (Some(protocol), Some(dir)) = (args.next(), args.next()) else {
         return 2;
     };
+    if cfg!(debug_assertions) && protocol == STUCK {
+        std::thread::sleep(START * 4);
+        return 2;
+    }
     let dir = PathBuf::from(dir);
     let socket = UnixStream::connect(dir.join(SOCKET));
     // The lane does this too, unless it was killed meanwhile.
-    for name in [SOCKET, PLIST] {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
-    let _ = std::fs::remove_dir(&dir);
+    remove_directory(&dir);
     let served = match socket {
         Ok(socket) if protocol == PROTOCOL => serve(socket).is_ok(),
         _ => false,
@@ -759,6 +815,23 @@ fn accept(listener: &UnixListener, job: &mut Job, cancelled: &AtomicI32) -> Resu
     }
 }
 
+/// The job's next word; a signal or `limit` ends the wait.
+fn answer(
+    socket: &mut UnixStream,
+    cancelled: &AtomicI32,
+    limit: Option<Duration>,
+) -> Result<Frame> {
+    let since = Instant::now();
+    while !readable(socket, 100) {
+        ensure!(cancelled.load(Ordering::SeqCst) == 0, "cancelled");
+        ensure!(
+            limit.is_none_or(|limit| since.elapsed() < limit),
+            "the job says nothing"
+        );
+    }
+    Ok(Frame::read(socket)?)
+}
+
 /// Whether there is something to read, or the other end is gone, within
 /// `timeout` milliseconds (-1: however long it takes, or until a signal).
 fn readable(socket: &UnixStream, timeout: i32) -> bool {
@@ -917,6 +990,30 @@ mod tests {
     }
 
     #[test]
+    fn only_directories_of_dead_lanes_are_swept() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "citrus-lane-10-a",
+            "citrus-lane-11-a",
+            "citrus-lane-x",
+            "other-10-a",
+        ] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+            std::fs::write(root.path().join(name).join(PLIST), "").unwrap();
+        }
+        // Somebody's own files stay, and a link is not followed.
+        std::fs::create_dir(root.path().join("citrus-lane-12-a")).unwrap();
+        std::fs::write(root.path().join("citrus-lane-12-a/notes"), "").unwrap();
+        std::os::unix::fs::symlink("other-10-a", root.path().join("citrus-lane-13-a")).unwrap();
+        sweep_directories(root.path(), |pid| pid == 11);
+        let left = |name: &str| root.path().join(name).exists();
+        assert!(!left("citrus-lane-10-a"));
+        assert!(left("citrus-lane-11-a") && left("citrus-lane-x"));
+        assert!(left("citrus-lane-12-a/notes"));
+        assert!(left(&format!("other-10-a/{PLIST}")) && left("citrus-lane-13-a"));
+    }
+
+    #[test]
     fn an_order_keeps_every_byte() {
         let odd = OsString::from_vec(vec![b'a', 0xff, b'\n', b' ']);
         let mut command = Command::new("tool");
@@ -965,7 +1062,6 @@ mod tests {
         }
         // The same open files: what was written there moved the place here.
         for (index, file) in files.iter_mut().enumerate() {
-            use std::io::Seek as _;
             assert_eq!(file.stream_position().unwrap(), 1);
             file.rewind().unwrap();
             let mut bytes = Vec::new();
