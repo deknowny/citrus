@@ -101,7 +101,10 @@ Working today, every day on our pool:
   heavy processes outside Citrus (`cargo`, `rustc`, `node`) are shown in
   `citrus status`;
 - a device pool: `citrus device run|hold` hands out a simulator or an emulator,
-  erased or restored from a saved state, and shuts it down afterwards;
+  erased or restored from a saved state, and shuts it down afterwards; a device,
+  also one started by `citrus lane run mac-sim|android-emu`, waits for releases,
+  Xcode builds, a load under 60 and memory; `citrus quiet <minutes> -- <command>`
+  gives a measurement the whole machine;
 - worktrees created through Citrus and removed after their branch has landed;
 - disk floor and cache budgets (`citrus cache gc`, the hourly space reclaim);
 - honest reuse of checks, a merge queue that checks branches in batches,
