@@ -4112,13 +4112,18 @@ pub struct OutsideProcess {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// Who started it, when nobody went around the lanes: Citrus itself (a pool
-    /// check, a run) or the shared sccache server, whose client is the build.
+    /// check, a run), the shared sccache server, whose client is the build, or
+    /// a script that holds the old lock of iOS builds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_by: Option<&'static str>,
+    /// Another heavy process of this list started it.
+    #[serde(skip)]
+    pub inner: bool,
 }
 
 /// Whether this ancestor explains a heavy process without a lane. `citrus
-/// budget` and `citrus do` start whatever they are given.
+/// budget` and `citrus do` start whatever they are given; `citrus quiet` runs
+/// its command beside the lanes on purpose.
 fn starter(command: &str, parent: i64) -> Option<&'static str> {
     let mut words = command.split_whitespace();
     let program = words.next()?.rsplit('/').next()?;
@@ -4129,16 +4134,22 @@ fn starter(command: &str, parent: i64) -> Option<&'static str> {
         || program.strip_prefix("citrus-").is_some_and(|commit| {
             commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit())
         });
-    let subcommand = words.find(|word| !word.starts_with('-'))?;
-    (citrus && !matches!(subcommand, "budget" | "do" | "quiet")).then_some("citrus")
+    let mut subcommand = words.next()?;
+    while subcommand.starts_with('-') {
+        if subcommand == "--profile" {
+            words.next();
+        }
+        subcommand = words.next()?;
+    }
+    (citrus && !matches!(subcommand, "budget" | "do")).then_some("citrus")
 }
 
-/// Builds that went around the lanes, for `citrus status`: a Node process may
-/// be anything, so it is not named there.
+/// Builds that went around the lanes, for `citrus status`, each once: not the
+/// compilers under it. A Node process may be anything, so it is not named there.
 pub fn strays() -> Vec<OutsideProcess> {
     outside_heavy()
         .into_iter()
-        .filter(|process| process.started_by.is_none() && process.tool != "node")
+        .filter(|process| process.started_by.is_none() && process.tool != "node" && !process.inner)
         .collect()
 }
 
@@ -4267,6 +4278,7 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
     }
 
     let mut found = Vec::new();
+    let mut old_lock: Option<Vec<i64>> = None;
     for (&pid, &(_, _, tool, _)) in &table {
         let Some(tool) = tool else { continue };
         let ancestry = ancestry(pid);
@@ -4281,10 +4293,20 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
                 .flatten()
                 .map(str::to_owned)
         });
-        let started_by = ancestry.iter().find_map(|pid| {
+        let mut started_by = ancestry.iter().find_map(|pid| {
             let (parent, _, _, command) = table[pid];
             starter(command, parent)
         });
+        if started_by.is_none() && matches!(tool, "xcodebuild" | "bazel") {
+            let holders = old_lock.get_or_insert_with(legacy_ios_holders);
+            if ancestry.iter().any(|pid| holders.contains(pid)) {
+                started_by = Some("lockf");
+            }
+        }
+        let inner = ancestry
+            .iter()
+            .skip(1)
+            .any(|pid| table[pid].2.is_some_and(|tool| tool != "node"));
         let location = ancestry.into_iter().find_map(|candidate| {
             process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
         });
@@ -4296,6 +4318,7 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
             cwd_pid,
             workspace,
             started_by,
+            inner,
         });
     }
     found
@@ -5676,6 +5699,8 @@ mod tests {
             ("citrus --text run rust", 1, Some("citrus")),
             ("citrus budget run -- claude", 1, None),
             ("citrus do web-build", 1, None),
+            ("citrus --profile run do web-build", 1, None),
+            ("citrus quiet 20 -- cargo bench", 1, Some("citrus")),
             ("citrus-wrapper run", 1, None),
             ("/bin/zsh -c cargo build", 1, None),
         ] {
