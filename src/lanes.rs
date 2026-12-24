@@ -2057,7 +2057,13 @@ fn lsof(program: &str, args: &[&str]) -> Option<String> {
     command.args(args);
     match crate::budget::output_within(command, None, Duration::from_secs(15)) {
         Ok((_, out, _)) => Some(out),
-        Err(error) if error.downcast_ref::<std::io::Error>().is_some() => Some(String::new()),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Some(String::new())
+        }
         Err(_) => None,
     }
 }
@@ -2087,6 +2093,9 @@ fn ancestor_takes(table: &BTreeMap<i64, (i64, String)>, path: &str) -> Result<bo
             .get(pid)
             .is_some_and(|(_, command)| takes_lock(command, path))
     };
+    if ancestors.is_empty() {
+        return Ok(false);
+    }
     if ancestors.iter().any(by_command) {
         return Ok(true);
     }
