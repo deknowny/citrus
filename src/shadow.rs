@@ -20,6 +20,12 @@ fn now() -> f64 {
         .map_or(0.0, |time| time.as_secs_f64())
 }
 
+/// The kernel's answer, or nothing when it panicked: the caller has decided
+/// already and goes on (an agent or the merge queue must not fall over it).
+pub fn guarded<T>(ask: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).ok()
+}
+
 /// One decision: what Citrus did, what the kernel says. `known` names a rule
 /// the kernel does not have; `saw` is kept with a difference only.
 pub fn record(rule: &str, did: &Value, kernel: &Value, known: Option<&str>, saw: Value) {
@@ -92,6 +98,15 @@ fn summarize(text: &str, since: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_of_the_kernel_stays_in_the_shadow() {
+        assert_eq!(guarded(|| 7), Some(7));
+        assert_eq!(
+            guarded(|| -> i32 { panic!("the kernel's own check") }),
+            None
+        );
+    }
 
     #[test]
     fn the_summary_counts_each_rule_apart() {
