@@ -4866,9 +4866,7 @@ fn wake_held(context: &Context, config: Option<&std::path::Path>, always: bool) 
         return;
     }
     let text = format!("{}\n", lines.join("\n"));
-    if let Err(error) =
-        budget::run_command(&notify, Some(&text), std::time::Duration::from_secs(60))
-    {
+    if let Err(error) = budget::tell(&notify, &text, std::time::Duration::from_secs(60)) {
         eprintln!(
             "citrus: the lead was not told ({}): {error:#}",
             lines.join("; ")

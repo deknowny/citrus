@@ -2617,9 +2617,9 @@ pub(crate) fn tell_keeper(name: &str, text: &str) {
     };
     let program = Path::new(&home).join(".config/citrus").join(name);
     if program.is_file()
-        && let Err(error) = crate::budget::run_command(
+        && let Err(error) = crate::budget::tell(
             &[program.to_string_lossy().into_owned()],
-            Some(text),
+            text,
             Duration::from_secs(60),
         )
     {

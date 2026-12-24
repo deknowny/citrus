@@ -1842,7 +1842,8 @@ fn command_cpu(leader: i64) -> Option<BTreeMap<i64, crate::progress::Cpu>> {
             .map(|(pid, _)| *pid)
             .collect();
         if !clients.is_empty() {
-            let sockets = bazel_client_connections(&clients);
+            // Without an answer this look does not count.
+            let sockets = bazel_client_connections(&clients)?;
             let connected = bazel_connected_endpoints(&sockets);
             roots.extend(
                 servers
@@ -2048,44 +2049,52 @@ fn takes_lock(command: &str, path: &str) -> bool {
 }
 
 /// What `lsof` finds; its exit status says nothing (1 also when only one of
-/// the pids is gone). One that hangs must not hang `citrus status` or a lane.
-fn lsof(program: &str, args: &[&str]) -> String {
+/// the pids is gone). None when it did not answer: it must not hang `citrus
+/// status` or a lane, and its silence is no "nobody". Without `lsof` nothing
+/// is found.
+fn lsof(program: &str, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args);
-    crate::budget::output_within(command, None, Duration::from_secs(15))
-        .map(|(_, out, _)| out)
-        .unwrap_or_default()
+    match crate::budget::output_within(command, None, Duration::from_secs(15)) {
+        Ok((_, out, _)) => Some(out),
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some() => Some(String::new()),
+        Err(_) => None,
+    }
 }
 
 /// Processes that have `path` open (a lock holder keeps it open).
-fn holders(path: &str) -> Vec<i64> {
-    lsof("lsof", &["-t", "--", path])
-        .split_whitespace()
-        .filter_map(|pid| pid.parse().ok())
-        .collect()
+fn holders(path: &str) -> Option<Vec<i64>> {
+    let found = lsof("lsof", &["-t", "--", path])?;
+    let pids = found.split_whitespace();
+    Some(pids.filter_map(|pid| pid.parse().ok()).collect())
 }
 
 /// Whether an ancestor of this process holds `path`: an old script took the
 /// lock (`lockf`, or any process that keeps the file open) and runs this
 /// command inside it. Then the resource is already this command's.
-fn ancestor_takes(table: &BTreeMap<i64, (i64, String)>, path: &str) -> bool {
-    let open = holders(path);
+fn ancestor_takes(table: &BTreeMap<i64, (i64, String)>, path: &str) -> Result<bool> {
+    let mut ancestors = Vec::new();
     let mut pid = i64::from(std::process::id());
-    for _ in 0..64 {
-        let Some((parent, command)) = table.get(&pid) else {
-            return false;
-        };
-        if pid != i64::from(std::process::id())
-            && (takes_lock(command, path) || open.contains(&pid))
-        {
-            return true;
-        }
-        if *parent <= 1 {
-            return false;
-        }
+    while let Some((parent, _)) = table.get(&pid)
+        && *parent > 1
+        && ancestors.len() < 64
+    {
         pid = *parent;
+        ancestors.push(pid);
     }
-    false
+    let by_command = |pid: &i64| {
+        table
+            .get(pid)
+            .is_some_and(|(_, command)| takes_lock(command, path))
+    };
+    if ancestors.iter().any(by_command) {
+        return Ok(true);
+    }
+    // Taking its silence for "no" would wait for the lock of an own ancestor.
+    let open = holders(path)
+        .or_else(|| holders(path))
+        .with_context(|| format!("lsof does not say who holds {path}; try again"))?;
+    Ok(ancestors.iter().any(|pid| open.contains(pid)))
 }
 
 /// Whether a descendant of `root_pid` waits for or holds `path` with `lockf`.
@@ -2413,7 +2422,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 .get("mac-xcode")
                 .and_then(|lane| lane.legacy_lock.clone())
                 .unwrap_or_else(|| IOS_BUILD_LOCK.into());
-            if !ancestor_takes(&processes(), &path) {
+            if !ancestor_takes(&processes(), &path)? {
                 return run_with_xcode_lock(&path, &argv, request.quiet);
             }
         }
@@ -2454,7 +2463,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // held: run in place. Waiting for the lane here deadlocks (the lane's
     // holder waits for that same lock, 2026-11-16).
     if let Some(path) = &policy.legacy_lock
-        && ancestor_takes(&processes(), path)
+        && ancestor_takes(&processes(), path)?
     {
         if request.exclusive {
             bail!("start the exclusive Mac lane before taking the legacy Xcode lock");
@@ -3977,7 +3986,7 @@ fn legacy_ios_holders() -> Vec<i64> {
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
     drop(file);
     if locked {
-        holders(IOS_BUILD_LOCK)
+        holders(IOS_BUILD_LOCK).unwrap_or_default()
     } else {
         Vec::new()
     }
@@ -4019,9 +4028,9 @@ fn bazel_connected_endpoints(lsof: &str) -> std::collections::BTreeSet<&str> {
         .collect()
 }
 
-fn bazel_client_connections(clients: &[i64]) -> String {
+fn bazel_client_connections(clients: &[i64]) -> Option<String> {
     if clients.is_empty() {
-        return String::new();
+        return Some(String::new());
     }
     let pids = clients
         .iter()
@@ -4281,7 +4290,7 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
             })
             .map(|(pid, _)| *pid)
             .collect();
-        let sockets = bazel_client_connections(&clients);
+        let sockets = bazel_client_connections(&clients).unwrap_or_default();
         let connected = bazel_connected_endpoints(&sockets);
         for (&pid, (_, _, _, command)) in servers {
             if bazel_server_endpoint(pid, command)
