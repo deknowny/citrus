@@ -473,8 +473,9 @@ pub fn add(
 }
 
 /// Queue open PRs of the GitHub origin: each entry and the issues its body
-/// closes (`owner/repo#N`). One that is not open queues none of them, and the
-/// processor starts when all of them wait: it takes them as one batch.
+/// closes (`owner/repo#N`). One that is not open queues none of them. The
+/// processor is started when all of them wait; one that already works may take
+/// some of them first.
 pub fn add_prs(
     context: &Context,
     numbers: &[u64],
@@ -484,17 +485,29 @@ pub fn add_prs(
 ) -> Result<Vec<(QueueEntry, Vec<String>)>> {
     let admitted = numbers
         .iter()
-        .map(|number| github::admission(context, *number).with_context(|| format!("PR {number}")))
+        .map(|number| {
+            github::admission(context, *number)
+                .map(|pr| (*number, pr))
+                .with_context(|| format!("PR {number}"))
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut placed = Vec::new();
     let mut failed = None;
-    for pr in admitted {
+    for (number, pr) in admitted {
         match place(
             context, pr.url, pr.branch, pr.commit, pr.base, releases, retry, solo,
         ) {
             Ok((entry, _)) => placed.push((entry, pr.closes)),
             Err(error) => {
-                failed = Some(error);
+                let queued: Vec<&str> = placed
+                    .iter()
+                    .map(|(entry, _): &(QueueEntry, _)| entry.id.as_str())
+                    .collect();
+                failed = Some(error.context(if queued.is_empty() {
+                    format!("PR {number}")
+                } else {
+                    format!("PR {number}; already queued: {}", queued.join(", "))
+                }));
                 break;
             }
         }

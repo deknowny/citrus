@@ -4428,6 +4428,11 @@ fn queue_command(
             task,
         } => {
             if !pr.is_empty() {
+                let mut seen = std::collections::BTreeSet::new();
+                let pr: Vec<u64> = pr
+                    .into_iter()
+                    .filter(|number| seen.insert(*number))
+                    .collect();
                 ensure!(
                     pr.len() == 1 || task.is_none(),
                     "--task goes with one PR: each of several moves the tasks of the issues it closes"

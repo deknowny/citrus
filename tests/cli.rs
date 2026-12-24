@@ -9880,7 +9880,7 @@ fn several_pull_requests_are_queued_together_or_not_at_all() {
     let (listed, _) = queue.at(&["queue", "list"]);
     assert_eq!(listed["queue"].as_array().unwrap().len(), 0, "{listed}");
 
-    let (added, code) = queue.at(&["queue", "add", "--pr", "1", "2", "--wait"]);
+    let (added, code) = queue.at(&["queue", "add", "--pr", "1", "2", "1", "--wait"]);
     assert_eq!(code, 0, "{added}");
     let entries = added["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{added}");
