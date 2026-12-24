@@ -282,6 +282,11 @@ fn replay_loaded(
     let last = rows.iter().map(|row| row.at).max().unwrap_or(0);
     let index = |id: &str| id.trim_start_matches('w').parse::<usize>().unwrap();
     while let Some((at, next)) = agenda.next() {
+        // A day is thousands of commands, and every step looks at all of them.
+        // Nothing here runs `after` another, so an ended one is of no more use.
+        kernel
+            .tasks
+            .retain(|_, task| !matches!(task.phase, Phase::Done { .. }));
         let live: Vec<usize> = kernel
             .tasks
             .values()
