@@ -4958,6 +4958,7 @@ fn execute(
             short_place: false,
             memory_mib: None,
             cpu_seconds: None,
+            device_held: Default::default(),
         });
         if let Some(line) = usage.report(&check.label) {
             emit(client, &run.id, &machine.name, &[line])?;
