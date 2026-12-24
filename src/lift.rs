@@ -519,8 +519,11 @@ fn serve(mut socket: UnixStream) -> Result<()> {
         gone = readable(&socket, 50);
     }
     // The lane takes the job out of launchd, or is gone.
-    while !STOP.load(Ordering::SeqCst) && !readable(&socket, 200) {}
-    Ok(())
+    loop {
+        if STOP.load(Ordering::SeqCst) || readable(&socket, 200) {
+            return Ok(());
+        }
+    }
 }
 
 fn errno(error: &io::Error) -> i32 {
@@ -784,7 +787,7 @@ fn above(fd: RawFd, least: RawFd) -> io::Result<OwnedFd> {
 /// header has to be aligned.
 fn send_fds(socket: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
     let bytes = std::mem::size_of_val(fds);
-    let mut mark = [b'F'];
+    let mut mark = *b"F";
     let mut part = libc::iovec {
         iov_base: mark.as_mut_ptr().cast(),
         iov_len: mark.len(),
