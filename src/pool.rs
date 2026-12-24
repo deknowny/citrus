@@ -1757,35 +1757,66 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             }
         })
     };
+    // Admission status reads lane files and takes the memory sampling lock.
+    // A slow local probe must never delay renewing the agent's pool lease.
+    let (resource_tx, resource_rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if matches!(
+                    resource_tx.try_send(crate::admission::status()),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                ) {
+                    break;
+                }
+                wait_for_heartbeat(&stop);
+            }
+        });
+    }
     let heartbeat = {
         let (url, name) = (url.clone(), machine.name.clone());
         let (stop, draining, running) = (stop.clone(), draining.clone(), running.clone());
         let (budget, throttle) = (budget.clone(), throttle.clone());
-        std::thread::spawn(move || -> Result<()> {
-            let mut client = connect(&url)?;
+        std::thread::spawn(move || {
+            let mut client = None;
+            let mut resources = None;
             while !stop.load(Ordering::SeqCst) {
-                let rows = client.query(
-                    "update citrus.agents set seen = now(), load = $2, running = $3,
+                if let Ok(status) = resource_rx.try_recv() {
+                    resources = status;
+                }
+                let connection = match &mut client {
+                    Some(client) => Ok(client),
+                    slot @ None => connect(&url).map(|connected| slot.insert(connected)),
+                };
+                let result = connection.and_then(|client| {
+                    Ok(client.query(
+                        "update citrus.agents set seen = now(), load = $2, running = $3,
                             budget = $4, throttle = $5, resources=$6,
                             state = case when state = 'gone' then 'ready' else state end
                      where name = $1 returning state",
-                    &[
-                        &name,
-                        &(load_average().unwrap_or(0.0) as f32),
-                        &(running.load(Ordering::SeqCst) as i32),
-                        &(budget.load(Ordering::SeqCst) as f32 / 1000.0),
-                        &throttle.lock().unwrap().to_string(),
-                        &crate::admission::status(),
-                    ],
-                )?;
-                let state: String = rows.first().map(|row| row.get(0)).unwrap_or_default();
-                draining.store(state == "draining", Ordering::SeqCst);
-                let deadline = Instant::now() + HEARTBEAT;
-                while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(200));
+                        &[
+                            &name,
+                            &(load_average().unwrap_or(0.0) as f32),
+                            &(running.load(Ordering::SeqCst) as i32),
+                            &(budget.load(Ordering::SeqCst) as f32 / 1000.0),
+                            &throttle.lock().unwrap().to_string(),
+                            &resources,
+                        ],
+                    )?)
+                });
+                match result {
+                    Ok(rows) => {
+                        let state: String = rows.first().map(|row| row.get(0)).unwrap_or_default();
+                        draining.store(state == "draining", Ordering::SeqCst);
+                    }
+                    Err(error) => {
+                        eprintln!("citrus agent {name}: heartbeat failed: {error}");
+                        client = None;
+                    }
                 }
+                wait_for_heartbeat(&stop);
             }
-            Ok(())
         })
     };
     let result = serve(
@@ -1808,6 +1839,13 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
         &[&machine.name],
     );
     result
+}
+
+fn wait_for_heartbeat(stop: &AtomicBool) {
+    let deadline = Instant::now() + HEARTBEAT;
+    while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Claims checks while slots are free and runs each batch on its own thread:
