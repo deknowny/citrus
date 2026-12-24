@@ -1913,6 +1913,19 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                 {
                     eprintln!("citrus agent {name}: host cache maintenance: {error:#}");
                 }
+                match crate::evidence::daily() {
+                    Ok(done) => {
+                        for one in done {
+                            eprintln!(
+                                "citrus agent {name}: {} old proofs of {} moved to {}",
+                                one.rows,
+                                one.schema,
+                                one.file.display()
+                            );
+                        }
+                    }
+                    Err(error) => eprintln!("citrus agent {name}: old evidence: {error:#}"),
+                }
                 if freed > (1 << 30) {
                     eprintln!("citrus agent {name}: caches trimmed by {} GiB", freed >> 30);
                 }

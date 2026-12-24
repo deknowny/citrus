@@ -217,6 +217,28 @@ still checks the step's position, environment and arguments. Any unused entry
 fails the comparison. The evidence file has no effect on ordinary plans,
 execution or receipt reuse.
 
+## Old evidence
+
+Every passed check leaves a proof with the list of its inputs in the state database, and
+nothing removes them unless a machine is told to: `~/.config/citrus/evidence-days` with the
+days to keep (`14`) and, after a space, the directory of the archives (default
+`~/.local/share/citrus/evidence`). `off`, or no file, keeps everything.
+
+Once a day the machine's pool agent takes the older proofs of every repository in its state
+database, writes them to `<schema>-<UTC>.copy.gz`, reads the file back, and removes them only
+when the row count and the SHA-256 match (`.copy.sha`: checksum of the text, rows, cutoff).
+They go 500 rows at a time, so the queue goes on. The newest proof of each check and kind
+stays whatever its age: a check whose inputs do not change has no other. Without a proof a
+check only runs again.
+
+`citrus evidence archive [--days N]` does it now. `citrus evidence restore <file>` puts an
+archive back and leaves the rows that are there; for a file with another name pass
+`--into <schema>` (`.copy.xz` is read too). Turn the setting off first, or the next pass
+archives them again.
+
+New proofs take the freed pages, the table's file does not shrink. To return a backlog to
+the disk run `vacuum full <schema>.evidence` once, with the queue empty: it locks the table.
+
 ## Memory ceiling of a lane command
 
 Admission looks at memory only when a command starts. On 21.12 a `heavy` command admitted for
