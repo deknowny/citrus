@@ -12,7 +12,7 @@ pub fn format(text: &str) -> String {
 /// Hrust carries raw strings, character literals and block comments. Read
 /// brackets from the Hrust lexer so punctuation inside those cannot indent code.
 pub fn format_hrust(text: &str) -> Result<String, String> {
-    use hrust::lexer::{Tok, lex};
+    use hrust::syntax::{Tok, lex};
 
     let tokens = lex(text).map_err(|error| error.render("Hrust source"))?;
     let lines: Vec<_> = text.split_inclusive('\n').collect();
