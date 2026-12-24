@@ -4808,7 +4808,7 @@ mod tests {
         let behind_build = sim(None, Some("app in mac-xcode"), None);
         assert!(yields_mac_lease(
             &next_build,
-            &[behind_build.clone()],
+            [&behind_build],
             at,
             Some(true)
         ));
