@@ -1004,6 +1004,15 @@ enum LaneAction {
         /// Hold the Mac lease and pause new pool checks until the command exits.
         #[arg(long, conflicts_with = "perf")]
         exclusive: bool,
+        /// Start only with this many GiB free on the volumes of the working
+        /// directory and home. Until then it waits and lets others pass.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_free: Option<u64>,
+        /// Stop the running command (exit 137) once less than this many GiB
+        /// stay free for about 10 seconds. At most --disk-free; alone it is
+        /// the floor for the start too.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_stop: Option<u64>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1446,6 +1455,7 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
                     perf: false,
                     exclusive: false,
                     device: false,
+                    disk: Default::default(),
                 });
             }
             let jobs = jobs.unwrap_or_else(|| {
@@ -1705,14 +1715,20 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             local,
             perf,
             exclusive,
+            disk_free,
+            disk_stop,
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
+            let disk =
+                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(anyhow::Error::msg)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
                 && !perf
                 && !exclusive
+                // The limits are about this machine's disk.
+                && !disk.any()
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);
@@ -1726,6 +1742,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 perf: *perf,
                 exclusive: *exclusive,
                 device: false,
+                disk,
             })
         }
         LaneAction::Book {
@@ -2520,6 +2537,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     perf: false,
                     exclusive: false,
                     device: false,
+                    disk: Default::default(),
                 });
             }
             let jobs = jobs
@@ -6636,6 +6654,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             &workload,
         );

@@ -57,6 +57,16 @@ pub const DEVICE_WAIT: &str = "waiting for the Mac before a device: ";
 /// Free space the heavy lane needs on local volumes (GiB).
 pub const HEAVY_DISK_GIB: u64 = 16;
 pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
+/// The note of a waiter short of the free space it asked for itself
+/// ([`DiskLimits`]); such a waiter holds nobody back. "waiting for": builds
+/// that do not know it leave it out of the turn on the Mac lease.
+pub const DISK_WAIT: &str = "waiting for disk: ";
+/// Looks in a row under `--disk-stop` that stop a command, 2 seconds apart
+/// (`lanes::MEMORY_LOOK`): about 10 seconds. A linker's temporary files or a
+/// copy that is deleted at once are gone by then, and a build that writes
+/// 300 MB/s takes 3 GiB meanwhile, far less than the limits asked for. Memory
+/// has two looks because a Mac out of it panics within seconds.
+pub const DISK_STOP_LOOKS: u32 = 5;
 /// Branches merged into one batch at most.
 pub const BATCH_CAP: usize = 8;
 /// Pool agents unseen this long are shown as gone (seconds).
@@ -477,6 +487,8 @@ pub struct LaneView {
     /// Why this command's device must not boot now ([`device_wait`]).
     pub device_wait: Option<String>,
     pub disk_short: bool,
+    /// Why the command's own limit keeps it waiting ([`DiskLimits::wait`]).
+    pub own_disk: Option<String>,
     pub owner_waiting: bool,
     pub mac_lease_free: bool,
     pub legacy_lock_free: bool,
@@ -550,6 +562,85 @@ pub fn device_wait(
     Some(format!("{DEVICE_WAIT}{why}"))
 }
 
+/// Free space one lane command asked for (`lane run --disk-free`,
+/// `--disk-stop`), GiB. It adds to the floor of the heavy lane
+/// ([`HEAVY_DISK_GIB`]): both must hold, so the larger one decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiskLimits {
+    free: Option<u64>,
+    stop: Option<u64>,
+}
+
+/// Free bytes on the volumes of the working directory and of home; None where
+/// they cannot be read.
+pub type DiskFree = [Option<u64>; 2];
+
+/// GiB with one digit, rounded down: 21.96 must not read "22.0, needs 22".
+fn gib_down(bytes: u64) -> f64 {
+    (bytes.saturating_mul(10) >> 30) as f64 / 10.0
+}
+
+impl DiskLimits {
+    pub fn new(free: Option<u64>, stop: Option<u64>) -> Result<Self, String> {
+        if let (Some(free), Some(stop)) = (free, stop)
+            && stop > free
+        {
+            return Err(format!(
+                "--disk-stop {stop} is over --disk-free {free}: the command would be stopped as soon as it starts"
+            ));
+        }
+        Ok(Self { free, stop })
+    }
+
+    pub fn any(&self) -> bool {
+        self.free.is_some() || self.stop.is_some()
+    }
+
+    /// Why the command does not start now. `--disk-stop` alone is a floor for
+    /// the start too. Unreadable space keeps the gate closed.
+    pub fn wait(&self, free: DiskFree) -> Option<String> {
+        let need = self.free.max(self.stop)?;
+        let [Some(cwd), Some(home)] = free else {
+            return Some(format!(
+                "{DISK_WAIT}free space cannot be read, needs {need} GiB on the worktree and home volumes"
+            ));
+        };
+        let free = cwd.min(home);
+        (free < need << 30).then(|| {
+            format!(
+                "{DISK_WAIT}{:.1} GiB free, needs {need} GiB on the worktree and home volumes",
+                gib_down(free)
+            )
+        })
+    }
+}
+
+/// A running command's looks at the free space.
+#[derive(Debug, Default)]
+pub struct DiskWatch {
+    low: u32,
+}
+
+impl DiskWatch {
+    /// Why the command must stop: [`DISK_STOP_LOOKS`] in a row found less than
+    /// `--disk-stop`. Space that cannot be read stops nothing (the command may
+    /// have removed its own directory): the other volume decides.
+    pub fn look(&mut self, limits: &DiskLimits, free: DiskFree) -> Option<String> {
+        let low = limits
+            .stop
+            .zip(free.into_iter().flatten().min())
+            .filter(|(stop, free)| *free < stop << 30);
+        self.low = if low.is_some() { self.low + 1 } else { 0 };
+        low.filter(|_| self.low >= DISK_STOP_LOOKS)
+            .map(|(stop, free)| {
+                format!(
+                    "has {:.1} GiB of disk left, under its --disk-stop {stop}",
+                    gib_down(free)
+                )
+            })
+    }
+}
+
 /// The gate of a lane waiter (`lanes::run_at_priority`).
 pub fn lane_gate(v: &LaneView) -> Gate {
     if v.priority < 30 && v.waited >= LANE_WAIT_LIMIT_SECONDS {
@@ -557,6 +648,10 @@ pub fn lane_gate(v: &LaneView) -> Gate {
     }
     if let Some(quiet) = &v.quiet {
         return Gate::Wait(quiet.clone());
+    }
+    // Before any lock is tried, at every priority: the caller asked for it.
+    if let Some(why) = &v.own_disk {
+        return Gate::Wait(why.clone());
     }
     if v.priority < RELEASE
         && let Some(why) = &v.device_wait
@@ -1092,6 +1187,98 @@ mod tests {
                 assert_eq!(lane_gate(&short), Gate::Wait("no memory".into()));
             }
         }
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_command_waits_for_the_disk_it_asked_for() {
+        let limits = |free, stop| DiskLimits::new(free, stop).unwrap();
+        let both = |gib: u64| [Some(gib * GIB), Some(gib * GIB)];
+        let ios = limits(Some(22), Some(15));
+        assert_eq!(ios.wait(both(22)), None);
+        // The fuller volume decides, and the number never reads as enough.
+        assert_eq!(
+            ios.wait([Some(400 * GIB), Some(22 * GIB - 1)]).unwrap(),
+            "waiting for disk: 21.9 GiB free, needs 22 GiB on the worktree and home volumes"
+        );
+        assert!(ios.wait([Some(400 * GIB), None]).is_some());
+        // Under --disk-stop alone it would be stopped at once.
+        assert!(limits(None, Some(15)).wait(both(14)).is_some());
+        assert_eq!(limits(None, Some(15)).wait(both(15)), None);
+        // Without the flags nothing is asked.
+        assert!(!DiskLimits::default().any());
+        assert_eq!(DiskLimits::default().wait([None, None]), None);
+
+        assert!(DiskLimits::new(Some(15), Some(15)).is_ok());
+        let error = DiskLimits::new(Some(15), Some(16)).unwrap_err();
+        assert!(
+            error.contains("--disk-stop 16 is over --disk-free 15"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_short_dip_of_the_disk_does_not_stop_a_command() {
+        let limits = DiskLimits::new(Some(22), Some(15)).unwrap();
+        let low = [Some(14 * GIB), Some(400 * GIB)];
+        let fine = [Some(15 * GIB), Some(400 * GIB)];
+        let mut watch = DiskWatch::default();
+        for free in [fine, [None, None]] {
+            for _ in 1..DISK_STOP_LOOKS {
+                assert_eq!(watch.look(&limits, low), None);
+            }
+            // The next look finds room, or nothing: the count starts again.
+            assert_eq!(watch.look(&limits, free), None);
+        }
+        for _ in 1..DISK_STOP_LOOKS {
+            assert_eq!(watch.look(&limits, low), None);
+        }
+        assert_eq!(
+            watch.look(&limits, low).unwrap(),
+            "has 14.0 GiB of disk left, under its --disk-stop 15"
+        );
+        // Its directory is gone: home still counts.
+        assert!(watch.look(&limits, [None, Some(GIB)]).is_some());
+        for unlimited in [
+            DiskLimits::default(),
+            DiskLimits::new(Some(22), None).unwrap(),
+        ] {
+            let mut watch = DiskWatch::default();
+            for _ in 0..2 * DISK_STOP_LOOKS {
+                assert_eq!(watch.look(&unlimited, [Some(0), Some(0)]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_larger_of_the_two_disk_floors_decides() {
+        let view = |own_disk: Option<&str>, disk_short| LaneView {
+            mac: true,
+            lane: "heavy".into(),
+            priority: RELEASE,
+            first: true,
+            mac_lease_free: true,
+            legacy_lock_free: true,
+            own_disk: own_disk.map(str::to_owned),
+            disk_short,
+            ..LaneView::default()
+        };
+        assert_eq!(lane_gate(&view(None, false)), Gate::Go);
+        // 18 GiB free: enough for the lane, not for the command.
+        assert_eq!(
+            lane_gate(&view(Some("own"), false)),
+            Gate::Wait("own".into())
+        );
+        // 12 GiB free, the command asked for 10: the lane's floor holds.
+        assert!(matches!(lane_gate(&view(None, true)),
+            Gate::Wait(why) if why.starts_with("disk headroom")));
+        // A command behind a full lane says what it lacks too.
+        let behind = LaneView {
+            first: false,
+            ..view(Some("own"), false)
+        };
+        assert_eq!(lane_gate(&behind), Gate::Wait("own".into()));
     }
 
     /// 22.12: jobs of the heavy lane started beside a call measurement.

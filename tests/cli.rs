@@ -7560,6 +7560,96 @@ fn any_command_of_a_device_lane_waits_for_a_release() {
     }
 }
 
+/// `citrus lane run --disk-free --disk-stop`: the command waits for its own
+/// space without holding the lane, and is stopped with its group under the limit.
+#[test]
+fn a_lane_command_keeps_its_own_disk_limits() {
+    let lanes = tempfile::tempdir().unwrap();
+    let file = |name: &str| lanes.path().join(name);
+    let free = |gib: &str| {
+        // Whole at once: a look in between must not read an empty file.
+        fs::write(file("free.new"), gib).unwrap();
+        fs::rename(file("free.new"), file("free")).unwrap();
+    };
+    let citrus = |args: &[&str]| {
+        let mut command = citrus_command();
+        command
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env("CITRUS_TEST_DISK_FREE", file("free"))
+            // Not the pool slot's tree the tests themselves run in.
+            .current_dir(lanes.path())
+            .args(["--text", "lane"])
+            .args(args);
+        command
+    };
+    let wait = |what: &str, ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let text = |name: &str| fs::read_to_string(file(name)).unwrap_or_default();
+
+    free("30");
+    let refused = citrus(&["run", "bench", "--disk-free", "15", "--disk-stop", "22"])
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("--disk-stop 22 is over --disk-free 15"),
+        "{said}"
+    );
+
+    free("18");
+    let mut build = citrus(&["run", "bench", "--disk-free", "22", "--disk-stop", "15"])
+        .args(["--label", "build", "--", "sh", "-c"])
+        .arg("sleep 300 & echo $! > worker.new; mv worker.new worker; wait")
+        .stderr(fs::File::create(file("said")).unwrap())
+        .spawn()
+        .unwrap();
+    let why = "waiting for disk: 18.0 GiB free, needs 22 GiB";
+    wait("the build did not say why it waits", &mut || {
+        text("said").contains(why)
+    });
+    let status = citrus(&["status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains(why), "{status}");
+    // The lane has one place, and the command behind the build gets it.
+    let mut other = citrus(&["run", "bench", "--", "true"]).spawn().unwrap();
+    wait("a command with enough space was held back", &mut || {
+        other
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    assert!(!file("worker").exists());
+
+    free("22");
+    wait("the build did not start", &mut || file("worker").exists());
+    free("14");
+    let mut code = None;
+    wait("the build was not stopped", &mut || {
+        code = build.try_wait().unwrap();
+        code.is_some()
+    });
+    let said = text("said");
+    assert_eq!(code.unwrap().code(), Some(137), "{said}");
+    assert!(
+        said.contains("build has 14.0 GiB of disk left, under its --disk-stop 15"),
+        "{said}"
+    );
+    let worker: i32 = text("worker").trim().parse().unwrap();
+    // SAFETY: signal 0 only checks for existence.
+    wait("a worker outlived the lane", &mut || unsafe {
+        libc::kill(worker, 0) != 0
+    });
+    let history = text("history.jsonl");
+    assert!(history.contains("\"outcome\":\"disk\""), "{history}");
+}
+
 /// `citrus lane book`: another's command waits while the booking is open, the
 /// task's own runs, and the end of the booking lets the other go.
 #[test]

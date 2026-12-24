@@ -234,6 +234,26 @@ started by the `sccache` server is no child of the command, so its memory is not
 `src/kernel/replay.rs` replays that hour and four other recorded episodes through the kernel;
 `scripts/replay-export.py` records a new one without labels, names or paths.
 
+## Disk limits of a lane command
+
+`heavy` starts nothing on a Mac with less than 16 GiB free. A command that needs more says so:
+
+```
+citrus lane run mac-xcode --disk-free 22 --disk-stop 15 -- <command>
+```
+
+- `--disk-free <GiB>`: it does not start while the volume of its working directory or of home
+  has less. `citrus lane status` shows `waiting for disk: 18.3 GiB free, needs 22 GiB …`. While
+  it waits it holds no lock and no place: those behind it go past, and it is back in its place
+  when the space is.
+- `--disk-stop <GiB>`: five looks in a row with less, 2 seconds apart, stop the running command
+  with its process group: exit 137 and outcome `disk` in `history.jsonl`. A shorter dip stops
+  nothing. Over `--disk-free` it is a usage error; alone it is the floor for the start too.
+
+The floor of `heavy` stays, so the larger of the two decides. The limits are about this
+machine: such a command is not handed to the pool. Inside a lane already held they do nothing,
+and the command says so; give them to the outer one.
+
 ## Mac resource admission
 
 After the iOS 1.2 submission, switch the Mac pool agents and interactive

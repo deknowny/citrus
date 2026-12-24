@@ -18,6 +18,9 @@
 //!   that still use `lockf` on it keep excluding and being excluded; a
 //!   descendant of the lane's command that waits for it gets it (the lane lets
 //!   go of it), so old scripts run inside a lane do not deadlock.
+//! - A command may ask for free disk (`--disk-free`, `--disk-stop`,
+//!   [`crate::sched::DiskLimits`]). Its own process waits and stops by its own
+//!   arguments; the queue file says only why it waits.
 //! - Every finished entry is a line of `history.jsonl`: wait and run time by
 //!   lane and priority for `citrus status` and `citrus stats`.
 
@@ -712,9 +715,9 @@ fn known_short(history: &[Finished], lane: &str, label: &str) -> bool {
 /// Nothing opens the place for short commands beside a release of a Mac lane,
 /// running or waiting, or beside a `--perf` measurement.
 fn short_place_closed(entries: &[Entry]) -> bool {
-    entries
-        .iter()
-        .any(|entry| entry.priority >= RELEASE || entry.perf && entry.started.is_some())
+    entries.iter().any(|entry| {
+        entry.priority >= RELEASE && !disk_waits(entry) || entry.perf && entry.started.is_some()
+    })
 }
 
 /// From this wait on, a waiter for the Mac lock keeps one place of its lane.
@@ -1505,7 +1508,7 @@ fn never_started(lane: &str, label: &str, waited: f64) -> String {
 pub fn release_waiting_label(client: &mut postgres::Client) -> Result<Option<String>> {
     let releases: Vec<_> = mac_waiters()?
         .into_iter()
-        .filter(|(_, entry)| waiting_release(entry))
+        .filter(|(_, entry)| waiting_release(entry) && !disk_waits(entry))
         .collect();
     if releases.is_empty() {
         return Ok(None);
@@ -1642,7 +1645,7 @@ fn device_wait() -> Option<String> {
             if entry.host != host() {
                 continue;
             }
-            if entry.priority >= RELEASE {
+            if entry.priority >= RELEASE && !disk_waits(&entry) {
                 release.get_or_insert(entry.label);
             } else if entry.started.is_some() && xcode_build(lane, &entry) {
                 build.get_or_insert(format!("{} in {lane}", entry.label));
@@ -1688,6 +1691,33 @@ fn device_waits(entry: &Entry) -> bool {
     entry.started.is_none() && entry.note.starts_with(crate::sched::DEVICE_WAIT)
 }
 
+/// It lacks only the free space it asked for. Whoever has enough goes past it,
+/// and it reserves nothing on the Mac; with the space back it has its place in
+/// line again at its next look.
+fn disk_waits(entry: &Entry) -> bool {
+    entry.started.is_none() && entry.note.starts_with(crate::sched::DISK_WAIT)
+}
+
+/// Free space for a command's own limits. `CITRUS_TEST_DISK_FREE` names a file
+/// with the GiB to take instead: tests cannot fill a disk.
+fn disk_free(cwd: &Path) -> crate::sched::DiskFree {
+    if let Some(file) = std::env::var_os("CITRUS_TEST_DISK_FREE") {
+        let gib = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        return [gib.map(|gib| gib << 30); 2];
+    }
+    [cwd, home().as_path()].map(crate::disk::free_bytes)
+}
+
+/// Why a command's own limits keep it from starting now.
+fn own_disk(limits: &crate::sched::DiskLimits, cwd: &Path) -> Option<String> {
+    if !limits.any() {
+        return None;
+    }
+    limits.wait(disk_free(cwd))
+}
+
 /// The start other Citrus builds see: never older than the lane's limit, or
 /// their next look at the lane would stop a command that may go on.
 fn shown_start(started: f64, at: f64, ttl: u64) -> f64 {
@@ -1710,7 +1740,11 @@ fn shorter_limit(a: u64, b: u64) -> u64 {
 
 /// Someone more urgent waits in a Mac lane.
 fn more_urgent_waits(priority: i32) -> bool {
-    mac_waiters().is_ok_and(|waiting| waiting.iter().any(|(_, entry)| entry.priority > priority))
+    mac_waiters().is_ok_and(|waiting| {
+        waiting
+            .iter()
+            .any(|(_, entry)| entry.priority > priority && !disk_waits(entry))
+    })
 }
 
 /// CPU seconds used by the processes of a lane's command: its descendants, its
@@ -2084,6 +2118,8 @@ pub struct Request<'a> {
     pub exclusive: bool,
     /// The command boots a simulator or an emulator ([`device_wait`]).
     pub device: bool,
+    /// Free space it needs to start and to go on (`--disk-free`, `--disk-stop`).
+    pub disk: crate::sched::DiskLimits,
 }
 
 pub(crate) fn new_id() -> String {
@@ -2302,10 +2338,20 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     {
         bail!("mac-sim and mac-xcode cannot nest");
     }
+    // In place nobody waits for this command or watches it.
+    let in_place = || {
+        if request.disk.any() {
+            eprintln!(
+                "citrus lane {}: runs inside a lane already held; --disk-free and --disk-stop work only on the outer command",
+                request.lane
+            );
+        }
+    };
     if held
         .iter()
         .any(|name| name == request.lane || (mac && MAC_LANES.contains(&name.as_str())))
     {
+        in_place();
         // Already inside this lane: run in place. Xcode and the simulator
         // still need the Xcode lock when the outer lane did not take it (a
         // heavy command that is not an Xcode build, `xcode_lock_class`).
@@ -2365,6 +2411,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         if request.exclusive {
             bail!("start the exclusive Mac lane before taking the legacy Xcode lock");
         }
+        in_place();
         let mut lanes = held.clone();
         lanes.push(request.lane.to_owned());
         let error = Command::new(&argv[0])
@@ -2539,6 +2586,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let release_reserved = competes
             && peers.iter().any(|(lane, entry)| {
                 *lane != request.lane
+                    && !disk_waits(entry)
                     && !skip_release(lane, entry)
                     && ((priority < RELEASE && waiting_release(entry))
                         || (priority < MERGE_QUEUE && waiting_delivery(entry)))
@@ -2563,6 +2611,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let device_wait = (request.device && new_work && priority < RELEASE)
             .then(device_wait)
             .flatten();
+        let own_disk_wait = own_disk(&request.disk, &here);
         let mut queue = Queue::open(request.lane)?;
         // Read again on every look: a limit raised while this command waits
         // lets it in at once (24.12: one waited on under the old limit while
@@ -2605,7 +2654,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let eligible = |entry: &Entry| {
             (!mac || !skip_release(request.lane, entry))
                 && (entry.id == id
-                    || !(device_waits(entry) || entry.note.starts_with(crate::booking::NOTE)))
+                    || !(device_waits(entry)
+                        || disk_waits(entry)
+                        || entry.note.starts_with(crate::booking::NOTE)))
                 && (entry.id == id
                     || quiet_window.as_ref().is_none_or(|window| {
                         !crate::quiet::keeps_out(window, entry.perf, &entry.cwd)
@@ -2676,6 +2727,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 .flatten(),
             device_wait,
             disk_short: false,
+            own_disk: own_disk_wait,
             owner_waiting,
             mac_lease_free: true,
             legacy_lock_free: true,
@@ -2931,15 +2983,19 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     leave("cancelled", None, None, None);
                     return Ok(130);
                 }
-                if let Some(file) = try_flock(path) {
+                // The space may have gone since the turn came.
+                let no_room = own_disk(&request.disk, &here);
+                if no_room.is_none()
+                    && let Some(file) = try_flock(path)
+                {
                     legacy = Some(file);
                     break;
                 }
                 if !said && !request.quiet {
-                    eprintln!(
-                        "citrus lane {}: waiting for {path} (build or pool turn)",
-                        request.lane
-                    );
+                    let what = no_room
+                        .clone()
+                        .unwrap_or_else(|| format!("waiting for {path} (build or pool turn)"));
+                    eprintln!("citrus lane {}: {what}", request.lane);
                     said = true;
                 }
                 // While this holder waits, the marker makes old scripts hand
@@ -2948,13 +3004,17 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 if let Ok(mut queue) = Queue::open(request.lane) {
                     if let Some(entry) = queue.find(&id) {
                         entry.beat = now();
-                        entry.note = format!("{LEGACY_WAIT} {path}");
+                        entry.note = no_room
+                            .clone()
+                            .unwrap_or_else(|| format!("{LEGACY_WAIT} {path}"));
                     }
                     let _ = queue.save();
                 }
                 // Short polls: a blocked lockf wakes at once when the lock frees.
                 for _ in 0..5 {
-                    if let Some(file) = try_flock(path) {
+                    if no_room.is_none()
+                        && let Some(file) = try_flock(path)
+                    {
                         legacy = Some(file);
                         break;
                     }
@@ -3039,6 +3099,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut last_look = std::time::Instant::now();
     let mut last_memory = std::time::Instant::now();
     let mut over = 0;
+    let mut disk_watch = crate::sched::DiskWatch::default();
     // For `lane status`: what the command uses now.
     let mut memory_now = None;
     let mut own_pids: Vec<i32> = Vec::new();
@@ -3106,15 +3167,26 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 memory_mib.set(memory_mib.get().max(Some(used)));
             }
             over = if found.is_some() { over + 1 } else { 0 };
-            if let Some(why) = found
+            let stop = if let Some(why) = found
                 && over >= 2
             {
-                eprintln!(
-                    "citrus lane {}: {label} {why} in {} processes; stopped to keep the Mac alive. \
-                     Run fewer workers or a smaller model",
-                    request.lane,
-                    pids.len()
-                );
+                Some((
+                    "memory",
+                    format!(
+                        "{why} in {} processes; stopped to keep the Mac alive. \
+                         Run fewer workers or a smaller model",
+                        pids.len()
+                    ),
+                ))
+            } else if request.disk.any() {
+                disk_watch
+                    .look(&request.disk, disk_free(&here))
+                    .map(|why| ("disk", format!("{why}; stopped before the disk fills up")))
+            } else {
+                None
+            };
+            if let Some((outcome, why)) = stop {
+                eprintln!("citrus lane {}: {label} {why}", request.lane);
                 stop_group(child_pid);
                 // Workers that ignored SIGTERM or moved to a group of their own.
                 for pid in pids {
@@ -3122,7 +3194,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
                 let _ = child.wait();
-                leave("memory", Some(started), Some(137), Some(monitor.peak));
+                leave(outcome, Some(started), Some(137), Some(monitor.peak));
                 return Ok(137);
             }
             own_pids = pids;
@@ -4961,6 +5033,34 @@ mod tests {
     }
 
     #[test]
+    fn a_command_short_of_its_own_disk_holds_nobody_back() {
+        isolate();
+        let mut queue = Queue::open("disk-order").unwrap();
+        queue.entries = vec![
+            entry("ios", RELEASE, 1.0, false),
+            entry("check", 0, 2.0, false),
+        ];
+        let may = |queue: &Queue, id: &str| {
+            queue.may_start(id, 1, |entry| entry.id == id || !disk_waits(entry))
+        };
+        assert!(!may(&queue, "check"));
+        assert!(short_place_closed(&queue.entries));
+        queue.find("ios").unwrap().note = crate::sched::DiskLimits::new(Some(22), None)
+            .unwrap()
+            .wait([Some(0), Some(0)])
+            .unwrap();
+        assert!(may(&queue, "check"));
+        assert!(!short_place_closed(&queue.entries));
+        // The Mac's turn passes it by, also in builds that do not know the note.
+        let check = queue.find("check").unwrap().clone();
+        let ios = queue.find("ios").unwrap().clone();
+        assert!(!yields_mac_lease(&check, [&ios], 5000.0, None));
+        // With the space back it is first again.
+        queue.find("ios").unwrap().note.clear();
+        assert!(may(&queue, "ios") && !may(&queue, "check"));
+    }
+
+    #[test]
     fn two_idle_cores_open_heavy_below_the_load_limit() {
         // Mac Home has 11 cores.
         assert!(cpu_headroom(11, Some(9.0), None));
@@ -5556,6 +5656,7 @@ mod tests {
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             None,
         )
@@ -5571,6 +5672,7 @@ mod tests {
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             None,
         )

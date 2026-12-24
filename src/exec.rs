@@ -1935,6 +1935,7 @@ pub fn exec_steps(file: &std::path::Path) -> Result<i32> {
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             &workload,
         );

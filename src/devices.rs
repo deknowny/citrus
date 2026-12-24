@@ -1010,6 +1010,7 @@ pub fn run(request: &RunRequest, raw: &[String]) -> Result<i32> {
             perf: false,
             exclusive: false,
             device: true,
+            disk: Default::default(),
         });
     }
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {

@@ -606,6 +606,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                     load: Some(load),
                     device_wait: None,
                     disk_short: lane == "heavy" && c.disk_free < sched::HEAVY_DISK_GIB,
+                    own_disk: None,
                     owner_waiting,
                     mac_lease_free: lease_free,
                     legacy_lock_free: lock_free,

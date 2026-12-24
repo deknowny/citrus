@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `citrus lane run --disk-free <GiB>` starts the command only with that much free
+  space; until then it holds no lock and lets others pass. `--disk-stop <GiB>` stops
+  it when less stays free for about 10 seconds: exit 137, outcome `disk`.
 - `citrus lane` and `citrus device` always run the installed build, also in a
   checkout that pins another one: the lanes and devices are the machine's.
 - `citrus lane shadow` names one more known difference: `heavy` and `mac-sim`
