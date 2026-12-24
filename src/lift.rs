@@ -60,6 +60,8 @@ const LAUNCHCTL: &str = "/bin/launchctl";
 const START: Duration = Duration::from_secs(15);
 /// How long one message may take.
 const ANSWER: Duration = Duration::from_secs(30);
+/// How long a cancelled lane waits to hear that its command started.
+const LAST_WORD: Duration = Duration::from_secs(5);
 /// Descriptors one message can carry on every system.
 const MOST_FDS: usize = 200;
 
@@ -148,17 +150,20 @@ impl Running {
 
 /// Start the command, at normal priority if that is asked for and missing.
 /// `command` has to lead its own process group; `cancelled` is not 0 once a
-/// signal came. None: it came before the command started.
+/// signal came. None: it came before the command said that it started.
+/// `below`: what it runs looks for this process among its ancestors, so it is
+/// not given to launchd.
 pub fn spawn(
     command: &mut Command,
     lane: &str,
     priority: i32,
+    below: bool,
     cancelled: &AtomicI32,
 ) -> io::Result<Option<Running>> {
     let switch = std::env::var(SWITCH).ok();
     let priority = crate::lanes::priority_name(priority);
     if let Some(starter) = starter(switch.as_deref(), priority, qos()) {
-        match lift(command, starter, cancelled) {
+        match lift(command, starter, below, cancelled) {
             // A signal from now on is passed to the command.
             Ok(Ok(lifted)) => return Ok(Some(Running::Lifted(lifted))),
             _ if cancelled.load(Ordering::SeqCst) != 0 => return Ok(None),
@@ -175,7 +180,13 @@ pub fn spawn(
 
 /// The outer error: nothing was started. The inner one: the command could not
 /// be started, or nobody knows whether it was; it must not be tried again.
-fn lift(command: &Command, starter: Starter, cancelled: &AtomicI32) -> Result<io::Result<Lifted>> {
+fn lift(
+    command: &Command,
+    starter: Starter,
+    below: bool,
+    cancelled: &AtomicI32,
+) -> Result<io::Result<Lifted>> {
+    ensure!(!below, "it holds the lock of an old script");
     ensure!(
         !crate::lanes::under_legacy_lock(),
         "a script above holds the lock of a lane"
@@ -211,8 +222,12 @@ fn lift(command: &Command, starter: Starter, cancelled: &AtomicI32) -> Result<io
     socket
         .write_all(&message)
         .context("pass the command to the job")?;
-    // However long it takes: a job that dies closes the socket.
-    Ok(match answer(&mut socket, cancelled, None) {
+    // However long it takes: a job that dies closes the socket. The order is
+    // out: after a signal the command may run already, and then the caller has
+    // to end it before it gives the lane away.
+    let word = answer(&mut socket, cancelled, None)
+        .or_else(|_| answer(&mut socket, &AtomicI32::new(0), Some(LAST_WORD)));
+    Ok(match word {
         Ok(frame) if frame.kind == STARTED => Ok(Lifted {
             leader: frame.value,
             socket,
@@ -370,12 +385,17 @@ fn bootout(label: &str) {
 
 /// What launchctl printed, if it was content and took no longer than [`START`].
 fn launchctl(args: &[&str]) -> Result<String> {
-    // A file: a pipe nobody reads yet would stop a long list.
-    let mut printed = tempfile::tempfile()?;
+    // A file: a pipe nobody reads yet would stop a long list. A job has to be
+    // ended on a full disk too.
+    let mut printed = tempfile::tempfile().ok();
+    let stdout = match &printed {
+        Some(file) => file.try_clone()?.into(),
+        None => Stdio::null(),
+    };
     let mut child = Command::new(LAUNCHCTL)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(printed.try_clone()?)
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()
         .context("run launchctl")?;
@@ -384,8 +404,10 @@ fn launchctl(args: &[&str]) -> Result<String> {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "launchctl {}: {status}", args[0]);
             let mut text = Vec::new();
-            printed.rewind()?;
-            printed.read_to_end(&mut text)?;
+            if let Some(printed) = &mut printed {
+                printed.rewind()?;
+                printed.read_to_end(&mut text)?;
+            }
             return Ok(String::from_utf8_lossy(&text).into_owned());
         }
         if since.elapsed() > START {

@@ -3030,8 +3030,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             if legacy.is_some() { "1" } else { "" },
         )
         .process_group(0);
-    let mut child = match crate::lift::spawn(&mut command, request.lane, request.priority, &SIGNAL)
-    {
+    let mut child = match crate::lift::spawn(
+        &mut command,
+        request.lane,
+        request.priority,
+        // A lane inside a Mac lane knows its lock by the environment.
+        legacy.is_some() && !mac,
+        &SIGNAL,
+    ) {
         Ok(Some(child)) => child,
         Ok(None) => {
             leave("cancelled", None, None, None);
