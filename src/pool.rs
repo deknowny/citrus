@@ -2921,6 +2921,11 @@ const CLAIM_FITS: &str = "((case when r.image is null then j.requires <@ $1::tex
              where b.state = 'claimed' and b.check_name like any(h.checks)
                and not ('borrowed' = any(a.labels))) >= h.jobs))";
 
+/// Checks one claim takes. `--jobs` of a hold counts what is claimed already, so
+/// while such a hold is open every claim takes one check.
+const CLAIM_LIMIT: &str = "(select case when exists (select 1 from citrus.holds h
+    where h.until > now() and h.jobs > 0) then 1 else $5::bigint end)";
+
 /// A queued check (`j` of `r`) an open hold covers. Release checks (`lanes::RELEASE`
 /// and up) pass every hold.
 const UNDER_HOLD: &str = "exists (select 1 from citrus.holds h where h.until > now()
@@ -2980,7 +2985,7 @@ fn claim(
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.state = 'queued' and r.state = 'open' and ({priority}) >= $7 and {CLAIM_FITS}
-               and (not $13 or {QUICK_FITS} and not {UNDER_HOLD})
+               and (not $13 or {QUICK_FITS})
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
@@ -2990,11 +2995,11 @@ fn claim(
              select j.run, j.check_name, ({JOB_CLASS}) as class from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
-               and (not $13 or {QUICK_FITS} and not {UNDER_HOLD})
+               and (not $13 or {QUICK_FITS})
                and not (j.check_name like any($8::text[]))
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
-             order by coalesce(d.seconds, 90) desc, j.check_name limit $5 for update of j skip locked)
+             order by coalesce(d.seconds, 90) desc, j.check_name limit {CLAIM_LIMIT} for update of j skip locked)
          update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
          from picked where j.run = picked.run and j.check_name = picked.check_name
          returning j.run, j.check_name,picked.class"
