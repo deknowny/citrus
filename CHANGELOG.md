@@ -8,6 +8,7 @@
 - `citrus lane`, `citrus device`, `citrus work`, `citrus works` and `citrus tasks`
   always run the installed build, also in a checkout that pins another one: lanes,
   devices and the board are shared. With `--unit` a work command keeps the pin.
+  So does the board where the installed build cannot read the configuration.
 - `citrus lane shadow` names one more known difference: `heavy` and `mac-sim`
   have no rule between them below the merge queue, the first to look goes.
 - `citrus queue pause <reason>` holds the merge queue until `citrus queue resume`:

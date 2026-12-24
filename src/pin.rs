@@ -57,11 +57,17 @@ fn of_the_machine(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
 /// Hand the command over to the pinned build unless this is it. Returns
 /// only when this process should run the command itself.
 pub fn handover() -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    if std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty()) {
+    if of_the_machine(std::env::args_os().skip(1)) {
         return Ok(());
     }
-    if of_the_machine(std::env::args_os().skip(1)) {
+    to_the_pinned()
+}
+
+/// [`handover`], whatever the command is: the installed build could not read the
+/// project's configuration, the pinned one was chosen for it.
+pub fn to_the_pinned() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty()) {
         return Ok(());
     }
     let own = std::env::current_exe()?;
