@@ -7110,7 +7110,7 @@ fn a_light_entry_does_not_wait_for_a_heavy_one_queued_before_it() {
 }
 
 #[test]
-fn lanes_and_devices_stay_with_the_installed_build() {
+fn lanes_devices_and_the_board_stay_with_the_installed_build() {
     use std::os::unix::fs::PermissionsExt as _;
     let project = Project::new("");
     let pin = "0123456789abcdef0123456789abcdef01234567";
@@ -7134,6 +7134,10 @@ fn lanes_and_devices_stay_with_the_installed_build() {
     assert!(pinned(&["status"]));
     assert!(!pinned(&["device", "--help"]));
     assert!(!pinned(&["--json", "lane", "--help"]));
+    assert!(!pinned(&["work", "show", "--help"]));
+    assert!(!pinned(&["works", "--help"]));
+    assert!(!pinned(&["tasks", "--help"]));
+    assert!(pinned(&["work", "new", "x", "--unit", "shop"]));
 }
 
 #[test]
