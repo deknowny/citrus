@@ -2457,7 +2457,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             .then(device_wait)
             .flatten();
         let mut queue = Queue::open(request.lane)?;
-        let capacity = policy.capacity;
+        // Read again on every look: a limit raised while this command waits
+        // lets it in at once (24.12: one waited on under the old limit while
+        // a newcomer took the new place).
+        let capacity = crate::lanes::policy(request.lane).capacity;
         if queue.find(&id).is_none() {
             // Removed as stale (this process was suspended): queue again.
             queue.entries.push(Entry {
@@ -3155,6 +3158,37 @@ pub fn times(since: f64) -> Vec<Times> {
             }
         })
         .collect()
+}
+
+/// Says what a waiter without a reason of its own waits for. Only for showing:
+/// the queue file keeps the note empty, the lanes read that as "ready to go".
+pub fn explain(states: &mut [LaneState]) {
+    for state in states {
+        let holders: Vec<&str> = state
+            .running
+            .iter()
+            .filter(|entry| !entry.short_place)
+            .map(|entry| entry.label.as_str())
+            .collect();
+        let full = (holders.len() >= state.capacity).then(|| {
+            format!(
+                "{} of {} places taken: {}",
+                holders.len(),
+                state.capacity,
+                holders.join(", ")
+            )
+        });
+        for (ahead, entry) in state.waiting.iter_mut().enumerate() {
+            if !entry.note.is_empty() {
+                continue;
+            }
+            if let Some(full) = &full {
+                entry.note = full.clone();
+            } else if ahead > 0 {
+                entry.note = format!("{ahead} ahead in the queue");
+            }
+        }
+    }
 }
 
 pub fn describe_entry(entry: &Entry) -> String {
