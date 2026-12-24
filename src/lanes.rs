@@ -2342,6 +2342,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         && !request.exclusive
         && !request.perf
         && known_short(&history(enqueued - 30.0 * 86400.0), request.lane, &label);
+    let expected =
+        crate::booking::expected(&history(enqueued - 30.0 * 86400.0), request.lane, &label);
     let in_short_place = std::cell::Cell::new(false);
     let memory_mib = std::cell::Cell::new(None::<u64>);
     let cpu_before = std::cell::Cell::new(None::<f64>);
@@ -2527,7 +2529,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let quiet_window = crate::quiet::mine(request.perf, &cwd);
         let eligible = |entry: &Entry| {
             (!mac || !skip_release(request.lane, entry))
-                && (entry.id == id || !device_waits(entry))
+                && (entry.id == id
+                    || !(device_waits(entry) || entry.note.starts_with(crate::booking::NOTE)))
                 && (entry.id == id
                     || quiet_window.as_ref().is_none_or(|window| {
                         !crate::quiet::keeps_out(window, entry.perf, &entry.cwd)
@@ -2585,7 +2588,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             first,
             release_waiting_elsewhere: release_reserved,
             release_building: release_building.clone(),
-            quiet: crate::quiet::blocks(request.perf, &cwd),
+            quiet: crate::quiet::blocks(request.perf, &cwd).or_else(|| {
+                (new_work && priority < RELEASE)
+                    .then(|| crate::booking::blocks(request.lane, &cwd, expected))
+                    .flatten()
+            }),
             backlog: release_block.or_else(|| backlog.clone()).or(yield_to),
             memory_blocked: None,
             cpu_short: false,
@@ -2812,6 +2819,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             _exclusive_guard = exclusive_guard;
             reservation = reserved;
             drop(lease_turn.take());
+            crate::booking::started(request.lane, &cwd);
             break at;
         }
         if !first {

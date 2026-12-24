@@ -9,6 +9,7 @@
 mod admission;
 mod apply;
 mod batch;
+mod booking;
 mod browser;
 mod budget;
 mod cas;
@@ -1005,6 +1006,39 @@ enum LaneAction {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Keep LANES for one task at a set time.
+    ///
+    /// Others wait while the booking is open, and do not start before it what
+    /// usually runs longer than the time left; releases pass. The task's own
+    /// commands run from --dir or with CITRUS_BOOKING=<id>. Unused for ten
+    /// minutes, a booking lapses.
+    Book {
+        #[arg(required = true)]
+        lanes: Vec<String>,
+        /// HH:MM (the next one) or +MINUTES; now by default.
+        #[arg(long)]
+        at: Option<String>,
+        /// Start when this booking is over, whenever that is.
+        #[arg(long)]
+        after: Option<String>,
+        /// 1 to 120.
+        #[arg(long)]
+        minutes: u32,
+        /// What the others see while they wait.
+        #[arg(long)]
+        label: String,
+        /// The task's directory.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Move a booking and every later one by MINUTES (may be negative).
+    Shift {
+        id: String,
+        #[arg(allow_negative_numbers = true)]
+        minutes: i32,
+    },
+    /// End a booking: the task is done or will not come.
+    Unbook { id: String },
     /// Who holds and waits for each lane, and wait/run times.
     Status {
         /// Times over the last N days.
@@ -1671,19 +1705,65 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 device: false,
             })
         }
+        LaneAction::Book {
+            lanes: names,
+            at,
+            after,
+            minutes,
+            label,
+            dir,
+        } => {
+            let known = lanes::lanes();
+            if let Some(name) = names.iter().find(|name| !known.contains(name)) {
+                anyhow::bail!("no lane `{name}`; one of {}", known.join(", "));
+            }
+            let shown = booking::add(&booking::New {
+                lanes: names,
+                at: at.as_deref(),
+                after: after.as_deref(),
+                minutes: *minutes,
+                label,
+                dir: dir.as_deref(),
+            })?;
+            println!("{}", booking::describe(&shown, lanes::now()));
+            println!(
+                "run its commands with {}={}{}",
+                booking::ID_ENV,
+                shown.booking.id,
+                if shown.booking.dir.is_empty() {
+                    String::new()
+                } else {
+                    format!(" or from {}", shown.booking.dir)
+                }
+            );
+            Ok(0)
+        }
+        LaneAction::Shift { id, minutes } => {
+            println!("moved {} by {minutes} min", booking::shift(id, *minutes)?);
+            Ok(0)
+        }
+        LaneAction::Unbook { id } => {
+            booking::cancel(id)?;
+            println!("booking {id} ended");
+            Ok(0)
+        }
         LaneAction::Status { days } => {
             let states = lanes::states();
+            let bookings = booking::open()?;
             let times = lanes::times(manifest::now() as f64 - days * 86400.0);
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({"schema": SCHEMA, "lanes": states, "times": times})
+                        &json!({"schema": SCHEMA, "lanes": states, "times": times, "bookings": bookings})
                     )?
                 );
                 return Ok(0);
             }
             print_lanes(&states);
+            for shown in &bookings {
+                println!("  {}", booking::describe(shown, lanes::now()));
+            }
             print_lane_times(&times);
             Ok(0)
         }

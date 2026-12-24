@@ -7560,6 +7560,70 @@ fn any_command_of_a_device_lane_waits_for_a_release() {
     }
 }
 
+/// `citrus lane book`: another's command waits while the booking is open, the
+/// task's own runs, and the end of the booking lets the other go.
+#[test]
+fn a_booked_lane_runs_only_its_task() {
+    let lanes = tempfile::tempdir().unwrap();
+    let file = |name: &str| lanes.path().join(name);
+    let citrus = |args: &[&str]| {
+        let mut command = citrus_command();
+        command
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env_remove("CITRUS_LANE")
+            .env_remove("CITRUS_POOL_RUN")
+            .env_remove("CITRUS_RELEASE_ID")
+            .env_remove("RUNNER_ENVIRONMENT")
+            // Not the pool slot's tree the tests themselves run in.
+            .current_dir(lanes.path())
+            .args(["--text", "lane"])
+            .args(args);
+        command
+    };
+    let said = |args: &[&str]| {
+        let output = citrus(args).output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr),
+        )
+    };
+    assert!(said(&["run", "bench", "--", "true"]).0);
+    let (booked, text) = said(&["book", "bench", "--minutes", "30", "--label", "calls"]);
+    assert!(booked, "{text}");
+    let id = text
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("CITRUS_BOOKING="))
+        .unwrap()
+        .to_owned();
+    let (twice, text) = said(&["book", "bench", "--minutes", "5", "--label", "render"]);
+    assert!(!twice && text.contains("is taken: calls"), "{text}");
+    let mut other = citrus(&["run", "bench", "--", "touch", "other"])
+        .stderr(fs::File::create(file("said")).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string(file("said"))
+        .unwrap()
+        .contains("booked until")
+    {
+        assert!(Instant::now() < deadline, "the other command did not wait");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The task comes later and passes the one that waits.
+    let own = citrus(&["run", "bench", "--", "touch", "own"])
+        .env("CITRUS_BOOKING", &id)
+        .status()
+        .unwrap();
+    assert!(own.success() && file("own").exists());
+    assert!(!file("other").exists());
+    let (_, status) = said(&["status"]);
+    assert!(status.contains("calls (in use)"), "{status}");
+    assert!(said(&["unbook", &id]).0);
+    assert!(other.wait().unwrap().success());
+    assert!(file("other").exists());
+}
+
 #[test]
 fn queue_preflight_runs_between_a_waiting_release_and_agent_check() {
     let project = Project::hrs(
