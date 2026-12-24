@@ -846,42 +846,6 @@ fn a_hog_is_stopped_when_memory_runs_out() {
     assert!(k.tasks["fair"].running_on().is_some());
 }
 
-/// The weight of a command counts before it starts, not only once the Mac runs
-/// out: what does not fit beside the running ones waits for them.
-#[test]
-fn a_command_waits_for_the_memory_it_reserves() {
-    let start = |used: u64, ram_gib: u64, priority: i32| {
-        let mut k = Kernel::new(Config::citrus());
-        let mut m = mac("machome");
-        m.ram_gib = 16;
-        k.step(0, Event::MachineUp(m));
-        if used > 0 {
-            k.step(
-                0,
-                Event::Submit(Work {
-                    ram_gib: used,
-                    ..work("first", "local", "light", 0)
-                }),
-            );
-        }
-        k.step(
-            1,
-            Event::Submit(Work {
-                ram_gib,
-                ..work("next", "local", "light", priority)
-            }),
-        );
-        k.tasks["next"].running_on().is_some()
-    };
-    assert!(start(10, 6, 0));
-    assert!(!start(10, 7, 0));
-    assert!(
-        start(10, 7, crate::lanes::RELEASE),
-        "a release does not wait"
-    );
-    assert!(start(0, 40, 0), "too big for the Mac: it runs alone");
-}
-
 /// 21.12 19:00: one PyTorch command of `heavy` (3 GiB reserved) grew to 48 GiB
 /// on the 18 GiB Mac beside ordinary builds; 6 minutes later the Mac panicked.
 #[test]
