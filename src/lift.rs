@@ -323,7 +323,10 @@ impl Job {
 
     /// Already gone, as far as this process can see.
     fn ended(&mut self) -> bool {
-        matches!(self, Job::Own(child) if !matches!(child.try_wait(), Ok(None)))
+        match self {
+            Job::Launchd(_) => false,
+            Job::Own(child) => !matches!(child.try_wait(), Ok(None)),
+        }
     }
 }
 
