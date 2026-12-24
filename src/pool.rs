@@ -4284,7 +4284,7 @@ fn execute(
     // A tree of its own for the batch, at a path that stays the same between runs.
     // The quick place keeps its own: both ordinary trees are in long checks.
     let trees = short_hash(&run.repo);
-    let slot = crate::slots::claim(
+    let slot = crate::slots::claim_by_priority(
         &machine.cache.join("slots").join(if run.quick {
             format!("{trees}-quick")
         } else {
@@ -4298,6 +4298,7 @@ fn execute(
             machine.slots
         },
         &checks.join(","),
+        run.priority,
     )?;
     emit(
         client,
