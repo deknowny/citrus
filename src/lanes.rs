@@ -188,6 +188,22 @@ pub struct Entry {
     /// It runs in that place, beside the lane's capacity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub short_place: bool,
+    /// What it uses at its last beat, with everything it started: memory in
+    /// MiB and cores (none before the first look, and from older builds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<f64>,
+}
+
+/// Cores used between two looks at the processes of a command. One that ended
+/// in between is not counted, one that started counts from its start.
+fn cores_between(before: &BTreeMap<i64, f64>, after: &BTreeMap<i64, f64>, seconds: f64) -> f64 {
+    let used: f64 = after
+        .iter()
+        .map(|(pid, cpu)| (cpu - before.get(pid).copied().unwrap_or(0.0)).max(0.0))
+        .sum();
+    used / seconds.max(0.1)
 }
 
 /// The longest a `--perf` command keeps the pool from new checks (14.12:
@@ -297,10 +313,10 @@ const MEMORY_LOOK: Duration = Duration::from_secs(2);
 
 /// The command's memory (MiB), and why it must stop for it
 /// (`kernel::rules::memory_ceiling`) with its processes. `CITRUS_LANE_MEMORY_MIB` can only lower the ceiling.
-fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, Vec<i32>)>) {
+fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Vec<i32>, Option<String>) {
     use crate::kernel::rules;
     let Ok(child) = i32::try_from(child) else {
-        return (0, None);
+        return (0, Vec::new(), None);
     };
     let (used, pids) = crate::admission::tree_footprint(child);
     let own = std::env::var("CITRUS_LANE_MEMORY_MIB")
@@ -308,7 +324,7 @@ fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, 
         .and_then(|value| value.parse::<u64>().ok());
     if let Some(own) = own.filter(|own| used > *own) {
         let why = format!("uses {used} MiB, over its own CITRUS_LANE_MEMORY_MIB={own}");
-        return (used, Some((why, pids)));
+        return (used, pids, Some(why));
     }
     let reserved = crate::admission::reserved_gib(class);
     // The system sample costs three commands: only a command well over its
@@ -319,7 +335,7 @@ fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, 
         .map(|memory| memory.pressure_free_percent);
     let total = crate::admission::total_gib();
     let why = rules::memory_ceiling(used, reserved, total, free, priority);
-    (used, why.map(|why| (why, pids)))
+    (used, pids, why)
 }
 
 pub(crate) fn alive(pid: i64) -> bool {
@@ -2426,6 +2442,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             release: release.clone(),
             short,
             short_place: in_short_place.get(),
+            memory_mib: None,
+            cores: None,
         });
         queue.save()?;
     }
@@ -2572,6 +2590,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 release: release.clone(),
                 short,
                 short_place: in_short_place.get(),
+                memory_mib: None,
+                cores: None,
             });
         }
         let release_block = if mac {
@@ -3019,6 +3039,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut last_look = std::time::Instant::now();
     let mut last_memory = std::time::Instant::now();
     let mut over = 0;
+    // For `lane status`: what the command uses now.
+    let mut memory_now = None;
+    let mut processes: Vec<i32> = Vec::new();
+    let mut cpu_seen: Option<(std::time::Instant, BTreeMap<i64, f64>)> = None;
     let mut forwarded = 0;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -3076,12 +3100,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         if last_memory.elapsed() >= MEMORY_LOOK {
             last_memory = std::time::Instant::now();
             // Two looks in a row: a short peak of a linker is not a runaway.
-            let (used, found) = over_memory(child_pid, command_class, request.priority);
+            let (used, pids, found) = over_memory(child_pid, command_class, request.priority);
             if used > 0 {
+                memory_now = Some(used);
                 memory_mib.set(memory_mib.get().max(Some(used)));
             }
             over = if found.is_some() { over + 1 } else { 0 };
-            if let Some((why, pids)) = found
+            if let Some(why) = found
                 && over >= 2
             {
                 eprintln!(
@@ -3100,9 +3125,19 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 leave("memory", Some(started), Some(137), Some(monitor.peak));
                 return Ok(137);
             }
+            processes = pids;
         }
         if last_beat.elapsed() >= BEAT {
             last_beat = std::time::Instant::now();
+            let cpu: BTreeMap<i64, f64> = processes
+                .iter()
+                .map(|pid| i64::from(*pid))
+                .filter_map(|pid| Some((pid, crate::progress::process_cpu(pid)?.own)))
+                .collect();
+            let cores = cpu_seen
+                .as_ref()
+                .map(|(at, before)| cores_between(before, &cpu, at.elapsed().as_secs_f64()));
+            cpu_seen = (!cpu.is_empty()).then(|| (std::time::Instant::now(), cpu));
             if let Ok(mut queue) = Queue::open(request.lane) {
                 let at = now();
                 // An older checkout may have put its own shorter limit into the
@@ -3137,6 +3172,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     release: release.clone(),
                     short,
                     short_place: in_short_place.get(),
+                    memory_mib: memory_now,
+                    cores,
                 };
                 match queue.find(&id) {
                     Some(known) => *known = entry,
@@ -3302,6 +3339,20 @@ pub fn explain(states: &mut [LaneState]) {
     }
 }
 
+/// ` · 3.2 GiB, 4.1 cores`, as far as known.
+fn uses(entry: &Entry) -> String {
+    let memory = entry
+        .memory_mib
+        .map(|mib| format!("{:.1} GiB", mib as f64 / 1024.0));
+    let cores = entry.cores.map(|cores| format!("{cores:.1} cores"));
+    let known: Vec<String> = memory.into_iter().chain(cores).collect();
+    if known.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", known.join(", "))
+    }
+}
+
 pub fn describe_entry(entry: &Entry) -> String {
     let at = now();
     let age = |seconds: f64| crate::report::age(seconds.max(0.0) as i64);
@@ -3311,11 +3362,12 @@ pub fn describe_entry(entry: &Entry) -> String {
         .unwrap_or_default();
     match entry.started {
         Some(started) => format!(
-            "{} · {} · {} · running {}{}{}",
+            "{} · {} · {} · running {}{}{}{}",
             entry.label,
             priority_name(entry.priority),
             place,
             age(at - entry.began.unwrap_or(started)),
+            uses(entry),
             if entry.note.is_empty() { "" } else { " · " },
             entry.note
         ),
@@ -4609,6 +4661,8 @@ mod tests {
             release: String::new(),
             short: false,
             short_place: false,
+            memory_mib: None,
+            cores: None,
         }
     }
 
@@ -5297,6 +5351,19 @@ mod tests {
         assert!(queue.entries.is_empty());
         // Its command ended with it.
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_running_entry_shows_what_it_uses() {
+        let mut entry = entry("build", 0, now(), true);
+        assert!(!describe_entry(&entry).contains("GiB"));
+        entry.memory_mib = Some(3277);
+        entry.cores = Some(4.06);
+        assert!(describe_entry(&entry).contains(" · 3.2 GiB, 4.1 cores"));
+        // One process went on, one ended, one started.
+        let before = BTreeMap::from([(1, 10.0), (2, 50.0)]);
+        let after = BTreeMap::from([(1, 15.0), (3, 5.0)]);
+        assert_eq!(cores_between(&before, &after, 5.0), 2.0);
     }
 
     /// Releases and launchd jobs run `citrus lane run` in a session of its own,
