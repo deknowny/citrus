@@ -5267,6 +5267,45 @@ mod tests {
         assert!(!child.wait().unwrap().success());
     }
 
+    /// Releases and launchd jobs run `citrus lane run` in a session of its own,
+    /// with no terminal and no parent left: only its own process counts.
+    #[test]
+    fn a_detached_holder_keeps_its_lane() {
+        isolate();
+        let dir = tempfile::tempdir().unwrap();
+        // The shell that started it ends at once; the holder goes on without it.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]);
+        // SAFETY: setsid is async-signal-safe and touches no parent state.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let pid: i64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        let mut queue = Queue {
+            lane: "x".into(),
+            ttl: 0,
+            path: dir.path().join("x.json"),
+            _lock: File::create(dir.path().join("x.lock")).unwrap(),
+            entries: vec![entry("detached", 0, 1.0, true)],
+        };
+        queue.entries[0].pid = pid;
+        queue.entries[0].child = pid;
+        // Late beats of a busy Mac are no reason either.
+        queue.entries[0].beat = now() - ORPHAN * 3.0;
+        queue.prune();
+        let kept = queue.entries.len() == 1 && alive(pid);
+        // SAFETY: the process this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert!(kept);
+    }
+
     #[test]
     fn the_hook_denies_with_the_lane_command() {
         isolate();
