@@ -98,11 +98,12 @@ Working today, every day on our pool:
 
 - lanes with leases for the Mac (`mac-xcode`, `mac-sim`, `heavy`) and memory
   pressure admission; shims and a hook that refuse Xcode work outside a lane;
-  heavy processes outside Citrus (`cargo`, `rustc`, `node`) are shown in
-  `citrus status`;
+  builds outside Citrus (`cargo`, `gradle`, `swift`, `bazel`, `xcodebuild`) are
+  shown in `citrus status`;
 - `citrus lane book mac-sim heavy --at 07:05 --minutes 30 --label …` keeps lanes
   for one task: others wait, or do not start what would run into it; `--after`
   chains tasks, `lane shift` moves the rest of the plan, an unused booking lapses;
+  `--disk-free 22 --disk-stop 15` holds for every command of the booking;
 - a device pool: `citrus device run|hold` hands out a simulator or an emulator,
   erased or restored from a saved state, and shuts it down afterwards; a device,
   also one started by `citrus lane run mac-sim|android-emu`, waits for releases,

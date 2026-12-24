@@ -40,6 +40,11 @@ pub struct Booking {
     pub used: Option<f64>,
     /// Ended by hand.
     pub ended: Option<f64>,
+    /// `--disk-free` and `--disk-stop` of its commands that name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_stop: Option<u64>,
 }
 
 /// A booking with its times worked out.
@@ -181,6 +186,42 @@ pub fn blocks(lane: &str, cwd: &str, expected: f64) -> Option<String> {
     blocked(&shown, lane, id.as_deref(), cwd, expected, now())
 }
 
+/// The disk limits of a command that names none: its booking's, by id at any
+/// time, by directory while the booking is open.
+fn limits(
+    shown: &[Shown],
+    lane: &str,
+    id: Option<&str>,
+    cwd: &str,
+    at: f64,
+) -> Option<(Option<u64>, Option<u64>)> {
+    shown
+        .iter()
+        .filter(|b| at < b.end && b.booking.lanes.iter().any(|name| name == lane))
+        .filter(|b| id == Some(b.booking.id.as_str()) || at >= b.start)
+        .find(|b| belongs(&b.booking, id, cwd))
+        .map(|b| (b.booking.disk_free, b.booking.disk_stop))
+        .filter(|(free, stop)| free.is_some() || stop.is_some())
+}
+
+/// `--disk-free` and `--disk-stop` from the booking of this command. Inside a
+/// lane or a pool job a wait for disk would hold them: there are none.
+pub fn disk_limits(lane: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if set("CITRUS_POOL_RUN") || set("CITRUS_LANE") {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let id = std::env::var(ID_ENV).ok();
+    limits(
+        &open().ok()?,
+        lane,
+        id.as_deref(),
+        &cwd.to_string_lossy(),
+        now(),
+    )
+}
+
 /// A command starts in `lane`: its own open booking is used from now on.
 pub fn started(lane: &str, cwd: &str) {
     let id = std::env::var(ID_ENV).ok();
@@ -228,6 +269,8 @@ pub struct New<'a> {
     pub minutes: u32,
     pub label: &'a str,
     pub dir: Option<&'a Path>,
+    pub disk_free: Option<u64>,
+    pub disk_stop: Option<u64>,
 }
 
 pub fn add(new: &New) -> Result<Shown> {
@@ -240,6 +283,7 @@ pub fn add(new: &New) -> Result<Shown> {
     if new.label.trim().is_empty() {
         bail!("say what for: the others see the label while they wait");
     }
+    crate::sched::DiskLimits::new(new.disk_free, new.disk_stop).map_err(anyhow::Error::msg)?;
     let dir = new
         .dir
         .map(|dir| {
@@ -260,6 +304,8 @@ pub fn add(new: &New) -> Result<Shown> {
         minutes: new.minutes,
         used: None,
         ended: None,
+        disk_free: new.disk_free,
+        disk_stop: new.disk_stop,
     };
     let id = booking.id.clone();
     change(&path(), move |bookings| {
@@ -379,8 +425,11 @@ fn moment(text: &str, at: f64) -> Result<f64> {
 }
 
 pub fn describe(shown: &Shown, at: f64) -> String {
+    let disk = |what: &str, gib: Option<u64>| {
+        gib.map_or_else(String::new, |gib| format!(" · {what} {gib} GiB free"))
+    };
     format!(
-        "booked {}–{} {} · {}{} · {}",
+        "booked {}–{} {} · {}{}{}{} · {}",
         clock(shown.start),
         clock(shown.end),
         shown.booking.lanes.join(","),
@@ -392,6 +441,8 @@ pub fn describe(shown: &Shown, at: f64) -> String {
         } else {
             " (nobody came yet)"
         },
+        disk("starts with", shown.booking.disk_free),
+        disk("stops under", shown.booking.disk_stop),
         shown.booking.id
     )
 }
@@ -411,6 +462,8 @@ mod tests {
             minutes: 30,
             used: None,
             ended: None,
+            disk_free: None,
+            disk_stop: None,
         }
     }
 
@@ -419,6 +472,32 @@ mod tests {
     }
 
     /// 24.12 05:55: a benchmark took the Mac in the middle of planned work.
+    #[test]
+    fn a_bookings_disk_limits_are_its_own_commands_only() {
+        let night = Booking {
+            disk_free: Some(22),
+            disk_stop: Some(15),
+            ..booking("night", 1000.0, None)
+        };
+        let shown = schedule(&[booking("calls", 0.0, None), night], 500.0);
+        let of =
+            |lane: &str, id: Option<&str>, cwd: &str, at: f64| limits(&shown, lane, id, cwd, at);
+        let both = Some((Some(22), Some(15)));
+        // By id also before it opens: the command waits for the booking.
+        assert_eq!(of("mac-sim", Some("night"), "/", 500.0), both);
+        assert_eq!(of("mac-sim", None, "/work/night/app", 500.0), None);
+        assert_eq!(of("mac-sim", None, "/work/night/app", 1100.0), both);
+        for (lane, id, cwd, at) in [
+            ("heavy", Some("night"), "/", 1100.0),
+            ("mac-sim", None, "/work/other", 1100.0),
+            ("mac-sim", Some("night"), "/", 9000.0),
+            ("mac-sim", Some("calls"), "/", 500.0),
+        ] {
+            assert_eq!(of(lane, id, cwd, at), None, "{lane} {id:?} {cwd} {at}");
+        }
+        assert!(describe(&shown[1], 1100.0).contains("starts with 22 GiB free"));
+    }
+
     #[test]
     fn others_wait_while_a_booking_is_open_and_its_own_commands_pass() {
         let list = [booking("a", 10_000.0, None)];

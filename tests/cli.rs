@@ -7695,7 +7695,16 @@ fn a_booked_lane_runs_only_its_task() {
         )
     };
     assert!(said(&["run", "bench", "--", "true"]).0);
-    let (booked, text) = said(&["book", "bench", "--minutes", "30", "--label", "calls"]);
+    let (booked, text) = said(&[
+        "book",
+        "bench",
+        "--minutes",
+        "30",
+        "--label",
+        "calls",
+        "--disk-free",
+        "1000000",
+    ]);
     assert!(booked, "{text}");
     let id = text
         .split_whitespace()
@@ -7716,12 +7725,30 @@ fn a_booked_lane_runs_only_its_task() {
         assert!(Instant::now() < deadline, "the other command did not wait");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The task comes later and passes the one that waits.
-    let own = citrus(&["run", "bench", "--", "touch", "own"])
+    // The task comes later and passes the one that waits; a disk limit of its
+    // own goes before the booking's.
+    let own = citrus(&["run", "bench", "--disk-free", "1", "--", "touch", "own"])
         .env("CITRUS_BOOKING", &id)
         .status()
         .unwrap();
     assert!(own.success() && file("own").exists());
+    // The disk limits of the booking reach a command that names none.
+    let starved = citrus(&["run", "bench", "--", "touch", "starved"])
+        .env("CITRUS_BOOKING", &id)
+        .stderr(fs::File::create(file("starved-said")).unwrap())
+        .spawn();
+    let mut starved = starved.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string(file("starved-said"))
+        .unwrap()
+        .contains("needs 1000000 GiB")
+    {
+        assert!(Instant::now() < deadline, "the booking's limit is not used");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    starved.kill().unwrap();
+    starved.wait().unwrap();
+    assert!(!file("starved").exists());
     assert!(!file("other").exists());
     let (_, status) = said(&["status"]);
     assert!(status.contains("calls (in use)"), "{status}");

@@ -1041,6 +1041,13 @@ enum LaneAction {
         /// The task's directory.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+        /// Its commands start only with this many GiB free (`lane run
+        /// --disk-free`), unless they name their own limits.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_free: Option<u64>,
+        /// Its commands stop under this many GiB free (`lane run --disk-stop`).
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_stop: Option<u64>,
     },
     /// Move a booking and every later one by MINUTES (may be negative).
     Shift {
@@ -1722,8 +1729,12 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
-            let disk =
-                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(anyhow::Error::msg)?;
+            let (disk_free, disk_stop) = if disk_free.is_some() || disk_stop.is_some() {
+                (*disk_free, *disk_stop)
+            } else {
+                booking::disk_limits(lane).unwrap_or_default()
+            };
+            let disk = sched::DiskLimits::new(disk_free, disk_stop).map_err(anyhow::Error::msg)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
@@ -1754,6 +1765,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             minutes,
             label,
             dir,
+            disk_free,
+            disk_stop,
         } => {
             let known = lanes::lanes();
             if let Some(name) = names.iter().find(|name| !known.contains(name)) {
@@ -1766,6 +1779,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 minutes: *minutes,
                 label,
                 dir: dir.as_deref(),
+                disk_free: *disk_free,
+                disk_stop: *disk_stop,
             })?;
             println!("{}", booking::describe(&shown, lanes::now()));
             println!(
