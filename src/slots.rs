@@ -908,7 +908,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(unheld(&tree).is_none());
-        let error = claim_within(&root, 1, "a", Duration::from_millis(300)).unwrap_err();
+        let error = claim_within(&root, 1, "a", 0, Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(by_hand);
         assert_eq!(claim(&root, 1, "a").unwrap().index, 0);
