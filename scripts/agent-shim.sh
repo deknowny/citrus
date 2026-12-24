@@ -35,6 +35,11 @@ real=$(PATH=$search_path command -v "$tool") || {
 if [ -z "$agent" ]; then
     exec "$real" "$@"
 fi
+# Agent builds keep no incremental state: it was 8.7 of a 16 GiB worktree target
+# (17.12) and sccache cannot cache incremental crates anyway.
+if [ "$tool" = cargo ] && [ -z "${CARGO_INCREMENTAL:-}" ]; then
+    export CARGO_INCREMENTAL=0
+fi
 # This Mac already has an owner-facing Citrus Xcode shim. Avoid a second
 # lease when the agent shim is responsible for admitting the invocation.
 case "$tool" in
