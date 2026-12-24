@@ -1729,12 +1729,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
-            let (disk_free, disk_stop) = if disk_free.is_some() || disk_stop.is_some() {
-                (*disk_free, *disk_stop)
-            } else {
-                booking::disk_limits(lane).unwrap_or_default()
-            };
-            let disk = sched::DiskLimits::new(disk_free, disk_stop).map_err(anyhow::Error::msg)?;
+            let disk =
+                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(anyhow::Error::msg)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
@@ -1742,6 +1738,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 && !exclusive
                 // The limits are about this machine's disk.
                 && !disk.any()
+                && booking::disk_limits(lane, &std::env::current_dir()?.to_string_lossy()).is_none()
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);

@@ -7746,15 +7746,15 @@ fn a_booked_lane_runs_only_its_task() {
         assert!(Instant::now() < deadline, "the booking's limit is not used");
         std::thread::sleep(Duration::from_millis(50));
     }
-    starved.kill().unwrap();
-    starved.wait().unwrap();
     assert!(!file("starved").exists());
     assert!(!file("other").exists());
     let (_, status) = said(&["status"]);
     assert!(status.contains("calls (in use)"), "{status}");
+    // The booking is over, and its limits with it.
     assert!(said(&["unbook", &id]).0);
     assert!(other.wait().unwrap().success());
     assert!(file("other").exists());
+    assert!(starved.wait().unwrap().success());
 }
 
 /// 24.12: a command queued before the limit was raised kept waiting under the

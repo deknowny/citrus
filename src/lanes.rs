@@ -2593,6 +2593,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut last_probe = None::<std::time::Instant>;
     let mut pool_probe = ReleaseProbe::default();
     let mut backlog_includes_releases = true;
+    let mut disk = request.disk;
+    let mut disk_of: Option<String> = None;
     let started = loop {
         if SIGNAL.load(Ordering::SeqCst) != 0 {
             leave("cancelled", None, None, None);
@@ -2659,7 +2661,17 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let device_wait = (request.device && new_work && priority < RELEASE)
             .then(device_wait)
             .flatten();
-        let own_disk_wait = own_disk(&request.disk, &here);
+        // Without limits of its own it has its booking's while that one is open
+        // (a release never: it must not stop halfway for a plan).
+        if !request.disk.any() && priority < RELEASE {
+            let booked = crate::booking::disk_limits(request.lane, &cwd);
+            (disk, disk_of) =
+                booked.map_or((request.disk, None), |(limits, id)| (limits, Some(id)));
+        }
+        let own_disk_wait = own_disk(&disk, &here).map(|why| match &disk_of {
+            Some(id) => format!("{why} (booking {id})"),
+            None => why,
+        });
         let mut queue = Queue::open(request.lane)?;
         // Read again on every look: a limit raised while this command waits
         // lets it in at once (24.12: one waited on under the old limit while
@@ -3229,9 +3241,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                         pids.len()
                     ),
                 ))
-            } else if request.disk.any() {
+            } else if disk.any() {
                 disk_watch
-                    .look(&request.disk, disk_free(&here))
+                    .look(&disk, disk_free(&here))
                     .map(|why| ("disk", format!("{why}; stopped before the disk fills up")))
             } else {
                 None
