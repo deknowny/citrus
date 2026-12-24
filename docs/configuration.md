@@ -268,6 +268,8 @@ they are refused, because the wait would hold it; give them to the outer `citrus
 that names none itself, `citrus device run` too, but to no release. A booking whose first
 command still waits for disk after 10 minutes lapses like an unused one. A command that got
 its limits this way keeps them when the booking ends, waiting or running.
+After a mistake in the numbers, stop a waiting command and start it again:
+`citrus lane unbook` does not take them off it.
 While a command of a Mac lane waits this way, the pool agent there trims its idle caches, as
 it does under 20 GiB. If that is not enough, somebody has to free the space.
 
