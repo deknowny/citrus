@@ -86,6 +86,9 @@ pub fn owner_live(kernel: &Kernel, owner: Option<&str>) -> bool {
 
 /// Why a resource goes now, if it does.
 pub fn reclaim(kernel: &Kernel, resource: &Resource, now: Ms) -> Option<String> {
+    if resource.unsaved {
+        return None;
+    }
     if resource.ttl > 0 && now - resource.used > resource.ttl {
         return Some("past its lifetime".into());
     }

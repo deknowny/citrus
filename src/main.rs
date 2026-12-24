@@ -52,6 +52,7 @@ mod resources;
 mod sched;
 #[cfg(test)]
 mod sched_matrix;
+mod shadow;
 mod slots;
 mod state;
 mod swiftbuild;

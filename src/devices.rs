@@ -627,6 +627,7 @@ fn acquire(
         let room = max.saturating_sub(held_count(config, &kind.platform));
         if room >= count {
             let mut taken = Vec::new();
+            let offered = candidates.clone();
             for device in candidates {
                 if taken.len() == count {
                     break;
@@ -643,6 +644,7 @@ fn acquire(
                 }
             }
             if taken.len() == count {
+                shadow_device(&kind.name, &offered, &taken[0].0);
                 return Ok(taken);
             }
         }
@@ -658,6 +660,23 @@ fn acquire(
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// Shadow of the kernel's device rule: which of `offered` it leases.
+fn shadow_device(kind: &str, offered: &[String], taken: &str) {
+    let held: std::collections::BTreeSet<String> = offered
+        .iter()
+        .filter(|device| *device != taken && holder(device).is_some())
+        .cloned()
+        .collect();
+    let kernel = crate::kernel::asks::device(kind, offered, &held);
+    crate::shadow::record(
+        "device",
+        &serde_json::json!(taken),
+        &serde_json::json!(kernel),
+        None,
+        serde_json::json!({"kind": kind, "offered": offered, "held": held}),
+    );
 }
 
 fn write_holder(holder: &Holder) {

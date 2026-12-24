@@ -1116,6 +1116,30 @@ fn shadow_mac_turn(
     }
 }
 
+/// Shadow of the kernel's disk rule for a command that starts (`go`) or waits
+/// for free space.
+fn shadow_disk(cwd: &Path, lane: &str, class: &str, priority: i32, go: bool) {
+    let free = [cwd, home().as_path()]
+        .into_iter()
+        .filter_map(crate::disk::free_bytes)
+        .min()
+        .unwrap_or(0);
+    let mut machine = crate::kernel::asks::bare_machine(&host());
+    machine.disk_free_gib = free >> 30;
+    let refused = crate::kernel::asks::disk(&machine, lane, class, priority);
+    let word = |go: bool| serde_json::json!(if go { "start" } else { "wait" });
+    crate::shadow::record(
+        "disk",
+        &word(go),
+        &word(refused.is_none()),
+        None,
+        serde_json::json!({
+            "lane": lane, "class": class, "priority": priority,
+            "free_gib": free >> 30, "refused": refused,
+        }),
+    );
+}
+
 /// Agreement of the kernel's shadow Mac turns with the lanes since `seconds` ago.
 pub fn shadow_summary(seconds: f64) -> serde_json::Value {
     let since = now() - seconds;
@@ -1168,6 +1192,8 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
         "known": known,
         "unexplained": differ.len() - known.values().sum::<usize>(),
         "last_differences": differ.iter().rev().take(10).collect::<Vec<_>>(),
+        // Claims, disk, devices, cleanup and batches: not decided by the kernel.
+        "rules": crate::shadow::summary(since),
     })
 }
 
@@ -2440,6 +2466,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // ends (13.12: back-to-back pool Docker batches held a merge-queue run in
     // heavy for 35 minutes).
     let mut lease_turn: Option<File> = None;
+    let mut disk_wait_told = false;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
     // Work that already runs is let through: in a lane it would wait for its
     // own holder, in a pool batch it would hold a slot.
@@ -2832,6 +2859,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             record_mac_turn(request.lane);
         }
         drop(queue);
+        // The disk rule beside the gate above: at the start, and once per wait.
+        if mac && gate_heavy && (!budgeted || heavy) && (go || view.disk_short && !disk_wait_told) {
+            disk_wait_told |= view.disk_short;
+            shadow_disk(&here, request.lane, command_class, priority, go);
+        }
         if go && needs_mac_lease {
             shadow_mac_turn(
                 request.lane,

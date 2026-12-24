@@ -2452,8 +2452,19 @@ fn serve(
             }
             (claimed, _) => claimed,
         };
+        let budgeted = host.is_some();
         drop(host);
         drop(pool_claim);
+        if let Some((run, checks, _)) = &claimed
+            && !run.quick
+            && !relieved
+            && let Err(error) = shadow_claim(client, machine, filter, run, checks, budgeted)
+        {
+            eprintln!(
+                "citrus agent {}: no shadow of a claim: {error:#}",
+                machine.name
+            );
+        }
         if let Some((run, checks, reservation)) = claimed {
             if !run.heavy_lease {
                 mac_guard = None;
@@ -3215,6 +3226,105 @@ fn claim_budgeted(
     });
     tx.commit()?;
     Ok(Some((run, checks, Some(reservation))))
+}
+
+/// Shadow of the kernel's claim rule: which run it takes a check of, among what
+/// was queued with the claimed ones. The facts (labels, holds, admission) are
+/// read by the claim's own condition; the order and the machine's state are the
+/// kernel's.
+fn shadow_claim(
+    client: &mut Client,
+    machine: &Machine,
+    filter: &ClaimFilter,
+    run: &RunRow,
+    checks: &[String],
+    budgeted: bool,
+) -> Result<()> {
+    let rows = client.query(
+        &format!(
+            "select j.run, j.check_name, ({JOB_CLASS}), r.priority,
+                    (extract(epoch from now() - r.created) * 1000)::bigint,
+                    {CLAIM_FITS} or j.run = $5,
+                    r.build_locks && $6::text[], 'macos' = any(j.requires)
+             from citrus.jobs j join citrus.runs r on r.id = j.run
+             where r.state = 'open' and (j.state = 'queued' or (j.run = $5 and j.check_name = any($7)))
+             order by r.created limit 500"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &(machine.docker && !run.low_priority),
+            &(machine.native || !machine.docker),
+            &run.id,
+            &filter.build_locks,
+            &checks,
+        ],
+    )?;
+    let queued: Vec<crate::kernel::asks::QueuedCheck> = rows
+        .iter()
+        .map(|row| {
+            let (check, class): (String, String) = (row.get(1), row.get(2));
+            let (priority, waited): (i32, i64) = (row.get(3), row.get(4));
+            let (fits, locked, macos): (bool, Option<bool>, bool) =
+                (row.get(5), row.get(6), row.get(7));
+            let declined = filter
+                .decline
+                .iter()
+                .any(|pattern| like_match(pattern, &check));
+            let blocked = if !fits {
+                Some("labels or a hold")
+            } else if declined {
+                Some("no admission")
+            } else if locked == Some(true) {
+                Some("its build lock is taken")
+            } else if filter.defer_macos && macos && priority < 10 {
+                Some("macOS work is deferred")
+            } else if waited < i64::from(filter.min_age) * 1000 {
+                Some("left to another machine first")
+            } else if filter
+                .classes
+                .as_ref()
+                .is_some_and(|classes| !classes.contains(&class.as_str()))
+            {
+                Some("another class has the turn")
+            } else {
+                None
+            };
+            crate::kernel::asks::QueuedCheck {
+                run: row.get(0),
+                check,
+                class,
+                priority,
+                waited,
+                blocked: blocked.map(str::to_owned),
+            }
+        })
+        .collect();
+    let here = crate::kernel::asks::bare_machine(&machine.name);
+    let kernel = crate::kernel::asks::claim(&here, &queued);
+    let ahead: Vec<_> = queued
+        .iter()
+        .filter(|check| Some(&check.run) == kernel.as_ref() || check.run == run.id)
+        .take(12)
+        .map(|check| {
+            serde_json::json!({
+                "run": check.run, "check": check.check, "class": check.class,
+                "priority": check.priority, "waited_s": check.waited / 1000,
+                "blocked": check.blocked,
+            })
+        })
+        .collect();
+    crate::shadow::record(
+        "claim",
+        &serde_json::json!(run.id),
+        &serde_json::json!(kernel),
+        None,
+        serde_json::json!({
+            "machine": machine.name, "budgeted": budgeted,
+            "queued": queued.len(), "checks": ahead,
+        }),
+    );
+    Ok(())
 }
 
 fn emit(client: &mut Client, run: &str, agent: &str, lines: &[String]) -> Result<()> {

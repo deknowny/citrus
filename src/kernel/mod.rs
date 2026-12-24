@@ -21,6 +21,7 @@
 //!
 //! Everything iterates `BTreeMap`s: the same events give the same decisions.
 
+pub mod asks;
 #[cfg(test)]
 mod replay;
 pub mod rules;
@@ -311,6 +312,9 @@ pub struct Resource {
     pub used: Ms,
     /// Longest life past `used` (0: lives with its owner).
     pub ttl: Ms,
+    /// It holds work saved nowhere else (a worktree with changes neither
+    /// committed nor pushed): it is never deleted, whoever owned it.
+    pub unsaved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
