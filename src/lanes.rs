@@ -3041,7 +3041,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut over = 0;
     // For `lane status`: what the command uses now.
     let mut memory_now = None;
-    let mut processes: Vec<i32> = Vec::new();
+    let mut own_pids: Vec<i32> = Vec::new();
     let mut cpu_seen: Option<(std::time::Instant, BTreeMap<i64, f64>)> = None;
     let mut forwarded = 0;
     let status = loop {
@@ -3125,11 +3125,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 leave("memory", Some(started), Some(137), Some(monitor.peak));
                 return Ok(137);
             }
-            processes = pids;
+            own_pids = pids;
         }
         if last_beat.elapsed() >= BEAT {
             last_beat = std::time::Instant::now();
-            let cpu: BTreeMap<i64, f64> = processes
+            let cpu: BTreeMap<i64, f64> = own_pids
                 .iter()
                 .map(|pid| i64::from(*pid))
                 .filter_map(|pid| Some((pid, crate::progress::process_cpu(pid)?.own)))
