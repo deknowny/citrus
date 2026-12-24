@@ -536,12 +536,16 @@ impl Overload {
     }
 }
 
+/// How the reason names the build a device waits for. Until 24.12 it did not say
+/// what kind: such a note may mean any command of `heavy`, which holds no lock.
+const XCODE_BUILD: &str = "Xcode build ";
+
 /// Whether a device with this note waits only for a running Xcode build. That
 /// build holds the Mac lock, so the device is next for the lock like any other
 /// waiter of a Mac lane; behind a release or a load it is not.
 pub fn waits_for_build(note: &str) -> bool {
     note.strip_prefix(DEVICE_WAIT)
-        .is_some_and(|why| !why.starts_with("release ") && !why.starts_with("load "))
+        .is_some_and(|why| why.starts_with(XCODE_BUILD))
 }
 
 /// Why a simulator or an emulator does not boot now: a release, an Xcode
@@ -553,7 +557,7 @@ pub fn device_wait(
 ) -> Option<String> {
     let why = release
         .map(|label| format!("release {label}"))
-        .or_else(|| build.map(str::to_owned))
+        .or_else(|| build.map(|label| format!("{XCODE_BUILD}{label}")))
         .or_else(|| overloaded(load))?;
     Some(format!("{DEVICE_WAIT}{why}"))
 }

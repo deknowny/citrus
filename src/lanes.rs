@@ -897,11 +897,15 @@ fn yields_mac_lease<'a>(
             .is_lt()
 }
 
-/// A waiter that cannot take the Mac lock when it frees: it waits for a booking
-/// to end, or its device waits for a release or for the load to fall.
+/// A waiter that a booking or a quiet window keeps out.
+fn kept_out(entry: &Entry) -> bool {
+    entry.note.starts_with(crate::booking::NOTE) || entry.note.starts_with(crate::quiet::NOTE)
+}
+
+/// A waiter that cannot take the Mac lock when it frees: it is kept out, or its
+/// device waits for a release or for the load to fall.
 fn passed_over(entry: &Entry) -> bool {
-    entry.note.starts_with(crate::booking::NOTE)
-        || (device_waits(entry) && !crate::sched::waits_for_build(&entry.note))
+    kept_out(entry) || (device_waits(entry) && !crate::sched::waits_for_build(&entry.note))
 }
 
 /// The two lanes whose turn on the Mac the kernel can decide.
@@ -1725,7 +1729,11 @@ fn shorter_limit(a: u64, b: u64) -> u64 {
 
 /// Someone more urgent waits in a Mac lane.
 fn more_urgent_waits(priority: i32) -> bool {
-    mac_waiters().is_ok_and(|waiting| waiting.iter().any(|(_, entry)| entry.priority > priority))
+    mac_waiters().is_ok_and(|waiting| {
+        waiting
+            .iter()
+            .any(|(_, entry)| entry.priority > priority && !kept_out(entry))
+    })
 }
 
 /// CPU seconds used by the processes of a lane's command: its descendants, its
@@ -3619,11 +3627,18 @@ fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
             | "--gradle-user-home" | "-I" | "--init-script" | "-x" | "--exclude-task"
             | "--console" | "--warning-mode" | "--max-workers" | "--priority" | "--task"
             | "--group" | "--configuration" | "--dependency" => {
-                words.next();
+                // The rest of `-p $(pwd)/app build` is cut off: taken for a build.
+                if let Some(value) = words.next().filter(|value| value.contains('$')) {
+                    return Some(value);
+                }
             }
             "-v" | "--version" | "-h" | "-?" | "--help" | "--stop" | "--status" => return None,
-            // A redirection ends the arguments.
-            word if word.contains(['<', '>']) => return None,
+            // A redirection, with its file apart or not.
+            word if word.contains(['<', '>']) => {
+                if word.ends_with(['<', '>']) {
+                    words.next();
+                }
+            }
             word if word.starts_with('-') => {}
             word => {
                 let task = word.rsplit(':').next().unwrap_or(word);
@@ -4784,15 +4799,17 @@ mod tests {
     fn a_booked_waiter_is_no_head_of_its_lane() {
         // Both lanes are booked; an owner's build outside the booking waits in
         // mac-xcode. The booking's own check in mac-sim must not yield to it.
-        let booked = || Entry {
-            note: format!("{} until 23:50: calls (b-1)", crate::booking::NOTE),
-            ..entry("outsider", OWNER_BUILD, 0.0, false)
-        };
         let own = entry("calls", 0, 1000.0, false);
-        assert!(!yields_mac_lease(&own, &[booked()], 2000.0, None));
-        // It does not hide the one behind it that is ready.
         let ready = entry("release", RELEASE, 1500.0, false);
-        assert!(yields_mac_lease(&own, &[booked(), ready], 2000.0, None));
+        for note in [crate::booking::NOTE, crate::quiet::NOTE] {
+            let outsider = Entry {
+                note: format!("{note} until 23:50: calls"),
+                ..entry("outsider", OWNER_BUILD, 0.0, false)
+            };
+            assert!(!yields_mac_lease(&own, [&outsider], 2000.0, None));
+            // It does not hide the one behind it that is ready.
+            assert!(yields_mac_lease(&own, [&outsider, &ready], 2000.0, None));
+        }
     }
 
     #[test]
@@ -4818,6 +4835,13 @@ mod tests {
         ] {
             assert!(!yields_mac_lease(&next_build, &[elsewhere], at, Some(true)));
         }
+        // The note of a process started before the reason named the kind of
+        // build: a Cargo command holds no lock, the lock would stand idle.
+        let old = Entry {
+            note: format!("{}cargo test in heavy", crate::sched::DEVICE_WAIT),
+            ..entry("shots", OWNER_BUILD, 100.0, false)
+        };
+        assert!(!yields_mac_lease(&next_build, [&old], at, Some(true)));
         // The kernel's shadow reads the note the same way.
         let peers = [("mac-xcode", next_build), ("mac-sim", behind_build)];
         assert_eq!(
@@ -5400,6 +5424,11 @@ mod tests {
             ),
             ("./gradlew tasks assembleDebug", "gradlew assembleDebug"),
             ("command ninja -C out", "ninja out"),
+            (
+                "./gradlew > build.log assembleDebug",
+                "gradlew assembleDebug",
+            ),
+            ("./gradlew -p $(pwd)/android assembleRelease", "gradlew $"),
             ("~/.cargo/bin/cargo +1.98 test -p x", "cargo test"),
             (
                 "PATH=/usr/bin:$HOME/.cargo/bin cargo clippy",
