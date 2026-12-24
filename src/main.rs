@@ -23,6 +23,7 @@ mod dockerfile;
 mod doctor;
 mod exec;
 mod governor;
+mod history_weight;
 mod hygiene;
 mod integrate;
 mod ios_actions;
@@ -1061,6 +1062,12 @@ enum LaneAction {
         #[arg(long, default_value_t = 24)]
         hours: u64,
     },
+    /// What commands took of memory over the last N hours against what their
+    /// class keeps for them and what their own history would.
+    Weights {
+        #[arg(long, default_value_t = 72)]
+        hours: u64,
+    },
     /// Who decides the turn between mac-sim and mac-xcode on this Mac: the
     /// scheduling kernel (`on`) or the lanes' own rule (`off`, the default).
     /// Without an argument: who does now.
@@ -1802,6 +1809,18 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
         }
         LaneAction::InstallAgentShims => {
             println!("{}", lanes::install_agent_shims()?.display());
+            Ok(0)
+        }
+        LaneAction::Weights { hours } => {
+            let summary = history_weight::summary(*hours as f64 * 3600.0);
+            println!(
+                "{}",
+                if json {
+                    summary.to_string()
+                } else {
+                    serde_json::to_string_pretty(&summary)?
+                }
+            );
             Ok(0)
         }
         LaneAction::Shadow { hours } => {

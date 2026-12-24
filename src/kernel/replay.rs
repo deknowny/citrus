@@ -12,6 +12,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use super::rules::{self, RELEASE};
+use crate::history_weight::Weights;
+
 use super::{Config, Decision, Event, Id, Kernel, MINUTE, Machine, Ms, Phase, SECOND, Work};
 
 /// What the journal shows for a command that ended while it waited: it would
@@ -30,6 +32,10 @@ struct Row {
     run: Ms,
     outcome: String,
     needs: Vec<String>,
+    /// The runs of one command share a number (days recorded since 24.12).
+    command: Option<String>,
+    /// The most memory it held.
+    memory_mib: Option<u64>,
 }
 
 fn rows(text: &str) -> Vec<Row> {
@@ -37,6 +43,7 @@ fn rows(text: &str) -> Vec<Row> {
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .map(|line| {
             let field: Vec<&str> = line.split('\t').collect();
+            let known = |i: usize| field.get(i).filter(|value| **value != "-");
             let seconds = |i: usize| field[i].parse::<Ms>().unwrap() * SECOND;
             Row {
                 at: seconds(0),
@@ -52,6 +59,8 @@ fn rows(text: &str) -> Vec<Row> {
                     .filter(|label| *label != "-")
                     .map(str::to_owned)
                     .collect(),
+                command: known(10).map(|value| (*value).to_owned()),
+                memory_mib: known(11).map(|value| value.parse().unwrap()),
             }
         })
         .collect()
@@ -69,6 +78,34 @@ fn reserves(class: &str) -> (u32, u64) {
         "light" => (1, 1),
         _ => (1, 0),
     }
+}
+
+/// What each row reserves by the runs that had ended before it came: the rule
+/// of `history_weight`, in whole GiB as the kernel counts.
+fn by_history(rows: &[Row]) -> Vec<u64> {
+    let ceiling = machine("machome").ram_gib * 1024 * rules::COMMAND_RAM_PERCENT / 100;
+    let key = |row: &Row| {
+        let command = row.command.as_deref()?;
+        Some(crate::resource_budget::key(
+            "replay", &row.lane, command, &row.class,
+        ))
+    };
+    let end = |row: &Row| row.at + row.wait + row.run;
+    rows.iter()
+        .map(|row| {
+            let (_, class) = reserves(&row.class);
+            let Some(own) = key(row) else { return class };
+            let mut before: Vec<&Row> = rows.iter().filter(|done| end(done) <= row.at).collect();
+            before.sort_by_key(|done| end(done));
+            let mut weights = Weights::default();
+            for done in before {
+                if let Some((key, took)) = key(done).zip(done.memory_mib) {
+                    weights.add(&key, took);
+                }
+            }
+            weights.of(&own, class * 1024, ceiling).mib.div_ceil(1024)
+        })
+        .collect()
 }
 
 fn machine(name: &str) -> Machine {
@@ -167,6 +204,18 @@ fn replay(
     faults: Vec<(Ms, Event)>,
     usage: impl Fn(usize, Ms) -> Option<u64>,
 ) -> Outcome {
+    let class: Vec<u64> = rows.iter().map(|row| reserves(&row.class).1).collect();
+    replay_weighed(rows, &class, machines, faults, usage)
+}
+
+/// [`replay`] with the memory (GiB) each row reserves.
+fn replay_weighed(
+    rows: &[Row],
+    ram_gib: &[u64],
+    machines: &[&str],
+    faults: Vec<(Ms, Event)>,
+    usage: impl Fn(usize, Ms) -> Option<u64>,
+) -> Outcome {
     let mut kernel = Kernel::new(Config::citrus());
     // Two commands of `heavy` at once since 20.12.
     kernel.config.lanes.get_mut("heavy").unwrap().capacity = 2;
@@ -178,7 +227,8 @@ fn replay(
         agenda.add(at, Next::Feed(Box::new(event)));
     }
     for (i, row) in rows.iter().enumerate() {
-        let (cores, ram_gib) = reserves(&row.class);
+        let (cores, _) = reserves(&row.class);
+        let ram_gib = ram_gib[i];
         let work = Work {
             id: format!("w{i}"),
             agent: format!("agent{i}"),
@@ -617,4 +667,37 @@ fn the_mac_lanes_wait_as_long_as_the_accepted_model() {
             assert_eq!(got, expected, "{name} {lane}");
         }
     }
+}
+
+/// 23.12, the first day with the memory of each command (`memory_mib`): the
+/// day runs once with the class weights and once with those of the history.
+/// The journal has the peak and not the curve, so a command holds its peak
+/// from its first look on, which is harder than the day was.
+#[test]
+fn day_1223_the_history_keeps_what_commands_take() {
+    let rows = rows(include_str!("replay/day-1223.tsv"));
+    let took = |row: usize, _: Ms| rows[row].memory_mib.map(|mib| mib.div_ceil(1024));
+    let class: Vec<u64> = rows.iter().map(|row| reserves(&row.class).1).collect();
+    let history = by_history(&rows);
+    let machines = ["machome", "macbook"];
+    let short = |kept: &[u64]| {
+        let over = |i: &usize| took(*i, 0).is_some_and(|took| took > kept[*i]);
+        (0..rows.len()).filter(over).count()
+    };
+    let by_class = replay_weighed(&rows, &class, &machines, Vec::new(), took);
+    let by_history = replay_weighed(&rows, &history, &machines, Vec::new(), took);
+    compare("day-1223 class", &rows, &by_class);
+    compare("day-1223 history", &rows, &by_history);
+    println!(
+        "short: class {}, history {}",
+        short(&class),
+        short(&history)
+    );
+    assert!(short(&history) < short(&class));
+    assert!(by_history.stops.len() <= by_class.stops.len());
+    assert!(
+        by_history.unfinished.is_empty(),
+        "{:?}",
+        by_history.unfinished
+    );
 }
