@@ -1047,14 +1047,15 @@ fn known_difference(
     undecided.then_some("first-to-poll")
 }
 
-/// Whether both mac-sim and mac-xcode had a command waiting: only then there
-/// was a turn to decide, and an agreement says something about the kernel.
+/// Whether both mac-sim and mac-xcode had a command that could take the lock:
+/// only then there was a turn to decide, and an agreement says something about
+/// the kernel. One the lanes pass over is no rival.
 fn contested(peers: &[(&'static str, Entry)]) -> bool {
     let here = host();
     TURN_LANES.iter().all(|lane| {
-        peers
-            .iter()
-            .any(|(peer, entry)| peer == lane && entry.host == here && entry.started.is_none())
+        peers.iter().any(|(peer, entry)| {
+            peer == lane && entry.host == here && entry.started.is_none() && !passed_over(entry)
+        })
     })
 }
 
@@ -5067,7 +5068,12 @@ mod tests {
         assert!(!contested(std::slice::from_ref(&sim)));
         assert!(!contested(&[sim.clone(), ("heavy", here("h", false))]));
         assert!(!contested(&[sim.clone(), ("mac-xcode", here("x", true))]));
-        assert!(contested(&[sim, ("mac-xcode", here("x", false))]));
+        assert!(contested(&[sim.clone(), ("mac-xcode", here("x", false))]));
+        let kept_out = Entry {
+            note: format!("{} until 23:50: calls", crate::quiet::NOTE),
+            ..here("x", false)
+        };
+        assert!(!contested(&[sim, ("mac-xcode", kept_out)]));
     }
 
     #[test]
