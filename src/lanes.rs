@@ -3847,7 +3847,13 @@ if [ "$1" = simctl ]; then
   case ",$CITRUS_LANE," in *,mac-sim,*) exec /usr/bin/xcrun "$@" ;; esac
   # A device leased by `citrus device hold` is driven directly: its lease holds the lane.
   case "$2" in install|uninstall|launch|terminate|io|spawn|openurl|addmedia|privacy|status_bar|ui|push|location|keychain|get_app_container|listapps|pbcopy|pbpaste|sendpostnotification)
-    if CITRUS_NO_PIN=1 "$HOME/.local/lib/citrus/lane/citrus" device leased "$3" >/dev/null 2>&1; then exec /usr/bin/xcrun "$@"; fi ;;
+    # The device may follow options: `simctl launch --console-pty <udid> <app>`.
+    for arg do
+      case "$arg" in booted|????????-????-????-????-????????????)
+        if CITRUS_NO_PIN=1 "$HOME/.local/lib/citrus/lane/citrus" device leased "$arg" >/dev/null 2>&1; then exec /usr/bin/xcrun "$@"; fi
+        break ;;
+      esac
+    done ;;
   esac
   case "$2" in
     boot|install|launch|io|spawn)
