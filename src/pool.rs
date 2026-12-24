@@ -5306,8 +5306,13 @@ fn disk_short_of(free: u64, total: u64, floor: f64, waiting: bool) -> Option<Str
     let (margin_gib, margin_used) = if waiting { (2.0, 0.02) } else { (0.0, 0.0) };
     let small = gib(total) < 200.0;
     (gib(free) < floor + margin_gib || (small && used > 0.95 - margin_used)).then(|| {
+        // What it waits for: the margin counts from the first refusal on.
+        let mut need = floor + 2.0;
+        if small {
+            need = need.max(gib(total) * 0.07);
+        }
         format!(
-            "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used; a batch needs {floor:.0} GiB)",
+            "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used); checks start again at {need:.0} GiB",
             gib(free),
             gib(total),
             used * 100.0
@@ -5321,6 +5326,9 @@ fn the_used_share_guards_only_small_disks() {
     // 13.12: 28 GiB free of 460, floor 22, waiting: not short.
     assert_eq!(disk_short_of(gib(28), gib(460), 22.0, true), None);
     assert!(disk_short_of(gib(23), gib(460), 22.0, true).is_some());
+    // 24.12: at 17 GiB it said "needs 16" and went on waiting for 18.
+    let said = disk_short_of(gib(17), gib(460), 16.0, true).unwrap();
+    assert!(said.ends_with("start again at 18 GiB"), "{said}");
     // A 100 GiB disk at 96% used is short even above the floor.
     assert!(disk_short_of(gib(4), gib(100), 2.0, false).is_some());
 }
