@@ -1379,6 +1379,28 @@ enum PoolAction {
     Drain { name: String },
     /// Let a drained agent take checks again (when it runs).
     Resume { name: String },
+    /// Keep matching checks back for a while: agents take none of them, or
+    /// --jobs at once. Checks of a release pass. It ends by itself; `citrus
+    /// pool` shows it. A borrowed machine (the MacBook) goes on taking its own.
+    Hold {
+        /// SQL `like` patterns of check names: 'userbot.%' '%.clippy'.
+        #[arg(required = true)]
+        checks: Vec<String>,
+        /// 1 to 480.
+        #[arg(long)]
+        minutes: u32,
+        /// What the others see.
+        #[arg(long)]
+        reason: String,
+        /// How many of them may run at once.
+        #[arg(long, default_value_t = 0)]
+        jobs: u32,
+        /// Runs that pass the hold: `like` patterns of a run id or ref, repeatable.
+        #[arg(long)]
+        except: Vec<String>,
+    },
+    /// End a hold before its time.
+    Unhold { id: String },
     /// Store a Citrus build for the commit it reports, so agents and
     /// launchers take it instead of compiling that version.
     Publish {
@@ -2016,6 +2038,25 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             println!("agent {name} takes checks again");
             return Ok(0);
         }
+        Some(PoolAction::Hold {
+            checks,
+            minutes,
+            reason,
+            jobs,
+            except,
+        }) => {
+            let id = pool::hold(checks, except, *jobs, *minutes, reason)?;
+            println!(
+                "hold {id}: {} for {minutes} min, {jobs} at once; `citrus pool unhold {id}` ends it",
+                checks.join(" ")
+            );
+            return Ok(0);
+        }
+        Some(PoolAction::Unhold { id }) => {
+            pool::unhold(id)?;
+            println!("hold {id} ended");
+            return Ok(0);
+        }
         Some(PoolAction::Publish { file, platform }) => {
             let (commit, platform, sha) = pool::publish_binary(file, platform.as_deref())?;
             println!(
@@ -2148,6 +2189,27 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     );
     for (run, check, agent) in &overview.running {
         println!("  {run} {check} on {agent}");
+    }
+    for hold in &overview.holds {
+        println!(
+            "held on purpose: {} · {} waiting, {} at once · {} · {:.0} min left · {} ({})",
+            hold.checks.join(" "),
+            hold.waiting,
+            hold.jobs,
+            hold.reason,
+            hold.minutes_left.ceil(),
+            hold.id,
+            hold.owner
+        );
+    }
+    for check in &overview.no_agent {
+        println!(
+            "no machine can take {} {}: requires {} · waiting {:.0} min",
+            check.run,
+            check.check,
+            check.requires.join(","),
+            check.waited_seconds / 60.0
+        );
     }
     for line in combine::status_lines() {
         println!("{line}");

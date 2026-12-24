@@ -109,6 +109,9 @@ Working today, every day on our pool:
   Xcode builds, a load under 60 and memory; `citrus quiet <minutes> -- <command>`
   gives a measurement the whole machine;
 - worktrees created through Citrus and removed after their branch has landed;
+- `citrus pool hold 'userbot.%' --minutes 30 --reason "…" [--jobs 1]` keeps some
+  checks back on purpose; it ends by itself, and `citrus pool` shows who holds
+  them and names checks no machine can take;
 - disk floor and cache budgets (`citrus cache gc`, the hourly space reclaim);
 - honest reuse of checks, a merge queue that checks branches in batches,
   releases with postcheck and rollback;
