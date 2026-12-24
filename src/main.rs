@@ -3355,9 +3355,27 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
                 "{refused} heavy Mac commands were refused outside the lane in the last hour: run them as `citrus-lane mac-xcode -- '<command>'`"
             ));
         }
-        for (pid, command) in lanes::outside() {
+        let strays = lanes::strays();
+        for process in strays.iter().take(5) {
+            let place = process
+                .workspace
+                .as_deref()
+                .or(process.cwd.as_deref())
+                .unwrap_or("unknown directory");
+            let lane = if matches!(process.tool, "xcodebuild" | "bazel") {
+                "mac-xcode"
+            } else {
+                "heavy"
+            };
             warnings.push(format!(
-                "xcodebuild outside the lane mac-xcode (pid {pid}): {command} — Mac builds run only as `citrus-lane mac-xcode -- …`"
+                "{} outside the lanes (pid {}, {place}): run it as `citrus lane run {lane} -- <command>`",
+                process.tool, process.pid
+            ));
+        }
+        if strays.len() > 5 {
+            warnings.push(format!(
+                "{} more heavy processes outside the lanes: `citrus lane outside`",
+                strays.len() - 5
             ));
         }
     }

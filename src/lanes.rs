@@ -3927,46 +3927,6 @@ pub fn violations(since: f64) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Heavy Xcode processes running outside any lane (and outside the legacy
-/// lock): pid and command.
-pub fn outside() -> Vec<(i64, String)> {
-    let table = processes();
-    let lanes_running: Vec<i64> = lanes()
-        .iter()
-        .filter_map(|lane| entries(lane).ok())
-        .flatten()
-        .filter(|entry| entry.started.is_some())
-        .flat_map(|entry| [entry.pid, entry.child])
-        .collect();
-    let mut found = Vec::new();
-    for (pid, (_, command)) in &table {
-        let first = command.split_whitespace().next().unwrap_or("");
-        let base = first.rsplit('/').next().unwrap_or(first);
-        if base != "xcodebuild" {
-            continue;
-        }
-        let mut current = *pid;
-        let mut inside = false;
-        for _ in 0..64 {
-            let Some((parent, command)) = table.get(&current) else {
-                break;
-            };
-            if lanes_running.contains(&current) || command.contains("lockf") {
-                inside = true;
-                break;
-            }
-            if *parent <= 1 {
-                break;
-            }
-            current = *parent;
-        }
-        if !inside {
-            found.push((*pid, command.chars().take(160).collect()));
-        }
-    }
-    found
-}
-
 const IOS_BUILD_LOCK: &str = "/tmp/telenok-xc-build.lock";
 
 fn bazel_client(tool: &str) -> bool {
@@ -4151,6 +4111,35 @@ pub struct OutsideProcess {
     /// For a Bazel worker, the checkout behind the server's execroot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Who started it, when nobody went around the lanes: Citrus itself (a pool
+    /// check, a run) or the shared sccache server, whose client is the build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<&'static str>,
+}
+
+/// Whether this ancestor explains a heavy process without a lane. `citrus
+/// budget` and `citrus do` start whatever they are given.
+fn starter(command: &str, parent: i64) -> Option<&'static str> {
+    let mut words = command.split_whitespace();
+    let program = words.next()?.rsplit('/').next()?;
+    if program == "sccache" && parent <= 1 {
+        return Some("sccache");
+    }
+    let citrus = program == "citrus"
+        || program.strip_prefix("citrus-").is_some_and(|commit| {
+            commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let subcommand = words.find(|word| !word.starts_with('-'))?;
+    (citrus && !matches!(subcommand, "budget" | "do" | "quiet")).then_some("citrus")
+}
+
+/// Builds that went around the lanes, for `citrus status`: a Node process may
+/// be anything, so it is not named there.
+pub fn strays() -> Vec<OutsideProcess> {
+    outside_heavy()
+        .into_iter()
+        .filter(|process| process.started_by.is_none() && process.tool != "node")
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -4292,6 +4281,10 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
                 .flatten()
                 .map(str::to_owned)
         });
+        let started_by = ancestry.iter().find_map(|pid| {
+            let (parent, _, _, command) = table[pid];
+            starter(command, parent)
+        });
         let location = ancestry.into_iter().find_map(|candidate| {
             process_cwd(candidate).map(|cwd| (cwd.to_string_lossy().into_owned(), candidate))
         });
@@ -4302,6 +4295,7 @@ pub fn outside_heavy() -> Vec<OutsideProcess> {
             cwd,
             cwd_pid,
             workspace,
+            started_by,
         });
     }
     found
@@ -5665,6 +5659,28 @@ mod tests {
         let daemon = "/usr/bin/java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.2";
         assert_eq!(heavy_process(daemon, 90.0), None);
         assert_eq!(heavy_process("/usr/bin/java -jar server.jar", 90.0), None);
+    }
+
+    #[test]
+    fn what_citrus_or_the_compile_cache_started_went_around_nothing() {
+        for (command, parent, by) in [
+            ("/opt/homebrew/bin/sccache", 1, Some("sccache")),
+            // A client: its build is asked, not the cache.
+            ("sccache /rust/bin/rustc --crate-name x", 700, None),
+            (
+                "/lib/40c5a23e/citrus agent --text --slots 4",
+                1,
+                Some("citrus"),
+            ),
+            ("/cache/bin/citrus-40c5a23e run --local", 1, Some("citrus")),
+            ("citrus --text run rust", 1, Some("citrus")),
+            ("citrus budget run -- claude", 1, None),
+            ("citrus do web-build", 1, None),
+            ("citrus-wrapper run", 1, None),
+            ("/bin/zsh -c cargo build", 1, None),
+        ] {
+            assert_eq!(starter(command, parent), by, "{command}");
+        }
     }
 
     #[test]
