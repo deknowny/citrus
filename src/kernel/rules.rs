@@ -316,7 +316,7 @@ pub fn reserves(task: &Task, blocker: &Blocker, now: Ms) -> bool {
             || !blocker.lane_full && now - task.enqueued >= MAC_OLDER_WAIT)
 }
 
-/// A waiter the free cores or memory of a machine do not hold has its room kept
+/// A waiter the free cores of a machine do not hold has its room kept
 /// there after this long: what comes later starts only beside it. Until then
 /// small commands take the room one by one, and a large one could wait forever.
 pub const ROOM_WAIT: Ms = 30 * MINUTE;
@@ -327,8 +327,6 @@ pub struct Usage {
     mac: BTreeSet<String>,
     lanes: BTreeMap<(String, String), usize>,
     cores: BTreeMap<String, u32>,
-    /// GiB of memory reserved, or used when that is more.
-    ram: BTreeMap<String, u64>,
     devices: BTreeSet<(String, String)>,
     agent_runs: usize,
     /// Commands running per machine.
@@ -339,7 +337,6 @@ impl Usage {
     /// Keep the room `task` waits for on `machine` from those after it.
     pub fn keep_room(&mut self, machine: &str, task: &Task) {
         *self.cores.entry(machine.to_owned()).or_default() += task.work.cores;
-        *self.ram.entry(machine.to_owned()).or_default() += task.work.ram_gib;
     }
 
     pub fn of(kernel: &Kernel) -> Usage {
@@ -380,7 +377,6 @@ impl Usage {
             .entry((at.machine.clone(), task.work.lane.clone()))
             .or_default() += 1;
         *self.cores.entry(at.machine.clone()).or_default() += task.work.cores;
-        *self.ram.entry(at.machine.clone()).or_default() += task.ram_used.max(task.work.ram_gib);
         if let Some(device) = &at.device {
             self.devices.insert((at.machine.clone(), device.clone()));
         }
@@ -410,7 +406,7 @@ pub struct Blocker {
     pub lane_full: bool,
     /// On its own host only the Mac lock is in the way.
     pub host_lock: bool,
-    /// The machine whose free cores or memory do not hold the command.
+    /// The machine whose free cores do not hold the command.
     pub short_of_room: Option<String>,
     pub machines: Vec<String>,
 }
@@ -688,24 +684,6 @@ pub fn fit(
                 short_of_room.get_or_insert_with(|| name.clone());
                 return Some((
                     format!("CPU: {} of {} cores taken on {name}", cores, machine.cpus),
-                    true,
-                ));
-            }
-            // What runs keeps the memory it reserved: the rest must hold the
-            // new command. One too big for any machine still runs, alone.
-            let ram = usage.ram.get(name).copied().unwrap_or(0);
-            if machine.ram_gib > 0
-                && work.ram_gib > 0
-                && work.priority < crate::lanes::RELEASE
-                && ram > 0
-                && ram + work.ram_gib > machine.ram_gib
-            {
-                short_of_room.get_or_insert_with(|| name.clone());
-                return Some((
-                    format!(
-                        "memory: {ram} of {} GiB reserved on {name}, needs {}",
-                        machine.ram_gib, work.ram_gib
-                    ),
                     true,
                 ));
             }
