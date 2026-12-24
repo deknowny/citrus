@@ -1913,9 +1913,12 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                 {
                     eprintln!("citrus agent {name}: host cache maintenance: {error:#}");
                 }
-                match crate::evidence::daily() {
-                    Ok(done) => {
-                        for one in done {
+                match crate::evidence::daily(&|| stop.load(Ordering::SeqCst)) {
+                    Ok(pass) => {
+                        for line in pass.failed {
+                            eprintln!("citrus agent {name}: old evidence of {line}");
+                        }
+                        for one in pass.done {
                             eprintln!(
                                 "citrus agent {name}: {} old proofs of {} moved to {}",
                                 one.rows,

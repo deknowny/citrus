@@ -224,19 +224,22 @@ nothing removes them unless a machine is told to: `~/.config/citrus/evidence-day
 days to keep (`14`) and, after a space, the directory of the archives (default
 `~/.local/share/citrus/evidence`). `off`, or no file, keeps everything.
 
-Once a day the machine's pool agent takes the older proofs of every repository in its state
+Once a day the machine's pool agent takes the older proofs of every `citrus_…` schema in its state
 database, writes them to `<schema>-<UTC>.copy.gz`, reads the file back, and removes them only
-when the row count and the SHA-256 match (`.copy.sha`: checksum of the text, rows, cutoff).
+when the row count and the SHA-256 match (`.copy.sha`: checksum of the text, rows, cutoff,
+schema). It waits while the disk has no room for the whole table, and a failed pass is
+repeated a day later.
 They go 500 rows at a time, so the queue goes on. The newest proof of each check and kind
 stays whatever its age: a check whose inputs do not change has no other. Without a proof a
 check only runs again.
 
 `citrus evidence archive [--days N]` does it now. `citrus evidence restore <file>` puts an
 archive back and leaves the rows that are there; for a file with another name pass
-`--into <schema>` (`.copy.xz` is read too). Turn the setting off first, or the next pass
-archives them again.
+`--into <schema>` (`.copy.xz` is read too). Do it with the queue empty and the setting off:
+the next pass archives those rows again. The files are only on the machine that made them;
+machines sharing a state database share the shortest of their settings.
 
-New proofs take the freed pages, the table's file does not shrink. To return a backlog to
+New proofs take the freed pages, the table's file hardly shrinks. To return a backlog to
 the disk run `vacuum full <schema>.evidence` once, with the queue empty: it locks the table.
 
 ## Memory ceiling of a lane command

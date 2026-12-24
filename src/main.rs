@@ -4624,14 +4624,17 @@ fn evidence_command(action: &EvidenceAction, json: bool) -> Result<i32> {
                     "~/.config/citrus/evidence-days does not say how many days to keep: pass --days"
                 ),
             };
-            let done = evidence::archive_all(&keep)?;
+            let evidence::Pass { done, failed } = evidence::archive_all(&keep, &|| false)?;
             if json {
                 let files: Vec<Value> = done
                     .iter()
                     .map(|one| json!({"schema": one.schema, "file": one.file, "rows": one.rows}))
                     .collect();
-                println!("{}", json!({"schema": SCHEMA, "archived": files}));
-            } else if done.is_empty() {
+                println!(
+                    "{}",
+                    json!({"schema": SCHEMA, "archived": files, "failed": failed})
+                );
+            } else if done.is_empty() && failed.is_empty() {
                 println!("nothing is older than {} days", keep.days);
             }
             if !json {
@@ -4643,6 +4646,12 @@ fn evidence_command(action: &EvidenceAction, json: bool) -> Result<i32> {
                         one.file.display()
                     );
                 }
+                for line in &failed {
+                    eprintln!("citrus: {line}");
+                }
+            }
+            if !failed.is_empty() {
+                return Ok(1);
             }
         }
         EvidenceAction::Restore { file, into } => {

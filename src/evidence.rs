@@ -103,10 +103,21 @@ impl Sum {
     }
 }
 
-fn pump(from: &mut dyn Read, to: &mut dyn Write) -> Result<(String, u64)> {
+/// Whether the agent is leaving.
+type Halted<'a> = &'a dyn Fn() -> bool;
+/// Sees the file before it is read back (tests spoil it there).
+type Written<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
+fn go_on(halted: Halted) -> Result<()> {
+    ensure!(!halted(), "stopped before its end");
+    Ok(())
+}
+
+fn pump(from: &mut dyn Read, to: &mut dyn Write, halted: Halted) -> Result<(String, u64)> {
     let mut sum = Sum::default();
     let mut buffer = vec![0; 1 << 20];
     loop {
+        go_on(halted)?;
         let read = from.read(&mut buffer)?;
         if read == 0 {
             return Ok(sum.close());
@@ -116,7 +127,7 @@ fn pump(from: &mut dyn Read, to: &mut dyn Write) -> Result<(String, u64)> {
     }
 }
 
-fn compress(from: &mut dyn Read, path: &Path) -> Result<(String, u64)> {
+fn compress(from: &mut dyn Read, path: &Path, halted: Halted) -> Result<(String, u64)> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -130,7 +141,7 @@ fn compress(from: &mut dyn Read, path: &Path) -> Result<(String, u64)> {
         .spawn()
         .context("start gzip")?;
     let mut input = gzip.stdin.take().context("gzip has no input")?;
-    let written = pump(from, &mut input);
+    let written = pump(from, &mut input, halted);
     drop(input);
     let status = gzip.wait()?;
     let written = written?;
@@ -140,7 +151,7 @@ fn compress(from: &mut dyn Read, path: &Path) -> Result<(String, u64)> {
 }
 
 /// Decompress `path` (its name says `.xz` or gzip) into `to`.
-fn read_back(path: &Path, to: &mut dyn Write) -> Result<(String, u64)> {
+fn read_back(path: &Path, to: &mut dyn Write, halted: Halted) -> Result<(String, u64)> {
     let program = if path.extension().is_some_and(|ext| ext == "xz") {
         "xz"
     } else {
@@ -154,7 +165,7 @@ fn read_back(path: &Path, to: &mut dyn Write) -> Result<(String, u64)> {
         .spawn()
         .with_context(|| format!("start {program}"))?;
     let mut output = child.stdout.take().context("no output")?;
-    let read = pump(&mut output, to);
+    let read = pump(&mut output, to, halted);
     drop(output);
     let status = child.wait()?;
     let read = read?;
@@ -193,144 +204,218 @@ pub struct Archived {
     pub rows: u64,
 }
 
+#[derive(Debug, Default)]
+pub struct Pass {
+    pub done: Vec<Archived>,
+    /// What went wrong, a line per repository; the others were still served.
+    pub failed: Vec<String>,
+}
+
 /// Archive and remove the evidence of every repository older than `keep` says.
-pub fn archive_all(keep: &Keep) -> Result<Vec<Archived>> {
-    let mut client = crate::pool::connect(&crate::state::database_url()?)?;
-    let cut = now().saturating_sub(keep.days * DAY) as i64;
-    let mut done = Vec::new();
-    for schema in schemas(&mut client)? {
-        done.extend(
-            archive(&mut client, &schema, cut, &keep.dir, &|_| Ok(()))
-                .with_context(|| format!("archive the evidence of {schema}"))?,
-        );
-    }
-    Ok(done)
-}
-
-/// `written` sees the file before it is read back (tests spoil it there).
-fn archive(
-    client: &mut Client,
-    schema: &str,
-    cut: i64,
-    dir: &Path,
-    written: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Option<Archived>> {
-    check_schema(schema)?;
-    let lock = format!("{schema}.evidence archive");
-    let alone: bool = client
-        .query_one("select pg_try_advisory_lock(hashtext($1))", &[&lock])?
-        .get(0);
-    if !alone {
-        return Ok(None);
-    }
-    let done = archive_locked(client, schema, cut, dir, written);
-    let unlocked = client.execute("select pg_advisory_unlock(hashtext($1))", &[&lock]);
-    let done = done?;
-    unlocked?;
-    Ok(done)
-}
-
-fn archive_locked(
-    client: &mut Client,
-    schema: &str,
-    cut: i64,
-    dir: &Path,
-    written: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Option<Archived>> {
-    crate::repo::private_dir(dir)?;
-    let name = format!("{schema}-{}", crate::report::compact_utc(now()));
-    let part = dir.join(format!("{name}.part"));
-    let saved = save(client, schema, cut, &part, written);
-    let (digest, rows) = match saved {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            let _ = fs::remove_file(&part);
-            return Err(error);
+pub fn archive_all(keep: &Keep, halted: Halted) -> Result<Pass> {
+    let mut pass = Pass::default();
+    let url = crate::state::database_url()?;
+    for schema in schemas(&mut crate::pool::connect(&url)?)? {
+        if halted() {
+            break;
         }
-    };
-    let file = dir.join(format!("{name}.copy.gz"));
-    let sum = file.with_extension("sha");
-    ensure!(!file.exists(), "{} is there already", file.display());
-    fs::write(&sum, format!("{digest} {rows} {cut}\n"))?;
-    File::open(&sum)?.sync_all()?;
-    fs::rename(&part, &file)?;
-    File::open(dir)?.sync_all()?;
-
-    // Only what the file has: a row proven again meanwhile has another `created`.
-    let remove = format!(
-        "with part as (
-             delete from evidence_old where ctid = any(array(select ctid from evidence_old limit {PART}))
-             returning target, kind, key, created)
-         delete from {schema}.evidence e using part p
-         where e.target = p.target and e.kind = p.kind and e.key = p.key and e.created = p.created"
-    );
-    while client
-        .query_one("select exists (select 1 from evidence_old)", &[])?
-        .get(0)
-    {
-        client.execute(remove.as_str(), &[])?;
-        std::thread::sleep(Duration::from_millis(20));
+        let job = Job {
+            schema: &schema,
+            cut: now().saturating_sub(keep.days * DAY) as i64,
+            dir: &keep.dir,
+            written: &|_| Ok(()),
+            halted,
+        };
+        // A connection each: an error may have broken the last one.
+        match crate::pool::connect(&url).and_then(|mut client| job.run(&mut client)) {
+            Ok(done) => pass.done.extend(done),
+            Err(error) => pass.failed.push(format!("{schema}: {error:#}")),
+        }
     }
-    client.batch_execute("drop table evidence_old")?;
-    // Later evidence takes the freed pages; the file itself does not shrink.
-    client.batch_execute(&format!("vacuum (analyze) {schema}.evidence"))?;
-    Ok(Some(Archived {
-        schema: schema.to_owned(),
-        file,
-        rows,
-    }))
+    Ok(pass)
 }
 
-/// Write the rows older than `cut` to `path` and read them back. Their keys stay in the
-/// session's table `evidence_old`. `None`: there are none.
-fn save(
-    client: &mut Client,
-    schema: &str,
+struct Job<'a> {
+    schema: &'a str,
+    /// Seconds since the epoch: what is older goes.
     cut: i64,
-    path: &Path,
-    written: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Option<(String, u64)>> {
-    client.batch_execute("drop table if exists pg_temp.evidence_old")?;
-    // One snapshot for the keys and the copy.
-    let mut tx = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .start()?;
-    tx.batch_execute(&format!(
-        "create temp table evidence_old as
+    dir: &'a Path,
+    written: Written<'a>,
+    halted: Halted<'a>,
+}
+
+impl Job<'_> {
+    fn run(&self, client: &mut Client) -> Result<Option<Archived>> {
+        check_schema(self.schema)?;
+        let lock = format!("{}.evidence archive", self.schema);
+        let alone: bool = client
+            .query_one("select pg_try_advisory_lock(hashtext($1))", &[&lock])?
+            .get(0);
+        ensure!(alone, "another process archives it now");
+        let done = self.run_locked(client);
+        let unlocked = client.execute("select pg_advisory_unlock(hashtext($1))", &[&lock]);
+        let done = done?;
+        unlocked?;
+        Ok(done)
+    }
+
+    fn run_locked(&self, client: &mut Client) -> Result<Option<Archived>> {
+        let (schema, dir) = (self.schema, self.dir);
+        crate::repo::private_dir(dir)?;
+        remove_stale_parts(dir, schema)?;
+        let name = format!("{schema}-{}", crate::report::compact_utc(now()));
+        let part = dir.join(format!("{name}.{}.part", std::process::id()));
+        let file = dir.join(format!("{name}.copy.gz"));
+        let rows = match self.keep_file(client, &part, &file) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                let _ = fs::remove_file(&part);
+                return Err(error);
+            }
+        };
+        // From the first statement on the file stays: one whose answer was lost may have
+        // removed its rows.
+        self.remove(client).with_context(|| {
+            format!(
+                "not all of the {rows} rows are removed, all are in {}",
+                file.display()
+            )
+        })?;
+        // Later evidence takes the freed pages.
+        client.batch_execute(&format!("vacuum (analyze) {schema}.evidence"))?;
+        Ok(Some(Archived {
+            schema: schema.to_owned(),
+            file,
+            rows,
+        }))
+    }
+
+    /// The checked file under its own name, with its checksum beside it.
+    fn keep_file(&self, client: &mut Client, part: &Path, file: &Path) -> Result<Option<u64>> {
+        let bytes: i64 = client
+            .query_one(
+                "select pg_total_relation_size($1::text::regclass)",
+                &[&format!("{}.evidence", self.schema)],
+            )?
+            .get(0);
+        // Compressed it is much smaller than the table; the margin is for the others.
+        let need = bytes as u64 + (2 << 30);
+        if let Some(free) = crate::disk::free_bytes(self.dir) {
+            ensure!(
+                free >= need,
+                "{:.1} GiB free for {}, the archive waits for {:.1}",
+                free as f64 / (1_u64 << 30) as f64,
+                self.dir.display(),
+                need as f64 / (1_u64 << 30) as f64
+            );
+        }
+        let Some((digest, rows)) = self.save(client, part)? else {
+            return Ok(None);
+        };
+        ensure!(!file.exists(), "{} is there already", file.display());
+        let sum = file.with_extension("sha");
+        fs::write(
+            &sum,
+            format!("{digest} {rows} {} {}\n", self.cut, self.schema),
+        )?;
+        File::open(&sum)?.sync_all()?;
+        fs::rename(part, file)?;
+        File::open(self.dir)?.sync_all()?;
+        Ok(Some(rows))
+    }
+
+    /// Remove what the file has: a row proven again meanwhile has another `created`.
+    fn remove(&self, client: &mut Client) -> Result<()> {
+        let remove = format!(
+            "with part as (
+                 delete from evidence_old where ctid = any(array(select ctid from evidence_old limit {PART}))
+                 returning target, kind, key, created)
+             delete from {}.evidence e using part p
+             where e.target = p.target and e.kind = p.kind and e.key = p.key and e.created = p.created",
+            self.schema
+        );
+        while client
+            .query_one("select exists (select 1 from evidence_old)", &[])?
+            .get(0)
+        {
+            go_on(self.halted)?;
+            client.execute(remove.as_str(), &[])?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        client.batch_execute("drop table evidence_old")?;
+        Ok(())
+    }
+
+    /// Write the rows older than `cut` to `path` and read them back. Their keys stay in the
+    /// session's table `evidence_old`. `None`: there are none.
+    fn save(&self, client: &mut Client, path: &Path) -> Result<Option<(String, u64)>> {
+        let (schema, cut) = (self.schema, self.cut);
+        client.batch_execute("drop table if exists pg_temp.evidence_old")?;
+        // One snapshot for the keys and the copy.
+        let mut tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()?;
+        tx.batch_execute(&format!(
+            "create temp table evidence_old as
          select target, kind, key, created from {schema}.evidence e
          where created < {cut} and exists (
              select 1 from {schema}.evidence n
              where n.target = e.target and n.kind = e.kind
                and (n.created, n.key) > (e.created, e.key))"
-    ))?;
-    let rows: i64 = tx
-        .query_one("select count(*) from evidence_old", &[])?
-        .get(0);
-    if rows == 0 {
-        return Ok(None);
-    }
-    let copied = {
-        let mut reader = tx.copy_out(&format!(
-            "copy (select {COLUMNS} from {schema}.evidence
+        ))?;
+        let rows: i64 = tx
+            .query_one("select count(*) from evidence_old", &[])?
+            .get(0);
+        if rows == 0 {
+            return Ok(None);
+        }
+        let copied = {
+            let mut reader = tx.copy_out(&format!(
+                "copy (select {COLUMNS} from {schema}.evidence
                    join evidence_old using (target, kind, key, created)
                    order by target, kind, key) to stdout"
-        ))?;
-        compress(&mut reader, path)?
-    };
-    tx.commit()?;
-    written(path)?;
-    let back = read_back(path, &mut std::io::sink())?;
-    if copied.1 != rows as u64 || back != copied {
-        bail!(
-            "{} does not hold what the database gave: {rows} rows wanted, {} written, {} read back; nothing is removed",
-            path.display(),
-            copied.1,
-            back.1
-        );
+            ))?;
+            compress(&mut reader, path, self.halted)?
+        };
+        tx.commit()?;
+        (self.written)(path)?;
+        let back = read_back(path, &mut std::io::sink(), self.halted)?;
+        if copied.1 != rows as u64 || back != copied {
+            bail!(
+                "{} does not hold what the database gave: {rows} rows wanted, {} written, {} read back; nothing is removed",
+                path.display(),
+                copied.1,
+                back.1
+            );
+        }
+        Ok(Some(copied))
     }
-    Ok(Some(copied))
+}
+
+/// Files a killed process left unfinished.
+fn remove_stale_parts(dir: &Path, schema: &str) -> Result<()> {
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(DAY));
+        if old && name.ends_with(".part") && schema_in_name(&name) == Some(schema) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// `<schema>-<UTC>...`: a schema has no hyphen, the time has one.
+fn schema_in_name(name: &str) -> Option<&str> {
+    name.split_once('-')
+        .map(|(schema, _)| schema)
+        .filter(|schema| schema.starts_with("citrus_") && check_schema(schema).is_ok())
 }
 
 /// Put an archive's rows back; those the table has stay as they are. Gives the rows put
@@ -341,9 +426,8 @@ pub fn restore(file: &Path, into: Option<&str>) -> Result<(u64, u64)> {
         None => file
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('-'))
-            .map(|(schema, _)| schema.to_owned())
-            .filter(|schema| schema.starts_with("citrus_") && check_schema(schema).is_ok())
+            .and_then(schema_in_name)
+            .map(str::to_owned)
             .context("the file's name does not say its schema: pass --into <schema>")?,
     };
     let mut client = crate::pool::connect(&crate::state::database_url()?)?;
@@ -359,13 +443,21 @@ fn restore_into(client: &mut Client, file: &Path, schema: &str) -> Result<(u64, 
         bail!("{} has no checksum and row count", sum.display());
     };
     let rows: u64 = rows.parse().context("the row count")?;
+    // After the cutoff; a file made by hand may not say it.
+    if let Some(own) = words.nth(1) {
+        ensure!(
+            own == schema,
+            "{} is of {own}, not of {schema}",
+            file.display()
+        );
+    }
     let mut tx = client.transaction()?;
     tx.batch_execute(&format!(
         "create temp table evidence_back (like {schema}.evidence) on commit drop"
     ))?;
     let read = {
         let mut writer = tx.copy_in(&format!("copy evidence_back ({COLUMNS}) from stdin"))?;
-        let read = read_back(file, &mut writer)?;
+        let read = read_back(file, &mut writer, &|| false)?;
         writer.finish()?;
         read
     };
@@ -386,10 +478,11 @@ fn restore_into(client: &mut Client, file: &Path, schema: &str) -> Result<(u64, 
     Ok((restored, rows))
 }
 
-/// The agent's pass, once a day; it asks every hour.
-pub fn daily() -> Result<Vec<Archived>> {
+/// The agent's pass, once a day; it asks every hour. A failed one is not repeated sooner:
+/// each may write a whole archive.
+pub fn daily(halted: Halted) -> Result<Pass> {
     let Some(keep) = Keep::load()? else {
-        return Ok(Vec::new());
+        return Ok(Pass::default());
     };
     let mark = keep.dir.join("last-pass");
     let recent = fs::metadata(&mark)
@@ -398,12 +491,11 @@ pub fn daily() -> Result<Vec<Archived>> {
         .and_then(|at| at.elapsed().ok())
         .is_some_and(|age| age < Duration::from_secs(DAY));
     if recent {
-        return Ok(Vec::new());
+        return Ok(Pass::default());
     }
-    let done = archive_all(&keep)?;
     crate::repo::private_dir(&keep.dir)?;
     fs::write(&mark, format!("{}\n", crate::report::compact_utc(now())))?;
-    Ok(done)
+    archive_all(&keep, halted)
 }
 
 #[cfg(test)]
@@ -434,6 +526,21 @@ mod tests {
         }
         for wrong in ["0", "-1", "two", "14 here"] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    fn job<'a>(
+        schema: &'a str,
+        dir: &'a Path,
+        written: Written<'a>,
+        halted: Halted<'a>,
+    ) -> Job<'a> {
+        Job {
+            schema,
+            cut: 1000,
+            dir,
+            written,
+            halted,
         }
     }
 
@@ -484,6 +591,7 @@ mod tests {
         assert_eq!(all.len(), 6);
         let dir = tempfile::tempdir().unwrap();
         let files = || fs::read_dir(dir.path()).unwrap().count();
+        let never: Halted = &|| false;
 
         // Another text of as many rows, whole as a file.
         let other = |path: &Path| -> Result<()> {
@@ -499,24 +607,65 @@ mod tests {
             file.set_len(file.metadata()?.len() / 2)?;
             Ok(())
         };
-        let spoilers: [&dyn Fn(&Path) -> Result<()>; 2] = [&other, &cut_short];
+        let spoilers: [Written; 2] = [&other, &cut_short];
         for spoil in spoilers {
-            let refused = archive(&mut client, &schema, 1000, dir.path(), spoil);
+            let refused = job(&schema, dir.path(), spoil, never).run(&mut client);
             assert!(refused.is_err(), "{refused:?}");
             assert_eq!(left(&mut client), all);
             assert_eq!(files(), 0);
         }
 
-        let done = archive(&mut client, &schema, 1000, dir.path(), &|_| Ok(()))
+        // The agent leaves when the file is ready: no row is gone, so the file is not kept.
+        let read = std::cell::Cell::new(false);
+        let mark_read = |_: &Path| -> Result<()> {
+            read.set(true);
+            Ok(())
+        };
+        let leaving = || read.get();
+        assert!(
+            job(&schema, dir.path(), &mark_read, &leaving)
+                .run(&mut client)
+                .is_err()
+        );
+        assert_eq!(left(&mut client), all);
+        assert_eq!(files(), 0);
+
+        // Another session holds the turn.
+        let mut other_client = crate::pool::connect(&url).unwrap();
+        let lock = format!("{schema}.evidence archive");
+        other_client
+            .execute("select pg_advisory_lock(hashtext($1))", &[&lock])
+            .unwrap();
+        let fine: Written = &|_| Ok(());
+        let busy = job(&schema, dir.path(), fine, never)
+            .run(&mut client)
+            .unwrap_err();
+        assert!(busy.to_string().contains("another process"), "{busy:#}");
+        drop(other_client);
+        // The server ends that session a moment later.
+        let done = (0..50)
+            .find_map(|_| {
+                let done = job(&schema, dir.path(), fine, never).run(&mut client);
+                if done.is_err() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done.ok()
+            })
             .unwrap()
             .unwrap();
         assert_eq!(done.rows, 3);
+        let name = done.file.file_name().unwrap().to_str().unwrap();
+        assert_eq!(schema_in_name(name), Some(schema.as_str()));
         assert_eq!(
             left(&mut client),
             ["often inputs new", "still inputs one", "still snapshot two"]
         );
-        let again = archive(&mut client, &schema, 1000, dir.path(), &|_| Ok(())).unwrap();
-        assert_eq!(again, None);
+        assert_eq!(
+            job(&schema, dir.path(), fine, never)
+                .run(&mut client)
+                .unwrap(),
+            None
+        );
 
         assert_eq!(
             restore_into(&mut client, &done.file, &schema).unwrap(),
@@ -527,8 +676,49 @@ mod tests {
             restore_into(&mut client, &done.file, &schema).unwrap(),
             (0, 3)
         );
+        let foreign = restore_into(&mut client, &done.file, "citrus_other").unwrap_err();
+        assert!(foreign.to_string().contains("not of citrus_other"));
         other(&done.file).unwrap();
         assert!(restore_into(&mut client, &done.file, &schema).is_err());
+
+        // More than one part, and a row proven again after the file was written.
+        client
+            .batch_execute(&format!(
+                "insert into {schema}.evidence
+                 select 'many', 'inputs', n::text, 'passed', 'r-2', n, '' from generate_series(1, 1200) n"
+            ))
+            .unwrap();
+        let again = |_: &Path| -> Result<()> {
+            crate::pool::connect(&url)?.execute(
+                &format!("update {schema}.evidence set created = 9000 where target = 'many' and key = '7'"),
+                &[],
+            )?;
+            Ok(())
+        };
+        let many_dir = dir.path().join("many");
+        let many = Job {
+            cut: 1100,
+            ..job(&schema, &many_dir, &again, never)
+        };
+        assert_eq!(many.run(&mut client).unwrap().unwrap().rows, 1099 + 3);
+        let many: Vec<String> = client
+            .query(
+                &format!("select key from {schema}.evidence where target = 'many' order by created desc limit 2"),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(many, ["7", "1200"]);
+        let count: i64 = client
+            .query_one(
+                &format!("select count(*) from {schema}.evidence where target = 'many'"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1 + 101);
         crate::state::Store::drop_schema(&url, &schema).unwrap();
     }
 }
