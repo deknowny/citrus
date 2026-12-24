@@ -7858,6 +7858,46 @@ fn a_second_queue_processor_leaves_before_it_compiles_the_configuration() {
 }
 
 #[test]
+fn a_paused_queue_starts_no_processor_until_it_is_resumed() {
+    let project = Project::new("");
+    let _origin = with_origin(&project);
+    let queue_dir = tempfile::tempdir().unwrap();
+    let tree = branch_with(&project, "paused", "src/paused.txt", "a\n");
+    let at = |args: &[&str]| citrus_at(&tree, queue_dir.path(), args);
+    let (paused, code) = at(&["queue", "pause", "calls", "are", "tested"]);
+    assert_eq!(code, 0, "{paused}");
+    assert_eq!(paused["paused"], "calls are tested");
+
+    let (added, code) = at(&["queue", "add"]);
+    assert_eq!(code, 0, "{added}");
+    let id = added["queue"]["id"].as_str().unwrap().to_owned();
+    // Each of these started one before.
+    assert_eq!(at(&["status"]).0["queue"]["paused"], "calls are tested");
+    let work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(&tree)
+        .env("CITRUS_QUEUE_DIR", queue_dir.path())
+        .output()
+        .unwrap();
+    assert!(work.status.success());
+    let said = String::from_utf8_lossy(&work.stdout).into_owned();
+    assert!(
+        said.contains("the queue is paused: calls are tested"),
+        "{said}"
+    );
+    let (list, _) = at(&["queue"]);
+    assert_eq!(list["processing"], false, "{list}");
+    assert_eq!(list["queue"][0]["state"], "queued", "{list}");
+    assert!(!queue_dir.path().join("queue.log").exists());
+
+    let (resumed, code) = at(&["queue", "resume"]);
+    assert_eq!(code, 0, "{resumed}");
+    assert!(resumed["paused"].is_null(), "{resumed}");
+    let landed = at(&["queue", "wait", &id]).0;
+    assert_eq!(landed["queue"]["state"], "merged", "{landed}");
+}
+
+#[test]
 fn queue_add_without_a_verdict_in_time_leaves_the_check_to_the_queue() {
     // 14.12: a submitter waited two hours for its quick checks to get a lane.
     let project = Project::new(

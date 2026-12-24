@@ -134,6 +134,9 @@ impl<'a> Side<'a> {
 
     fn start(&mut self, beside: &str) -> Result<()> {
         let (context, store) = (self.context, &self.context.store);
+        if super::paused(context).is_some() {
+            return Ok(());
+        }
         let heavy: Vec<String> = store
             .targets(beside)?
             .into_iter()

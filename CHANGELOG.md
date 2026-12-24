@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `citrus queue pause <reason>` holds the merge queue until `citrus queue resume`:
+  `status`, `queue add` and `queue wait` start no processor then, and a running one
+  leaves after its batch. A processor stopped by hand came back with the next `status`.
 - A red target branch stops its PR queue instead of throwing PRs out. A check that is
   red on merged PRs runs on the target alone before the batch is halved. Red there
   too: the PRs wait unblamed, `~/.config/citrus/on-red-base` gets the checks and the
