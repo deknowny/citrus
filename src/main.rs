@@ -30,6 +30,7 @@ mod ios_cache;
 mod kernel;
 mod lanes;
 mod lang;
+mod lift;
 mod lock;
 mod manifest;
 mod migrate;
@@ -2289,6 +2290,10 @@ fn batch_command(context: Option<&Context>, action: &BatchAction, json: bool) ->
 }
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new(lift::COMMAND)) {
+        std::process::exit(lift::command(args));
+    }
     // A continuation must use the same binary and leave the child's pin environment intact.
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(AWAIT_STATE))
         && let Err(error) = pin::handover()

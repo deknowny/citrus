@@ -242,8 +242,9 @@ pub struct Finished {
     pub device_held: std::collections::BTreeMap<String, f64>,
 }
 
-/// Processor seconds of this process's ended children and theirs.
-fn children_cpu() -> f64 {
+/// Processor seconds of this process's ended children and theirs, and of a
+/// command that launchd started for it.
+pub(crate) fn children_cpu() -> f64 {
     // SAFETY: getrusage fills the zeroed struct it is given.
     let usage = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
@@ -253,7 +254,7 @@ fn children_cpu() -> f64 {
         usage
     };
     let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
-    seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    seconds(usage.ru_utime) + seconds(usage.ru_stime) + crate::lift::cpu_elsewhere()
 }
 
 pub fn root() -> PathBuf {
@@ -2998,7 +2999,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         reservation.configure(&mut command);
     }
     let cpu_at_start = children_cpu();
-    let mut child = match command
+    command
         .args(&argv[1..])
         .env("CITRUS_LANE", lanes.join(","))
         .env("CITRUS_LANE_ID", &id)
@@ -3014,8 +3015,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             "CITRUS_XCODE_LOCK_HELD",
             if legacy.is_some() { "1" } else { "" },
         )
-        .process_group(0)
-        .spawn()
+        .process_group(0);
+    let mut child = match crate::lift::spawn(&mut command, request.lane, request.priority, &SIGNAL)
     {
         Ok(child) => child,
         Err(error) => {

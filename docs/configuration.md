@@ -234,6 +234,29 @@ started by the `sccache` server is no child of the command, so its memory is not
 `src/kernel/replay.rs` replays that hour and four other recorded episodes through the kernel;
 `scripts/replay-export.py` records a new one without labels, names or paths.
 
+## Normal priority for builds from a low-priority session
+
+A LaunchAgent without `ProcessType` runs everything it starts at a lowered priority (20, not 31),
+and a process cannot lift that for itself or its children. On a busy Mac a build in such a session
+got a tenth of a core. With `CITRUS_LANE_NORMAL_PRIORITY=1` in the environment `citrus lane run`
+of priority `owner-build` or `release` has its command started by a temporary launchd job with
+`ProcessType` `Interactive`. Off by default; without it, at any other priority and in a session of
+normal priority nothing changes.
+
+The command keeps its arguments, environment, directory, streams, other inherited descriptors,
+umask, niceness and limits, and the lane its time limit, memory ceiling, cancellation and exit
+code. The environment goes over a private socket, never into the job's property list. If the job
+cannot start, the lane says so in one line and runs the command as before.
+
+What differs:
+
+- The command has no controlling terminal: `/dev/tty` cannot be opened.
+- macOS privacy permissions (Full Disk Access, Documents) are those of the `citrus` binary, not of
+  the terminal the session runs in.
+- It needs the user logged in at the Mac (the `gui` domain of launchd).
+- A server that already runs (Bazel, Gradle, sccache) keeps the priority it was started with, and
+  so do its compilers: stop it once after switching this on.
+
 ## Mac resource admission
 
 After the iOS 1.2 submission, switch the Mac pool agents and interactive
