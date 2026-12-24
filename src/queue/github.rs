@@ -11,7 +11,7 @@ use crate::{exec::Context, state::QueueEntry};
 
 pub(super) const BASE_PREFIX: &str = "github-pr:";
 /// The checkout PRs are merged and checked in.
-const TREE: &str = "queue-pr";
+pub(super) const TREE: &str = "queue-pr";
 const QUEUE_CONTEXT: &str = "Citrus / merge queue";
 const CHECK_CONTEXT: &str = "Citrus / checks";
 
@@ -253,6 +253,22 @@ pub(super) fn publish(context: &Context, entry: &QueueEntry) -> Result<()> {
         _ => ("failure", "Проверка или слияние не прошли"),
     };
     for_entry(context, &latest)?.status(&latest.commit, QUEUE_CONTEXT, state, description)
+}
+
+/// Whether GitHub has merged the entry's commit.
+pub(super) fn merged(context: &Context, entry: &QueueEntry) -> Result<bool> {
+    let pull = for_entry(context, entry)?.pull()?;
+    Ok(pull.merged && pull.head.sha == entry.commit)
+}
+
+/// The check of an entry that left the queue ends without a verdict.
+pub(super) fn check_stopped(context: &Context, entry: &QueueEntry) -> Result<()> {
+    for_entry(context, entry)?.status(
+        &entry.commit,
+        CHECK_CONTEXT,
+        "error",
+        "Citrus не завершил проверку",
+    )
 }
 
 fn still_matches(pull: &Pull, entry: &QueueEntry, base: &str) -> Result<()> {

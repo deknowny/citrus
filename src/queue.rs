@@ -260,36 +260,93 @@ pub fn paused(context: &Context) -> Option<String> {
 /// `checking`, and until `resume` nobody puts it back (24.12). False: it does not leave.
 pub fn cancel(context: &Context, id: &str) -> Result<bool> {
     const NOTE: &str = "cancelled by its owner";
-    if context
-        .store
-        .queue_move(id, &["queued"], "cancelled", NOTE)?
-    {
+    let store = &context.store;
+    let waiting = || store.queue_move(id, &["queued"], "cancelled", NOTE);
+    if waiting()? {
         return Ok(true);
     }
     // Held until the entry is out: a processor that starts now would land it.
     let Some(lock) = try_lock(&lock_path(context))? else {
-        return Ok(false);
+        // One that has just started put it back.
+        return waiting();
     };
-    let cancelled = context
-        .store
-        .queue_move(id, &["queued", "checking"], "cancelled", NOTE)?;
-    // Without this entry its batch is another one, so nobody reads its run's verdict.
-    let run = match context.store.queue_entry(id)? {
-        Some(entry) if cancelled && !entry.run.is_empty() => context.store.run(&entry.run)?,
-        _ => None,
+    let Some(entry) = store
+        .queue_entry(id)?
+        .filter(|entry| entry.state == "checking")
+    else {
+        return waiting();
     };
-    if let Some(run) = run {
+    // Other clones of this origin share the state and have locks of their own.
+    let Some(batch) = left_batch(context, &entry)? else {
+        bail!("{id} is checking, and not in a batch of this clone: cancel it where its queue runs");
+    };
+    if landed_unrecorded(context, &entry)? {
+        bail!("{id} has already landed: `citrus queue resume` records it");
+    }
+    let cancelled = store.queue_move(id, &["checking"], "cancelled", NOTE)?;
+    if cancelled {
+        // Only the run started for the batch: a check may have joined somebody's own run.
+        // Without this entry the batch is another one, so nobody reads the verdict.
+        if let Err(error) = stop_batch_run(context, &batch) {
+            eprintln!("citrus: {id} left the queue, its run goes on: {error:#}");
+        }
+        if entry.base.starts_with(github::BASE_PREFIX)
+            && let Err(error) = github::check_stopped(context, &entry)
+        {
+            eprintln!("citrus: {id} GitHub status: {error:#}");
+        }
+    }
+    drop(lock);
+    // One that found the lock taken has left.
+    if !store.queue_in(READY_STATES)?.is_empty() {
+        ensure_processor(context)?;
+    }
+    Ok(cancelled)
+}
+
+/// The batch with `entry` that a processor of this clone was checking.
+fn left_batch(context: &Context, entry: &QueueEntry) -> Result<Option<SavedBatch>> {
+    for tree in QUEUE_SLOTS.into_iter().chain([github::TREE, side::TREE]) {
+        if let Some(batch) = read_batch(context, &dir(context).join(tree))?
+            && batch.entries.contains(&entry.id)
+            && (entry.batch.is_empty() || entry.batch == batch.id)
+        {
+            return Ok(Some(batch));
+        }
+    }
+    Ok(None)
+}
+
+fn stop_batch_run(context: &Context, batch: &SavedBatch) -> Result<()> {
+    if let Some(run) = context.store.run_by_key(&batch.run_key())? {
         let run = context.reconcile(run)?;
         if !run.finished() {
             context.cancel(&run)?;
         }
     }
-    drop(lock);
-    // One that found the lock taken has left.
-    if !context.store.queue_in(&["queued", "checking"])?.is_empty() {
-        ensure_processor(context)?;
+    Ok(())
+}
+
+/// Whether the processor was stopped after it landed `entry` and before it said so.
+fn landed_unrecorded(context: &Context, entry: &QueueEntry) -> Result<bool> {
+    if entry.base.starts_with(github::BASE_PREFIX) {
+        return github::merged(context, entry);
     }
-    Ok(cancelled)
+    let root = &context.repo.root;
+    let (remote, branch) = crate::integrate::split_base(context, &entry.base);
+    if let Some(remote) = remote {
+        git_in(root, &["fetch", "--quiet", &remote, &branch])?;
+    }
+    let inside = crate::repo::git()
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", "--is-ancestor", &entry.commit, &entry.base])
+        .status()?;
+    match inside.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("cannot tell whether {} is in {}", entry.commit, entry.base),
+    }
 }
 
 /// Start a processor unless one runs or the queue is paused; it leaves when nothing is left

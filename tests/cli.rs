@@ -10050,12 +10050,21 @@ fn an_entry_a_stopped_processor_left_checking_can_be_cancelled() {
     processor.kill().unwrap();
     processor.wait().unwrap();
 
-    let light = queue.add(2);
+    // The processor may have merged it and stopped before it said so.
+    let mark = queue.github.path().join("merged-1");
+    fs::write(&mark, "0\n").unwrap();
+    let (landed, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_ne!(code, 0, "{landed}");
+    let error = landed["error"].as_str().unwrap();
+    assert!(error.contains("already landed"), "{landed}");
+    fs::remove_file(&mark).unwrap();
+
     let (cancelled, code) = queue.at(&["queue", "cancel", &heavy]);
     assert_eq!(code, 0, "{cancelled}");
     assert_eq!(cancelled["queue"]["state"], "cancelled", "{cancelled}");
     let (shown, _) = queue.at(&["show", run.as_str().unwrap()]);
     assert_eq!(shown["run"]["state"], "cancelled", "{shown}");
+    let light = queue.add(2);
     assert_eq!(queue.entry(&light)["state"], "queued");
 
     let (_, code) = queue.at(&["queue", "resume"]);
