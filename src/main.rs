@@ -67,7 +67,7 @@ mod worktrees;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -1100,8 +1100,9 @@ enum QueueAction {
     Add {
         /// PR number on the GitHub origin; land through GitHub's PR merge API. It
         /// moves `--task`, else the open tasks linked to the issues its body closes.
-        #[arg(long, conflicts_with_all = ["base"])]
-        pr: Option<u64>,
+        /// Several (`--pr 12 14 15`) are queued together, all or none.
+        #[arg(long, num_args = 1.., conflicts_with_all = ["base"])]
+        pr: Vec<u64>,
         /// Release this unit after landing (`unit[:minor|major]`), repeatable.
         #[arg(long = "release", value_name = "UNIT")]
         release: Vec<String>,
@@ -2602,10 +2603,10 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     // releases this lock while its detached preflight waits for resources.
     // A PR has no such setup: it only asks GitHub, and must not wait for others.
     let submission = if matches!(
-        command,
+        &command,
         Some(Command::Queue {
-            action: Some(QueueAction::Add { pr: None, .. })
-        })
+            action: Some(QueueAction::Add { pr, .. })
+        }) if pr.is_empty()
     ) {
         Some(queue::lock_submission(
             &repo::Repo::discover()?.state_dir(),
@@ -4426,7 +4427,11 @@ fn queue_command(
             solo,
             task,
         } => {
-            if let Some(pr) = pr {
+            if !pr.is_empty() {
+                ensure!(
+                    pr.len() == 1 || task.is_none(),
+                    "--task goes with one PR: each of several moves the tasks of the issues it closes"
+                );
                 let releases = queue::parse_releases(context, &release)?;
                 let tracked = task
                     .map(|task| context.board()?.work_resolve(&task))
@@ -4434,24 +4439,55 @@ fn queue_command(
                 if let Some(tracked) = &tracked {
                     ensure_open(tracked)?;
                 }
-                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry, solo)?;
-                // The task named, else the open tasks of the issues the PR closes.
-                let mut linked = Vec::new();
-                match tracked {
-                    Some(tracked) => linked.push(tracked),
-                    None => {
-                        for issue in &closes {
-                            linked.extend(context.board()?.work_linked("issue", issue)?);
+                let added = queue::add_prs(context, &pr, &releases, retry, solo)?;
+                let mut entries = Vec::new();
+                for (entry, closes) in added {
+                    // The task named, else the open tasks of the issues the PR closes.
+                    let mut linked = Vec::new();
+                    match &tracked {
+                        Some(tracked) => linked.push(tracked.clone()),
+                        None => {
+                            for issue in &closes {
+                                linked.extend(context.board()?.work_linked("issue", issue)?);
+                            }
                         }
                     }
+                    for tracked in &linked {
+                        link_queue_entry(context, &tracked.id, &entry)?;
+                    }
+                    if !json && !linked.is_empty() {
+                        let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
+                        println!("tasks: {}", ids.join(", "));
+                    }
+                    entries.push(entry);
                 }
-                for tracked in &linked {
-                    link_queue_entry(context, &tracked.id, &entry)?;
+                if entries.len() > 1 {
+                    if wait || wait_release {
+                        for entry in &mut entries {
+                            *entry = queue::wait(context, &entry.id, wait_release)?;
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"schema": SCHEMA, "entries": entries, "next": ["citrus queue"]})
+                            )?
+                        );
+                    } else {
+                        for entry in &entries {
+                            println!("{}", queue::describe(entry));
+                        }
+                        print_next(&["citrus queue".to_owned()]);
+                    }
+                    let codes: Vec<i32> = entries.iter().map(queue_exit_code).collect();
+                    return Ok(if codes.contains(&1) {
+                        1
+                    } else {
+                        codes.into_iter().max().unwrap_or(0)
+                    });
                 }
-                if !json && !linked.is_empty() {
-                    let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
-                    println!("tasks: {}", ids.join(", "));
-                }
+                let entry = entries.remove(0);
                 if wait || wait_release {
                     let kind = if wait_release {
                         WaitKind::QueueRelease

@@ -9868,6 +9868,29 @@ fn main() -> Result<(), String> {
     assert_eq!(second["state"], "failed", "{second}");
 }
 
+/// Several PRs in one command: none is queued when one of them cannot be, and
+/// the processor finds all of them waiting.
+#[test]
+fn several_pull_requests_are_queued_together_or_not_at_all() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["docs"]);
+    queue.pull(2, &["docs"]);
+    let (refused, code) = queue.at(&["queue", "add", "--pr", "1", "2", "9"]);
+    assert_ne!(code, 0, "{refused}");
+    let (listed, _) = queue.at(&["queue", "list"]);
+    assert_eq!(listed["queue"].as_array().unwrap().len(), 0, "{listed}");
+
+    let (added, code) = queue.at(&["queue", "add", "--pr", "1", "2", "--wait"]);
+    assert_eq!(code, 0, "{added}");
+    let entries = added["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{added}");
+    for entry in entries {
+        assert_eq!(entry["state"], "merged", "{entry}");
+    }
+    assert_ne!(entries[0]["batch"], "", "{added}");
+    assert_eq!(entries[0]["batch"], entries[1]["batch"], "{added}");
+}
+
 /// PRs of a project with a slow check, a quick one and one between them.
 struct SideQueue {
     project: Project,

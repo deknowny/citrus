@@ -111,6 +111,9 @@ reason. An older Citrus does not know the pause.
 Entries whose checks all usually pass within three minutes form batches of
 their own and take turns with the heavy ones; the merge checks are the same.
 
+`citrus queue add --pr 12 14 15` queues several PRs at once: none of them when one
+is closed or a draft, and the queue starts when all of them wait.
+
 `citrus queue add --solo` reserves the next batch for an urgent entry alone.
 It lets the active batch finish and runs the same merge checks. Multiple
 solo entries run in submission order, ahead of regular batches. To change
