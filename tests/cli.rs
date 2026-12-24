@@ -7503,6 +7503,63 @@ fn a_lane_command_over_its_memory_is_stopped_with_all_its_workers() {
     );
 }
 
+/// 24.12: most simulators came by `citrus lane run`, past the rule for `citrus device`.
+#[test]
+fn any_command_of_a_device_lane_waits_for_a_release() {
+    let lanes = tempfile::tempdir().unwrap();
+    let file = |name: &str| lanes.path().join(name);
+    let run = |lane: &str| {
+        let mut command = citrus_command();
+        command
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env_remove("CITRUS_LANE")
+            .env_remove("RUNNER_ENVIRONMENT")
+            // Not the pool slot's tree the tests themselves run in.
+            .current_dir(lanes.path())
+            .args(["--text", "lane", "run", lane]);
+        command
+    };
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut release = run("heavy")
+        .env("CITRUS_RELEASE_ID", "rel-test")
+        .args(["--priority", "release", "--label", "garvis", "--", "sh", "-c"])
+        .arg("touch started; for i in $(seq 1 1200); do test ! -f go || exit 0; sleep 0.1; done; exit 1")
+        .spawn()
+        .unwrap();
+    wait("the release never started", &|| file("started").exists());
+    let devices = ["mac-sim", "android-emu"].map(|lane| {
+        let said = fs::File::create(file(&format!("{lane}.said"))).unwrap();
+        let child = run(lane)
+            .args(["--", "touch", &format!("{lane}.booted")])
+            .stderr(said)
+            .spawn()
+            .unwrap();
+        (lane, child)
+    });
+    for (lane, _) in &devices {
+        wait(&format!("{lane} did not wait"), &|| {
+            fs::read_to_string(file(&format!("{lane}.said")))
+                .unwrap()
+                .contains("waiting for the Mac before a device: release garvis")
+        });
+        assert!(!file(&format!("{lane}.booted")).exists(), "{lane}");
+    }
+    fs::write(file("go"), "").unwrap();
+    assert!(release.wait().unwrap().success());
+    // What the load of this machine says next is another test's matter.
+    for (_, mut child) in devices {
+        // SAFETY: a signal to this test's own child.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        child.wait().unwrap();
+    }
+}
+
 #[test]
 fn queue_preflight_runs_between_a_waiting_release_and_agent_check() {
     let project = Project::hrs(

@@ -1585,6 +1585,12 @@ fn device_wait() -> Option<String> {
     )
 }
 
+/// Every command of these lanes drives a simulator or an emulator, also one that came by
+/// `citrus lane run` (24.12: 120 of 165 in three days, past the rule for `citrus device`).
+fn device_lane(lane: &str) -> bool {
+    matches!(lane, "mac-sim" | crate::devices::ANDROID_LANE)
+}
+
 /// A device that waits for the Mac. It must not hold back the lane: the heavy
 /// build it waits for may itself ask for a device behind it.
 fn device_waits(entry: &Entry) -> bool {
@@ -2110,6 +2116,7 @@ pub fn run(request: &Request) -> Result<i32> {
     run_at_priority(
         &Request {
             priority,
+            device: request.device || device_lane(request.lane),
             ..*request
         },
         None,
@@ -2125,6 +2132,7 @@ pub fn run_local(request: &Request, workload: &[String]) -> Result<i32> {
     run_at_priority(
         &Request {
             priority,
+            device: request.device || device_lane(request.lane),
             ..*request
         },
         Some(workload),
