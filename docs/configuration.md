@@ -235,7 +235,8 @@ check only runs again.
 
 `citrus evidence archive [--days N]` does it now. `citrus evidence restore <file>` puts an
 archive back and leaves the rows that are there; for a file with another name pass
-`--into <schema>` (`.copy.xz` is read too). Do it with the queue empty and the setting off:
+`--into <schema>` (`.copy.xz` is read too). It refuses a schema other than the one in
+`.copy.sha`; when the repository's origin has changed, drop that word from the file. Do it with the queue empty and the setting off:
 the next pass archives those rows again. The files are only on the machine that made them;
 machines sharing a state database share the shortest of their settings.
 

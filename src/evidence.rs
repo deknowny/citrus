@@ -283,7 +283,9 @@ impl Job<'_> {
             )
         })?;
         // Later evidence takes the freed pages.
-        client.batch_execute(&format!("vacuum (analyze) {schema}.evidence"))?;
+        client
+            .batch_execute(&format!("vacuum (analyze) {schema}.evidence"))
+            .with_context(|| format!("{rows} rows are in {}; vacuum", file.display()))?;
         Ok(Some(Archived {
             schema: schema.to_owned(),
             file,
@@ -313,14 +315,18 @@ impl Job<'_> {
         let Some((digest, rows)) = self.save(client, part)? else {
             return Ok(None);
         };
-        ensure!(!file.exists(), "{} is there already", file.display());
+        // Never over another archive, whoever writes one of the same name meanwhile.
         let sum = file.with_extension("sha");
-        fs::write(
-            &sum,
-            format!("{digest} {rows} {} {}\n", self.cut, self.schema),
-        )?;
-        File::open(&sum)?.sync_all()?;
-        fs::rename(part, file)?;
+        let mut text = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&sum)
+            .with_context(|| format!("create {}", sum.display()))?;
+        writeln!(text, "{digest} {rows} {} {}", self.cut, self.schema)?;
+        text.sync_all()?;
+        fs::hard_link(part, file).with_context(|| format!("create {}", file.display()))?;
+        fs::remove_file(part)?;
         File::open(self.dir)?.sync_all()?;
         Ok(Some(rows))
     }
