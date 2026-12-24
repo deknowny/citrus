@@ -266,8 +266,8 @@ machine: such a command is not handed to the pool. Inside a lane already held or
 they are refused, because the wait would hold it; give them to the outer `citrus lane run`.
 `citrus lane book … --disk-free 22 --disk-stop 15` gives them to every command of the booking
 that names none itself, `citrus device run` too, but to no release. A booking whose first
-command still waits for disk after 10 minutes lapses like an unused one; the command then
-waits as any other, without the limits.
+command still waits for disk after 10 minutes lapses like an unused one. A command that got
+its limits this way keeps them when the booking ends, waiting or running.
 While a command of a Mac lane waits this way, the pool agent there trims its idle caches, as
 it does under 20 GiB. If that is not enough, somebody has to free the space.
 

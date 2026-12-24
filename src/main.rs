@@ -1738,7 +1738,11 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 && !exclusive
                 // The limits are about this machine's disk.
                 && !disk.any()
-                && booking::disk_limits(lane, &std::env::current_dir()?.to_string_lossy()).is_none()
+                && booking::disk_limits(
+                    lane,
+                    &std::env::current_dir().unwrap_or_default().to_string_lossy(),
+                )
+                .is_none()
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);

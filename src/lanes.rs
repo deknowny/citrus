@@ -2661,12 +2661,14 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let device_wait = (request.device && new_work && priority < RELEASE)
             .then(device_wait)
             .flatten();
-        // Without limits of its own it has its booking's while that one is open
-        // (a release never: it must not stop halfway for a plan).
-        if !request.disk.any() && priority < RELEASE {
-            let booked = crate::booking::disk_limits(request.lane, &cwd);
-            (disk, disk_of) =
-                booked.map_or((request.disk, None), |(limits, id)| (limits, Some(id)));
+        // Without limits of its own it has its booking's (a release never: it
+        // must not stop halfway for a plan). They stay when the booking ends:
+        // the command needs the space all the same.
+        if !request.disk.any()
+            && priority < RELEASE
+            && let Some((limits, id)) = crate::booking::disk_limits(request.lane, &cwd)
+        {
+            (disk, disk_of) = (limits, Some(id));
         }
         let own_disk_wait = own_disk(&disk, &here).map(|why| match &disk_of {
             Some(id) => format!("{why} (booking {id})"),
@@ -3242,9 +3244,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     ),
                 ))
             } else if disk.any() {
-                disk_watch
-                    .look(&disk, disk_free(&here))
-                    .map(|why| ("disk", format!("{why}; stopped before the disk fills up")))
+                disk_watch.look(&disk, disk_free(&here)).map(|why| {
+                    let of = disk_of
+                        .as_ref()
+                        .map_or_else(String::new, |id| format!(" (booking {id})"));
+                    let why = format!("{why}{of}; stopped before the disk fills up");
+                    ("disk", why)
+                })
             } else {
                 None
             };
