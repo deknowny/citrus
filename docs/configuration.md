@@ -95,6 +95,12 @@ stdin, once. Queue the fix with `--solo`: it is checked at once, and when it lan
 the queue goes on. A target that moved, or that passes when checked again every 15
 minutes, also lets it go on.
 
+A pool agent also watches the machine's sccache server. When a compiler has waited
+for it for over a minute, and in four looks in a row (20 seconds apart) the server
+ran none, the agent ends it: the waiting compilers go on without the cache, and
+`~/.config/citrus/on-stuck-cache` gets one line on stdin. With several servers of one
+user it does nothing: it cannot tell whose the waiting compilers are.
+
 `citrus queue pause <reason>` starts no more batches in this clone until
 `citrus queue resume`, whoever looks or adds. A running processor ends its batch,
 follows the releases of what it merged and leaves. If it is stopped before that,

@@ -1028,6 +1028,18 @@ pub fn is_stopped(state: &str) -> bool {
     state.starts_with(['T', 't'])
 }
 
+/// Ask a process to end.
+pub fn terminate(pid: i64) -> Result<()> {
+    // SAFETY: kill with a pid and a signal number; no memory is shared.
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    ensure!(
+        result == 0,
+        "signal {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
 /// Stop (`pause`) or continue an agent.
 pub fn signal(pid: i64, pause: bool) -> Result<()> {
     let signal = if pause { libc::SIGSTOP } else { libc::SIGCONT };

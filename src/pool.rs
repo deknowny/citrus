@@ -1920,6 +1920,19 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             }
         })
     };
+    let compile_cache = {
+        let (stop, name) = (stop.clone(), machine.name.clone());
+        std::thread::spawn(move || {
+            let mut watch = crate::compile_cache::Watch::default();
+            while !stop.load(Ordering::SeqCst) {
+                watch.check(&name);
+                let deadline = Instant::now() + crate::compile_cache::LOOK_EVERY;
+                while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        })
+    };
     let heartbeat = {
         let (url, name) = (url.clone(), machine.name.clone());
         let (stop, draining, running) = (stop.clone(), draining.clone(), running.clone());
@@ -1963,6 +1976,7 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
     stop.store(true, Ordering::SeqCst);
     let _ = heartbeat.join();
     let _ = hygiene.join();
+    let _ = compile_cache.join();
     if let Some(governor) = governor {
         let _ = governor.join();
     }

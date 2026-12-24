@@ -14,6 +14,7 @@ mod browser;
 mod budget;
 mod cas;
 mod combine;
+mod compile_cache;
 mod config;
 mod depinfo;
 mod deploy;
