@@ -52,6 +52,11 @@ pub const PRIORITIES: &[(&str, i32)] = &[
 /// An entry that stopped beating this long is gone (its process hangs or
 /// lives on another machine that stopped).
 pub const STALE: f64 = 120.0;
+/// A holder whose own process is gone while its command still runs has this
+/// long since its last beat (it beats every 5 s): then the command is stopped
+/// and the place is free. 24.12 06:07: a killed booking kept mac-xcode for a
+/// minute and a half more, though its Mac lock was free at once.
+const ORPHAN: f64 = 15.0;
 const BEAT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
 
@@ -544,7 +549,9 @@ impl Queue {
                         && entry
                             .started
                             .is_some_and(|started| at - started > ttl as f64 + STALE));
-                let dead = entry.host == here && !alive(entry.pid) && !alive(entry.child);
+                let dead = entry.host == here
+                    && !alive(entry.pid)
+                    && (!alive(entry.child) || at - entry.beat > ORPHAN);
                 stale || dead
             });
         self.entries = kept;
@@ -3337,6 +3344,26 @@ pub fn heavy(command: &str) -> Option<String> {
 /// The command line without here-document bodies: they are a program's
 /// input (a Python script, a file), not commands of this shell.
 fn without_heredocs(command: &str) -> String {
+    without_heredocs_if(command, &|_| true)
+}
+
+/// The command line without the here-documents that become a text or data
+/// file (`cat > notes.md <<'E'`): prose that names a command starts nothing.
+/// Scripts stay, whoever reads them next runs them.
+pub(crate) fn without_written_text(command: &str) -> String {
+    without_heredocs_if(command, &|line| {
+        line.split('>').skip(1).any(|target| {
+            let target = target.split_whitespace().next().unwrap_or("");
+            let name = target.trim_matches(['"', '\'']);
+            [".md", ".txt", ".json", ".jsonl", ".xml", ".csv", ".tsv"]
+                .iter()
+                .any(|end| name.ends_with(end))
+        })
+    })
+}
+
+/// Without the here-documents whose opening line `skip` accepts.
+fn without_heredocs_if(command: &str, skip: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::new();
     let mut terminator: Option<String> = None;
     for line in command.lines() {
@@ -3348,7 +3375,7 @@ fn without_heredocs(command: &str) -> String {
         }
         out.push_str(line);
         out.push('\n');
-        if let Some(at) = line.find("<<") {
+        if let Some(at) = line.find("<<").filter(|_| skip(line)) {
             let rest = line[at + 2..].trim_start_matches('-').trim_start();
             let word: String = rest
                 .trim_start_matches(['\'', '"'])
@@ -3399,12 +3426,107 @@ fn unquote(command: &str) -> String {
 }
 
 fn heavy_with(command: &str, shimmed: &dyn Fn(&str) -> bool) -> Option<String> {
-    if command.contains("citrus lane run")
-        || command.contains("citrus-lane")
-        || command.contains("citrus device")
-    {
-        return None;
+    calls(command).iter().find_map(|call| {
+        let base = call.base();
+        let next = call.arg(1);
+        if base == "xcodebuild"
+            && !next.is_empty()
+            && !LIGHT_XCODEBUILD.contains(&next)
+            && !(call.through_shim && shimmed("xcodebuild"))
+        {
+            return Some("xcodebuild".into());
+        }
+        if base == "xcrun" {
+            let heavy = next == "xcodebuild" || (next == "simctl" && call.arg(2) == "boot");
+            if heavy && !(call.through_shim && shimmed("xcrun")) {
+                return Some(format!("xcrun {next}"));
+            }
+        }
+        if base == "simctl" && next == "boot" {
+            return Some("simctl boot".into());
+        }
+        HEAVY_SCRIPTS.contains(&base).then(|| base.to_owned())
+    })
+}
+
+/// A build that no shim sends to the lane `heavy`: Gradle and Ninja have none
+/// (`./gradlew` is called by its path), and `cargo`, `rustc` or `swift` called
+/// by a full path or with another PATH goes around theirs.
+fn build_outside(command: &str) -> Option<String> {
+    calls(command).iter().find_map(|call| {
+        let base = call.base();
+        let rest: Vec<&str> = call.words.iter().skip(1).map(String::as_str).collect();
+        let verb = rest
+            .iter()
+            .find(|word| !word.starts_with(['-', '+']))
+            .copied()
+            .unwrap_or("");
+        let heavy = match base {
+            "gradlew" | "gradle" => !verb.is_empty() && !matches!(verb, "help" | "tasks"),
+            "ninja" => {
+                let asks = |word: &&str| matches!(*word, "--version" | "-h" | "--help" | "-t");
+                !rest.iter().any(asks)
+            }
+            "cmake" => rest.contains(&"--build"),
+            _ if call.through_shim => false,
+            "cargo" => matches!(
+                verb,
+                "build"
+                    | "b"
+                    | "check"
+                    | "c"
+                    | "clippy"
+                    | "test"
+                    | "t"
+                    | "nextest"
+                    | "run"
+                    | "r"
+                    | "bench"
+                    | "doc"
+                    | "rustc"
+                    | "install"
+            ),
+            "rustc" | "swiftc" => !verb.is_empty() && !rest.contains(&"--print"),
+            "swift" => matches!(verb, "build" | "test" | "run") || verb.ends_with(".swift"),
+            _ => false,
+        };
+        heavy.then(|| format!("{base} {verb}").trim_end().to_owned())
+    })
+}
+
+/// A command in command position of a shell line.
+struct Call {
+    /// The command and its arguments, without assignments and wrappers.
+    words: Vec<String>,
+    /// Found through PATH as the session has it, so a shim sees it.
+    through_shim: bool,
+}
+
+impl Call {
+    fn base(&self) -> &str {
+        let word = self.arg(0);
+        word.rsplit('/').next().unwrap_or(word)
     }
+
+    fn arg(&self, index: usize) -> &str {
+        self.words.get(index).map_or("", String::as_str)
+    }
+}
+
+/// The commands of a shell line; none when it already goes through Citrus.
+fn calls(command: &str) -> Vec<Call> {
+    if [
+        "citrus lane run",
+        "citrus-lane",
+        "citrus device",
+        "citrus batch",
+    ]
+    .iter()
+    .any(|own| command.contains(own))
+    {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
     let command = unquote(&without_heredocs(command));
     let segments = command.split([';', '|', '&', '(', ')', '`', '\n', '{', '}']);
     for segment in segments {
@@ -3459,31 +3581,12 @@ fn heavy_with(command: &str, shimmed: &dyn Fn(&str) -> bool) -> Option<String> {
         let Some(word) = words.get(index) else {
             continue;
         };
-        let base = word.rsplit('/').next().unwrap_or(word);
-        let next = words.get(index + 1).map_or("", String::as_str);
-        let through_shim = !word.contains('/') && !path_changed;
-        if base == "xcodebuild"
-            && !next.is_empty()
-            && !LIGHT_XCODEBUILD.contains(&next)
-            && !(through_shim && shimmed("xcodebuild"))
-        {
-            return Some("xcodebuild".into());
-        }
-        if base == "xcrun" {
-            let after = words.get(index + 2).map_or("", String::as_str);
-            let heavy = next == "xcodebuild" || (next == "simctl" && after == "boot");
-            if heavy && !(through_shim && shimmed("xcrun")) {
-                return Some(format!("xcrun {next}"));
-            }
-        }
-        if base == "simctl" && next == "boot" {
-            return Some("simctl boot".into());
-        }
-        if HEAVY_SCRIPTS.contains(&base) {
-            return Some(base.to_owned());
-        }
+        found.push(Call {
+            through_shim: !word.contains('/') && !path_changed,
+            words: words[index..].to_vec(),
+        });
     }
-    None
+    found
 }
 
 fn shell_quote(text: &str) -> String {
@@ -3509,14 +3612,22 @@ pub fn hook(input: &str) -> (i32, String) {
         });
         return (0, output.to_string());
     }
-    let Some(what) = heavy(command) else {
+    let (what, reason) = if let Some(what) = heavy(command) {
+        let reason = format!(
+            "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
+            shell_quote(command)
+        );
+        (what, reason)
+    } else if let Some(what) = build_outside(command) {
+        let reason = format!(
+            "{what} is a build: it runs only in the Citrus lane heavy, which counts its memory and cores. Run instead:\n  citrus lane run heavy -- sh -c {}\n(who runs and waits: citrus lane status)",
+            shell_quote(command)
+        );
+        (what, reason)
+    } else {
         return (0, String::new());
     };
     record_violation(&what, command);
-    let reason = format!(
-        "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
-        shell_quote(command)
-    );
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -3750,6 +3861,19 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
             Some("bazel")
         }
         name if name.starts_with("bazel(") && cpu >= 25.0 => Some("bazel"),
+        // The client lives as long as its build; the daemon outlives it.
+        "java"
+            if [
+                "org.gradle.wrapper.GradleWrapperMain",
+                "org.gradle.launcher.GradleMain",
+                "gradle-wrapper.jar",
+            ]
+            .iter()
+            .any(|main| command.contains(main)) =>
+        {
+            Some("gradle")
+        }
+        "ninja" => Some("ninja"),
         _ => None,
     }
 }
@@ -5050,6 +5174,97 @@ mod tests {
             heavy_with("PATH=/usr/bin:/bin xcodebuild build", &all).as_deref(),
             Some("xcodebuild")
         );
+    }
+
+    #[test]
+    fn a_build_around_the_shims_is_found() {
+        let found = |command: &str| build_outside(command);
+        for (command, what) in [
+            ("./gradlew assembleDebug", "gradlew assembleDebug"),
+            (
+                "cd app && ./gradlew --offline :app:test",
+                "gradlew :app:test",
+            ),
+            ("gradle build", "gradle build"),
+            ("~/.cargo/bin/cargo +1.98 test -p x", "cargo test"),
+            (
+                "PATH=/usr/bin:$HOME/.cargo/bin cargo clippy",
+                "cargo clippy",
+            ),
+            ("/usr/bin/swift build", "swift build"),
+            ("bash -c './gradlew bundleRelease'", "gradlew bundleRelease"),
+            ("ninja -C out", "ninja out"),
+            ("cmake --build out", "cmake out"),
+        ] {
+            assert_eq!(found(command).as_deref(), Some(what), "{command}");
+        }
+        for command in [
+            // The shim takes the lane.
+            "cargo test -p x",
+            "swift build",
+            "./gradlew --version",
+            "./gradlew --stop",
+            "./gradlew tasks",
+            "~/.cargo/bin/cargo fmt --all --check",
+            "ninja --version",
+            "cmake -S . -B out",
+            "citrus lane run heavy -- ./gradlew assembleDebug",
+            "bin/citrus batch run android-apk",
+            "grep -rn gradlew scripts",
+            "git commit -m './gradlew build'",
+            "cat > run.sh <<'E'\n./gradlew build\nE",
+        ] {
+            assert_eq!(found(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_gradle_client_outside_the_lanes_is_named() {
+        let wrapper = "/usr/bin/java -Xmx64m -classpath /p/gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain assembleDebug";
+        assert_eq!(heavy_process(wrapper, 0.0), Some("gradle"));
+        let daemon = "/usr/bin/java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.2";
+        assert_eq!(heavy_process(daemon, 90.0), None);
+        assert_eq!(heavy_process("/usr/bin/java -jar server.jar", 90.0), None);
+    }
+
+    #[test]
+    fn text_written_to_a_file_is_not_a_command() {
+        let kept = |command: &str| without_written_text(command).contains("simctl boot");
+        assert!(!kept("cat > notes.md <<'E'\nxcrun simctl boot X\nE\nls"));
+        assert!(!kept("cat <<E > \"a.json\"\nsimctl boot X\nE"));
+        // A script is run later, and a shell runs it now.
+        assert!(kept("cat > run.sh <<'E'\nxcrun simctl boot X\nE"));
+        assert!(kept("bash <<'E'\nxcrun simctl boot X\nE"));
+        assert!(kept("cat > notes.md <<'E'\ntext\nE\nxcrun simctl boot X"));
+    }
+
+    #[test]
+    fn a_holder_without_its_process_frees_the_lane_in_seconds() {
+        isolate();
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60"]);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().unwrap();
+        let mut queue = Queue {
+            lane: "x".into(),
+            ttl: 0,
+            path: dir.path().join("x.json"),
+            _lock: File::create(dir.path().join("x.lock")).unwrap(),
+            entries: vec![entry("orphan", 0, 1.0, true)],
+        };
+        queue.entries[0].pid = 999_999;
+        queue.entries[0].child = i64::from(child.id());
+        // It beat a moment ago: maybe it is only being replaced.
+        queue.entries[0].beat = now();
+        queue.prune();
+        assert_eq!(queue.entries.len(), 1);
+        assert!(child.try_wait().unwrap().is_none());
+        queue.entries[0].beat = now() - ORPHAN - 1.0;
+        queue.prune();
+        assert!(queue.entries.is_empty());
+        // Its command ended with it.
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]

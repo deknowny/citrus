@@ -1748,6 +1748,7 @@ pub fn unmanaged(command: &str) -> Option<String> {
     if command.contains("citrus device") || command.contains(ADMIN_ENV) {
         return None;
     }
+    let command = crate::lanes::without_written_text(command);
     for segment in command.split([';', '|', '&', '(', ')', '`', '\n', '{', '}']) {
         let words: Vec<&str> = segment
             .split_whitespace()
