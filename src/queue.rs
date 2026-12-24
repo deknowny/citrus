@@ -259,31 +259,50 @@ pub fn paused(context: &Context) -> Option<String> {
 /// checked leaves only when none runs: one stopped in a paused queue leaves its batch
 /// `checking`, and until `resume` nobody puts it back (24.12). False: it does not leave.
 pub fn cancel(context: &Context, id: &str) -> Result<bool> {
-    const NOTE: &str = "cancelled by its owner";
-    let store = &context.store;
-    let waiting = || store.queue_move(id, &["queued"], "cancelled", NOTE);
-    if waiting()? {
+    if cancel_waiting(context, id)? {
         return Ok(true);
     }
     // Held until the entry is out: a processor that starts now would land it.
     let Some(lock) = try_lock(&lock_path(context))? else {
         // One that has just started put it back.
-        return waiting();
+        return cancel_waiting(context, id);
     };
+    let cancelled = cancel_left(context, id);
+    drop(lock);
+    // One that found the lock taken has left.
+    if !context.store.queue_in(READY_STATES)?.is_empty() {
+        ensure_processor(context)?;
+    }
+    cancelled
+}
+
+const CANCELLED: &str = "cancelled by its owner";
+
+fn cancel_waiting(context: &Context, id: &str) -> Result<bool> {
+    context
+        .store
+        .queue_move(id, &["queued"], "cancelled", CANCELLED)
+}
+
+/// Cancel an entry that a stopped processor left; the caller holds the queue's lock.
+fn cancel_left(context: &Context, id: &str) -> Result<bool> {
+    let store = &context.store;
     let Some(entry) = store
         .queue_entry(id)?
         .filter(|entry| entry.state == "checking")
     else {
-        return waiting();
+        return cancel_waiting(context, id);
     };
     // Other clones of this origin share the state and have locks of their own.
     let Some(batch) = left_batch(context, &entry)? else {
-        bail!("{id} is checking, and not in a batch of this clone: cancel it where its queue runs");
+        bail!(
+            "{id} is checking, and no batch of this clone has it: cancel it where its queue runs; if that is here, `citrus queue resume` puts it back"
+        );
     };
     if landed_unrecorded(context, &entry)? {
         bail!("{id} has already landed: `citrus queue resume` records it");
     }
-    let cancelled = store.queue_move(id, &["checking"], "cancelled", NOTE)?;
+    let cancelled = store.queue_move(id, &["checking"], "cancelled", CANCELLED)?;
     if cancelled {
         // Only the run started for the batch: a check may have joined somebody's own run.
         // Without this entry the batch is another one, so nobody reads the verdict.
@@ -296,25 +315,24 @@ pub fn cancel(context: &Context, id: &str) -> Result<bool> {
             eprintln!("citrus: {id} GitHub status: {error:#}");
         }
     }
-    drop(lock);
-    // One that found the lock taken has left.
-    if !store.queue_in(READY_STATES)?.is_empty() {
-        ensure_processor(context)?;
-    }
     Ok(cancelled)
 }
 
 /// The batch with `entry` that a processor of this clone was checking.
 fn left_batch(context: &Context, entry: &QueueEntry) -> Result<Option<SavedBatch>> {
+    let mut found = None;
     for tree in QUEUE_SLOTS.into_iter().chain([github::TREE, side::TREE]) {
         if let Some(batch) = read_batch(context, &dir(context).join(tree))?
             && batch.entries.contains(&entry.id)
-            && (entry.batch.is_empty() || entry.batch == batch.id)
         {
-            return Ok(Some(batch));
+            if entry.batch == batch.id {
+                return Ok(Some(batch));
+            }
+            // Stopped before the entry was told its new batch.
+            found = Some(batch);
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn stop_batch_run(context: &Context, batch: &SavedBatch) -> Result<()> {
