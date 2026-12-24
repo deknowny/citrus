@@ -210,6 +210,10 @@ impl Memory {
         if self.pressure_free_percent >= SWAP_HEADROOM_FREE_PERCENT {
             return false;
         }
+        self.swap_grew()
+    }
+
+    fn swap_grew(&self) -> bool {
         let started = self.swap_base_at > 0.;
         let fresh = started && self.at - self.swap_base_at < 2. * SWAP_WINDOW_SECONDS;
         let current = started && self.swap_used_mib - self.swap_base_mib >= SWAP_GROWTH_MIB;
@@ -235,6 +239,11 @@ impl Memory {
     /// Free memory for one more `class` command: under its share of
     /// [`CLASSES`] (as macOS counts free memory), it waits.
     pub fn short_for(&self, class: &str) -> Option<&'static str> {
+        // A device stays for minutes: it must fit without more swap, also where a
+        // short command may still start (lead 24.12).
+        if class == "sim" && self.swap_grew() {
+            return Some("swap growing: a device does not fit");
+        }
         let need = reserved_gib(class);
         let free = self
             .available_gib
@@ -635,6 +644,14 @@ mod tests {
                 !m.swapping(),
                 "half of memory free: idle pages, not pressure"
             );
+            assert_eq!(m.short_for("cargo"), None);
+            assert_eq!(
+                m.short_for("sim"),
+                Some("swap growing: a device does not fit")
+            );
+            m.swap_growth_mib = 0.;
+            m.swap_base_mib = m.swap_used_mib;
+            assert_eq!(m.short_for("sim"), None);
             m.swap_used_mib = 99.;
             // Lanes run as many at once as RAM holds: 31% of 18 GiB holds a cargo
             // command (4 GiB), not a Docker one (6 GiB).

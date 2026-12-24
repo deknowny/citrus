@@ -216,6 +216,9 @@ pub struct Finished {
     /// talked to (Bazel, sccache) or left running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_seconds: Option<f64>,
+    /// Seconds a device waited for the Mac, by [`device_hold`] (the rule of 24.12).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_held: std::collections::BTreeMap<String, f64>,
 }
 
 /// Processor seconds of this process's ended children and theirs.
@@ -567,6 +570,7 @@ impl Queue {
                 short_place: entry.short_place,
                 memory_mib: None,
                 cpu_seconds: None,
+                device_held: Default::default(),
             });
         }
     }
@@ -1573,7 +1577,7 @@ fn device_wait() -> Option<String> {
             }
             if entry.priority >= RELEASE {
                 release.get_or_insert(entry.label);
-            } else if entry.started.is_some() && !entry.short_place {
+            } else if entry.started.is_some() && xcode_build(lane, &entry) {
                 build.get_or_insert(format!("{} in {lane}", entry.label));
             }
         }
@@ -1583,6 +1587,26 @@ fn device_wait() -> Option<String> {
         build.as_deref(),
         crate::pool::load_average(),
     )
+}
+
+/// An Xcode build, in its own lane or in heavy. Beside another heavy command a device may
+/// boot: the load and the memory still hold it (lead 24.12: waiting for every heavy build
+/// would have cost 11 minutes at the median).
+fn xcode_build(lane: &str, entry: &Entry) -> bool {
+    lane == "mac-xcode" || entry.class == "swift"
+}
+
+/// What kept a device waiting, for the history.
+fn device_hold(why: &str, memory: Option<&str>) -> Option<&'static str> {
+    match why.strip_prefix(crate::sched::DEVICE_WAIT) {
+        Some(why) if why.starts_with("release ") => Some("release"),
+        Some(why) if why.starts_with("load ") => Some("load"),
+        Some(_) => Some("xcode"),
+        // The first look at the memory takes two seconds: nothing is short yet.
+        None => memory
+            .filter(|short| *short == why && !short.starts_with("sampling"))
+            .map(|_| "memory"),
+    }
 }
 
 /// Every command of these lanes drives a simulator or an emulator, also one that came by
@@ -2352,6 +2376,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         });
         queue.save()?;
     }
+    let device_held = std::cell::RefCell::new(std::collections::BTreeMap::new());
     let leave = |outcome: &str, started: Option<f64>, exit: Option<i32>, peak| {
         if let Ok(mut queue) = Queue::open(request.lane) {
             queue.entries.retain(|entry| entry.id != id);
@@ -2373,11 +2398,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 cpu_seconds: cpu_before
                     .get()
                     .map(|before| (children_cpu() - before).max(0.0)),
+                device_held: device_held.borrow().clone(),
             });
         }
     };
     // Wait for the turn.
     let mut note = WaitNote::default();
+    let mut held_since = None::<(&'static str, f64)>;
     let mut legacy: Option<File> = None;
     // An owner build, the merge queue, a release or any Mac waiter that aged
     // past half an hour (17.12: mac-sim waited 98 min behind back-to-back
@@ -2717,6 +2744,17 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let blocked = blocked.as_deref();
         let go = first && blocked.is_none();
         let at = now();
+        if let Some((why, since)) = held_since.take() {
+            *device_held
+                .borrow_mut()
+                .entry(why.to_owned())
+                .or_insert(0.0) += at - since;
+        }
+        if request.device && new_work {
+            held_since = blocked
+                .and_then(|why| device_hold(why, view.memory_blocked))
+                .map(|why| (why, at));
+        }
         let ahead: Vec<String> = queue
             .entries
             .iter()
@@ -4526,6 +4564,7 @@ mod tests {
             short_place: false,
             memory_mib: None,
             cpu_seconds: None,
+            device_held: Default::default(),
         };
         let mut history = vec![run("types", "passed", 20.0), run("types", "passed", 5.0)];
         assert!(!known_short(&history, "heavy", "types"), "two are too few");
@@ -4585,6 +4624,32 @@ mod tests {
         };
         assert!(short_place_closed(&[perf(true)]));
         assert!(!short_place_closed(&[perf(false)]));
+    }
+
+    #[test]
+    fn a_device_waits_for_xcode_and_not_for_other_heavy_builds() {
+        let of = |class: &str| Entry {
+            class: class.into(),
+            ..entry("build", 0, 1.0, true)
+        };
+        assert!(xcode_build("mac-xcode", &of("")));
+        assert!(xcode_build("heavy", &of("swift")));
+        for class in ["heavy", "cargo", "docker", "browser"] {
+            assert!(!xcode_build("heavy", &of(class)), "{class}");
+        }
+        let why = |release, build, load| crate::sched::device_wait(release, build, load).unwrap();
+        for (note, held) in [
+            (why(Some("garvis"), None, None), "release"),
+            (why(None, Some("app in heavy"), None), "xcode"),
+            (why(None, None, Some(84.0)), "load"),
+        ] {
+            assert_eq!(device_hold(&note, None), Some(held));
+        }
+        let short = "not enough free memory for this class";
+        assert_eq!(device_hold(short, Some(short)), Some("memory"));
+        let first_look = "sampling paging activity";
+        assert_eq!(device_hold(first_look, Some(first_look)), None);
+        assert_eq!(device_hold("Mac build or simulator active", None), None);
     }
 
     #[test]
