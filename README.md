@@ -103,6 +103,9 @@ Working today, every day on our pool:
 - a device pool: `citrus device run|hold` hands out a simulator or an emulator,
   erased or restored from a saved state, and shuts it down afterwards;
 - worktrees created through Citrus and removed after their branch has landed;
+- `citrus pool hold 'userbot.%' --minutes 30 --reason "…" [--jobs 1]` keeps some
+  checks back on purpose; it ends by itself, and `citrus pool` shows who holds
+  them and names checks no machine can take;
 - disk floor and cache budgets (`citrus cache gc`, the hourly space reclaim);
 - honest reuse of checks, a merge queue that checks branches in batches,
   releases with postcheck and rollback;

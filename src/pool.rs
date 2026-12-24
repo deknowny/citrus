@@ -271,7 +271,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -396,6 +396,17 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- Checks an agent never takes (`--decline`, SQL like patterns): a
         -- requester treats a check every live agent declines as unservable.
         alter table citrus.agents add column if not exists decline text[] not null default '{}';
+        -- Checks kept back on purpose (`citrus pool hold`): by whom, why and until when.
+        create table if not exists citrus.holds (
+            id text primary key,
+            checks text[] not null,
+            keep text[] not null default '{}',
+            jobs integer not null default 0,
+            reason text not null,
+            owner text not null default '',
+            created timestamptz not null default now(),
+            until timestamptz not null
+        );
         create table if not exists citrus.meta (version integer not null);
         delete from citrus.meta;
         insert into citrus.meta (version) values (SCHEMA_VERSION);
@@ -1191,12 +1202,150 @@ pub struct Overview {
     pub queued: i64,
     pub waits: crate::admission::Waits,
     pub running: Vec<(String, String, String)>,
+    /// Open holds (`citrus pool hold`).
+    pub holds: Vec<Hold>,
+    /// Queued checks a hold covers: they wait on purpose.
+    pub held: i64,
+    /// Queued checks no agent of the last day can take, for whatever they require.
+    pub no_agent: Vec<Unserved>,
+}
+
+/// Checks kept back on purpose.
+#[derive(Debug, serde::Serialize)]
+pub struct Hold {
+    pub id: String,
+    pub checks: Vec<String>,
+    pub keep: Vec<String>,
+    /// How many of them may run at once.
+    pub jobs: i32,
+    pub reason: String,
+    pub owner: String,
+    pub minutes_left: f64,
+    pub waiting: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Unserved {
+    pub run: String,
+    pub check: String,
+    pub requires: Vec<String>,
+    pub waited_seconds: f64,
+}
+
+/// The longest hold: a night. Whoever needs more opens it again.
+pub const HOLD_MINUTES: u32 = 8 * 60;
+
+/// `citrus pool hold`: agents take none of `checks` (SQL `like` patterns), or
+/// at most `jobs` at once, for `minutes`. It ends by itself, so nothing stays
+/// behind a script that stopped. 24.12 checks were parked with a label no
+/// machine has: five of them waited six hours after the script had ended.
+pub fn hold(
+    checks: &[String],
+    keep: &[String],
+    jobs: u32,
+    minutes: u32,
+    reason: &str,
+) -> Result<String> {
+    if checks.is_empty() {
+        bail!("say which checks: citrus pool hold 'userbot.%' --minutes 30 --reason \"…\"");
+    }
+    if reason.trim().is_empty() {
+        bail!("say why: the others see the reason in `citrus pool`");
+    }
+    if !(1..=HOLD_MINUTES).contains(&minutes) {
+        bail!("a hold lasts 1 to {HOLD_MINUTES} minutes");
+    }
+    let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
+    let mut client = connect(&url)?;
+    let id = format!("h-{}", crate::lanes::new_id());
+    let owner = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    client.execute(
+        "insert into citrus.holds (id, checks, keep, jobs, reason, owner, until)
+         values ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7))",
+        &[
+            &id,
+            &checks,
+            &keep,
+            &i32::try_from(jobs)?,
+            &reason.trim(),
+            &owner,
+            &i32::try_from(minutes)?,
+        ],
+    )?;
+    Ok(id)
+}
+
+/// `citrus pool unhold ID`. The row stays as a record of the night.
+pub fn unhold(id: &str) -> Result<()> {
+    let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
+    let mut client = connect(&url)?;
+    let ended = client.execute(
+        "update citrus.holds set until = now() where id = $1 and until > now()",
+        &[&id],
+    )?;
+    if ended == 0 {
+        bail!("no open hold `{id}` (`citrus pool` lists them)");
+    }
+    notify(&mut client, "citrus_jobs", id)
+}
+
+fn open_holds(client: &mut Client) -> Result<Vec<Hold>> {
+    Ok(client
+        .query(
+            "select h.id, h.checks, h.keep, h.jobs, h.reason, h.owner,
+                    extract(epoch from h.until - now())::float8 / 60,
+                    (select count(*) from citrus.jobs j join citrus.runs r on r.id = j.run
+                     where j.state = 'queued' and r.state = 'open' and r.priority < 50
+                       and j.check_name like any(h.checks)
+                       and not (r.id like any(h.keep) or r.ref_name like any(h.keep)))
+             from citrus.holds h where h.until > now() order by h.created",
+            &[],
+        )?
+        .iter()
+        .map(|row| Hold {
+            id: row.get(0),
+            checks: row.get(1),
+            keep: row.get(2),
+            jobs: row.get(3),
+            reason: row.get(4),
+            owner: row.get(5),
+            minutes_left: row.get(6),
+            waiting: row.get(7),
+        })
+        .collect())
+}
+
+/// Queued checks whose requirements no agent seen within a day offers.
+fn unserved(client: &mut Client, agents: &[AgentRow]) -> Result<Vec<Unserved>> {
+    let queued = client.query(
+        "select j.run, j.check_name, j.requires,
+                extract(epoch from now() - r.created)::float8
+         from citrus.jobs j join citrus.runs r on r.id = j.run
+         where j.state = 'queued' and r.state = 'open' order by r.created, j.check_name",
+        &[],
+    )?;
+    Ok(queued
+        .iter()
+        .map(|row| Unserved {
+            run: row.get(0),
+            check: row.get(1),
+            requires: row.get(2),
+            waited_seconds: row.get(3),
+        })
+        .filter(|check| {
+            !agents
+                .iter()
+                .any(|agent| agent_fits(&check.requires, &agent.labels, &agent.container))
+        })
+        .collect())
 }
 
 pub fn overview() -> Result<Overview> {
     let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
     let mut client = connect(&url)?;
-    let agents = client
+    let agents: Vec<AgentRow> = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
                     extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
@@ -1259,7 +1408,21 @@ pub fn overview() -> Result<Overview> {
             )
         })
         .collect();
+    let holds = open_holds(&mut client)?;
+    let held: i64 = client
+        .query_one(
+            &format!(
+                "select count(*) from citrus.jobs j join citrus.runs r on r.id = j.run
+                 where j.state = 'queued' and r.state = 'open' and {UNDER_HOLD}"
+            ),
+            &[],
+        )?
+        .get(0);
+    let no_agent = unserved(&mut client, &agents)?;
     Ok(Overview {
+        holds,
+        held,
+        no_agent,
         waits,
         pool: redact(&url),
         agents,
@@ -2749,8 +2912,20 @@ const JOB_CLASS: &str = "case when r.image is not null or 'docker'=any(j.require
  when 'macos'=any(j.requires) then 'swift' else coalesce(j.resource_class,'heavy') end";
 
 // Keep eligibility identical when looking for aged work and claiming it.
-const CLAIM_FITS: &str = "(case when r.image is null then j.requires <@ $1::text[]
-    else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)";
+const CLAIM_FITS: &str = "((case when r.image is null then j.requires <@ $1::text[]
+    else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)
+    and not exists (select 1 from citrus.holds h where h.until > now()
+        and j.check_name like any(h.checks) and r.priority < 50
+        and not (r.id like any(h.keep) or r.ref_name like any(h.keep))
+        and (select count(*) from citrus.jobs b join citrus.agents a on a.name = b.agent
+             where b.state = 'claimed' and b.check_name like any(h.checks)
+               and not ('borrowed' = any(a.labels))) >= h.jobs))";
+
+/// A queued check (`j` of `r`) an open hold covers. Release checks (`lanes::RELEASE`
+/// and up) pass every hold.
+const UNDER_HOLD: &str = "exists (select 1 from citrus.holds h where h.until > now()
+    and j.check_name like any(h.checks) and r.priority < 50
+    and not (r.id like any(h.keep) or r.ref_name like any(h.keep)))";
 
 #[derive(Default)]
 struct ClaimFilter {
@@ -2805,7 +2980,7 @@ fn claim(
              select j.run from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.state = 'queued' and r.state = 'open' and ({priority}) >= $7 and {CLAIM_FITS}
-               and (not $13 or {QUICK_FITS})
+               and (not $13 or {QUICK_FITS} and not {UNDER_HOLD})
                and r.created <= now() - make_interval(secs => $9)
                and not (j.check_name like any($8::text[])) and not (r.build_locks && $10::text[])
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
@@ -2815,7 +2990,7 @@ fn claim(
              select j.run, j.check_name, ({JOB_CLASS}) as class from citrus.jobs j join citrus.runs r on r.id = j.run
              left join citrus.durations d on d.repo = r.repo and d.check_name = j.check_name
              where j.run = (select run from oldest) and j.state = 'queued' and {CLAIM_FITS}
-               and (not $13 or {QUICK_FITS})
+               and (not $13 or {QUICK_FITS} and not {UNDER_HOLD})
                and not (j.check_name like any($8::text[]))
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
@@ -5286,6 +5461,12 @@ mod tests {
         ] {
             assert!(bin.join(name).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_release_passes_every_hold() {
+        let least = format!("r.priority < {}", crate::lanes::RELEASE);
+        assert!(CLAIM_FITS.contains(&least) && UNDER_HOLD.contains(&least));
     }
 
     #[test]
