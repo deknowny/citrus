@@ -8,8 +8,10 @@ labels, paths, check names, commits and people never leave the machine: a row ke
 when the command came, its lane, class, priority, how long it waited and ran, and its end.
 
 Rows, tab separated, seconds from the start of the window:
-    at  source(lane|pool)  lane  class  priority  wait  run  outcome  needs  machine
+    at  source(lane|pool)  lane  class  priority  wait  run  outcome  needs  machine  command  memory
 `wait` and `machine` are what the old scheduler did; the replay only compares with them.
+`command` is a number, the same for the runs of one command in this file; `memory` is the most
+it held (MiB). Both are `-` where the journal does not know them.
 """
 import datetime
 import json
@@ -49,13 +51,17 @@ def heavy_class(label):
 
 
 def lane_rows(start, end):
+    commands = {}
     for row in journal():
         lane = row["lane"]
         at = row["ended"] - row["run"] - row["wait"]
         if lane not in LANES or not start <= at < end:
             continue
         kind = LANES[lane] or heavy_class(row["label"])
-        yield (at - start, "lane", lane, kind, row["priority"], row["wait"], row["run"], row["outcome"], "-", "machome")
+        key = row.get("resource_key")
+        command = commands.setdefault(key, len(commands)) if key else "-"
+        memory = row.get("memory_mib") or "-"
+        yield (at - start, "lane", lane, kind, row["priority"], row["wait"], row["run"], row["outcome"], "-", "machome", command, memory)
 
 
 def pool_rows(start, end):
@@ -75,15 +81,16 @@ def pool_rows(start, end):
         at, kind, priority, wait, run, result, needs, agent = line.split("\t")
         kind = kind if kind in CLASSES else "heavy"
         agent = agent if agent in ("machome", "macbook") else "-"
-        yield (float(at), "pool", "pool", kind, int(priority), float(wait), float(run), result, needs, agent)
+        yield (float(at), "pool", "pool", kind, int(priority), float(wait), float(run), result, needs, agent, "-", "-")
 
 
 def main():
     start, end = (datetime.datetime.fromisoformat(value).timestamp() for value in sys.argv[1:3])
-    rows = sorted([*lane_rows(start, end), *pool_rows(start, end)])
-    print("# at\tsource\tlane\tclass\tpriority\twait\trun\toutcome\tneeds\tmachine")
-    for at, *rest, wait, run, outcome, needs, machine in rows:
-        print("\t".join(str(value) for value in (round(at), *rest, round(wait), round(run), outcome, needs, machine)))
+    rows = sorted([*lane_rows(start, end), *pool_rows(start, end)], key=lambda row: tuple(map(str, row[1:])))
+    rows.sort(key=lambda row: row[0])
+    print("# at\tsource\tlane\tclass\tpriority\twait\trun\toutcome\tneeds\tmachine\tcommand\tmemory")
+    for at, *rest, wait, run, outcome, needs, machine, command, memory in rows:
+        print("\t".join(str(value) for value in (round(at), *rest, round(wait), round(run), outcome, needs, machine, command, memory)))
 
 
 if __name__ == "__main__":

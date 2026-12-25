@@ -88,6 +88,10 @@ one serves; proven checks are reused) and fast-forwards the base. A red batch
 is halved until the branch that breaks it is found; the others land. A branch
 that conflicts with the base is set aside as `conflict`.
 
+The processor calls GitHub through `gh`: from `CITRUS_GH`, `PATH`, or where installers
+put it (`/opt/homebrew/bin`, `/usr/local/bin`). Without one it leaves with an error in
+`queue.log`, and the PRs stay queued for the next processor.
+
 When a check of merged PRs is red, it first runs on the target branch alone. Red
 there too, the target itself is broken: the PRs wait again unblamed, no batch
 starts on it, and `~/.config/citrus/on-red-base` gets the checks and the commit on
@@ -95,14 +99,28 @@ stdin, once. Queue the fix with `--solo`: it is checked at once, and when it lan
 the queue goes on. A target that moved, or that passes when checked again every 15
 minutes, also lets it go on.
 
+A pool agent also watches the machine's sccache server. When a client has waited
+for it for over a minute, and in four looks in a row (20 seconds apart) the server
+ran none, the agent ends it: compiles it had accepted go on without the cache (one
+it had not yet looked at fails instead of waiting forever), and
+`~/.config/citrus/on-stuck-cache` gets one line on stdin. With several servers of one
+user it does nothing: it cannot tell whose the waiting clients are.
+
 `citrus queue pause <reason>` starts no more batches in this clone until
 `citrus queue resume`, whoever looks or adds. A running processor ends its batch,
 follows the releases of what it merged and leaves. If it is stopped before that,
-those releases wait for `resume` too. `citrus queue` and `citrus status` show the
-reason. An older Citrus does not know the pause.
+those releases wait for `resume` too. A batch it was checking stays `checking` until
+`resume` goes on with it. Before that `citrus queue cancel <entry>`, in the clone whose
+queue it is, takes one entry out and stops the run of its batch.
+`citrus queue` and `citrus status` show the reason. An older Citrus does not know the
+pause.
 
 Entries whose checks all usually pass within three minutes form batches of
 their own and take turns with the heavy ones; the merge checks are the same.
+
+`citrus queue add --pr 12 14 15` queues several PRs at once: none of them when one
+is closed or a draft. An idle queue starts when all of them wait; a working one may
+take some of them first. Its JSON has `entries`.
 
 `citrus queue add --solo` reserves the next batch for an urgent entry alone.
 It lets the active batch finish and runs the same merge checks. Multiple
@@ -217,6 +235,32 @@ still checks the step's position, environment and arguments. Any unused entry
 fails the comparison. The evidence file has no effect on ordinary plans,
 execution or receipt reuse.
 
+## Old evidence
+
+Every passed check leaves a proof with the list of its inputs in the state database, and
+nothing removes them unless a machine is told to: `~/.config/citrus/evidence-days` with the
+days to keep (`14`) and, after a space, the directory of the archives (default
+`~/.local/share/citrus/evidence`). `off`, or no file, keeps everything.
+
+Once a day the machine's pool agent takes the older proofs of every `citrus_…` schema in its state
+database, writes them to `<schema>-<UTC>.copy.gz`, reads the file back, and removes them only
+when the row count and the SHA-256 match (`.copy.sha`: checksum of the text, rows, cutoff,
+schema). It waits while the disk has no room for the whole table, and a failed pass is
+repeated a day later.
+They go 500 rows at a time, so the queue goes on. The newest proof of each check and kind
+stays whatever its age: a check whose inputs do not change has no other. Without a proof a
+check only runs again.
+
+`citrus evidence archive [--days N]` does it now. `citrus evidence restore <file>` puts an
+archive back and leaves the rows that are there; for a file with another name pass
+`--into <schema>` (`.copy.xz` is read too). It refuses a schema other than the one in
+`.copy.sha`; when the repository's origin has changed, drop that word from the file. Do it with the queue empty and the setting off:
+the next pass archives those rows again. The files are only on the machine that made them;
+machines sharing a state database share the shortest of their settings.
+
+New proofs take the freed pages, the table's file hardly shrinks. To return a backlog to
+the disk run `vacuum full <schema>.evidence` once, with the queue empty: it locks the table.
+
 ## Memory ceiling of a lane command
 
 Admission looks at memory only when a command starts. On 21.12 a `heavy` command admitted for
@@ -233,6 +277,34 @@ started by the `sccache` server is no child of the command, so its memory is not
 
 `src/kernel/replay.rs` replays that hour and four other recorded episodes through the kernel;
 `scripts/replay-export.py` records a new one without labels, names or paths.
+
+## Disk limits of a lane command
+
+`heavy` starts nothing on a Mac with less than 16 GiB free. A command that needs more says so:
+
+```
+citrus lane run mac-xcode --disk-free 22 --disk-stop 15 -- <command>
+```
+
+- `--disk-free <GiB>`: it does not start while the volume of its working directory or of home
+  has less. `citrus lane status` shows `waiting for disk: 18.3 GiB free, needs 22 GiB …`. While
+  it waits it holds no lock and no place: those behind it go past, and it is back in its place
+  when the space is.
+- `--disk-stop <GiB>`: five looks in a row with less, 2 seconds apart, stop the running command
+  with its process group: exit 137 and outcome `disk` in `history.jsonl`. A shorter dip stops
+  nothing. Over `--disk-free` it is a usage error; alone it is the floor for the start too.
+
+The floor of `heavy` stays, so the larger of the two decides. The limits are about this
+machine: such a command is not handed to the pool. Inside a lane already held or a pool job
+they are refused, because the wait would hold it; give them to the outer `citrus lane run`.
+`citrus lane book … --disk-free 22 --disk-stop 15` gives them to every command of the booking
+that names none itself, `citrus device run` too, but to no release. A booking whose first
+command still waits for disk after 10 minutes lapses like an unused one. A command that got
+its limits this way keeps them when the booking ends, waiting or running.
+After a mistake in the numbers, stop a waiting command and start it again:
+`citrus lane unbook` does not take them off it.
+While a command of a Mac lane waits this way, the pool agent there trims its idle caches, as
+it does under 20 GiB. If that is not enough, somebody has to free the space.
 
 ## Mac resource admission
 

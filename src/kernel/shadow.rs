@@ -28,7 +28,8 @@ fn held_outside(note: &str) -> bool {
     !(note.is_empty()
         || note == "Mac build or simulator active"
         || note == "waits for the legacy lock"
-        || note.starts_with("yields to the mac lease head"))
+        || note.starts_with("yields to the mac lease head")
+        || crate::sched::waits_for_build(note))
 }
 
 /// Whom the kernel gives the free Mac lock of `host` among `waiters` (running

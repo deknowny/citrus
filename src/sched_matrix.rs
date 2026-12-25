@@ -606,6 +606,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
                     load: Some(load),
                     device_wait: None,
                     disk_short: lane == "heavy" && c.disk_free < sched::HEAVY_DISK_GIB,
+                    own_disk: None,
                     owner_waiting,
                     mac_lease_free: lease_free,
                     legacy_lock_free: lock_free,
@@ -699,6 +700,7 @@ pub fn simulate(c: &Case, policy: Policy) -> Outcome {
             allowed: c.governor_allowed.unwrap_or(c.slots),
             disk_short,
             heavy_disk_waiting,
+            own_disk_waiting: false,
             disk_free_gib: Some(c.disk_free),
             release_waiting: release_label,
             memory: if c.no_memory_sample {

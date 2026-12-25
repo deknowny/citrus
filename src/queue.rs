@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::exec::Context;
 use crate::manifest::now;
-use crate::state::QueueEntry;
+use crate::state::{QueueEntry, RunTarget};
 
 mod github;
 pub mod pause;
@@ -255,6 +255,118 @@ pub fn paused(context: &Context) -> Option<String> {
     pause::reason(&context.repo.state_dir())
 }
 
+/// Take an entry out of the queue. A processor lands what it checks, so an entry being
+/// checked leaves only when none runs: one stopped in a paused queue leaves its batch
+/// `checking`, and until `resume` nobody puts it back (24.12). False: it does not leave.
+pub fn cancel(context: &Context, id: &str) -> Result<bool> {
+    if cancel_waiting(context, id)? {
+        return Ok(true);
+    }
+    // Held until the entry is out: a processor that starts now would land it.
+    let Some(lock) = try_lock(&lock_path(context))? else {
+        // One that has just started put it back.
+        return cancel_waiting(context, id);
+    };
+    let cancelled = cancel_left(context, id);
+    drop(lock);
+    // One that found the lock taken has left.
+    if !context.store.queue_in(READY_STATES)?.is_empty() {
+        ensure_processor(context)?;
+    }
+    cancelled
+}
+
+const CANCELLED: &str = "cancelled by its owner";
+
+fn cancel_waiting(context: &Context, id: &str) -> Result<bool> {
+    context
+        .store
+        .queue_move(id, &["queued"], "cancelled", CANCELLED)
+}
+
+/// Cancel an entry that a stopped processor left; the caller holds the queue's lock.
+fn cancel_left(context: &Context, id: &str) -> Result<bool> {
+    let store = &context.store;
+    let Some(entry) = store
+        .queue_entry(id)?
+        .filter(|entry| entry.state == "checking")
+    else {
+        return cancel_waiting(context, id);
+    };
+    // Other clones of this origin share the state and have locks of their own.
+    let Some(batch) = left_batch(context, &entry)? else {
+        bail!(
+            "{id} is checking, and no batch of this clone has it: cancel it where its queue runs; if that is here, `citrus queue resume` puts it back"
+        );
+    };
+    if landed_unrecorded(context, &entry)? {
+        bail!("{id} has already landed: `citrus queue resume` records it");
+    }
+    let cancelled = store.queue_move(id, &["checking"], "cancelled", CANCELLED)?;
+    if cancelled {
+        // Only the run started for the batch: a check may have joined somebody's own run.
+        // Without this entry the batch is another one, so nobody reads the verdict.
+        if let Err(error) = stop_batch_run(context, &batch) {
+            eprintln!("citrus: {id} left the queue, its run goes on: {error:#}");
+        }
+        if entry.base.starts_with(github::BASE_PREFIX)
+            && let Err(error) = github::check_stopped(context, &entry)
+        {
+            eprintln!("citrus: {id} GitHub status: {error:#}");
+        }
+    }
+    Ok(cancelled)
+}
+
+/// The batch with `entry` that a processor of this clone was checking.
+fn left_batch(context: &Context, entry: &QueueEntry) -> Result<Option<SavedBatch>> {
+    let mut found = None;
+    for tree in QUEUE_SLOTS.into_iter().chain([github::TREE, side::TREE]) {
+        if let Some(batch) = read_batch(context, &dir(context).join(tree))?
+            && batch.entries.contains(&entry.id)
+        {
+            if entry.batch == batch.id {
+                return Ok(Some(batch));
+            }
+            // Stopped before the entry was told its new batch.
+            found = Some(batch);
+        }
+    }
+    Ok(found)
+}
+
+fn stop_batch_run(context: &Context, batch: &SavedBatch) -> Result<()> {
+    if let Some(run) = context.store.run_by_key(&batch.run_key())? {
+        let run = context.reconcile(run)?;
+        if !run.finished() {
+            context.cancel(&run)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the processor was stopped after it landed `entry` and before it said so.
+fn landed_unrecorded(context: &Context, entry: &QueueEntry) -> Result<bool> {
+    if entry.base.starts_with(github::BASE_PREFIX) {
+        return github::merged(context, entry);
+    }
+    let root = &context.repo.root;
+    let (remote, branch) = crate::integrate::split_base(context, &entry.base);
+    if let Some(remote) = remote {
+        git_in(root, &["fetch", "--quiet", &remote, &branch])?;
+    }
+    let inside = crate::repo::git()
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", "--is-ancestor", &entry.commit, &entry.base])
+        .status()?;
+    match inside.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("cannot tell whether {} is in {}", entry.commit, entry.base),
+    }
+}
+
 /// Start a processor unless one runs or the queue is paused; it leaves when nothing is left
 /// to do.
 pub fn ensure_processor(context: &Context) -> Result<()> {
@@ -465,36 +577,72 @@ pub fn add(
         base,
     } = source;
     let worktree = context.worktree();
-    enqueue(
+    let (stored, inserted) = place(
         context, worktree, branch, commit, base, releases, retry, solo,
-    )
+    )?;
+    start(context, &[&stored])?;
+    Ok((stored, inserted))
 }
 
-/// Queue an open PR of the GitHub origin: the entry, whether it is new, and
-/// the issues its body closes (`owner/repo#N`).
-pub fn add_pr(
+/// Queue open PRs of the GitHub origin: each entry and the issues its body
+/// closes (`owner/repo#N`). One that is not open queues none of them. The
+/// processor is started when all of them wait; one that already works may take
+/// some of them first.
+pub fn add_prs(
     context: &Context,
-    number: u64,
+    numbers: &[u64],
     releases: &str,
     retry: bool,
     solo: bool,
-) -> Result<(QueueEntry, bool, Vec<String>)> {
-    let admitted = github::admission(context, number)?;
-    let (entry, inserted) = enqueue(
-        context,
-        admitted.url,
-        admitted.branch,
-        admitted.commit,
-        admitted.base,
-        releases,
-        retry,
-        solo,
-    )?;
-    Ok((entry, inserted, admitted.closes))
+) -> Result<Vec<(QueueEntry, Vec<String>)>> {
+    let admitted = numbers
+        .iter()
+        .map(|number| {
+            github::admission(context, *number)
+                .map(|pr| (*number, pr))
+                .with_context(|| format!("PR {number}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut placed = Vec::new();
+    let mut failed = None;
+    for (number, pr) in admitted {
+        match place(
+            context, pr.url, pr.branch, pr.commit, pr.base, releases, retry, solo,
+        ) {
+            Ok((entry, _)) => placed.push((entry, pr.closes)),
+            Err(error) => {
+                let queued: Vec<&str> = placed
+                    .iter()
+                    .map(|(entry, _): &(QueueEntry, _)| entry.id.as_str())
+                    .collect();
+                failed = Some(error.context(if queued.is_empty() {
+                    format!("PR {number}")
+                } else {
+                    format!("PR {number}; already queued: {}", queued.join(", "))
+                }));
+                break;
+            }
+        }
+    }
+    // Those already placed are checked even when a later one could not be.
+    let entries: Vec<&QueueEntry> = placed.iter().map(|(entry, _)| entry).collect();
+    start(context, &entries)?;
+    failed.map_or(Ok(placed), Err)
+}
+
+/// Tell GitHub about the entries and see to it that somebody checks them.
+fn start(context: &Context, entries: &[&QueueEntry]) -> Result<()> {
+    for entry in entries {
+        publish_pr_status(context, entry);
+    }
+    if entries.iter().any(|entry| !entry.settled()) {
+        ensure_processor(context)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enqueue(
+fn place(
     context: &Context,
     worktree: String,
     branch: String,
@@ -552,10 +700,6 @@ fn enqueue(
             stored.id,
             stored.state
         );
-    }
-    publish_pr_status(context, &stored);
-    if !stored.settled() {
-        ensure_processor(context)?;
     }
     Ok((stored, inserted))
 }
@@ -702,6 +846,7 @@ pub fn work(context: &Context) -> Result<()> {
             .store
             .queue_move(&entry.id, &["checking"], state, &note)?;
     }
+    let mut hold = github::Hold::default();
     loop {
         let releasing = advance_releases(context)?;
         // Paused: no next batch. What was merged is still followed to its release.
@@ -709,7 +854,7 @@ pub fn work(context: &Context) -> Result<()> {
             Some(_) => Vec::new(),
             None => context.store.queue_in(&["queued"])?,
         };
-        let queued = red::may_go(context, &waiting)?;
+        let queued = red::may_go(context, &hold.may_go(waiting.clone()))?;
         let Some((base, batch)) = pick_batch(context, &queued) else {
             if !waiting.is_empty() {
                 red::wait();
@@ -721,6 +866,7 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
+        shadow_batch(context, &queued, &base, &batch);
         // The next batch goes with the Citrus its base pins, whoever started
         // this processor: a waiter on an older build (14.12: three times in
         // one night) or a processor that just landed a new pin.
@@ -730,7 +876,11 @@ pub fn work(context: &Context) -> Result<()> {
             return hand_over(&pin, &binary);
         }
         if base.starts_with(github::BASE_PREFIX) {
-            github::land_all(context, &batch);
+            // The PRs are not at fault: they wait for a processor that has gh.
+            crate::repo::gh().context("the queue processor leaves, its PRs stay queued")?;
+            let batch = hold.part(batch);
+            let landed = github::land_all(context, &batch);
+            hold.after(context, &batch, landed)?;
             continue;
         }
         if let Err(error) = land(context, &base, batch.clone(), true) {
@@ -859,6 +1009,43 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
             .collect();
         (batch.first()?.base.clone(), batch)
     })
+}
+
+/// Shadow of the kernel's batch rule: the entries it checks together, of the
+/// same base. It has no rule yet for what `known` names.
+fn shadow_batch(context: &Context, queued: &[QueueEntry], base: &str, batch: &[QueueEntry]) {
+    let same: Vec<&QueueEntry> = queued.iter().filter(|entry| entry.base == base).collect();
+    let ids: Vec<(String, i32)> = same
+        .iter()
+        .map(|entry| (entry.id.clone(), crate::lanes::MERGE_QUEUE))
+        .collect();
+    let Some(mut kernel) =
+        crate::shadow::guarded(|| crate::kernel::asks::batch(&ids, batch_size()))
+    else {
+        return;
+    };
+    let mut did: Vec<String> = batch.iter().map(|entry| entry.id.clone()).collect();
+    // One run checks them all: the order inside a batch is not a decision.
+    kernel.sort();
+    did.sort();
+    let known = if batch.iter().any(|entry| entry.solo) {
+        Some("alone")
+    } else if batch.iter().any(|entry| only_ci_config(context, entry)) {
+        Some("urgent")
+    } else if same.len() > batch_size() {
+        Some("product-order")
+    } else if same.iter().any(|entry| is_light(context, entry)) {
+        Some("weight-turn")
+    } else {
+        None
+    };
+    crate::shadow::record(
+        "batch",
+        &serde_json::json!(did),
+        &serde_json::json!(kernel),
+        known,
+        serde_json::json!({"base": base, "queued": queued.len(), "same_base": same.len()}),
+    );
 }
 
 fn light_seconds() -> i64 {
@@ -1016,6 +1203,8 @@ struct SavedBatch {
     entries: Vec<String>,
 }
 
+const RUN_KEY: &str = "queue-batch:";
+
 impl SavedBatch {
     fn new(tip: &str, head: String, entries: &[QueueEntry]) -> Self {
         Self {
@@ -1031,7 +1220,7 @@ impl SavedBatch {
     }
 
     fn run_key(&self) -> String {
-        format!("queue-batch:{}", self.id)
+        format!("{RUN_KEY}{}", self.id)
     }
 }
 
@@ -1543,7 +1732,97 @@ enum Meanwhile<'a> {
     Light(Box<side::Side<'a>>),
 }
 
-/// Check the current batch.
+#[derive(Clone, Copy, PartialEq)]
+enum Red {
+    No,
+    /// A check failed, and somebody's own run still waits for another one.
+    Held,
+    Stopped,
+}
+
+/// Whether a run with the targets `theirs` waits for a check of `run` that is not over. One
+/// that is over keeps its result when the rest is cancelled.
+fn waits_for(run: &str, own: &[RunTarget], theirs: &[RunTarget]) -> bool {
+    theirs.iter().any(|row| {
+        row.result == "joined"
+            && row.evidence_run.as_deref() == Some(run)
+            && own.iter().any(|mine| {
+                mine.target == row.target
+                    && matches!(mine.result.as_str(), "pending" | "running" | "joined")
+            })
+    })
+}
+
+#[test]
+fn only_a_check_that_is_not_over_is_waited_for() {
+    let row = |target: &str, result: &str, leader: Option<&str>| RunTarget {
+        target: target.into(),
+        result: result.into(),
+        reason: String::new(),
+        fingerprint: None,
+        evidence_run: leader.map(str::to_owned),
+        seconds: None,
+        exit: None,
+        first_error: None,
+    };
+    let own = [
+        row("order", "failed", None),
+        row("done", "passed", None),
+        row("slow", "pending", None),
+    ];
+    let joined = |target| {
+        [
+            row("theirs", "running", None),
+            row(target, "joined", Some("r-1")),
+        ]
+    };
+    assert!(waits_for("r-1", &own, &joined("slow")));
+    // It has its result, however long the agent's own checks still go on.
+    assert!(!waits_for("r-1", &own, &joined("done")));
+    assert!(!waits_for("r-2", &own, &joined("slow")));
+    assert!(!waits_for("r-1", &own, &[row("slow", "running", None)]));
+}
+
+/// Cancel the rest of `run` once a check of it failed. Not while somebody's own run waits
+/// for one of its checks: a cancelled one would be red there without having been checked.
+fn stop_at_red(context: &Context, run: &str) -> Result<Red> {
+    let own = context.store.targets(run)?;
+    let Some(first) = own.iter().find(|target| target.result == "failed") else {
+        return Ok(Red::No);
+    };
+    let current = context.store.run(run)?.context("batch run disappeared")?;
+    // Cancelled here already: the last look may have failed before the pool knew.
+    if current.state != "cancelled" {
+        if current.finished() {
+            return Ok(Red::Stopped);
+        }
+        for other in context.store.active()? {
+            // A red run beside this batch blames nobody: its entries wait for their turn.
+            let beside = other
+                .key
+                .as_deref()
+                .and_then(|key| key.strip_prefix(RUN_KEY))
+                .is_some_and(|batch| batch.starts_with(side::BATCH_PREFIX));
+            if !beside
+                && waits_for(run, &own, &context.store.targets(&other.id)?)
+                && !context.reconcile(other)?.finished()
+            {
+                return Ok(Red::Held);
+            }
+        }
+        log(&format!(
+            "run {run}: {} is red; cancelling the rest",
+            first.target
+        ));
+    }
+    context.cancel(&current)?;
+    Ok(Red::Stopped)
+}
+
+/// Check the current batch. Several entries are halved at the first red check: the others
+/// are cancelled, not waited for (25.12: a check of a second was red for 37 minutes while
+/// the rest of its batch waited for the pool, and the queue with them). A single entry is
+/// checked to the end: its author sees everything there is to mend.
 fn check(
     context: &Context,
     mut meanwhile: Meanwhile,
@@ -1577,9 +1856,17 @@ fn check(
         .started;
     let mut timed_out = false;
     let mut next_started = false;
+    let mut red = Red::No;
     loop {
         if child.try_wait()?.is_some() {
             break;
+        }
+        if red != Red::Stopped && !timed_out && entries.len() > 1 {
+            red = stop_at_red(context, &run).unwrap_or_else(|error| {
+                // Asked again at the next look.
+                log(&format!("run {run}: {error:#}"));
+                red
+            });
         }
         if !timed_out && let Some(limit) = deadline {
             let current = context.store.run(&run)?.context("batch run disappeared")?;
@@ -1594,7 +1881,7 @@ fn check(
                 timed_out = true;
             }
         }
-        if !prebuild_started && !timed_out {
+        if !prebuild_started && !timed_out && red == Red::No {
             match prebuild_poll(context, tree, checking_since, &batch.head, units) {
                 Ok(started) => prebuild_started = started,
                 Err(error) => {
@@ -1606,6 +1893,7 @@ fn check(
         if let Meanwhile::Next(base) = meanwhile
             && !next_started
             && !timed_out
+            && red == Red::No
             && paused(context).is_none()
         {
             next_started = match check_next(context, base, &batch.head, tree) {
@@ -1640,6 +1928,7 @@ fn check(
         });
     }
     let state = match (value["run"]["state"].as_str(), code) {
+        _ if red != Red::No => "failed".to_owned(),
         (Some(state), _) => state.to_owned(),
         (None, _) => "error".to_owned(),
     };

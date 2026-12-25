@@ -86,6 +86,9 @@ pub fn owner_live(kernel: &Kernel, owner: Option<&str>) -> bool {
 
 /// Why a resource goes now, if it does.
 pub fn reclaim(kernel: &Kernel, resource: &Resource, now: Ms) -> Option<String> {
+    if resource.unsaved {
+        return None;
+    }
     if resource.ttl > 0 && now - resource.used > resource.ttl {
         return Some("past its lifetime".into());
     }
@@ -313,6 +316,11 @@ pub fn reserves(task: &Task, blocker: &Blocker, now: Ms) -> bool {
             || !blocker.lane_full && now - task.enqueued >= MAC_OLDER_WAIT)
 }
 
+/// A waiter the free cores of a machine do not hold has its room kept
+/// there after this long: what comes later starts only beside it. Until then
+/// small commands take the room one by one, and a large one could wait forever.
+pub const ROOM_WAIT: Ms = 30 * MINUTE;
+
 /// What runs where now.
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
@@ -326,6 +334,11 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Keep the room `task` waits for on `machine` from those after it.
+    pub fn keep_room(&mut self, machine: &str, task: &Task) {
+        *self.cores.entry(machine.to_owned()).or_default() += task.work.cores;
+    }
+
     pub fn of(kernel: &Kernel) -> Usage {
         let mut usage = Usage::default();
         for task in kernel.tasks.values() {
@@ -393,6 +406,8 @@ pub struct Blocker {
     pub lane_full: bool,
     /// On its own host only the Mac lock is in the way.
     pub host_lock: bool,
+    /// The machine whose free cores do not hold the command.
+    pub short_of_room: Option<String>,
     pub machines: Vec<String>,
 }
 
@@ -618,6 +633,7 @@ pub fn fit(
             reserve: false,
             lane_full: false,
             host_lock: false,
+            short_of_room: None,
             machines: Vec::new(),
         });
     }
@@ -633,6 +649,7 @@ pub fn fit(
             reserve: false,
             lane_full: false,
             host_lock: false,
+            short_of_room: None,
             machines: Vec::new(),
         });
     }
@@ -640,6 +657,7 @@ pub fn fit(
     let mut reasons: Vec<(String, String)> = Vec::new();
     let mut busy = Vec::new();
     let mut lane_full = true;
+    let mut short_of_room = None;
     for machine in machines {
         let name = &machine.name;
         let refuse = machine_refuses(config, machine, work).map(|why| (why, false));
@@ -663,6 +681,7 @@ pub fn fit(
             lane_full = false;
             let cores = usage.cores.get(name).copied().unwrap_or(0);
             if counts_cores(&lane, work, name) && cores + work.cores > machine.cpus.max(1) {
+                short_of_room.get_or_insert_with(|| name.clone());
                 return Some((
                     format!("CPU: {} of {} cores taken on {name}", cores, machine.cpus),
                     true,
@@ -724,6 +743,7 @@ pub fn fit(
         reserve: mac_lock && !busy.is_empty(),
         lane_full,
         host_lock,
+        short_of_room,
         machines: busy,
     })
 }

@@ -181,12 +181,15 @@ pub fn unservable<'a>(checks: &'a [(String, Vec<String>)], agents: &[AgentLabels
         .collect()
 }
 
-/// SQL `LIKE` (`%`, `_`), as the claim query applies `--decline`.
+/// SQL `LIKE` (`%`, `_`, `\` before a literal one), as the claim query applies `--decline`.
 pub fn like_match(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     while j < t.len() {
-        if i < p.len() && (p[i] == '_' || p[i] == t[j]) {
+        if i + 1 < p.len() && p[i] == '\\' && p[i + 1] == t[j] {
+            i += 2;
+            j += 1;
+        } else if i < p.len() && p[i] != '\\' && (p[i] == '_' || p[i] == t[j]) {
             i += 1;
             j += 1;
         } else if i < p.len() && p[i] == '%' {
@@ -1913,6 +1916,22 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
                 {
                     eprintln!("citrus agent {name}: host cache maintenance: {error:#}");
                 }
+                match crate::evidence::daily(&|| stop.load(Ordering::SeqCst)) {
+                    Ok(pass) => {
+                        for line in pass.failed {
+                            eprintln!("citrus agent {name}: old evidence of {line}");
+                        }
+                        for one in pass.done {
+                            eprintln!(
+                                "citrus agent {name}: {} old proofs of {} moved to {}",
+                                one.rows,
+                                one.schema,
+                                one.file.display()
+                            );
+                        }
+                    }
+                    Err(error) => eprintln!("citrus agent {name}: old evidence: {error:#}"),
+                }
                 if freed > (1 << 30) {
                     eprintln!("citrus agent {name}: caches trimmed by {} GiB", freed >> 30);
                 }
@@ -1920,6 +1939,21 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             }
         })
     };
+    // Nobody waits for this thread: a `ps` that hangs must not hold the agent's
+    // end, and it has nothing to lose.
+    {
+        let (stop, name) = (stop.clone(), machine.name.clone());
+        std::thread::spawn(move || {
+            let mut watch = crate::compile_cache::Watch::default();
+            while !stop.load(Ordering::SeqCst) {
+                watch.check(&name);
+                let deadline = Instant::now() + crate::compile_cache::LOOK_EVERY;
+                while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+    }
     let heartbeat = {
         let (url, name) = (url.clone(), machine.name.clone());
         let (stop, draining, running) = (stop.clone(), draining.clone(), running.clone());
@@ -1990,6 +2024,9 @@ fn serve(
     let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Each batch: its thread, its name, whether it is the agent's own lock turn.
     let mut workers: Vec<(std::thread::JoinHandle<()>, String, bool)> = Vec::new();
+    // The checks of each batch that runs.
+    let mut running_checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut held_for_space = SpaceQueue::default();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
@@ -2021,6 +2058,7 @@ fn serve(
         classes: None,
         quick: false,
     };
+    let handoff_decline = handoff_filter.decline.clone();
     let mut normal_filter = ClaimFilter {
         decline: machine.decline.clone(),
         ..ClaimFilter::default()
@@ -2070,6 +2108,7 @@ fn serve(
     let mut batches = 0usize;
     let result = loop {
         workers.retain(|(worker, _, _)| !worker.is_finished());
+        running_checks.retain(|batch, _| workers.iter().any(|(_, name, _)| name == batch));
         running.store(
             machine.slots - free.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -2093,7 +2132,15 @@ fn serve(
                 .iter()
                 .any(|(_, name, _)| Some(name) == batch.as_ref())
         };
+        let no_tree = NO_TREE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let got_no_tree = |batch: &Option<String>| {
+            batch.is_some() && no_tree.as_ref().map(|(_, name)| name) == batch.as_ref()
+        };
         if handoff.running && !alive_batch(&handoff_batch) {
+            handoff.ended(got_no_tree(&handoff_batch), Instant::now());
             handoff.running = false;
             handoff_batch = None;
             handoff.released = Some(Instant::now());
@@ -2103,6 +2150,7 @@ fn serve(
             );
         }
         if mac_turn.running && !alive_batch(&mac_turn_batch) {
+            mac_turn.ended(got_no_tree(&mac_turn_batch), Instant::now());
             mac_turn.running = false;
             mac_turn_batch = None;
             mac_turn.released = Some(Instant::now());
@@ -2226,6 +2274,23 @@ fn serve(
         lock_work_filter.defer_macos = delivery_backlog;
         docker_turn_filter.defer_macos = delivery_backlog;
         let free_now = free.load(Ordering::SeqCst);
+        // Checks that would write the disk under the floor are left in the queue, as if
+        // declined; the others go on.
+        let beside: Vec<String> = running_checks.values().flatten().cloned().collect();
+        let room = if short.is_none() {
+            Room::look(client, machine, &beside, &mut held_for_space)?
+        } else {
+            Room::default()
+        };
+        for (filter, base) in [
+            (&mut handoff_filter, &handoff_decline),
+            (&mut lock_work_filter, &handoff_decline),
+            (&mut normal_filter, &machine.decline),
+            (&mut docker_turn_filter, &machine.decline),
+        ] {
+            filter.decline = base.iter().cloned().chain(room.names()).collect();
+        }
+        let relief_decline = normal_filter.decline.clone();
         // The Docker executor builds its image outside the interactive shims.
         // Reserve before claiming and keep the descriptor through the batch.
         let mut mac_guard = if mac && free_now > 0 && turn_file.is_none() && short.is_none() {
@@ -2296,6 +2361,7 @@ fn serve(
             allowed: allowed.load(Ordering::SeqCst),
             disk_short: short.clone(),
             heavy_disk_waiting: mac && crate::lanes::heavy_disk_waiting(),
+            own_disk_waiting: mac && crate::lanes::own_disk_waiting(),
             disk_free_gib: crate::disk::free_bytes(&machine.cache).map(|bytes| bytes >> 30),
             release_waiting,
             memory: memory.as_ref().map(crate::sched::Memory::of),
@@ -2324,7 +2390,51 @@ fn serve(
             exclusive_holder,
             overload_relief: long_overload && !alive_batch(&relief_batch),
         };
-        let turn = crate::sched::agent_turn(&view);
+        let mut turn = crate::sched::agent_turn(&view);
+        if room.one_at_a_time {
+            turn.limit = turn.limit.min(1);
+        }
+        // Two builds side by side on a nearly full disk fill it, and the cap then removes
+        // what the next one needs (25.12: 42 GiB removed and written again in a night).
+        // A lock that came through is used all the same, or it would be asked for again and
+        // again; its work then waits for the first tree like any other. So none is asked for
+        // while something runs.
+        let space = tree_space(&machine.cache);
+        let own_turn = !lease.is_empty() || turn_file.is_some();
+        let one_tree = !another_tree(space, 0);
+        let now = Instant::now();
+        let taken =
+            !running_checks.is_empty() || no_tree_lately(no_tree.as_ref().map(|(at, _)| *at), now);
+        if one_tree && taken {
+            turn.queue_lock = false;
+            turn.queue_mac_turn = false;
+        }
+        // Work that had its lock and got no tree goes before the next ordinary check: that
+        // one would be in the tree again when the lock comes.
+        let owed = handoff.owed(turn.queue_lock, now) || mac_turn.owed(turn.queue_mac_turn, now);
+        if one_tree && (taken || owed) && turn.limit > 0 && !own_turn {
+            turn.relief = None;
+            let beside = if another_tree(space, crate::lanes::RELEASE) {
+                turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
+                "only releases beside it"
+            } else {
+                turn.limit = 0;
+                "nothing beside it"
+            };
+            turn.status = format!(
+                "little free space: one build at a time until {} GiB, {beside}; {}",
+                crate::sched::TWO_TREES_GIB,
+                turn.status
+            );
+        }
+        if room.drain && !own_turn {
+            turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
+        }
+        if let Some(why) = room.status {
+            turn.status = [why, turn.status].join("; ");
+            turn.status
+                .truncate(turn.status.trim_end_matches("; ").len());
+        }
         if turn.cancel_turns {
             handoff.cancel_pending();
             mac_turn.cancel_pending();
@@ -2435,7 +2545,7 @@ fn serve(
         let claimed = match (claimed, turn.relief) {
             (None, Some(classes)) if lease.is_empty() && turn_file.is_none() => {
                 let filter = ClaimFilter {
-                    decline: machine.decline.clone(),
+                    decline: relief_decline,
                     classes: Some(classes),
                     ..ClaimFilter::default()
                 };
@@ -2452,8 +2562,19 @@ fn serve(
             }
             (claimed, _) => claimed,
         };
+        let budgeted = host.is_some();
         drop(host);
         drop(pool_claim);
+        if let Some((run, checks, _)) = &claimed
+            && !run.quick
+            && !relieved
+            && let Err(error) = shadow_claim(client, machine, filter, run, checks, budgeted)
+        {
+            eprintln!(
+                "citrus agent {}: no shadow of a claim: {error:#}",
+                machine.name
+            );
+        }
         if let Some((run, checks, reservation)) = claimed {
             if !run.heavy_lease {
                 mac_guard = None;
@@ -2497,6 +2618,10 @@ fn serve(
             let (url, machine) = (url.to_owned(), machine.clone());
             let (free, fatal) = (free.clone(), fatal.clone());
             let name = batch.clone();
+            // The quick place reads files and builds nothing.
+            if !run.quick {
+                running_checks.insert(batch.clone(), checks.clone());
+            }
             workers.push((
                 std::thread::spawn(move || {
                     let result = work(&url, &machine, &run, &checks, &batch, &free, reservation);
@@ -2590,9 +2715,9 @@ pub(crate) fn tell_keeper(name: &str, text: &str) {
     };
     let program = Path::new(&home).join(".config/citrus").join(name);
     if program.is_file()
-        && let Err(error) = crate::budget::run_command(
+        && let Err(error) = crate::budget::tell(
             &[program.to_string_lossy().into_owned()],
-            Some(text),
+            text,
             Duration::from_secs(60),
         )
     {
@@ -2646,6 +2771,12 @@ fn work(
             && (error.downcast_ref::<Stopped>().is_some()
                 || error.downcast_ref::<crate::slots::NoSlot>().is_some())
         {
+            if !run.quick && error.is::<crate::slots::NoSlot>() {
+                *NO_TREE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((Instant::now(), batch.to_owned()));
+            }
             // Another agent takes them; nothing ran to completion here.
             client.execute(
                 "update citrus.jobs set state = 'queued', agent = null, claimed = null
@@ -2769,9 +2900,26 @@ struct LockHandoff {
     pending: Option<(PathBuf, mpsc::Receiver<std::io::Result<std::fs::File>>)>,
     running: bool,
     released: Option<Instant>,
+    /// Since when its work has had the lock and no tree to build in.
+    no_tree: Option<Instant>,
 }
 
 impl LockHandoff {
+    /// The batch that had the lock is over.
+    fn ended(&mut self, got_no_tree: bool, now: Instant) {
+        let earlier = self.no_tree.filter(|since| now - *since < HELD_FOR_SPACE);
+        self.no_tree = got_no_tree.then(|| earlier.unwrap_or(now));
+    }
+
+    /// Whether the tree is kept for its work while the lock is on its way: for so long at
+    /// most, as whoever holds the lock may not need the tree at all.
+    fn owed(&self, asks_now: bool, now: Instant) -> bool {
+        (asks_now || self.pending.is_some())
+            && self
+                .no_tree
+                .is_some_and(|since| now.saturating_duration_since(since) < HELD_FOR_SPACE)
+    }
+
     fn enqueue(&mut self, path: &Path) -> Result<()> {
         let (send, receive) = mpsc::channel();
         let file = std::fs::File::open(path)?;
@@ -2915,6 +3063,7 @@ const JOB_CLASS: &str = "case when r.image is not null or 'docker'=any(j.require
 const CLAIM_FITS: &str = "((case when r.image is null then j.requires <@ $1::text[]
     else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)
     and not exists (select 1 from citrus.holds h where h.until > now()
+        and not ('borrowed' = any($1::text[]))
         and j.check_name like any(h.checks) and r.priority < 50
         and not (r.id like any(h.keep) or r.ref_name like any(h.keep))
         and (select count(*) from citrus.jobs b join citrus.agents a on a.name = b.agent
@@ -3217,6 +3366,107 @@ fn claim_budgeted(
     Ok(Some((run, checks, Some(reservation))))
 }
 
+/// Shadow of the kernel's claim rule: which run it takes a check of, among what
+/// was queued with the claimed ones. The facts (labels, holds, admission) are
+/// read by the claim's own condition; the order and the machine's state are the
+/// kernel's.
+fn shadow_claim(
+    client: &mut Client,
+    machine: &Machine,
+    filter: &ClaimFilter,
+    run: &RunRow,
+    checks: &[String],
+    budgeted: bool,
+) -> Result<()> {
+    let rows = client.query(
+        &format!(
+            "select j.run, j.check_name, ({JOB_CLASS}), r.priority,
+                    (extract(epoch from now() - r.created) * 1000)::bigint,
+                    {CLAIM_FITS} or j.run = $5,
+                    r.build_locks && $6::text[], 'macos' = any(j.requires)
+             from citrus.jobs j join citrus.runs r on r.id = j.run
+             where r.state = 'open' and (j.state = 'queued' or (j.run = $5 and j.check_name = any($7)))
+             order by r.created limit 500"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &(machine.docker && !run.low_priority),
+            &(machine.native || !machine.docker),
+            &run.id,
+            &filter.build_locks,
+            &checks,
+        ],
+    )?;
+    let queued: Vec<crate::kernel::asks::QueuedCheck> = rows
+        .iter()
+        .map(|row| {
+            let (check, class): (String, String) = (row.get(1), row.get(2));
+            let (priority, waited): (i32, i64) = (row.get(3), row.get(4));
+            let (fits, locked, macos): (bool, Option<bool>, bool) =
+                (row.get(5), row.get(6), row.get(7));
+            let declined = filter
+                .decline
+                .iter()
+                .any(|pattern| like_match(pattern, &check));
+            let blocked = if !fits {
+                Some("labels or a hold")
+            } else if declined {
+                Some("no admission")
+            } else if locked == Some(true) {
+                Some("its build lock is taken")
+            } else if filter.defer_macos && macos && priority < 10 {
+                Some("macOS work is deferred")
+            } else if waited < i64::from(filter.min_age) * 1000 {
+                Some("left to another machine first")
+            } else if filter
+                .classes
+                .as_ref()
+                .is_some_and(|classes| !classes.contains(&class.as_str()))
+            {
+                Some("another class has the turn")
+            } else {
+                None
+            };
+            crate::kernel::asks::QueuedCheck {
+                run: row.get(0),
+                check,
+                class,
+                priority,
+                waited,
+                blocked: blocked.map(str::to_owned),
+            }
+        })
+        .collect();
+    let here = crate::kernel::asks::bare_machine(&machine.name);
+    let Some(kernel) = crate::shadow::guarded(|| crate::kernel::asks::claim(&here, &queued)) else {
+        return Ok(());
+    };
+    let ahead: Vec<_> = queued
+        .iter()
+        .filter(|check| Some(&check.run) == kernel.as_ref() || check.run == run.id)
+        .take(12)
+        .map(|check| {
+            serde_json::json!({
+                "run": check.run, "check": check.check, "class": check.class,
+                "priority": check.priority, "waited_s": check.waited / 1000,
+                "blocked": check.blocked,
+            })
+        })
+        .collect();
+    crate::shadow::record(
+        "claim",
+        &serde_json::json!(run.id),
+        &serde_json::json!(kernel),
+        None,
+        serde_json::json!({
+            "machine": machine.name, "budgeted": budgeted,
+            "queued": queued.len(), "checks": ahead,
+        }),
+    );
+    Ok(())
+}
+
 fn emit(client: &mut Client, run: &str, agent: &str, lines: &[String]) -> Result<()> {
     if lines.is_empty() {
         return Ok(());
@@ -3396,7 +3646,14 @@ pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
     let url = repo.git(&["remote", "get-url", &remote])?;
     let cache = cache_root();
     let key = short_hash(&url);
-    let slot = crate::slots::claim(&cache.join("slots").join(&key), slots, "local-ios")?;
+    let slots = if another_tree(tree_space(&cache), crate::lanes::inherited_priority()) {
+        slots
+    } else {
+        1
+    };
+    let in_lane = std::env::var_os("CITRUS_LANE").is_some_and(|lanes| !lanes.is_empty());
+    let trees = cache.join("slots").join(&key);
+    let slot = crate::slots::claim_by_hand(&trees, slots, "local-ios", in_lane)?;
     slot.name_holder("local-ios");
     let mirror = cache.join("repos").join(format!("{key}.git"));
     std::fs::create_dir_all(&mirror)?;
@@ -4470,7 +4727,7 @@ fn execute(
         } else {
             trees
         }),
-        if run.quick {
+        if run.quick || !another_tree(tree_space(&machine.cache), run.priority) {
             1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
             machine.slots.min(2)
@@ -5090,6 +5347,18 @@ fn execute(
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
     }
+    // Also of a check stopped halfway: want of space is what stops one. A batch of several
+    // does not tell which of them wrote it.
+    if !in_container
+        && let [check] = checks
+        && resource_started.elapsed() >= Duration::from_secs(60)
+    {
+        let since = std::time::SystemTime::now() - resource_started.elapsed();
+        let bytes = crate::growth::written(&slot.cache("cargo-target"), since);
+        if let Err(error) = crate::growth::record(&machine.cache, check, bytes) {
+            eprintln!("citrus agent {}: growth of {check}: {error}", machine.name);
+        }
+    }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
         return Err(Stopped.into());
@@ -5289,6 +5558,359 @@ fn disk_floor_gib() -> f64 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(10.0)
+}
+
+/// Free space that must be left once a check has written what it usually writes.
+fn growth_floor_gib() -> f64 {
+    std::env::var("CITRUS_AGENT_GROWTH_FLOOR_GIB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(disk_floor_gib)
+}
+
+/// Whether a build of `priority` may use another tree than the first. Two do not both keep
+/// their build cache on a nearly full Mac (`cache-caps.py`), so below 28 GiB only a release
+/// may, and below 20 nothing (lead 25.12). Everything else waits for the first tree.
+fn another_tree(free_gib: Option<u64>, priority: i32) -> bool {
+    free_gib.is_none_or(|free| {
+        free >= crate::sched::TWO_TREES_GIB
+            || free >= crate::sched::TRIM_BELOW_GIB && crate::lanes::is_release(priority)
+    })
+}
+
+/// When a batch of this agent last gave up waiting for a tree: something else builds there.
+static NO_TREE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// For a minute after that an agent short of space takes only releases: the next check
+/// would take a lock or memory from what builds in the tree, and wait like the last one.
+fn no_tree_lately(at: Option<Instant>, now: Instant) -> bool {
+    cfg!(target_os = "macos")
+        && at.is_some_and(|at| now.saturating_duration_since(at) < crate::slots::TREE_WAIT)
+}
+
+/// Free space where the number of trees depends on it.
+fn tree_space(cache: &Path) -> Option<u64> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    crate::disk::free_bytes(cache).map(|free| free >> 30)
+}
+
+/// A check held for space this long goes alone, as before there were estimates: the caps
+/// and other cleaners had their time, and the disk may never get the room it asks for.
+const HELD_FOR_SPACE: Duration = Duration::from_secs(20 * 60);
+/// With nothing beside it the check starts at once, unless something other than space holds
+/// it (a busy Xcode lock): then the others go on, and its clock begins anew.
+const ALONE_WAITS: Duration = Duration::from_secs(90);
+
+/// Who waits for space and whose turn it is.
+#[derive(Default)]
+struct SpaceQueue {
+    /// Since when each queued check is short of space without a break.
+    held: BTreeMap<String, Instant>,
+    /// The check that goes alone, and since when nothing runs beside it.
+    next: Option<(String, Option<Instant>)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum SpaceTurn {
+    None,
+    /// Only releases start until nothing runs.
+    Drain(String),
+    /// Of the ordinary checks only this one starts.
+    Alone(String),
+}
+
+impl SpaceQueue {
+    /// `short`: the checks in the queue that do not fit now; `queued`: is it in the queue.
+    fn turn(
+        &mut self,
+        short: &[String],
+        queued: impl Fn(&str) -> bool,
+        idle: bool,
+        now: Instant,
+    ) -> SpaceTurn {
+        self.held.retain(|check, _| short.contains(check));
+        for check in short {
+            self.held.entry(check.clone()).or_insert(now);
+        }
+        if self.next.as_ref().is_some_and(|(check, _)| !queued(check)) {
+            self.next = None;
+        }
+        if self.next.is_none() {
+            self.next = self
+                .held
+                .iter()
+                .min_by_key(|(_, since)| **since)
+                .filter(|(_, since)| now.duration_since(**since) >= HELD_FOR_SPACE)
+                .map(|(check, _)| (check.clone(), None));
+        }
+        let Some((check, alone)) = &mut self.next else {
+            return SpaceTurn::None;
+        };
+        if !idle {
+            *alone = None;
+            return SpaceTurn::Drain(check.clone());
+        }
+        if now.duration_since(*alone.get_or_insert(now)) < ALONE_WAITS {
+            return SpaceTurn::Alone(check.clone());
+        }
+        self.held.remove(check);
+        self.next = None;
+        SpaceTurn::None
+    }
+}
+
+/// What the free space leaves for new checks, by what they usually write (`growth`).
+#[derive(Default)]
+struct Room {
+    /// Check -> free space it waits for (GiB).
+    waiting: BTreeMap<String, f64>,
+    /// Two of the checks that fit one by one would not fit together.
+    one_at_a_time: bool,
+    /// A check held too long is next: only releases start until nothing runs.
+    drain: bool,
+    /// Why, while such a check is in the queue.
+    status: Option<String>,
+}
+
+impl Room {
+    fn of(growth: &crate::growth::Growth, free: f64, floor: f64, running: &[String]) -> Room {
+        let waiting = crate::growth::too_big(growth, free, floor, running);
+        let size = |check: &str| crate::growth::largest(growth, check);
+        let first = growth
+            .keys()
+            .filter(|check| !waiting.contains_key(*check))
+            .max_by(|a, b| size(a).total_cmp(&size(b)));
+        let one_at_a_time = first.is_some_and(|first| {
+            let mut both = running.to_vec();
+            both.push(first.clone());
+            crate::growth::too_big(growth, free, floor, &both)
+                .keys()
+                .any(|check| check != first && !waiting.contains_key(check))
+        });
+        Room {
+            waiting,
+            one_at_a_time,
+            drain: false,
+            status: None,
+        }
+    }
+
+    fn look(
+        client: &mut Client,
+        machine: &Machine,
+        running: &[String],
+        space: &mut SpaceQueue,
+    ) -> Result<Room> {
+        let Some(free) = crate::disk::free_bytes(&machine.cache) else {
+            return Ok(Room::default());
+        };
+        let free = free as f64 / (1u64 << 30) as f64;
+        let growth = crate::growth::load(&machine.cache);
+        let mut room = Room::of(&growth, free, growth_floor_gib(), running);
+        let mut checks: Vec<String> = room.waiting.keys().cloned().collect();
+        checks.extend(space.next.iter().map(|(check, _)| check.clone()));
+        let queued = if checks.is_empty() {
+            Vec::new()
+        } else {
+            queued_here(client, machine, &checks)?
+        };
+        let short: Vec<String> = queued
+            .iter()
+            .filter(|check| room.waiting.contains_key(*check))
+            .cloned()
+            .collect();
+        let is_queued = |check: &str| queued.iter().any(|one| one == check);
+        let turn = space.turn(&short, is_queued, running.is_empty(), Instant::now());
+        match &turn {
+            SpaceTurn::None => {}
+            SpaceTurn::Drain(_) => room.drain = true,
+            SpaceTurn::Alone(check) => {
+                room.waiting = others_queued(client, machine, check)?
+                    .into_iter()
+                    .map(|other| (other, 0.0))
+                    .collect();
+                room.one_at_a_time = true;
+            }
+        }
+        if let SpaceTurn::Drain(check) | SpaceTurn::Alone(check) = turn {
+            room.status = Some(format!(
+                "{check} waited {} min for space and goes alone next ({free:.0} GiB free)",
+                HELD_FOR_SPACE.as_secs() / 60
+            ));
+        } else if !short.is_empty() {
+            let told: Vec<String> = short
+                .iter()
+                .map(|check| format!("{check} needs {:.1}", room.waiting[check]))
+                .collect();
+            room.status = Some(format!(
+                "{free:.0} GiB free, not enough for what these checks write: {}",
+                told.join(", ")
+            ));
+        }
+        Ok(room)
+    }
+
+    /// Names for a filter's `decline` (`LIKE` patterns).
+    fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.waiting.keys().map(|check| {
+            check
+                .replace('\\', "\\\\")
+                .replace('_', "\\_")
+                .replace('%', "\\%")
+        })
+    }
+}
+
+/// Which of `checks` wait in the queue for a machine like this one.
+fn queued_here(client: &mut Client, machine: &Machine, checks: &[String]) -> Result<Vec<String>> {
+    let rows = client.query(
+        &format!(
+            "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+               and j.check_name = any($5) order by 1"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &machine.docker,
+            &(machine.native || !machine.docker),
+            &checks,
+        ],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Every other check in the queue, but no name a release waits for as well.
+fn others_queued(client: &mut Client, machine: &Machine, check: &str) -> Result<Vec<String>> {
+    let rows = client.query(
+        &format!(
+            "select j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+               and j.check_name <> $5
+             group by 1 having max(r.priority) < $6"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &machine.docker,
+            &(machine.native || !machine.docker),
+            &check,
+            &crate::lanes::RELEASE,
+        ],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+#[test]
+fn two_builds_share_the_free_space() {
+    let growth = crate::growth::known(&[("backend.db", &[4096]), ("userbot.db", &[2048])]);
+    let room = |free, running: &[&str]| {
+        let running: Vec<String> = running.iter().map(|check| (*check).to_owned()).collect();
+        let room = Room::of(&growth, free, 14.0, &running);
+        (
+            room.names().collect::<Vec<_>>().join(" "),
+            room.one_at_a_time,
+        )
+    };
+    // One of the two fits: no pair to split.
+    assert_eq!(room(17.0, &[]), ("backend.db".into(), false));
+    // Either fits, both do not.
+    assert_eq!(room(19.0, &[]), (String::new(), true));
+    let beside = room(19.0, &["backend.db"]);
+    assert_eq!(beside.0, "backend.db userbot.db");
+    assert_eq!(room(30.0, &[]), (String::new(), false));
+    // The only big check known is no pair with itself.
+    let one = crate::growth::known(&[("backend.db", &[4096])]);
+    assert!(!Room::of(&one, 21.0, 14.0, &[]).one_at_a_time);
+    // A name is matched as it is.
+    let odd = crate::growth::known(&[("a_b", &[4096])]);
+    let names: Vec<String> = Room::of(&odd, 1.0, 14.0, &[]).names().collect();
+    assert!(like_match(&names[0], "a_b") && !like_match(&names[0], "a-b"));
+}
+
+#[test]
+fn a_check_held_for_space_is_not_held_for_ever() {
+    let start = Instant::now();
+    let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+    let db = || "backend.db".to_owned();
+    let short = [db()];
+    let yes = |_: &str| true;
+    let mut space = SpaceQueue::default();
+    assert_eq!(space.turn(&short, yes, false, at(0)), SpaceTurn::None);
+    // It fitted for a moment: the clock begins anew, nobody is held back for it.
+    assert_eq!(space.turn(&[], yes, false, at(10)), SpaceTurn::None);
+    assert_eq!(space.turn(&short, yes, false, at(11)), SpaceTurn::None);
+    assert_eq!(space.turn(&short, yes, true, at(30)), SpaceTurn::None);
+    // However long the running one takes, the turn stays, and then it is this check's.
+    assert_eq!(
+        space.turn(&short, yes, false, at(31)),
+        SpaceTurn::Drain(db())
+    );
+    assert_eq!(space.turn(&[], yes, false, at(80)), SpaceTurn::Drain(db()));
+    assert_eq!(space.turn(&[], yes, true, at(81)), SpaceTurn::Alone(db()));
+    // Taken: the others go on.
+    assert_eq!(space.turn(&[], |_| false, false, at(82)), SpaceTurn::None);
+}
+
+#[test]
+fn a_check_something_else_holds_gives_its_turn_back() {
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let short = ["build-ios".to_owned()];
+    let mut space = SpaceQueue::default();
+    let mut turn = |seconds| space.turn(&short, |_| true, true, at(seconds));
+    assert_eq!(turn(0), SpaceTurn::None);
+    assert_eq!(turn(1200), SpaceTurn::Alone("build-ios".into()));
+    assert_eq!(turn(1290), SpaceTurn::None);
+    assert_eq!(turn(1300), SpaceTurn::None);
+    assert_eq!(turn(2400), SpaceTurn::None);
+    assert_eq!(turn(2500), SpaceTurn::Alone("build-ios".into()));
+}
+
+#[test]
+fn a_second_tree_needs_room_to_fill_it() {
+    use crate::lanes::{MERGE_QUEUE, RELEASE};
+    assert!(!another_tree(Some(27), 0));
+    assert!(!another_tree(Some(27), MERGE_QUEUE));
+    assert!(another_tree(Some(27), RELEASE));
+    assert!(another_tree(Some(20), RELEASE));
+    // The release gates of older requesters.
+    assert!(another_tree(Some(27), 20));
+    assert!(!another_tree(Some(19), RELEASE));
+    assert!(another_tree(Some(28), 0));
+    assert!(another_tree(None, 0));
+}
+
+/// Ordinary checks took the tree each time the lock was on its way.
+#[test]
+fn work_that_had_its_lock_and_no_tree_goes_before_ordinary_checks() {
+    let start = Instant::now();
+    let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+    let mut turn = LockHandoff::default();
+    assert!(!turn.owed(true, start));
+    turn.ended(true, start);
+    // Nothing is kept until the lock is asked for.
+    assert!(!turn.owed(false, at(1)));
+    assert!(turn.owed(true, at(1)));
+    // A second miss does not prolong it; after that others go, and a later miss counts anew.
+    turn.ended(true, at(10));
+    assert!(turn.owed(true, at(19)));
+    assert!(!turn.owed(true, at(20)));
+    turn.ended(true, at(30));
+    assert!(turn.owed(true, at(49)));
+    turn.ended(false, at(49));
+    assert!(!turn.owed(true, at(49)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_batch_without_a_tree_is_not_followed_by_the_next_at_once() {
+    let at = Instant::now();
+    assert!(!no_tree_lately(None, at));
+    assert!(no_tree_lately(Some(at), at + Duration::from_secs(59)));
+    assert!(!no_tree_lately(Some(at), at + Duration::from_secs(60)));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.

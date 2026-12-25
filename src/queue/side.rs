@@ -18,7 +18,7 @@ use super::{SavedBatch, clear_batch, dir, git_in, log, read_batch, start_check_a
 use crate::{exec::Context, state::QueueEntry};
 
 /// The second checkout: made once, then moved from batch to batch.
-const TREE: &str = "queue-pr-side";
+pub(super) const TREE: &str = "queue-pr-side";
 /// Names a batch checked beside another one: `last_batch` does not take it for a turn.
 pub(super) const BATCH_PREFIX: &str = "s-";
 /// How often a free side looks for waiting entries.

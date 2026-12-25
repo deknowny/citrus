@@ -14,6 +14,7 @@ mod browser;
 mod budget;
 mod cas;
 mod combine;
+mod compile_cache;
 mod config;
 mod depinfo;
 mod deploy;
@@ -21,8 +22,11 @@ mod devices;
 mod disk;
 mod dockerfile;
 mod doctor;
+mod evidence;
 mod exec;
 mod governor;
+mod growth;
+mod history_weight;
 mod hygiene;
 mod integrate;
 mod ios_actions;
@@ -52,6 +56,7 @@ mod resources;
 mod sched;
 #[cfg(test)]
 mod sched_matrix;
+mod shadow;
 mod slots;
 mod state;
 mod swiftbuild;
@@ -65,7 +70,7 @@ mod worktrees;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -380,6 +385,11 @@ enum Command {
         /// Also remove the whole target of other worktrees idle for this many days.
         #[arg(long, value_name = "DAYS")]
         remove_idle: Option<u64>,
+    },
+    /// The proofs of passed checks: archive the old ones, put an archive back.
+    Evidence {
+        #[command(subcommand)]
+        action: EvidenceAction,
     },
     /// How Citrus has been used: runs, reuse, time saved.
     Stats {
@@ -782,10 +792,15 @@ struct DeviceLease {
 
 #[derive(Subcommand, Debug)]
 enum BrowserAction {
-    /// Wait for the browser lane, open one Safari window and hold it (run it in
-    /// the background); prints `ready browser window <id>`; ends at --minutes,
-    /// `citrus browser release`, or when the agent session is gone.
+    /// Wait for the browser's lane, open one Safari window (or a tab of the
+    /// signed-in Chrome) and hold it (run it in the background); prints
+    /// `ready browser window <id>`; ends at --minutes, `citrus browser release`,
+    /// or when the agent session is gone. A page that asks "leave?" (an unsaved
+    /// form) stays open.
     Hold {
+        /// safari, or chrome: the one signed in to Google and Yandex.
+        #[arg(long, default_value = "safari")]
+        app: String,
         /// Page to open (default about:blank).
         #[arg(long)]
         url: Option<String>,
@@ -800,11 +815,21 @@ enum BrowserAction {
     },
     /// Close windows: the ones this session holds, the named ones, or --all.
     Release {
-        windows: Vec<i64>,
+        windows: Vec<browser::Id>,
         #[arg(long)]
         all: bool,
+        /// Close even with an unsaved form: what is typed there is lost.
+        #[arg(long, conflicts_with = "all")]
+        discard: bool,
     },
-    /// Leases now and the journal: who held a window and how long.
+    /// Give this session's windows (or the named ones) N more minutes from now.
+    Extend {
+        windows: Vec<browser::Id>,
+        #[arg(long, default_value_t = browser::DEFAULT_MINUTES)]
+        minutes: u64,
+    },
+    /// Every open window and whose it is, their memory, leases and the journal.
+    /// Closes what ended leases left behind; other windows are only shown.
     Status {
         /// Journal of the last N days.
         #[arg(long, default_value_t = 1.0)]
@@ -813,6 +838,8 @@ enum BrowserAction {
     /// The lane's command behind `hold`.
     #[command(hide = true)]
     Session {
+        #[arg(long, default_value = "safari")]
+        app: String,
         #[arg(long)]
         minutes: u64,
         #[arg(long)]
@@ -827,17 +854,24 @@ enum BrowserAction {
 fn browser_command(action: &BrowserAction, json: bool) -> Result<i32> {
     match action {
         BrowserAction::Hold {
+            app,
             url,
             minutes,
             label,
             priority,
         } => browser::hold(
+            browser::App::parse(app)?,
             label.as_deref(),
             *minutes,
             url.as_deref(),
             lanes::priority_value(priority)?,
         ),
-        BrowserAction::Release { windows, all } => browser::release(windows, *all),
+        BrowserAction::Release {
+            windows,
+            all,
+            discard,
+        } => browser::release(windows, *all, *discard),
+        BrowserAction::Extend { windows, minutes } => browser::extend(windows, *minutes),
         BrowserAction::Status { days } => {
             let status = browser::status(days * 86400.0);
             if json {
@@ -845,30 +879,53 @@ fn browser_command(action: &BrowserAction, json: bool) -> Result<i32> {
             } else {
                 let leases = status["leases"].as_array().cloned().unwrap_or_default();
                 println!(
-                    "browser · {}/{} windows held · {} ended, {:.0} min held in total",
+                    "browser · {} held, {} of them past their end · {} outside leases (more than {} is too many) · Safari {} MiB, Chrome {} MiB · {} headless · {} ended, {:.0} min held in total",
                     leases.len(),
-                    browser::CAPACITY,
+                    status["kept"],
+                    status["outside"],
+                    browser::OUTSIDE_LIMIT,
+                    status["memory"]["safari_mib"],
+                    status["memory"]["chrome_mib"],
+                    status["hidden"].as_array().map_or(0, Vec::len),
                     status["ended"],
                     status["held_seconds"].as_f64().unwrap_or(0.0) / 60.0
                 );
                 for lease in leases {
                     println!(
-                        "  window {} · {} · owner {} · {:.0} min",
+                        "  window {} · {} · owner {} · {:.0} min{}",
                         lease["window"],
                         lease["label"].as_str().unwrap_or(""),
                         lease["owner"],
-                        (manifest::now() as f64 - lease["since"].as_f64().unwrap_or(0.0)) / 60.0
+                        (manifest::now() as f64 - lease["since"].as_f64().unwrap_or(0.0)) / 60.0,
+                        lease["kept"]
+                            .as_str()
+                            .map(|why| format!(" · still open: {why}"))
+                            .unwrap_or_default()
                     );
+                }
+                for app in ["safari", "chrome"] {
+                    for open in status[app]["windows"].as_array().into_iter().flatten() {
+                        if open["state"] != "leased" {
+                            println!(
+                                "  {app} {} · {} · {} {}",
+                                open["id"],
+                                open["place"].as_str().unwrap_or(""),
+                                open["state"].as_str().unwrap_or(""),
+                                open["label"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
                 }
             }
             Ok(0)
         }
         BrowserAction::Session {
+            app,
             minutes,
             owner,
             url,
             label,
-        } => browser::session(*minutes, *owner, url, label),
+        } => browser::session(browser::App::parse(app)?, *minutes, *owner, url, label),
     }
 }
 
@@ -1003,6 +1060,15 @@ enum LaneAction {
         /// Hold the Mac lease and pause new pool checks until the command exits.
         #[arg(long, conflicts_with = "perf")]
         exclusive: bool,
+        /// Start only with this many GiB free on the volumes of the working
+        /// directory and home. Until then it waits and lets others pass.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_free: Option<u64>,
+        /// Stop the running command (exit 137) once less than this many GiB
+        /// stay free for about 10 seconds. At most --disk-free; alone it is
+        /// the floor for the start too.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_stop: Option<u64>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1030,6 +1096,13 @@ enum LaneAction {
         /// The task's directory.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+        /// Its commands start only with this many GiB free (`lane run
+        /// --disk-free`), unless they name their own limits.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_free: Option<u64>,
+        /// Its commands stop under this many GiB free (`lane run --disk-stop`).
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_stop: Option<u64>,
     },
     /// Move a booking and every later one by MINUTES (may be negative).
     Shift {
@@ -1061,6 +1134,12 @@ enum LaneAction {
         #[arg(long, default_value_t = 24)]
         hours: u64,
     },
+    /// What commands took of memory over the last N hours against what their
+    /// class keeps for them and what their own history would.
+    Weights {
+        #[arg(long, default_value_t = 72)]
+        hours: u64,
+    },
     /// Who decides the turn between mac-sim and mac-xcode on this Mac: the
     /// scheduling kernel (`on`) or the lanes' own rule (`off`, the default).
     /// Without an argument: who does now.
@@ -1089,8 +1168,9 @@ enum QueueAction {
     Add {
         /// PR number on the GitHub origin; land through GitHub's PR merge API. It
         /// moves `--task`, else the open tasks linked to the issues its body closes.
-        #[arg(long, conflicts_with_all = ["base"])]
-        pr: Option<u64>,
+        /// Several (`--pr 12 14 15`) are queued together, all or none.
+        #[arg(long, num_args = 1.., conflicts_with_all = ["base"])]
+        pr: Vec<u64>,
         /// Release this unit after landing (`unit[:minor|major]`), repeatable.
         #[arg(long = "release", value_name = "UNIT")]
         release: Vec<String>,
@@ -1124,7 +1204,8 @@ enum QueueAction {
         #[arg(long)]
         release: bool,
     },
-    /// Take a waiting entry (default: this worktree's) out of the queue.
+    /// Take a waiting entry (default: this worktree's) out of the queue, or one that a
+    /// stopped processor left checking.
     Cancel { entry: Option<String> },
     /// Start no more batches until `resume`, whoever asks; the running one ends.
     Pause {
@@ -1137,6 +1218,24 @@ enum QueueAction {
     /// The queue processor (started by `queue add`).
     #[command(hide = true)]
     Work,
+}
+
+#[derive(Subcommand, Debug)]
+enum EvidenceAction {
+    /// Move old proofs of every repository to compressed files now (the agent does it daily
+    /// where `~/.config/citrus/evidence-days` says so). The newest of each check stays.
+    Archive {
+        /// Keep this many days instead of the setting's.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3650))]
+        days: Option<u64>,
+    },
+    /// Put an archive's proofs back; those already there stay as they are.
+    Restore {
+        file: std::path::PathBuf,
+        /// The repository's schema in the state database (default: from the file's name).
+        #[arg(long, value_name = "SCHEMA")]
+        into: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1445,6 +1544,7 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
                     perf: false,
                     exclusive: false,
                     device: false,
+                    disk: Default::default(),
                 });
             }
             let jobs = jobs.unwrap_or_else(|| {
@@ -1704,14 +1804,25 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             local,
             perf,
             exclusive,
+            disk_free,
+            disk_stop,
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
+            let disk =
+                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(anyhow::Error::msg)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
                 && !perf
                 && !exclusive
+                // The limits are about this machine's disk.
+                && !disk.any()
+                && booking::disk_limits(
+                    lane,
+                    &std::env::current_dir().unwrap_or_default().to_string_lossy(),
+                )
+                .is_none()
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);
@@ -1725,6 +1836,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 perf: *perf,
                 exclusive: *exclusive,
                 device: false,
+                disk,
             })
         }
         LaneAction::Book {
@@ -1734,6 +1846,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             minutes,
             label,
             dir,
+            disk_free,
+            disk_stop,
         } => {
             let known = lanes::lanes();
             if let Some(name) = names.iter().find(|name| !known.contains(name)) {
@@ -1746,6 +1860,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 minutes: *minutes,
                 label,
                 dir: dir.as_deref(),
+                disk_free: *disk_free,
+                disk_stop: *disk_stop,
             })?;
             println!("{}", booking::describe(&shown, lanes::now()));
             println!(
@@ -1802,6 +1918,18 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
         }
         LaneAction::InstallAgentShims => {
             println!("{}", lanes::install_agent_shims()?.display());
+            Ok(0)
+        }
+        LaneAction::Weights { hours } => {
+            let summary = history_weight::summary(*hours as f64 * 3600.0);
+            println!(
+                "{}",
+                if json {
+                    summary.to_string()
+                } else {
+                    serde_json::to_string_pretty(&summary)?
+                }
+            );
             Ok(0)
         }
         LaneAction::Shadow { hours } => {
@@ -2457,6 +2585,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 json,
             );
         }
+        Some(Command::Evidence { action }) => return evidence_command(action, json),
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
         Some(Command::Quiet {
@@ -2519,6 +2648,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     perf: false,
                     exclusive: false,
                     device: false,
+                    disk: Default::default(),
                 });
             }
             let jobs = jobs
@@ -2582,10 +2712,10 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     // releases this lock while its detached preflight waits for resources.
     // A PR has no such setup: it only asks GitHub, and must not wait for others.
     let submission = if matches!(
-        command,
+        &command,
         Some(Command::Queue {
-            action: Some(QueueAction::Add { pr: None, .. })
-        })
+            action: Some(QueueAction::Add { pr, .. })
+        }) if pr.is_empty()
     ) {
         Some(queue::lock_submission(
             &repo::Repo::discover()?.state_dir(),
@@ -3071,6 +3201,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Migrate { .. } => unreachable!("handled before state opens"),
         Command::ExecSteps { .. } => unreachable!("handled before the configuration loads"),
         Command::Agent { .. }
+        | Command::Evidence { .. }
         | Command::Pool { .. }
         | Command::Lane { .. }
         | Command::Quiet { .. }
@@ -3335,9 +3466,27 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
                 "{refused} heavy Mac commands were refused outside the lane in the last hour: run them as `citrus-lane mac-xcode -- '<command>'`"
             ));
         }
-        for (pid, command) in lanes::outside() {
+        let strays = lanes::strays();
+        for process in strays.iter().take(5) {
+            let place = process
+                .workspace
+                .as_deref()
+                .or(process.cwd.as_deref())
+                .unwrap_or("unknown directory");
+            let lane = if matches!(process.tool, "xcodebuild" | "bazel") {
+                "mac-xcode"
+            } else {
+                "heavy"
+            };
             warnings.push(format!(
-                "xcodebuild outside the lane mac-xcode (pid {pid}): {command} — Mac builds run only as `citrus-lane mac-xcode -- …`"
+                "{} outside the lanes (pid {}, {place}): run it as `citrus lane run {lane} -- <command>`",
+                process.tool, process.pid
+            ));
+        }
+        if strays.len() > 5 {
+            warnings.push(format!(
+                "{} more heavy processes outside the lanes: `citrus lane outside`",
+                strays.len() - 5
             ));
         }
     }
@@ -4388,7 +4537,16 @@ fn queue_command(
             solo,
             task,
         } => {
-            if let Some(pr) = pr {
+            if !pr.is_empty() {
+                let mut seen = std::collections::BTreeSet::new();
+                let pr: Vec<u64> = pr
+                    .into_iter()
+                    .filter(|number| seen.insert(*number))
+                    .collect();
+                ensure!(
+                    pr.len() == 1 || task.is_none(),
+                    "--task goes with one PR: each of several moves the tasks of the issues it closes"
+                );
                 let releases = queue::parse_releases(context, &release)?;
                 let tracked = task
                     .map(|task| context.board()?.work_resolve(&task))
@@ -4396,24 +4554,55 @@ fn queue_command(
                 if let Some(tracked) = &tracked {
                     ensure_open(tracked)?;
                 }
-                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry, solo)?;
-                // The task named, else the open tasks of the issues the PR closes.
-                let mut linked = Vec::new();
-                match tracked {
-                    Some(tracked) => linked.push(tracked),
-                    None => {
-                        for issue in &closes {
-                            linked.extend(context.board()?.work_linked("issue", issue)?);
+                let added = queue::add_prs(context, &pr, &releases, retry, solo)?;
+                let mut entries = Vec::new();
+                for (entry, closes) in added {
+                    // The task named, else the open tasks of the issues the PR closes.
+                    let mut linked = Vec::new();
+                    match &tracked {
+                        Some(tracked) => linked.push(tracked.clone()),
+                        None => {
+                            for issue in &closes {
+                                linked.extend(context.board()?.work_linked("issue", issue)?);
+                            }
                         }
                     }
+                    for tracked in &linked {
+                        link_queue_entry(context, &tracked.id, &entry)?;
+                    }
+                    if !json && !linked.is_empty() {
+                        let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
+                        println!("tasks: {}", ids.join(", "));
+                    }
+                    entries.push(entry);
                 }
-                for tracked in &linked {
-                    link_queue_entry(context, &tracked.id, &entry)?;
+                if entries.len() > 1 {
+                    if wait || wait_release {
+                        for entry in &mut entries {
+                            *entry = queue::wait(context, &entry.id, wait_release)?;
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"schema": SCHEMA, "entries": entries, "next": ["citrus queue"]})
+                            )?
+                        );
+                    } else {
+                        for entry in &entries {
+                            println!("{}", queue::describe(entry));
+                        }
+                        print_next(&["citrus queue".to_owned()]);
+                    }
+                    let codes: Vec<i32> = entries.iter().map(queue_exit_code).collect();
+                    return Ok(if codes.contains(&1) {
+                        1
+                    } else {
+                        codes.into_iter().max().unwrap_or(0)
+                    });
                 }
-                if !json && !linked.is_empty() {
-                    let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
-                    println!("tasks: {}", ids.join(", "));
-                }
+                let entry = entries.remove(0);
                 if wait || wait_release {
                     let kind = if wait_release {
                         WaitKind::QueueRelease
@@ -4546,14 +4735,10 @@ fn queue_command(
         }
         QueueAction::Cancel { entry } => {
             let entry = entry_of(context, entry)?;
-            if !context.store.queue_move(
-                &entry.id,
-                &["queued"],
-                "cancelled",
-                "cancelled by its owner",
-            )? {
+            if !queue::cancel(context, &entry.id)? {
+                let entry = entry_of(context, Some(entry.id))?;
                 anyhow::bail!(
-                    "{} is {}: only a waiting entry leaves the queue",
+                    "{} is {}: only a waiting entry leaves the queue, or one whose processor stopped",
                     entry.id,
                     entry.state
                 );
@@ -4579,6 +4764,67 @@ fn queue_command(
             Ok(0)
         }
     }
+}
+
+fn evidence_command(action: &EvidenceAction, json: bool) -> Result<i32> {
+    match action {
+        EvidenceAction::Archive { days } => {
+            let keep = match (evidence::Keep::load()?, days) {
+                (Some(keep), days) => evidence::Keep {
+                    days: days.unwrap_or(keep.days),
+                    ..keep
+                },
+                (None, Some(days)) => evidence::Keep {
+                    days: *days,
+                    dir: evidence::Keep::default_dir(&evidence::home()?),
+                },
+                (None, None) => anyhow::bail!(
+                    "~/.config/citrus/evidence-days does not say how many days to keep: pass --days"
+                ),
+            };
+            let evidence::Pass { done, failed } = evidence::archive_all(&keep, &|| false)?;
+            if json {
+                let files: Vec<Value> = done
+                    .iter()
+                    .map(|one| json!({"schema": one.schema, "file": one.file, "rows": one.rows}))
+                    .collect();
+                println!(
+                    "{}",
+                    json!({"schema": SCHEMA, "archived": files, "failed": failed})
+                );
+            } else if done.is_empty() && failed.is_empty() {
+                println!("nothing is older than {} days", keep.days);
+            }
+            if !json {
+                for one in &done {
+                    println!(
+                        "{} rows of {} in {}",
+                        one.rows,
+                        one.schema,
+                        one.file.display()
+                    );
+                }
+                for line in &failed {
+                    eprintln!("citrus: {line}");
+                }
+            }
+            if !failed.is_empty() {
+                return Ok(1);
+            }
+        }
+        EvidenceAction::Restore { file, into } => {
+            let (restored, rows) = evidence::restore(file, into.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    json!({"schema": SCHEMA, "restored": restored, "rows": rows})
+                );
+            } else {
+                println!("{restored} of {rows} rows put back; the others were there");
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn tasks_command(context: &Context, all: bool, base: Option<String>, json: bool) -> Result<i32> {
@@ -4771,9 +5017,7 @@ fn wake_held(context: &Context, config: Option<&std::path::Path>, always: bool) 
         return;
     }
     let text = format!("{}\n", lines.join("\n"));
-    if let Err(error) =
-        budget::run_command(&notify, Some(&text), std::time::Duration::from_secs(60))
-    {
+    if let Err(error) = budget::tell(&notify, &text, std::time::Duration::from_secs(60)) {
         eprintln!(
             "citrus: the lead was not told ({}): {error:#}",
             lines.join("; ")
@@ -6635,6 +6879,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             &workload,
         );

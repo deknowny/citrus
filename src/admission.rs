@@ -16,6 +16,8 @@ pub const CLASSES: &[(&str, u64)] = &[
     ("cargo", 4),
     ("heavy", 3),
     ("browser", 2),
+    // 14 tabs of the signed-in Chrome and its own processes: under a GiB each.
+    ("browser-tab", 1),
 ];
 
 const MAX_BACKGROUND_PAGING_PER_SECOND: f64 = 64.0;
@@ -44,6 +46,9 @@ pub fn class(lane: &str, command: &str) -> &'static str {
     }
     if lane == crate::browser::LANE {
         return "browser";
+    }
+    if lane == crate::browser::CHROME_LANE {
+        return "browser-tab";
     }
     let mut result = "heavy";
     for token in command.split(|c: char| c.is_whitespace() || "'\";|&".contains(c)) {
@@ -113,7 +118,7 @@ fn process_parents() -> Vec<(i32, i32, i32)> {
 /// Memory footprint of one process (bytes): resident, compressed and swapped,
 /// so it does not shrink while the Mac pages the process out, as RSS does.
 #[cfg(target_os = "macos")]
-fn footprint(pid: i32) -> u64 {
+pub fn footprint(pid: i32) -> u64 {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: the buffer has the type RUSAGE_INFO_V2 writes; zero is valid for it.
     let (status, info) = unsafe {
@@ -152,6 +157,11 @@ pub fn tree_footprint(root: i32) -> (u64, Vec<i32>) {
         .collect();
     let bytes: u64 = pids.iter().map(|pid| footprint(*pid)).sum();
     (bytes >> 20, pids)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn footprint(_pid: i32) -> u64 {
+    0
 }
 
 #[cfg(not(target_os = "macos"))]

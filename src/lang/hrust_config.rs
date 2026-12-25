@@ -153,15 +153,17 @@ fn register(
     });
 }
 
+/// `fuel` bounds the work of a configuration and of a plan test, the same on every machine.
+/// The clock only ends one that hangs: with 2 seconds a sound test that plans a dozen
+/// changes failed on a loaded Mac (25.12).
+const HANG: Duration = Duration::from_secs(60);
+
 fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String> {
     use HostType::{Bool, Int, Str, Strs, Unit};
 
     let registry = Arc::new(Mutex::new(Registry::default()));
     let mut engine = Engine::new();
-    engine
-        .fuel(1_000_000)
-        .memory(32 << 20)
-        .timeout(Duration::from_secs(2));
+    engine.fuel(1_000_000).memory(32 << 20).timeout(HANG);
     for name in [
         "ci::check",
         "ci::group",
@@ -1929,10 +1931,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
             .stack_size(256 << 20)
             .spawn(move || {
                 let mut engine = Engine::new();
-                engine
-                    .memory(32 << 20)
-                    .fuel(1_000_000)
-                    .timeout(Duration::from_secs(2));
+                engine.memory(32 << 20).fuel(1_000_000).timeout(HANG);
                 register_plan_test_host(&mut engine, planner);
                 let source = read_source(&root, None, Path::new(&script))?;
                 let compiled = engine

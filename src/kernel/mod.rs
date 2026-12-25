@@ -21,6 +21,7 @@
 //!
 //! Everything iterates `BTreeMap`s: the same events give the same decisions.
 
+pub mod asks;
 #[cfg(test)]
 mod replay;
 pub mod rules;
@@ -311,6 +312,9 @@ pub struct Resource {
     pub used: Ms,
     /// Longest life past `used` (0: lives with its owner).
     pub ttl: Ms,
+    /// It holds work saved nowhere else (a worktree with changes neither
+    /// committed nor pushed): it is never deleted, whoever owned it.
+    pub unsaved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1257,6 +1261,11 @@ impl Kernel {
                             let slot = reserved.entry(machine.clone()).or_insert(rank);
                             *slot = (*slot).max(rank);
                         }
+                    }
+                    if let Some(machine) = &blocker.short_of_room
+                        && now - task.enqueued >= rules::ROOM_WAIT
+                    {
+                        usage.keep_room(machine, task);
                     }
                     if rules::waits_for_mac_lock(&lane, task, &blocker)
                         && let Some(host) = &task.work.host
