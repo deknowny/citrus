@@ -1211,6 +1211,14 @@ impl Transaction<'_> {
         self.client.batch_execute(query)
     }
 
+    pub fn query<T: ToStatement + ?Sized>(
+        &mut self,
+        statement: &T,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, Error> {
+        self.client.query(statement, params)
+    }
+
     pub fn query_one<T: ToStatement + ?Sized>(
         &mut self,
         statement: &T,
@@ -1892,6 +1900,7 @@ impl<T: ToSql + ArrayElementParam> ToSql for [T] {
 pub trait ArrayElementParam {}
 impl ArrayElementParam for String {}
 impl ArrayElementParam for &str {}
+impl ArrayElementParam for &String {}
 impl ArrayElementParam for i32 {}
 impl ArrayElementParam for i64 {}
 impl ArrayElementParam for bool {}
