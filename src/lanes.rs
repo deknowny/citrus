@@ -938,6 +938,11 @@ fn passed_over(entry: &Entry) -> bool {
     kept_out(entry) || (device_waits(entry) && !crate::sched::waits_for_build(&entry.note))
 }
 
+/// Its last look found the load above the limit.
+fn waits_for_load(entry: &Entry) -> bool {
+    entry.started.is_none() && entry.note.starts_with("load ")
+}
+
 /// The two lanes whose turn on the Mac the kernel can decide.
 const TURN_LANES: &[&str] = &["mac-sim", "mac-xcode"];
 
@@ -971,12 +976,16 @@ pub fn set_kernel_turn(on: bool) -> Result<()> {
 /// `entries` as the kernel sees them when `id` could start now: it has passed
 /// every gate, so its note from an earlier look does not count (21.12 16:09).
 /// Waiters their lane passes over stay out: to the kernel a held one closes
-/// its whole lane, also for the ready one behind it.
+/// its whole lane, also for the ready one behind it. A load that let `id` pass
+/// is no longer above the limit for the others of its lane (25.12 05:36).
 fn kernel_waiters<'a>(
     id: &str,
     entries: impl IntoIterator<Item = &'a (&'static str, Entry)>,
 ) -> Vec<crate::kernel::shadow::Waiter> {
     let here = host();
+    let entries: Vec<&(&'static str, Entry)> = entries.into_iter().collect();
+    let own = entries.iter().find(|(_, entry)| entry.id == id);
+    let own = own.map(|(lane, _)| *lane);
     entries
         .into_iter()
         .filter(|(_, entry)| entry.host == here)
@@ -989,7 +998,7 @@ fn kernel_waiters<'a>(
             class: entry.class.clone(),
             enqueued: entry.enqueued,
             started: entry.id != id && entry.started.is_some(),
-            note: if entry.id == id {
+            note: if entry.id == id || own == Some(*lane) && waits_for_load(entry) {
                 String::new()
             } else {
                 entry.note.clone()
@@ -1034,7 +1043,8 @@ fn known_difference(
     let (lane, entry) = find(id)?;
     let (pick_lane, pick) = find(pick?)?;
     if lane == pick_lane {
-        return None;
+        // `heavy` has two places, and its first two waiters look by themselves.
+        return waits_for_load(pick).then_some("first-to-poll");
     }
     let lock_wait = crate::kernel::rules::HEAVY_LOCK_WAIT as f64 / 1000.0;
     if *pick_lane == "heavy"
@@ -5196,6 +5206,57 @@ pub(crate) mod tests {
         assert_eq!(known("heavy", "mac-xcode", OWNER_BUILD), None);
         assert_eq!(known("heavy", "mac-sim", MERGE_QUEUE), None);
         assert_eq!(known("mac-xcode", "heavy", RELEASE), None);
+    }
+
+    /// The three differences of 25.12, as the lanes saw them.
+    #[test]
+    fn a_waiter_held_by_the_load_does_not_close_its_lane_to_the_kernel() {
+        let waits = |lane, id: &str, priority, waited: f64, note: &str| {
+            let entry = Entry {
+                host: host(),
+                note: note.into(),
+                ..entry(id, priority, 10_000.0 - waited, false)
+            };
+            (lane, entry)
+        };
+        let device = |load| format!("{}load {load} > 60", crate::sched::DEVICE_WAIT);
+        let kernel = |id: &str, peers: &[(&'static str, Entry)]| {
+            crate::kernel::shadow::mac_turn(
+                &host(),
+                &kernel_waiters(id, peers),
+                &[("heavy", 2), ("mac-sim", 1), ("mac-xcode", 1)],
+                Some("mac-sim"),
+                2,
+                None,
+                10_000.0,
+            )
+        };
+        // 13:51: the simulator ahead waits for the load, the one behind started.
+        let mut peers = vec![
+            waits("mac-sim", "ahead", OWNER_BUILD, 245.0, &device(63)),
+            waits("mac-sim", "started", OWNER_BUILD, 235.0, ""),
+        ];
+        assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
+        let turn = kernel_pair_turn("started", &peers, Some("mac-sim"), 10_000.0);
+        assert_eq!(turn.as_deref(), Some("started"));
+        // 10:00: the same with a heavy command that waits for the load too.
+        peers.push(waits("heavy", "heavy", 0, 445.0, "load 61 > 60"));
+        assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
+        // 05:36: heavy has two places, and the second to come looked first after
+        // the load fell. The kernel names the one ahead: a race, not a rule.
+        let peers = [
+            waits("heavy", "ahead", 0, 198.0, "load 61 > 60"),
+            waits("heavy", "started", 0, 51.0, ""),
+            waits("mac-sim", "device", 0, 42.0, &device(61)),
+        ];
+        let pick = kernel("started", &peers);
+        assert_eq!(pick.as_deref(), Some("ahead"));
+        let known = |peers| known_difference("started", pick.as_deref(), peers, None, 10_000.0);
+        assert_eq!(known(&peers), Some("first-to-poll"));
+        // Past one that waits for nothing it would be a real difference.
+        let mut ready = peers.clone();
+        ready[0].1.note.clear();
+        assert_eq!(known(&ready), None);
     }
 
     #[test]
