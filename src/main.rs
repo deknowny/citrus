@@ -878,8 +878,9 @@ fn browser_command(action: &BrowserAction, json: bool) -> Result<i32> {
             } else {
                 let leases = status["leases"].as_array().cloned().unwrap_or_default();
                 println!(
-                    "browser · {} held · {} outside leases (more than {} is too many) · Safari {} MiB, Chrome {} MiB · {} headless · {} ended, {:.0} min held in total",
+                    "browser · {} held, {} of them past their end · {} outside leases (more than {} is too many) · Safari {} MiB, Chrome {} MiB · {} headless · {} ended, {:.0} min held in total",
                     leases.len(),
+                    status["kept"],
                     status["outside"],
                     browser::OUTSIDE_LIMIT,
                     status["memory"]["safari_mib"],

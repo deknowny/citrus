@@ -161,6 +161,10 @@ pub struct Lease {
     /// Why the window outlives its lease ("unsaved form").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    /// The window was seen with other tabs. When one is left nobody can tell
+    /// whose it is, so the lease ends without closing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -258,9 +262,12 @@ enum Page {
     Gone,
     Clean,
     Unsaved,
-    /// Clean, but with more tabs than the lease opened or a large frame of
-    /// another site that cannot be asked: only a release closes it.
-    Shared,
+    /// More tabs than the lease opened, maybe the owner's: only a release
+    /// with `--discard` closes it.
+    Tabs,
+    /// Clean, but with a large frame of another site that cannot be asked: only
+    /// a release closes it.
+    Frame,
     /// The browser did not answer: nothing is closed on a guess.
     Unknown,
 }
@@ -281,6 +288,8 @@ trait Surface {
 /// Asks the page and its frames the question the browser asks before it leaves:
 /// `unsaved` when one of them would object, `frame` when a large frame of
 /// another site cannot be asked. Its own handlers run as for a real close.
+/// Not seen: a frame inside a shadow root. A frame of another site may still
+/// open the dialog of Safari when a release closes the window.
 const UNSAVED_JS: &str = "(function(){var far=false;function ask(w){var e=w.document.createEvent('BeforeUnloadEvent');e.initEvent('beforeunload',false,true);w.dispatchEvent(e);if(e.defaultPrevented||!!e.returnValue&&e.returnValue!==true)return true;var f=w.document.querySelectorAll('iframe,frame');for(var i=0;i<f.length;i++){var d=null;try{d=f[i].contentWindow&&f[i].contentWindow.document}catch(x){}if(d){if(ask(f[i].contentWindow))return true}else{var r=f[i].getBoundingClientRect();if(r.width>=200&&r.height>=200)far=true}}return false}return ask(window)?'unsaved':far?'frame':'clean'})()";
 /// Takes the objections away, so that closing opens no dialog (a dialog in
 /// Safari hangs every window, 22.12). A handler that still runs first is found
@@ -289,7 +298,7 @@ const DISCARD_JS: &str = "(function(){function free(w){w.onbeforeunload=null;w.a
 
 /// A page that has nothing to lose whatever it answers.
 fn blank(url: &str) -> bool {
-    url.is_empty() || url == "about:blank" || url.starts_with("favorites:")
+    url.is_empty() || url.starts_with("about:blank") || url.starts_with("favorites:")
 }
 
 /// Close and look: a close that did nothing left a window open for two days
@@ -306,6 +315,9 @@ fn close_window(surface: &dyn Surface, id: &Id) -> bool {
     }
     false
 }
+
+/// The address a new window of ours shows first, before the pid and the time.
+const MARK: &str = "about:blank#citrus-";
 
 struct Safari;
 
@@ -363,7 +375,7 @@ fn window_page(answers: &str) -> Page {
         match answer.trim() {
             "unsaved" => return Page::Unsaved,
             "clean" => {}
-            "frame" if page == Page::Clean => page = Page::Shared,
+            "frame" if page == Page::Clean => page = Page::Frame,
             "frame" => {}
             _ if blank(url) => {}
             _ => page = Page::Unknown,
@@ -372,7 +384,7 @@ fn window_page(answers: &str) -> Page {
     match (tabs, page) {
         // A closed window may stay in Safari's list, without tabs.
         (0, _) => Page::Gone,
-        (2.., Page::Clean) => Page::Shared,
+        (2.., Page::Clean | Page::Frame) => Page::Tabs,
         (_, page) => page,
     }
 }
@@ -400,7 +412,7 @@ impl Surface for Safari {
     /// same moment) is surely ours.
     fn open(&self, url: &str) -> Result<Id> {
         let mark = format!(
-            "about:blank#citrus-{}-{:.0}",
+            "{MARK}{}-{:.0}",
             std::process::id(),
             crate::lanes::now() * 1000.0
         );
@@ -482,6 +494,12 @@ impl Surface for Safari {
         ])?;
         Ok(safari_windows(&text))
     }
+}
+
+/// The process that opened the window still showing its mark.
+fn marked_by(url: &str) -> Option<i64> {
+    let (pid, _) = url.strip_prefix(MARK)?.split_once('-')?;
+    pid.parse().ok()
 }
 
 /// Pid and start of the Safari in `ps -Axo pid=,lstart=,comm=`.
@@ -741,7 +759,7 @@ impl Surface for Chrome {
         }
         match self.evaluate(id, UNSAVED_JS).as_deref() {
             Ok("clean") => Page::Clean,
-            Ok("frame") => Page::Shared,
+            Ok("frame") => Page::Frame,
             Ok(_) => Page::Unsaved,
             Err(_) => Page::Unknown,
         }
@@ -856,11 +874,18 @@ fn finish(
             if discard {
                 surface.discard(&lease.window);
             }
-            let close = match surface.page(&lease.window) {
+            let page = surface.page(&lease.window);
+            if lease.shared && !discard && !matches!(page, Page::Gone | Page::Tabs) {
+                journal(lease, HANDED_OVER);
+                forget(&lease.window);
+                return Ok(());
+            }
+            let close = match page {
                 Page::Unsaved => return Err("unsaved form"),
                 Page::Unknown if !discard => return Err("the page does not answer"),
-                Page::Shared if !discard && reason != RELEASED => {
-                    return Err("it has another tab or a frame that cannot be asked");
+                Page::Tabs if !discard => return Err(OTHER_TABS),
+                Page::Frame if !discard && reason != RELEASED => {
+                    return Err("a frame of another site cannot be asked");
                 }
                 Page::Gone => false,
                 _ => true,
@@ -878,6 +903,17 @@ fn finish(
 
 /// The end somebody asked for, not one that came by itself.
 const RELEASED: &str = "released";
+/// Why a window with more tabs than the lease opened stays.
+const OTHER_TABS: &str = "it has other tabs: close yours in the window";
+/// The end of a lease whose window went on with a tab of somebody else.
+const HANDED_OVER: &str = "left to its other tab";
+
+/// Write down why the window outlives its lease.
+fn keep(lease: &mut Lease, why: &str) -> Result<()> {
+    lease.kept = Some(why.to_owned());
+    lease.shared |= why == OTHER_TABS;
+    save(lease)
+}
 
 /// The journal of ended leases, oldest first.
 fn ended() -> Vec<Ended> {
@@ -903,8 +939,7 @@ fn sweep_app(app: App, surface: &dyn Surface) -> usize {
         match finish(surface, &lease, "holder died", false) {
             Ok(()) => swept += 1,
             Err(why) if lease.kept.as_deref() != Some(why) => {
-                lease.kept = Some(why.to_owned());
-                let _ = save(&lease);
+                let _ = keep(&mut lease, why);
             }
             Err(_) => {}
         }
@@ -915,14 +950,14 @@ fn sweep_app(app: App, surface: &dyn Surface) -> usize {
     let past: Vec<Id> = ended()
         .into_iter()
         .filter(|ended| ended.app == app && ended.launch == launch)
+        .filter(|ended| ended.reason != HANDED_OVER)
         .map(|ended| ended.window)
         .collect();
-    if past.is_empty() {
-        return swept;
-    }
     let leased: Vec<Id> = leases().into_iter().map(|lease| lease.window).collect();
     for open in surface.windows().unwrap_or_default() {
-        if past.contains(&open.id)
+        // An open that failed halfway left its marked window and no lease.
+        let abandoned = marked_by(&open.url).is_some_and(|pid| !alive(pid));
+        if (past.contains(&open.id) || abandoned)
             && !leased.contains(&open.id)
             && surface.page(&open.id) == Page::Clean
             && close_window(surface, &open.id)
@@ -1044,6 +1079,7 @@ fn hold_window(
             .map(|dir| dir.display().to_string())
             .unwrap_or_default(),
         kept: None,
+        shared: false,
     };
     save(&lease)?;
     println!(
@@ -1074,8 +1110,7 @@ fn hold_window(
                     }
                     Err(why) => {
                         if lease.kept.as_deref() != Some(why) {
-                            lease.kept = Some(why.to_owned());
-                            save(&lease)?;
+                            keep(&mut lease, why)?;
                             println!(
                                 "browser window {window} stays open after its lease ({reason}): {why}"
                             );
@@ -1129,8 +1164,8 @@ pub fn release(windows: &[Id], all: bool, discard: bool) -> Result<i32> {
         return Ok(1);
     }
     let mut code = 0;
-    for lease in chosen {
-        let window = &lease.window;
+    for mut lease in chosen {
+        let window = &lease.window.clone();
         let left = if alive(lease.pid) {
             std::fs::write(release_path(window), if discard { DISCARD } else { "" })?;
             let end = Instant::now() + Duration::from_secs(60);
@@ -1147,13 +1182,15 @@ pub fn release(windows: &[Id], all: bool, discard: bool) -> Result<i32> {
                 }
             }
         } else {
-            finish(&*surface(lease.app), &lease, RELEASED, discard)
-                .err()
-                .map(str::to_owned)
+            let left = finish(&*surface(lease.app), &lease, RELEASED, discard).err();
+            if let Some(why) = left {
+                keep(&mut lease, why)?;
+            }
+            left.map(str::to_owned)
         };
         if let Some(why) = left {
             println!(
-                "browser window {window} is still open: {why}. Finish or cancel the form in the page and release again, or `citrus browser release {window} --discard` to lose it"
+                "browser window {window} is still open: {why}. Finish there (send or cancel the form, close your tab) and release again, or `citrus browser release {window} --discard` closes the whole window and loses what is in it"
             );
             code = 1;
         } else {
@@ -1388,26 +1425,29 @@ fn windows_of(app: App, surface: &dyn Surface, leases: &[Lease]) -> serde_json::
     };
     let past = ended();
     let mut outside = 0;
-    let windows: Vec<serde_json::Value> =
-        open.iter()
-            .map(|open| {
-                let lease = leases
-                    .iter()
-                    .find(|lease| lease.app == app && lease.window == open.id);
-                let past = past.iter().rev().find(|past| {
-                    past.app == app && past.launch == launch && past.window == open.id
-                });
-                let (state, label) = match (lease, past) {
-                    (Some(lease), _) => ("leased", lease.label.as_str()),
-                    (None, Some(past)) => ("left", past.label.as_str()),
-                    (None, None) => ("outside", ""),
-                };
-                outside += usize::from(state == "outside");
-                serde_json::json!({
-                    "id": open.id, "place": place(&open.url), "state": state, "label": label,
-                })
+    let windows: Vec<serde_json::Value> = open
+        .iter()
+        .map(|open| {
+            let lease = leases
+                .iter()
+                .find(|lease| lease.app == app && lease.window == open.id);
+            let past = past.iter().rev().find(|past| {
+                past.app == app
+                    && past.launch == launch
+                    && past.window == open.id
+                    && past.reason != HANDED_OVER
+            });
+            let (state, label) = match (lease, past) {
+                (Some(lease), _) => ("leased", lease.label.as_str()),
+                (None, Some(past)) => ("left", past.label.as_str()),
+                (None, None) => ("outside", ""),
+            };
+            outside += usize::from(state == "outside");
+            serde_json::json!({
+                "id": open.id, "place": place(&open.url), "state": state, "label": label,
             })
-            .collect();
+        })
+        .collect();
     serde_json::json!({"running": true, "windows": windows, "outside": outside})
 }
 
@@ -1463,6 +1503,7 @@ pub fn status(seconds: f64) -> serde_json::Value {
     serde_json::json!({
         "capacity": CAPACITY,
         "chrome_capacity": CHROME_CAPACITY,
+        "kept": leases.iter().filter(|lease| lease.kept.is_some()).count(),
         "leases": leases,
         "swept": swept,
         "safari": safari,
@@ -1520,7 +1561,7 @@ pub fn unmanaged(command: &str, cwd: &std::path::Path) -> Option<&'static str> {
     for call in crate::lanes::calls(&text) {
         let base = call.base();
         // What these get, in quotes or a here-document, is a program.
-        if matches!(base, "osascript" | "python3" | "python" | "node" | "curl")
+        if (base.starts_with("python") || matches!(base, "osascript" | "node" | "curl"))
             && let Some(what) = opens(&text)
         {
             return Some(what);
@@ -1528,18 +1569,25 @@ pub fn unmanaged(command: &str, cwd: &std::path::Path) -> Option<&'static str> {
         if base == "cd" && !call.arg(1).is_empty() {
             dir.push(expand(call.arg(1)));
         }
-        if base == "open" && opens_page(&call.words[1..], &text) {
+        if base == "open" && opens_page(&text) {
             return Some("a browser window");
         }
-        let checks_only = call.arg(1) == "-m" || text.contains("sh -n ");
-        if checks_only || matches!(base, "grep" | "rg" | "cat" | "git" | "sed" | "ls") {
-            continue;
-        }
-        let script = call.words.iter().take(4).find(|word| {
+        // A script runs as the command itself or under its interpreter; to
+        // `wc`, `cp` or `bash -n` it is a file.
+        let script = |word: &&String| {
             [".py", ".js", ".mjs", ".sh", ".scpt", ".applescript"]
                 .iter()
                 .any(|end| word.ends_with(end))
-        });
+        };
+        let interpreter = base.starts_with("python") || matches!(base, "node" | "osascript");
+        let script = if call.syntax_only {
+            None
+        } else if interpreter {
+            let words = call.words.iter().skip(1).take(4);
+            words.take_while(|word| *word != "-m").find(script)
+        } else {
+            call.words.first().filter(script)
+        };
         if let Some(script) = script {
             let path = dir.join(expand(script));
             if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 256 * 1024)
@@ -1554,19 +1602,63 @@ pub fn unmanaged(command: &str, cwd: &std::path::Path) -> Option<&'static str> {
     None
 }
 
-/// Whether `open` with these words shows a page: an address, a local page or
-/// the browser itself (its name is in quotes, so only `text` has it).
-fn opens_page(words: &[String], text: &str) -> bool {
-    let page = words.iter().any(|word| {
-        word.starts_with("http://")
-            || word.starts_with("https://")
-            || word.ends_with(".html")
-            || word.ends_with(".htm")
-    });
-    let app = words
-        .iter()
-        .any(|word| word.starts_with('-') && !word.starts_with("--") && word.ends_with('a'));
-    page || app && (words.iter().any(|word| word == "Safari") || text.contains("Google Chrome"))
+/// Whether an `open` in this command line shows a page: an address, a local
+/// page or the browser itself. Read with its quotes: the address mostly has them.
+fn opens_page(text: &str) -> bool {
+    commands(text).iter().any(|words| {
+        let open = |word: &String| word == "open" || word.ends_with("/open");
+        let Some(at) = words.iter().position(open) else {
+            // The script of `bash -c '…'`.
+            let script = words.iter().position(|word| word == "-c");
+            let script = script.and_then(|at| words.get(at + 1));
+            return script.is_some_and(|script| opens_page(script));
+        };
+        words[at + 1..].iter().any(|word| {
+            word.starts_with("http://")
+                || word.starts_with("https://")
+                || word.ends_with(".html")
+                || word.ends_with(".htm")
+                || matches!(
+                    word.rsplit('/')
+                        .next()
+                        .unwrap_or(word)
+                        .trim_end_matches(".app"),
+                    "Safari" | "Google Chrome"
+                )
+        })
+    })
+}
+
+/// The commands of a shell line as words without their quotes: a quoted text
+/// stays one word.
+fn commands(text: &str) -> Vec<Vec<String>> {
+    let mut all = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None | Some('"'), '\\') => word.get_or_insert_default().extend(chars.next()),
+            (None, c) if c.is_whitespace() || ";|&()`{}".contains(c) => {
+                if let (Some(word), Some(last)) = (word.take(), all.last_mut()) {
+                    last.push(word);
+                }
+                if c == '\n' || !c.is_whitespace() {
+                    all.push(Vec::new());
+                }
+            }
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    if let (Some(word), Some(last)) = (word, all.last_mut()) {
+        last.push(word);
+    }
+    all
 }
 
 fn expand(path: &str) -> PathBuf {
@@ -1747,7 +1839,7 @@ mod tests {
 
     #[test]
     fn an_unsaved_form_outlives_its_lease() {
-        for page in [Page::Unsaved, Page::Unknown, Page::Shared] {
+        for page in [Page::Unsaved, Page::Unknown, Page::Frame, Page::Tabs] {
             let _alone = alone();
             let browser = Fake::with(&[(8, page)]);
             save(&lease(8, dead())).unwrap();
@@ -1779,15 +1871,49 @@ mod tests {
     }
 
     #[test]
-    fn a_window_with_a_tab_of_somebody_else_closes_only_on_release() {
+    fn a_window_with_a_tab_of_somebody_else_is_never_closed_by_a_plain_release() {
         let _alone = alone();
-        let browser = Fake::with(&[(8, Page::Shared)]);
+        let browser = Fake::with(&[(8, Page::Tabs)]);
+        let mut held = lease(8, dead());
+        for reason in ["time", "owner gone", "signal", "holder died", RELEASED] {
+            assert_eq!(finish(&browser, &held, reason, false), Err(OTHER_TABS));
+        }
+        keep(&mut held, OTHER_TABS).unwrap();
+        // One tab is closed; the other may be the owner's.
+        browser.pages.borrow_mut()[0].1 = Page::Clean;
+        assert_eq!(sweep_app(App::Safari, &browser), 1);
+        assert_eq!(reasons(), [HANDED_OVER]);
+        assert!(leases().is_empty());
+        assert_eq!(sweep_app(App::Safari, &browser), 0);
+        assert!(browser.closed.borrow().is_empty());
+        let browser = Fake::with(&[(9, Page::Tabs)]);
+        let mut held = lease(9, me());
+        held.shared = true;
+        browser.pages.borrow_mut()[0].1 = Page::Clean;
+        assert_eq!(finish(&browser, &held, RELEASED, true), Ok(()));
+        assert_eq!(*browser.closed.borrow(), [9], "a discard closes it all");
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_asked_closes_on_release() {
+        let _alone = alone();
+        let browser = Fake::with(&[(8, Page::Frame)]);
         let held = lease(8, me());
         for reason in ["time", "owner gone", "signal", "holder died"] {
             assert!(finish(&browser, &held, reason, false).is_err(), "{reason}");
         }
         assert_eq!(finish(&browser, &held, RELEASED, false), Ok(()));
         assert_eq!(*browser.closed.borrow(), [8]);
+    }
+
+    #[test]
+    fn a_marked_window_names_the_process_that_opened_it() {
+        assert_eq!(
+            marked_by("about:blank#citrus-4711-1798200000000"),
+            Some(4711)
+        );
+        assert_eq!(marked_by("about:blank"), None);
+        assert_eq!(marked_by("https://x.com/#citrus-4711-1"), None);
     }
 
     #[test]
@@ -1903,7 +2029,7 @@ mod tests {
     fn one_tab_that_objects_keeps_the_whole_window() {
         assert_eq!(
             window_page("https://a\tclean\nhttps://b\tclean\n"),
-            Page::Shared
+            Page::Tabs
         );
         assert_eq!(
             window_page("https://a\t?\nhttps://b\tunsaved\n"),
@@ -1915,10 +2041,15 @@ mod tests {
         );
         assert_eq!(
             window_page("favorites://\t?\nmissing value\t?\n"),
-            Page::Shared
+            Page::Tabs
         );
         assert_eq!(window_page("favorites://\t?\n"), Page::Clean);
-        assert_eq!(window_page("https://a\tframe\n"), Page::Shared);
+        assert_eq!(window_page("https://a\tframe\n"), Page::Frame);
+        assert_eq!(
+            window_page("https://a\tframe\nhttps://b\tclean\n"),
+            Page::Tabs
+        );
+        assert_eq!(window_page("about:blank#citrus-4711-1\t?\n"), Page::Clean);
         assert_eq!(window_page(""), Page::Gone, "closed, but still in the list");
     }
 
@@ -2084,6 +2215,12 @@ mod tests {
             "cd . && python3 ./neww.py",
             "bash -c 'open https://x.com'",
             "open page.html",
+            "open \"https://x.com\"",
+            "open -a \"Safari\" 'https://x.com'",
+            "open -na 'Google Chrome'",
+            "bash -c 'open \"https://x.com\"'",
+            "bash neww.py",
+            "bash -n lease.py; python3 neww.py",
             "citrus browser status; osascript -e 'tell application \"Safari\" to make new tab'",
         ] {
             assert!(find(command).is_some(), "{command}");
@@ -2098,6 +2235,11 @@ mod tests {
             "python3 -m py_compile neww.py",
             "grep -n Safari neww.py",
             "cat neww.py",
+            "wc -l neww.py",
+            "cp neww.py other.py",
+            "ruff check neww.py",
+            "bash -n neww.py",
+            "open report.pdf; echo \"open https://x.com\"",
             "python3 -I lease.py",
             "python3 -I missing.py",
             "citrus browser hold --url https://x.com",

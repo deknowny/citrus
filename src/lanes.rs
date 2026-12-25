@@ -3811,6 +3811,8 @@ fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
 pub(crate) struct Call {
     /// The command and its arguments, without assignments and wrappers.
     pub(crate) words: Vec<String>,
+    /// Under `bash -n`: read, not run.
+    pub(crate) syntax_only: bool,
     /// Found through PATH as the session has it, so a shim sees it.
     through_shim: bool,
 }
@@ -3850,6 +3852,7 @@ pub(crate) fn calls(command: &str) -> Vec<Call> {
             .collect();
         let mut index = 0;
         let mut path_changed = false;
+        let mut syntax_only = false;
         // Assignments and wrappers before the command.
         while let Some(word) = words.get(index) {
             let base = word.rsplit('/').next().unwrap_or(word);
@@ -3892,7 +3895,8 @@ pub(crate) fn calls(command: &str) -> Vec<Call> {
                 }
                 "bash" | "sh" | "zsh" => {
                     index += 1;
-                    while words.get(index).is_some_and(|word| word.starts_with('-')) {
+                    while let Some(word) = words.get(index).filter(|word| word.starts_with('-')) {
+                        syntax_only |= word == "-n";
                         index += 1;
                     }
                 }
@@ -3903,6 +3907,7 @@ pub(crate) fn calls(command: &str) -> Vec<Call> {
             continue;
         };
         found.push(Call {
+            syntax_only,
             through_shim: !word.contains('/') && !path_changed,
             words: words[index..].to_vec(),
         });
