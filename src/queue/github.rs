@@ -91,11 +91,21 @@ fn git_remote(context: &Context, args: &[&str]) -> Result<String> {
 pub(super) struct Hold {
     tries: u32,
     until: Option<Instant>,
+    /// So many next entries go one by one: something in their batch is refused again and again.
+    alone: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Wait(u64),
+    Alone,
+    Fail,
 }
 
 impl Hold {
-    /// After about an hour of tries an answering GitHub refuses this very batch: it fails
-    /// then, or it would keep every other PR waiting.
+    /// After about an hour of tries an answering GitHub refuses something of this very batch.
+    /// Its entries then go one by one, and one that is refused three times more fails: it
+    /// would keep every other PR waiting.
     const TRIES: u32 = 12;
 
     pub(super) fn may_go(&self, mut queued: Vec<QueueEntry>) -> Vec<QueueEntry> {
@@ -103,6 +113,44 @@ impl Hold {
             queued.retain(|entry| !entry.base.starts_with(BASE_PREFIX));
         }
         queued
+    }
+
+    pub(super) fn part(&self, batch: Vec<QueueEntry>) -> Vec<QueueEntry> {
+        let most = if self.alone > 0 { 1 } else { batch.len() };
+        batch.into_iter().take(most).collect()
+    }
+
+    /// An entry or a batch got its verdict.
+    fn done(&mut self) {
+        self.until = None;
+        self.alone = self.alone.saturating_sub(1);
+        self.tries = if self.alone > 0 { Self::TRIES - 3 } else { 0 };
+    }
+
+    /// `limit`: the seconds until GitHub takes calls again, 0 when it does now, `None` when
+    /// it does not answer at all.
+    fn next(&mut self, entries: usize, limit: Option<u64>) -> Next {
+        if let Some(seconds @ 1..) = limit {
+            return Next::Wait(seconds);
+        }
+        self.tries += 1;
+        if limit.is_none() {
+            // An outage, however long, leaves three tries after it.
+            self.tries = self.tries.min(Self::TRIES - 3);
+        } else if self.tries >= Self::TRIES {
+            if entries == 1 {
+                self.done();
+                return Next::Fail;
+            }
+            self.alone = entries;
+            self.tries = Self::TRIES - 3;
+            return Next::Alone;
+        }
+        Next::Wait(match self.tries {
+            1 => 15,
+            _ if self.alone > 0 => 60,
+            tries => 60 * u64::from(tries - 1),
+        })
     }
 
     /// `land_all` is over.
@@ -113,33 +161,48 @@ impl Hold {
         landed: Result<()>,
     ) -> Result<()> {
         let Err(error) = landed else {
-            *self = Self::default();
+            self.done();
             return Ok(());
         };
-        self.tries += 1;
-        if self.tries >= Self::TRIES && api::<serde_json::Value>("rate_limit", &[]).is_ok() {
-            *self = Self::default();
-            for entry in batch {
-                let note = format!("GitHub answers, but not for this batch: {error:#}");
-                if context
-                    .store
-                    .queue_move(&entry.id, &["queued"], "failed", &note)?
-                {
+        match self.next(batch.len(), limited_for()) {
+            Next::Wait(seconds) => {
+                log(&format!(
+                    "GitHub is away ({error:#}); the PRs stay queued, again in {seconds} s"
+                ));
+                self.until = Some(Instant::now() + Duration::from_secs(seconds));
+            }
+            Next::Alone => log(&format!(
+                "GitHub answers, but not for this batch ({error:#}); one PR at a time"
+            )),
+            Next::Fail => {
+                let note = format!("GitHub answers, but not for this PR: {error:#}");
+                for entry in batch {
+                    context
+                        .store
+                        .queue_move(&entry.id, &["queued"], "failed", &note)?;
                     super::publish_pr_status(context, entry);
                 }
             }
-            return Ok(());
         }
-        let wait = match self.tries {
-            1 => 15,
-            tries => 60 * u64::from(tries.min(Self::TRIES) - 1),
-        };
-        log(&format!(
-            "GitHub is away ({error:#}); the PRs stay queued, again in {wait} s"
-        ));
-        self.until = Some(Instant::now() + Duration::from_secs(wait));
         Ok(())
     }
+}
+
+/// `Hold::next` explains the value. This call answers, and costs nothing, also when the
+/// limit is used up.
+fn limited_for() -> Option<u64> {
+    let limits: serde_json::Value = api("rate_limit", &[]).ok()?;
+    Some(limit_seconds(&limits, crate::manifest::now()))
+}
+
+fn limit_seconds(limits: &serde_json::Value, now: u64) -> u64 {
+    let core = &limits["resources"]["core"];
+    if core["remaining"].as_u64() != Some(0) {
+        return 0;
+    }
+    let reset = core["reset"].as_u64().unwrap_or(now);
+    // The clocks differ a little; a wrong one must not stop the queue for a day.
+    reset.saturating_sub(now).min(3600) + 5
 }
 
 struct GitHub {
@@ -611,12 +674,15 @@ fn merge_checked(
     let mut landed: Vec<&QueueEntry> = Vec::new();
     let mut failure = None;
     for (github, entry) in batch {
-        github.status(
+        // No early return: the PRs merged before this one are finished below.
+        if let Err(error) = github.status(
             &entry.commit,
             CHECK_CONTEXT,
             "success",
             "Проверки Citrus прошли",
-        )?;
+        ) {
+            log(&format!("GitHub status: {error:#}"));
+        }
         match merge_pull(github, entry, base) {
             Ok(sha) => {
                 let commit =
@@ -916,4 +982,52 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
         return finish_landed(context, entry, &sha, &note);
     }
     bail!("GitHub PR base kept moving; retry the queue entry")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_used_up_limit_is_waited_for_and_blames_nobody() {
+        let limits = |remaining: u64, reset: u64| serde_json::json!({"resources": {"core": {"remaining": remaining, "reset": reset}}});
+        assert_eq!(limit_seconds(&limits(0, 4400), 1000), 3405);
+        assert_eq!(limit_seconds(&limits(0, 900), 1000), 5);
+        assert_eq!(limit_seconds(&limits(0, 999_999), 1000), 3605);
+        assert_eq!(limit_seconds(&limits(7, 4400), 1000), 0);
+        assert_eq!(limit_seconds(&serde_json::json!({}), 1000), 0);
+        let mut hold = Hold::default();
+        for _ in 0..100 {
+            assert_eq!(hold.next(1, Some(3405)), Next::Wait(3405));
+        }
+        assert_eq!(hold.tries, 0);
+    }
+
+    #[test]
+    fn only_the_pull_request_github_refuses_again_and_again_fails() {
+        let mut hold = Hold::default();
+        // Away altogether: never a verdict.
+        for _ in 0..100 {
+            assert!(matches!(hold.next(1, None), Next::Wait(15..=480)));
+        }
+        assert!(matches!(hold.next(1, Some(0)), Next::Wait(_)));
+        let mut hold = Hold::default();
+        let waited: u64 = (1..Hold::TRIES)
+            .map(|_| match hold.next(3, Some(0)) {
+                Next::Wait(seconds) => seconds,
+                other => panic!("{other:?}"),
+            })
+            .sum();
+        assert_eq!(waited, 15 + 55 * 60);
+        assert_eq!(hold.next(3, Some(0)), Next::Alone);
+        // The first of the three lands, the second is refused, the third lands.
+        hold.done();
+        assert_eq!(hold.alone, 2);
+        assert_eq!(hold.next(1, Some(0)), Next::Wait(60));
+        assert_eq!(hold.next(1, Some(0)), Next::Wait(60));
+        assert_eq!(hold.next(1, Some(0)), Next::Fail);
+        assert_eq!(hold.alone, 1);
+        hold.done();
+        assert_eq!((hold.alone, hold.tries), (0, 0));
+    }
 }
