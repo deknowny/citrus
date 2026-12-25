@@ -2093,7 +2093,8 @@ mod tests {
     fn runs_of_one_second_are_named_in_the_order_they_started() {
         use std::time::Duration;
 
-        let at = |ms, tail| super::run_id(Duration::from_millis(1_798_185_505_000 + ms), tail);
+        let at =
+            |ms: u64, tail: u16| super::run_id(Duration::from_millis(1_798_185_505_000 + ms), tail);
         let ids = [
             at(0, 0xffff),
             at(1, 0),
