@@ -2132,7 +2132,15 @@ fn serve(
                 .iter()
                 .any(|(_, name, _)| Some(name) == batch.as_ref())
         };
+        let no_tree = NO_TREE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let got_no_tree = |batch: &Option<String>| {
+            batch.is_some() && no_tree.as_ref().map(|(_, name)| name) == batch.as_ref()
+        };
         if handoff.running && !alive_batch(&handoff_batch) {
+            handoff.ended(got_no_tree(&handoff_batch), Instant::now());
             handoff.running = false;
             handoff_batch = None;
             handoff.released = Some(Instant::now());
@@ -2142,6 +2150,7 @@ fn serve(
             );
         }
         if mac_turn.running && !alive_batch(&mac_turn_batch) {
+            mac_turn.ended(got_no_tree(&mac_turn_batch), Instant::now());
             mac_turn.running = false;
             mac_turn_batch = None;
             mac_turn.released = Some(Instant::now());
@@ -2393,34 +2402,30 @@ fn serve(
         let space = tree_space(&machine.cache);
         let own_turn = !lease.is_empty() || turn_file.is_some();
         let one_tree = !another_tree(space, 0);
-        let no_tree = no_tree_lately(
-            *NO_TREE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            Instant::now(),
-        );
-        if no_tree || one_tree && !running_checks.is_empty() {
+        let now = Instant::now();
+        let taken =
+            !running_checks.is_empty() || no_tree_lately(no_tree.as_ref().map(|(at, _)| *at), now);
+        if one_tree && taken {
             turn.queue_lock = false;
             turn.queue_mac_turn = false;
-            if turn.limit > 0 && !own_turn {
-                turn.relief = None;
-                let beside = if another_tree(space, crate::lanes::RELEASE) {
-                    turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
-                    "only releases beside it"
-                } else {
-                    turn.limit = 0;
-                    "nothing beside it"
-                };
-                let why = if one_tree {
-                    format!(
-                        "little free space: one build at a time until {} GiB",
-                        crate::sched::TWO_TREES_GIB
-                    )
-                } else {
-                    "every build tree is in use".to_owned()
-                };
-                turn.status = format!("{why}, {beside}; {}", turn.status);
-            }
+        }
+        // Work that had its lock and got no tree goes before the next ordinary check: that
+        // one would be in the tree again when the lock comes.
+        let owed = handoff.owed(turn.queue_lock, now) || mac_turn.owed(turn.queue_mac_turn, now);
+        if one_tree && (taken || owed) && turn.limit > 0 && !own_turn {
+            turn.relief = None;
+            let beside = if another_tree(space, crate::lanes::RELEASE) {
+                turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
+                "only releases beside it"
+            } else {
+                turn.limit = 0;
+                "nothing beside it"
+            };
+            turn.status = format!(
+                "little free space: one build at a time until {} GiB, {beside}; {}",
+                crate::sched::TWO_TREES_GIB,
+                turn.status
+            );
         }
         if room.drain && !own_turn {
             turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
@@ -2769,7 +2774,8 @@ fn work(
             if !run.quick && error.is::<crate::slots::NoSlot>() {
                 *NO_TREE
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((Instant::now(), batch.to_owned()));
             }
             // Another agent takes them; nothing ran to completion here.
             client.execute(
@@ -2894,9 +2900,26 @@ struct LockHandoff {
     pending: Option<(PathBuf, mpsc::Receiver<std::io::Result<std::fs::File>>)>,
     running: bool,
     released: Option<Instant>,
+    /// Since when its work has had the lock and no tree to build in.
+    no_tree: Option<Instant>,
 }
 
 impl LockHandoff {
+    /// The batch that had the lock is over.
+    fn ended(&mut self, got_no_tree: bool, now: Instant) {
+        let earlier = self.no_tree.filter(|since| now - *since < HELD_FOR_SPACE);
+        self.no_tree = got_no_tree.then(|| earlier.unwrap_or(now));
+    }
+
+    /// Whether the tree is kept for its work while the lock is on its way: for so long at
+    /// most, as whoever holds the lock may not need the tree at all.
+    fn owed(&self, asks_now: bool, now: Instant) -> bool {
+        (asks_now || self.pending.is_some())
+            && self
+                .no_tree
+                .is_some_and(|since| now.saturating_duration_since(since) < HELD_FOR_SPACE)
+    }
+
     fn enqueue(&mut self, path: &Path) -> Result<()> {
         let (send, receive) = mpsc::channel();
         let file = std::fs::File::open(path)?;
@@ -3628,7 +3651,9 @@ pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
     } else {
         1
     };
-    let slot = crate::slots::claim(&cache.join("slots").join(&key), slots, "local-ios")?;
+    let in_lane = std::env::var_os("CITRUS_LANE").is_some_and(|lanes| !lanes.is_empty());
+    let trees = cache.join("slots").join(&key);
+    let slot = crate::slots::claim_by_hand(&trees, slots, "local-ios", in_lane)?;
     slot.name_holder("local-ios");
     let mirror = cache.join("repos").join(format!("{key}.git"));
     std::fs::create_dir_all(&mirror)?;
@@ -5549,15 +5574,15 @@ fn growth_floor_gib() -> f64 {
 fn another_tree(free_gib: Option<u64>, priority: i32) -> bool {
     free_gib.is_none_or(|free| {
         free >= crate::sched::TWO_TREES_GIB
-            || free >= crate::sched::TRIM_BELOW_GIB && priority >= crate::lanes::RELEASE
+            || free >= crate::sched::TRIM_BELOW_GIB && crate::lanes::is_release(priority)
     })
 }
 
 /// When a batch of this agent last gave up waiting for a tree: something else builds there.
-static NO_TREE: Mutex<Option<Instant>> = Mutex::new(None);
+static NO_TREE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
-/// For a minute after that only releases are taken: the next check would take a lock or
-/// memory from what builds in the tree, and wait like the last one.
+/// For a minute after that an agent short of space takes only releases: the next check
+/// would take a lock or memory from what builds in the tree, and wait like the last one.
 fn no_tree_lately(at: Option<Instant>, now: Instant) -> bool {
     cfg!(target_os = "macos")
         && at.is_some_and(|at| now.saturating_duration_since(at) < crate::slots::TREE_WAIT)
@@ -5851,9 +5876,32 @@ fn a_second_tree_needs_room_to_fill_it() {
     assert!(!another_tree(Some(27), MERGE_QUEUE));
     assert!(another_tree(Some(27), RELEASE));
     assert!(another_tree(Some(20), RELEASE));
+    // The release gates of older requesters.
+    assert!(another_tree(Some(27), 20));
     assert!(!another_tree(Some(19), RELEASE));
     assert!(another_tree(Some(28), 0));
     assert!(another_tree(None, 0));
+}
+
+/// Ordinary checks took the tree each time the lock was on its way.
+#[test]
+fn work_that_had_its_lock_and_no_tree_goes_before_ordinary_checks() {
+    let start = Instant::now();
+    let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+    let mut turn = LockHandoff::default();
+    assert!(!turn.owed(true, start));
+    turn.ended(true, start);
+    // Nothing is kept until the lock is asked for.
+    assert!(!turn.owed(false, at(1)));
+    assert!(turn.owed(true, at(1)));
+    // A second miss does not prolong it; after that others go, and a later miss counts anew.
+    turn.ended(true, at(10));
+    assert!(turn.owed(true, at(19)));
+    assert!(!turn.owed(true, at(20)));
+    turn.ended(true, at(30));
+    assert!(turn.owed(true, at(49)));
+    turn.ended(false, at(49));
+    assert!(!turn.owed(true, at(49)));
 }
 
 #[cfg(target_os = "macos")]

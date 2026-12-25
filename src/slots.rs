@@ -398,11 +398,26 @@ impl std::error::Error for NoSlot {}
 /// A free slot of `root` (`<agent cache>/slots/<repository>`), of `count`: the one
 /// whose last batch shared most checks with `work` (a comma-separated list; its
 /// build directories are warm for them), else the lowest free.
+#[cfg(test)]
 pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
     claim_within(root, count, work, 0, WAIT)
 }
 
-/// [`claim`] for an agent's batch: of the batches of this process that wait for a
+/// A slot for a command run by hand. Alone it holds nothing yet and may wait long; inside a
+/// lane it holds what the build in the slot may need, so it gives up as soon as a batch.
+pub fn claim_by_hand(root: &Path, count: usize, work: &str, in_lane: bool) -> Result<Slot> {
+    let slot = claim_within(root, count, work, 0, hand_wait(in_lane));
+    if in_lane {
+        return slot.context("take the slot first and the lane inside it: citrus cache ios-run -- citrus lane run <lane> -- <command>");
+    }
+    slot
+}
+
+fn hand_wait(in_lane: bool) -> Duration {
+    if in_lane { TREE_WAIT } else { 4 * WAIT }
+}
+
+/// A slot of `root` for an agent's batch: of the batches of this process that wait for a
 /// slot of `root`, the highest priority gets the next one, then the longest wait.
 pub fn claim_by_priority(root: &Path, count: usize, work: &str, priority: i32) -> Result<Slot> {
     claim_within(root, count, work, priority, batch_wait())
@@ -1018,7 +1033,9 @@ mod tests {
         assert!(soon(|| try_lock(&xcode).unwrap()).is_some());
         drop(build);
         #[cfg(target_os = "macos")]
-        assert_eq!(batch_wait(), Duration::from_secs(60));
+        assert_eq!(batch_wait(), TREE_WAIT);
+        assert_eq!(hand_wait(true), TREE_WAIT);
+        assert!(hand_wait(false) > WAIT);
     }
 
     #[test]
