@@ -13,7 +13,7 @@
 //! down with everything else; a directory left by a killed run is swept by
 //! the next one (its owner is gone).
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -318,7 +318,9 @@ pub fn run(request: &Request) -> Result<i32> {
     if swept > 0 {
         eprintln!("citrus postgres: removed {swept} directories of runs that are gone");
     }
-    let root = tempfile::Builder::new().prefix(PREFIX).tempdir_in(&base)?;
+    let root = crate::tempfile::Builder::new()
+        .prefix(PREFIX)
+        .tempdir_in(&base)?;
     std::fs::write(root.path().join(OWNER), std::process::id().to_string())?;
     let data = root.path().join("data");
     let initdb = Command::new(bin.join("initdb"))
@@ -463,7 +465,7 @@ mod tests {
 
     #[test]
     fn sweep_removes_only_directories_of_dead_owners() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::tempfile::tempdir().unwrap();
         let dead = base.path().join(format!("{PREFIX}dead"));
         let live = base.path().join(format!("{PREFIX}live"));
         let starting = base.path().join(format!("{PREFIX}starting"));

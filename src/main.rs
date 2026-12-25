@@ -22,9 +22,11 @@ mod devices;
 mod disk;
 mod dockerfile;
 mod doctor;
+mod error;
 mod evidence;
 mod exec;
 mod governor;
+mod hex;
 mod hygiene;
 mod integrate;
 mod ios_actions;
@@ -59,6 +61,8 @@ mod slots;
 mod state;
 mod swiftbuild;
 mod tasks;
+mod tempfile;
+mod toml;
 mod tz;
 mod versions;
 mod work;
@@ -68,7 +72,7 @@ mod worktrees;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use crate::error::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -1654,7 +1658,7 @@ fn worktree_command(action: &WorktreeAction, json: bool) -> Result<i32> {
                 .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
                 .output()?;
             if !top.status.success() {
-                anyhow::bail!("not in a git repository");
+                crate::error::bail!("not in a git repository");
             }
             let common = std::path::PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
             let repo_root = common
@@ -1755,7 +1759,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
         } => {
             let priority = lanes::priority_value(priority)?;
             let disk =
-                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(anyhow::Error::msg)?;
+                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(crate::error::Error::msg)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
@@ -1796,7 +1800,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
         } => {
             let known = lanes::lanes();
             if let Some(name) = names.iter().find(|name| !known.contains(name)) {
-                anyhow::bail!("no lane `{name}`; one of {}", known.join(", "));
+                crate::error::bail!("no lane `{name}`; one of {}", known.join(", "));
             }
             let shown = booking::add(&booking::New {
                 lanes: names,
@@ -2136,7 +2140,7 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
                 .clone()
                 .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
             if !pool::fetch_published(commit, &platform, to)? {
-                anyhow::bail!("the pool holds no Citrus {commit} for {platform}");
+                crate::error::bail!("the pool holds no Citrus {commit} for {platform}");
             }
             println!(
                 "fetched Citrus {} for {platform} to {}",
@@ -2292,7 +2296,7 @@ fn batch_command(context: Option<&Context>, action: &BatchAction, json: bool) ->
                 .map(|project| project.batches.clone())
                 .unwrap_or_default();
             let Some(kind) = kinds.iter().find(|k| &k.name == kind) else {
-                anyhow::bail!(
+                crate::error::bail!(
                     "no batch `{kind}` here; declared: {}",
                     if kinds.is_empty() {
                         "none (ci::batch in citrus.hrs)".to_owned()
@@ -2537,7 +2541,9 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     command,
                 }),
                 None if command.is_empty() => quiet::status(json).map(|()| 0),
-                None => anyhow::bail!("say for how long: citrus quiet <minutes> -- <command>"),
+                None => {
+                    crate::error::bail!("say for how long: citrus quiet <minutes> -- <command>")
+                }
             };
         }
         Some(Command::Batch {
@@ -4283,7 +4289,7 @@ fn integrate_command(
         }
         let (remote, branch) = integrate::split_base(context, &base);
         let Some(remote) = remote else {
-            anyhow::bail!("--push needs a remote base such as origin/main, not {base}");
+            crate::error::bail!("--push needs a remote base such as origin/main, not {base}");
         };
         let pushed = push_with_retries(context, &remote, &branch)?;
         if pushed.status.success() {
@@ -4301,13 +4307,13 @@ fn integrate_command(
         }
         let error = String::from_utf8_lossy(&pushed.stderr);
         if !integrate::base_moved(&error) {
-            anyhow::bail!("git push failed: {}", error.trim());
+            crate::error::bail!("git push failed: {}", error.trim());
         }
         if !json {
             println!("{base} moved while checking (attempt {attempt}); integrating again");
         }
     }
-    anyhow::bail!("{base} kept moving; run citrus integrate --push again")
+    crate::error::bail!("{base} kept moving; run citrus integrate --push again")
 }
 
 /// `integrate --push`: merge the base here (conflicts are resolved where the
@@ -4670,7 +4676,7 @@ fn queue_command(
             let entry = entry_of(context, entry)?;
             if !queue::cancel(context, &entry.id)? {
                 let entry = entry_of(context, Some(entry.id))?;
-                anyhow::bail!(
+                crate::error::bail!(
                     "{} is {}: only a waiting entry leaves the queue, or one whose processor stopped",
                     entry.id,
                     entry.state
@@ -4711,7 +4717,7 @@ fn evidence_command(action: &EvidenceAction, json: bool) -> Result<i32> {
                     days: *days,
                     dir: evidence::Keep::default_dir(&evidence::home()?),
                 },
-                (None, None) => anyhow::bail!(
+                (None, None) => crate::error::bail!(
                     "~/.config/citrus/evidence-days does not say how many days to keep: pass --days"
                 ),
             };
@@ -5040,7 +5046,7 @@ fn link_queue_entry(context: &Context, id: &str, entry: &state::QueueEntry) -> R
     }
     store.work_link(id, "queue", &value)?;
     store.work_modify(id, &exec::agent(), |task| {
-        anyhow::ensure!(task.closed.is_none(), "{} is closed", task.id);
+        crate::error::ensure!(task.closed.is_none(), "{} is closed", task.id);
         work::add_units(
             task,
             entry.release_units().into_iter().map(|(unit, _)| unit),
@@ -5068,7 +5074,7 @@ fn release_units(context: &mut Context, units: &[String]) -> Result<Vec<String>>
 }
 
 fn ensure_open(task: &state::WorkTask) -> Result<()> {
-    anyhow::ensure!(
+    crate::error::ensure!(
         task.closed.is_none(),
         "{} is closed: nothing more happens to it",
         task.id
@@ -5118,7 +5124,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 work::check_name("a kind", kind)?;
             }
             if let Some(estimate) = estimate {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     (0.0..=100.0).contains(&estimate),
                     "an estimate is a percent"
                 );
@@ -5166,7 +5172,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     .board()?
                     .work_task(&task.id)?
                     .context("the task disappeared")?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     existing.title == task.title,
                     "task {} exists with another title: {}",
                     task.id,
@@ -5280,7 +5286,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                 .iter()
                 .map(|reference| context.store.resolve_release(reference, &worktree))
                 .collect::<Result<Vec<_>>>()?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !(branch.is_empty()
                     && entries.is_empty()
                     && releases.is_empty()
@@ -5324,14 +5330,14 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
         WorkAction::Verify { task, note, force } => {
             let text = note.join(" ");
             work::check_text(&text)?;
-            anyhow::ensure!(!text.trim().is_empty(), "say what was checked");
+            crate::error::ensure!(!text.trim().is_empty(), "say what was checked");
             // What the links prove first: a release that just passed counts.
             let found = context.board()?.work_resolve(&task)?;
             let (found, _) = work::refresh(context, found, &work::Ancestry::default())?;
             let id = found.id;
             let verified = context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     force || task.step == "released",
                     "{} is {}: verify a released task (--force to record it anyway)",
                     task.id,
@@ -5383,7 +5389,10 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     let value: f64 = text
                         .parse()
                         .with_context(|| format!("an estimate is a percent or auto: {text}"))?;
-                    anyhow::ensure!((0.0..=100.0).contains(&value), "an estimate is a percent");
+                    crate::error::ensure!(
+                        (0.0..=100.0).contains(&value),
+                        "an estimate is a percent"
+                    );
                     Some(Some(value))
                 }
             };
@@ -5392,7 +5401,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             {
                 work::check_name("a pack", pack)?;
             }
-            anyhow::ensure!(
+            crate::error::ensure!(
                 approve
                     || unapprove
                     || priority.is_some()
@@ -5454,7 +5463,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
         } => {
             let reason = reason.join(" ");
             work::check_text(&reason)?;
-            anyhow::ensure!(!reason.trim().is_empty(), "say why it is put off");
+            crate::error::ensure!(!reason.trim().is_empty(), "say why it is put off");
             let at = now() as i64;
             let until = until
                 .map(|until| work::parse_until(&until, at))
@@ -5480,7 +5489,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             let id = context.board()?.work_resolve(&task)?.id;
             context.board()?.work_modify(&id, &agent, |task| {
                 ensure_open(task)?;
-                anyhow::ensure!(task.deferred.is_some(), "{} is not deferred", task.id);
+                crate::error::ensure!(task.deferred.is_some(), "{} is not deferred", task.id);
                 task.deferred = None;
                 task.deferred_until = None;
                 task.deferred_reason.clear();
@@ -5494,7 +5503,7 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
             if clear {
                 board.work_modify(&id, &agent, |task| {
                     ensure_open(task)?;
-                    anyhow::ensure!(!task.after.is_empty(), "{} waits for nothing", task.id);
+                    crate::error::ensure!(!task.after.is_empty(), "{} waits for nothing", task.id);
                     let was = std::mem::take(&mut task.after);
                     Ok(format!("waits no more for {was}"))
                 })?
@@ -5506,8 +5515,8 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                     .filter(|item| !item.is_empty())
                 {
                     let other = board.work_resolve(reference)?;
-                    anyhow::ensure!(other.id != id, "{id} cannot wait for itself");
-                    anyhow::ensure!(
+                    crate::error::ensure!(other.id != id, "{id} cannot wait for itself");
+                    crate::error::ensure!(
                         other.closed.is_none()
                             && work::step_rank(&other.step) < work::step_rank("merged"),
                         "{} is {} already: nothing to wait for",
@@ -5518,14 +5527,14 @@ fn work_action(context: &mut Context, action: WorkAction, json: bool) -> Result<
                         wanted.push(other.id);
                     }
                 }
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !wanted.is_empty(),
                     "wait for what: --after <task>[,<task>…]"
                 );
                 let tasks = board.work_tasks(false)?;
                 let open = work::open_map(&tasks);
                 if let Some(chain) = work::cycle(&id, &wanted, &open) {
-                    anyhow::bail!(
+                    crate::error::bail!(
                         "{id} cannot wait for {}: that closes a cycle {}",
                         wanted.join(", "),
                         chain.join(" → ")
@@ -5558,7 +5567,7 @@ fn budget_command(
     let store = &context.store;
     let agent = exec::agent();
     let check_who = |who: &str| -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(who, "lead" | "lead2"),
             "--as lead or lead2, not {who}"
         );
@@ -5568,7 +5577,7 @@ fn budget_command(
         let proposal = store
             .budget_proposal(id)?
             .with_context(|| format!("no proposal {id}"))?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             proposal.state == "proposed",
             "{id} is {} already (by {})",
             proposal.state,
@@ -5951,7 +5960,7 @@ fn show_work(context: &Context, task: state::WorkTask, json: bool) -> Result<i32
 fn version_command(context: &Context, action: VersionAction, json: bool) -> Result<i32> {
     let committed = || -> Result<(String, String)> {
         let repo = &context.repo;
-        anyhow::ensure!(
+        crate::error::ensure!(
             repo.git(&["status", "--porcelain", "--untracked-files=normal"])?
                 .is_empty(),
             "commit the source first: a version belongs to a committed source"
@@ -6543,7 +6552,8 @@ fn emit_release(context: &Context, item: &crate::state::Release, json: bool) -> 
 fn test_command(context: &Context, filter: Option<&str>, json: bool) -> Result<i32> {
     let started = std::time::Instant::now();
     let outcomes = if context.project.is_some() {
-        lang::hrust_config::run_tests(&context.repo.root, filter).map_err(anyhow::Error::msg)?
+        lang::hrust_config::run_tests(&context.repo.root, filter)
+            .map_err(crate::error::Error::msg)?
     } else {
         Vec::new()
     };
@@ -6606,7 +6616,7 @@ fn fmt_command(context: &Context, check: bool, json: bool) -> Result<i32> {
         let path = root.join(&file);
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {file}"))?;
         let formatted = lang::layout::format_hrust(&text)
-            .map_err(|error| anyhow::anyhow!("{file}: {error}"))?;
+            .map_err(|error| crate::error::anyhow!("{file}: {error}"))?;
         if formatted != text {
             edits.push((path, formatted));
             changed.push(file);
@@ -6662,7 +6672,7 @@ fn deps_command(
         })
         .unwrap_or_else(|| root.join("target"));
     if !target.is_dir() {
-        anyhow::bail!(
+        crate::error::bail!(
             "no Cargo target directory at {}: build first, or pass --target-dir",
             target.display()
         );
@@ -6706,7 +6716,7 @@ fn check_command(context: &Context, json: bool) -> Result<i32> {
     };
     // Context::open already failed on errors; here only warnings remain.
     let (_, sources) = model::load(&context.repo.root)
-        .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
+        .map_err(|rendered| crate::error::anyhow!("{rendered}"))?
         .context("the configuration disappeared")?;
     let mut project = project.clone();
     let dead = model::dead_globs(&project, &context.repo.root);
@@ -6818,7 +6828,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
         );
     }
     let (_, sources) = model::load(&context.repo.root)
-        .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
+        .map_err(|rendered| crate::error::anyhow!("{rendered}"))?
         .context("Citrus configuration disappeared")?;
     let started = std::time::Instant::now();
     for (index, step) in task.steps.iter().enumerate() {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Build: `anyhow`, `tempfile`, `hex` and `toml` are gone. Citrus uses its own small modules
+  on std (`src/error.rs`, `src/tempfile.rs`, `src/hex.rs`, `src/toml.rs`); messages, the
+  digests of lock-file entries and temporary file permissions stay as they were.
+
 - `citrus lane run --disk-free <GiB>` starts the command only with that much free
   space; until then it holds no lock and lets others pass. `--disk-stop <GiB>` stops
   it when less stays free for about 10 seconds: exit 137, outcome `disk`.

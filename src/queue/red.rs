@@ -7,7 +7,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

@@ -859,7 +859,7 @@ fn lower_body(
                     Expr::HrustBody {
                         script,
                         timeout,
-                        digest: hex::encode(digest.finalize()),
+                        digest: crate::hex::encode(digest.finalize()),
                         span,
                     }
                 }
@@ -1960,7 +1960,7 @@ mod tests {
 
     #[test]
     fn complete_body_inputs_keep_cargo_selection_and_cache_inputs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
             root.join(FILE),
@@ -1995,7 +1995,7 @@ mod tests {
     }
     #[test]
     fn artifact_paths_follow_cargo_dependencies_at_the_checked_revision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -2067,7 +2067,7 @@ mod tests {
 
     #[test]
     fn plan_tests_see_profile_environment_and_ownership() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -2094,7 +2094,7 @@ mod tests {
 
     #[test]
     fn task_bodies_run_in_order_and_capture_output() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
             root.join(FILE),
@@ -2142,7 +2142,7 @@ mod delivery_tests {
 
     #[test]
     fn delivery_preserves_artifact_keys_and_step_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()

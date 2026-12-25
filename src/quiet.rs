@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 
 use crate::lanes::now;
 
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_window_ends_with_its_time_or_its_process() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("quiet.window");
         assert_eq!(active_at(&path, 10.0), None);
         save(&path, &window(100.0, 0)).unwrap();
@@ -376,7 +376,7 @@ mod tests {
     /// 22.12: a failed read was taken as "no measurement here".
     #[test]
     fn an_unreadable_state_is_busy_for_a_while() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("quiet.window");
         std::fs::write(&path, "{ half").unwrap();
         let at = now();

@@ -41,7 +41,7 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Instant, SystemTime};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use crate::error::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -240,7 +240,7 @@ pub fn closure(graph: &Graph, targets: &[String]) -> Result<Vec<usize>> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    crate::hex::encode(Sha256::digest(bytes))
 }
 
 /// Feeds a length-prefixed field, so that no two field lists hash alike.
@@ -322,7 +322,7 @@ impl FileStamp {
         } else {
             path.symlink_metadata()?
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             metadata.is_file(),
             "not a regular artifact: {}",
             path.display()
@@ -805,16 +805,16 @@ impl Build<'_> {
                 field(&mut workspace, b"workspace");
                 field(&mut workspace, self.root.as_os_str().as_encoded_bytes());
                 field(&mut workspace, self.out.as_os_str().as_encoded_bytes());
-                let workspace = hex::encode(workspace.finalize());
+                let workspace = crate::hex::encode(workspace.finalize());
                 let previous = previous_sources(&self.store.entry(&workspace).join("sources.json"));
                 let sources = read_sources(&self.root, module, previous.as_ref())?;
                 for src in &module.srcs {
                     field(&mut context, sources[src.as_str()].digest.as_bytes());
                 }
                 batch = Some((workspace, sources, previous));
-                hex::encode(context.finalize())
+                crate::hex::encode(context.finalize())
             } else {
-                let key = hex::encode(context.finalize());
+                let key = crate::hex::encode(context.finalize());
                 self.keys
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1098,7 +1098,7 @@ pub fn build_graph(graph: &Graph, options: &Options, started: Instant) -> Result
         let mut key = Sha256::new();
         field(&mut key, b"citrus/SDK-module-cache/1");
         field(&mut key, identity.as_bytes());
-        Some(store.workspace(&hex::encode(key.finalize()))?)
+        Some(store.workspace(&crate::hex::encode(key.finalize()))?)
     } else {
         None
     };
@@ -1328,13 +1328,13 @@ if log:
 "#;
 
     struct Fixture {
-        dir: tempfile::TempDir,
+        dir: crate::tempfile::TempDir,
         log: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Fixture {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("fake_swiftc.py"), FAKE_SWIFTC).unwrap();
             let log = dir.path().join("calls.log");
             let fixture = Fixture { dir, log };
@@ -1404,7 +1404,7 @@ if log:
 
     #[test]
     fn pruning_keeps_recently_used_entries_and_clears_interrupted_writes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let store = Store {
             dir: dir.path().into(),
         };

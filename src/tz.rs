@@ -3,7 +3,7 @@
 //! zoneinfo file (`Europe/Madrid`). The footer describes the zone's current
 //! rule, which is all a weekly reset needs.
 
-use anyhow::{Context as _, Result, bail, ensure};
+use crate::error::{Context as _, Result, bail, ensure};
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {

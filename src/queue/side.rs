@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use crate::error::Result;
 
 use super::github::{self, BASE_PREFIX};
 use super::{SavedBatch, clear_batch, dir, git_in, log, read_batch, start_check_at, tree_at};

@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 
 use crate::lanes::now;
 use crate::sched::DiskLimits;
@@ -279,7 +279,7 @@ pub fn add(new: &New) -> Result<Shown> {
     if new.label.trim().is_empty() {
         bail!("say what for: the others see the label while they wait");
     }
-    DiskLimits::new(new.disk_free, new.disk_stop).map_err(anyhow::Error::msg)?;
+    DiskLimits::new(new.disk_free, new.disk_stop).map_err(crate::error::Error::msg)?;
     let dir = new
         .dir
         .map(|dir| {

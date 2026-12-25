@@ -24,8 +24,8 @@
 //! - Every finished entry is a line of `history.jsonl`: wait and run time by
 //!   lane and priority for `citrus status` and `citrus stats`.
 
+use crate::error::{Context as _, Result, bail};
 use crate::progress::Verdict;
-use anyhow::{Context as _, Result, bail};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -2402,7 +2402,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     }
     // Its wait would hold what is taken already: a lane, a slot of the pool.
     let disk_inside = |what: &str| {
-        anyhow::anyhow!(
+        crate::error::anyhow!(
             "--disk-free and --disk-stop do not work inside {what}: waiting for disk here would hold it; give them to the outer `citrus lane run`"
         )
     };
@@ -4606,7 +4606,7 @@ mod tests {
         perf.perf = true;
         let quiet = || ("mac-sim", Ok(vec![entry("build", 0, 1000.0, true)]));
         assert_eq!(perf_in([quiet()].into_iter(), 1100.0), None);
-        let unread = || ("heavy", Err(anyhow::anyhow!("too many open files")));
+        let unread = || ("heavy", Err(crate::error::anyhow!("too many open files")));
         assert!(
             perf_in([unread(), quiet()].into_iter(), 1100.0)
                 .unwrap()
@@ -4626,7 +4626,7 @@ mod tests {
 
     #[test]
     fn a_damaged_queue_file_is_an_error_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("heavy.json");
         assert!(read_entries(&path).unwrap().is_empty());
         std::fs::write(&path, "[{").unwrap();
@@ -4789,7 +4789,7 @@ mod tests {
 
     #[test]
     fn bazel_coverage_matches_the_connected_output_base_and_live_server() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let create_server = |base: &str, pid: i64, endpoint: &str| {
             let directory = root.path().join(base);
             let server = directory.join("server");
@@ -4862,8 +4862,8 @@ mod tests {
 
     /// Every test's lane files in one temporary directory, never the user's.
     fn isolate() -> &'static Path {
-        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+        static DIR: std::sync::OnceLock<crate::tempfile::TempDir> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| crate::tempfile::tempdir().unwrap());
         // SAFETY: every test sets the same value before reading it.
         unsafe { std::env::set_var("CITRUS_LANES_DIR", dir.path()) };
         dir.path()
@@ -5205,7 +5205,7 @@ mod tests {
             short: true,
             ..entry(id, 0, at, false)
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let mut queue = Queue {
             lane: "heavy".into(),
             entries: vec![
@@ -5457,7 +5457,7 @@ mod tests {
 
     #[test]
     fn a_running_entry_is_not_overtaken_and_capacity_holds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let lock = File::create(dir.path().join("x.lock")).unwrap();
         let queue = Queue {
             lane: "x".into(),
@@ -5475,7 +5475,7 @@ mod tests {
 
     #[test]
     fn a_waiter_for_the_mac_lock_holds_back_only_those_who_need_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let mut queue = Queue {
             lane: "heavy".into(),
             ttl: 0,
@@ -5506,7 +5506,7 @@ mod tests {
 
     #[test]
     fn a_waiter_for_the_mac_lock_gets_a_place_when_the_lock_frees() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let mut queue = Queue {
             lane: "heavy".into(),
             ttl: 0,
@@ -5759,7 +5759,7 @@ mod tests {
     #[test]
     fn a_holder_without_its_process_frees_the_lane_in_seconds() {
         isolate();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 60"]);
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -5803,7 +5803,7 @@ mod tests {
     #[test]
     fn a_detached_holder_keeps_its_lane() {
         isolate();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         // The shell that started it ends at once; the holder goes on without it.
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]);
@@ -5860,7 +5860,7 @@ mod tests {
     #[test]
     fn a_dead_process_leaves_the_queue_and_is_recorded() {
         isolate();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("x.json");
         let mut dead = entry("dead", 0, 1.0, true);
         dead.pid = 999_999;
@@ -5892,7 +5892,7 @@ mod tests {
     #[test]
     fn the_sweep_keeps_a_command_to_its_own_limit() {
         isolate();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         // 70 minutes in: past the lane's hour, inside a release's two.
         let running = |id: &str, priority: i32| {
             let mut entry = entry(id, priority, 1.0, true);

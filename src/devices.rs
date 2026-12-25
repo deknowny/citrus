@@ -13,8 +13,8 @@
 //! 17.12 the agents had created 11 named simulators (24 GiB) and kept 9 booted:
 //! the host ran out of processes (fork failed) and disk.
 
+use crate::error::{Context, Result, bail};
 use crate::protected::Protected;
-use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -1914,7 +1914,7 @@ mod tests {
 
     #[test]
     fn a_clean_boot_that_would_wipe_saved_states_is_told_apart() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let lost = || lost_by_clean_boot(dir.path());
         assert_eq!(lost(), Vec::<String>::new());
         std::fs::create_dir(dir.path().join("default_boot")).unwrap();

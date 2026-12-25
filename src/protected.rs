@@ -9,7 +9,7 @@
 //! of a test account. Without a readable list nothing may be deleted: callers get
 //! an error, not an empty list.
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Default)]

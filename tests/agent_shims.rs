@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "../src/tempfile.rs"]
+mod tempfile;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

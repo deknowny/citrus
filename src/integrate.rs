@@ -5,7 +5,7 @@
 //! the incoming paths). Declared checks need nothing special: their input
 //! fingerprint already tells whether incoming changes touched them.
 
-use anyhow::{Result, bail};
+use crate::error::{Result, bail};
 use serde::Serialize;
 
 use crate::exec::Context;

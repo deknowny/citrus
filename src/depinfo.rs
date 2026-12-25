@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::manifest::{GlobList, Manifest};
 
@@ -153,8 +153,7 @@ fn build_scripts(root: &Path, target: &Path) -> Result<Vec<(String, Vec<String>)
         let Ok(text) = std::fs::read_to_string(root.join(manifest)) else {
             continue;
         };
-        let name = text
-            .parse::<toml::Table>()
+        let name = crate::toml::parse(&text)
             .ok()
             .and_then(|table| Some(table.get("package")?.get("name")?.as_str()?.to_owned()));
         if let Some(name) = name {
@@ -332,7 +331,7 @@ mod tests {
     /// `build/<package>/<hash>/` instead of `deps/` and `build/<name>-<hash>/`.
     #[test]
     fn reads_the_build_dir_layout_of_newer_cargo() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let file = root.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();

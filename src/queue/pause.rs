@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use crate::error::{Context as _, Result};
 
 fn path(state_dir: &Path) -> PathBuf {
     state_dir.join("queue.paused")

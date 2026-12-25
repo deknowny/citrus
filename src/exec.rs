@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 
 use crate::manifest::{Manifest, fingerprint, now};
 use crate::plan;
@@ -90,7 +90,7 @@ pub struct ReleaseView {
 impl BoardConfig {
     fn digest(bytes: impl AsRef<[u8]>) -> String {
         use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(bytes))
+        crate::hex::encode(Sha256::digest(bytes))
     }
 
     fn current(&self, root: &std::path::Path) -> bool {
@@ -186,7 +186,7 @@ impl BoardConfig {
     fn write(&self, cache: &std::path::Path) -> Result<()> {
         let state = cache.parent().context("the cache has a directory")?;
         crate::repo::private_dir(state)?;
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
+        let mut file = crate::tempfile::NamedTempFile::new_in(state)?;
         serde_json::to_writer(&mut file, self)?;
         file.persist(cache)?;
         let month = std::time::Duration::from_secs(30 * 86400);
@@ -214,7 +214,7 @@ impl BoardConfig {
             crate::lang::hrust_config::load_board(&repo.root).map(Some)
         };
         Ok(loaded
-            .map_err(anyhow::Error::msg)?
+            .map_err(crate::error::Error::msg)?
             .map(|(project, sources)| Self::keep(repo, &project, &sources, whole)))
     }
 }
@@ -225,7 +225,7 @@ pub fn release_views(repo: &Repo) -> Result<std::collections::BTreeMap<String, R
     if let Some(units) = BoardConfig::cached(repo, true).and_then(|config| config.releases) {
         return Ok(units);
     }
-    let loaded = crate::model::load(&repo.root).map_err(anyhow::Error::msg)?;
+    let loaded = crate::model::load(&repo.root).map_err(crate::error::Error::msg)?;
     Ok(loaded
         .and_then(|(project, sources)| BoardConfig::keep(repo, &project, &sources, true).releases)
         .unwrap_or_default())
@@ -238,8 +238,9 @@ impl Context {
             Ok(config) => config,
             Err(error) => {
                 // Does not return when another build is pinned.
-                crate::pin::to_the_pinned()
-                    .map_err(|other| anyhow::anyhow!("{error:#}; the pinned build: {other:#}"))?;
+                crate::pin::to_the_pinned().map_err(|other| {
+                    crate::error::anyhow!("{error:#}; the pinned build: {other:#}")
+                })?;
                 return Err(error);
             }
         };
@@ -266,7 +267,7 @@ impl Context {
                     ),
                     None => config.profiles.first().cloned(),
                 };
-                Ok::<_, anyhow::Error>(crate::model::Project {
+                Ok::<_, crate::error::Error>(crate::model::Project {
                     work_board: config.work_board,
                     ..Default::default()
                 })
@@ -287,7 +288,7 @@ impl Context {
     pub fn open(profile: Option<String>) -> Result<Context> {
         let mut repo = Repo::discover()?;
         let (manifest, project) = match crate::model::load(&repo.root)
-            .map_err(|rendered| anyhow::anyhow!("{rendered}"))?
+            .map_err(|rendered| crate::error::anyhow!("{rendered}"))?
         {
             // `citrus.ci` is the whole configuration; without it, generic defaults.
             Some((project, sources)) => {
@@ -1173,7 +1174,7 @@ impl Context {
                 extra.push(("CITRUS_CHECK".to_owned(), target.target.clone()));
                 extra.push(("CITRUS_LOCAL_CHECK".to_owned(), "1".to_owned()));
                 if !steps.is_empty() && crate::resource_budget::local() {
-                    let spec = tempfile::NamedTempFile::new()?;
+                    let spec = crate::tempfile::NamedTempFile::new()?;
                     serde_json::to_writer(
                         spec.as_file(),
                         &serde_json::json!({
@@ -2074,7 +2075,7 @@ mod tests {
         use super::BoardConfig;
         use std::{fs, path::PathBuf};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         let entry = crate::lang::hrust_config::FILE;
         fs::write(root.join(entry), "root config").unwrap();

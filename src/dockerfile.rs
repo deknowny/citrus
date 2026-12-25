@@ -4,7 +4,7 @@
 //! An artifact keyed by this text is not rebuilt when another product's stage
 //! in a shared Dockerfile changes.
 
-use anyhow::{Result, bail};
+use crate::error::{Result, bail};
 
 struct Stage {
     name: Option<String>,

@@ -18,7 +18,7 @@
 //!   build without batching. `--alone` asks for that (a release build).
 //! - A request whose commit already has a passing result of the kind reuses it.
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;

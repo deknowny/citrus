@@ -1,6 +1,10 @@
 //! The pool against a real Postgres. The Citrus pool check starts a disposable
 //! native server and sets CITRUS_TEST_POOL to its database URL.
 
+#[allow(dead_code)]
+#[path = "../src/tempfile.rs"]
+mod tempfile;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};

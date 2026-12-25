@@ -21,7 +21,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use crate::error::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{BudgetRun, BudgetTick, WorkTask};

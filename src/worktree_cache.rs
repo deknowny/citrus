@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -72,7 +72,7 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
     }
     if matches!(kind, Kind::Xcode) {
         let version = Command::new("xcodebuild").arg("-version").output()?;
-        anyhow::ensure!(version.status.success(), "xcodebuild -version failed");
+        crate::error::ensure!(version.status.success(), "xcodebuild -version failed");
         field(&version.stdout);
         for var in [
             "DEVELOPER_DIR",
@@ -88,7 +88,7 @@ fn key(kind: Kind, repo: &crate::repo::Repo, inputs: &[PathBuf]) -> Result<Strin
         field(input.as_os_str().as_encoded_bytes());
         field(&fs::read(input).with_context(|| format!("read {}", input.display()))?);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(crate::hex::encode(hash.finalize()))
 }
 
 const GIB: u64 = 1 << 30;
@@ -512,7 +512,7 @@ pub fn run(kind: Kind, inputs: &[PathBuf], limit_gib: u64, argv: &[OsString]) ->
                 flags.update(arg.as_encoded_bytes());
                 flags.update([0]);
             }
-            data.join(hex::encode(flags.finalize()))
+            data.join(crate::hex::encode(flags.finalize()))
         } else {
             data.to_owned()
         };
@@ -548,7 +548,7 @@ fn run_cached(kind: Kind, data: &Path, program: &OsString, args: &[OsString]) ->
             command.env("CARGO_TARGET_DIR", data);
         }
         Kind::Xcode => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 Path::new(program)
                     .file_name()
                     .is_some_and(|p| p == "xcodebuild")
@@ -673,7 +673,7 @@ pub fn share(directory: &Path) -> Result<i32> {
         bail!("could not read tracked files");
     }
     let root = root()?;
-    let key = hex::encode(Sha256::digest(b"citrus-apfs-git-blobs-v1"));
+    let key = crate::hex::encode(Sha256::digest(b"citrus-apfs-git-blobs-v1"));
     let entry = root.join(key);
     let _lease = lock(&entry.with_extension("lock"), false)?;
     let objects = entry.join("data");
@@ -718,7 +718,7 @@ pub fn share(directory: &Path) -> Result<i32> {
         let object = objects.join(format!(
             "{:o}-{}",
             meta.mode(),
-            hex::encode(digest.finalize())
+            crate::hex::encode(digest.finalize())
         ));
         if object.exists() {
             fs::remove_file(&replacement)?;
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn gc_preserves_leased_entries_and_evicts_oldest_first() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let create = |name: char, age: u64| {
             let path = root.path().join(name.to_string().repeat(64));
             fs::create_dir(&path).unwrap();

@@ -1,7 +1,7 @@
 //! PRs landed through GitHub, with statuses on the queued head. Waiting PRs of
 //! one base are merged together, checked once and merged one after another.
 
-use anyhow::{Context as _, Result, bail, ensure};
+use crate::error::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 
 use std::path::{Path, PathBuf};

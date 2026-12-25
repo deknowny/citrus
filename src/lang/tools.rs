@@ -192,7 +192,7 @@ fn packages(files: &dyn Files) -> Vec<String> {
         .iter()
         .filter(|path| path.ends_with("Cargo.toml"))
         .filter_map(|path| files.read(path))
-        .filter_map(|text| text.parse::<toml::Table>().ok())
+        .filter_map(|text| crate::toml::parse(&text).ok())
         .filter_map(|manifest| {
             manifest
                 .get("package")?
@@ -511,7 +511,9 @@ fn cargo(
     // Without `-p` Cargo works on the workspace's members, or on the root
     // package when the root is not a workspace; `cargo fmt` likewise.
     if chosen.is_empty() || all {
-        let root: Option<toml::Table> = files.read("Cargo.toml").and_then(|text| text.parse().ok());
+        let root = files
+            .read("Cargo.toml")
+            .and_then(|text| crate::toml::parse(&text).ok());
         let is_workspace = root
             .as_ref()
             .is_some_and(|root| root.contains_key("workspace"));

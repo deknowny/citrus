@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
 
-use anyhow::Result;
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 const MIB: u64 = 1024;
@@ -135,7 +135,7 @@ pub fn local_repo(dir: &std::path::Path) -> String {
 pub fn key(repo: &str, kind: &str, name: &str, class: &str) -> String {
     // Match the pool's SQL key. JSON escapes the field separator on disk.
     use sha2::{Digest, Sha256};
-    let repo = hex::encode(Sha256::digest(repo.as_bytes()));
+    let repo = crate::hex::encode(Sha256::digest(repo.as_bytes()));
     format!("{repo}\u{1f}{kind}\u{1f}{name}\u{1f}{class}")
 }
 
@@ -355,7 +355,7 @@ impl Host {
     }
 
     pub fn reserve(&self, profile: Profile) -> Result<Reservation> {
-        anyhow::ensure!(self.budget.fits(profile), "resource budget exhausted");
+        crate::error::ensure!(self.budget.fits(profile), "resource budget exhausted");
         let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = self
             .dir

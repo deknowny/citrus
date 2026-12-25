@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::hygiene;
 use crate::repo::Repo;
@@ -187,14 +187,14 @@ mod tests {
 
     #[test]
     fn free_space_of_a_real_directory_is_known_and_a_missing_one_is_not() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::tempfile::tempdir().expect("tempdir");
         assert!(free_bytes(dir.path()).is_some_and(|bytes| bytes > 0));
         assert_eq!(free_bytes(&dir.path().join("missing")), None);
     }
 
     #[test]
     fn idle_time_follows_the_newest_entry_of_a_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("target");
         std::fs::create_dir_all(target.join("debug/deps")).expect("dirs");
         let idle = idle_for(&target).expect("idle");

@@ -2,7 +2,7 @@
 //! build in the Git common directory's cache or the pool, and builds it
 //! once on cache miss. `citrus self pin` changes the pinned commit.
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn reads_only_a_full_commit_pin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let directory = dir.path().join(".citrus");
         std::fs::create_dir(&directory).unwrap();
         let pin_file = directory.join("pin");

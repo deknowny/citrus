@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -622,9 +622,9 @@ fn legacy(root: &Path) -> Result<(Program, Sources, Project)> {
         ".citrus"
     };
     let (program, sources) = crate::lang::parse(root, entry, None)
-        .map_err(|(error, sources)| anyhow::anyhow!(sources.render(&error)))?;
+        .map_err(|(error, sources)| crate::error::anyhow!(sources.render(&error)))?;
     let project = compile::compile(&program, &sources, root, None, false)
-        .map_err(|error| anyhow::anyhow!(sources.render(&error)))?;
+        .map_err(|error| crate::error::anyhow!(sources.render(&error)))?;
     Ok((program, sources, project))
 }
 
@@ -823,7 +823,8 @@ fn parity(
     paths: &[String],
     evidence: &[BodyPair],
 ) -> Result<(Vec<String>, Vec<BodyPair>)> {
-    let (hrs, hrs_sources) = hrust_config::load(&repo.root, None).map_err(anyhow::Error::msg)?;
+    let (hrs, hrs_sources) =
+        hrust_config::load(&repo.root, None).map_err(crate::error::Error::msg)?;
     let mut differences = Vec::new();
     let mut ci_model = comparison(ci)?;
     let mut hrs_model = comparison(&hrs)?;
@@ -981,7 +982,7 @@ mod tests {
 
     #[test]
     fn body_evidence_matches_the_verified_pair_and_expires_when_edited() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -1047,7 +1048,7 @@ fn main() -> Result<(), String> {
 
     #[test]
     fn migrate_static_configuration_and_check_parity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -1200,7 +1201,7 @@ group library {}
 
     #[test]
     fn migrate_private_paths_and_lanes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(
             crate::repo::git()
@@ -1248,7 +1249,7 @@ check smoke {
 
     #[test]
     fn migrate_reports_unsupported_constructs_with_locations() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
             root.join("citrus.ci"),

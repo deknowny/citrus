@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
@@ -299,7 +299,7 @@ impl Manifest {
         crate::repo::private_dir(&dir)?;
         let path = dir.join(format!(
             "checks-{}.json",
-            &hex::encode(Sha256::digest(&text))[..16]
+            &crate::hex::encode(Sha256::digest(&text))[..16]
         ));
         if !path.exists() {
             let partial = path.with_extension(format!("{}.part", crate::exec::unique()));
@@ -486,7 +486,7 @@ fn result_cache_key(inputs: &str, environment: CacheEnvironment<'_>) -> String {
         digest.update((field.len() as u64).to_be_bytes());
         digest.update(field.as_bytes());
     }
-    hex::encode(digest.finalize())
+    crate::hex::encode(digest.finalize())
 }
 
 /// Artifact keys are host-specific. Keep portable pool receipts unchanged.
@@ -548,7 +548,7 @@ pub fn fingerprint(
         digest.update(content);
         covered.push((
             path.to_owned(),
-            format!("{executable}{}", hex::encode(content)),
+            format!("{executable}{}", crate::hex::encode(content)),
         ));
     }
     // Of the lock file only the packages this check's crates reach.
@@ -560,7 +560,7 @@ pub fn fingerprint(
         digest.update(format!("Cargo.lock#reach\0{slice}\0").as_bytes());
         covered.push(("Cargo.lock#reach".to_owned(), slice));
     }
-    let value = hex::encode(digest.finalize());
+    let value = crate::hex::encode(digest.finalize());
     Ok(Fingerprint {
         value,
         files: covered,
@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn streaming_digest_preserves_fingerprint_bytes() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = crate::tempfile::NamedTempFile::new().unwrap();
         for len in [0, 65536, 131073] {
             let bytes = vec![37u8; len];
             fs::write(file.path(), &bytes).unwrap();
@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn receipt_must_match_its_name_and_record_a_recent_pass() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let receipts = Receipts {
             dir: dir.path().to_path_buf(),
             max_age: 60,
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn receipt_rejects_duplicate_fields_and_future_completion() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let receipts = Receipts {
             dir: dir.path().to_path_buf(),
             max_age: 60,
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn receipt_symlinks_are_not_followed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let receipts = Receipts {
             dir: dir.path().to_path_buf(),
             max_age: 60,
