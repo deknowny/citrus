@@ -1370,10 +1370,7 @@ fn place(url: &str) -> String {
 
 /// The open windows of one browser: leased, left by an ended lease, or outside.
 fn windows_of(app: App, surface: &dyn Surface, leases: &[Lease]) -> serde_json::Value {
-    let (launch, open) = match surface
-        .launch()
-        .and_then(|launch| Ok((launch, surface.windows())))
-    {
+    let (launch, open) = match surface.launch().map(|launch| (launch, surface.windows())) {
         Ok((None, _)) => {
             return serde_json::json!({"running": false, "windows": [], "outside": 0});
         }
