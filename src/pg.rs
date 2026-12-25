@@ -8,12 +8,16 @@
 //! the Rust type a caller asks for. URLs are `postgres://user:secret@host:port/db?sslmode=…`
 //! (or `key=value` pairs); `sslmode` is disable, prefer (default) or require,
 //! and TLS verifies the server against the roots the caller passes.
+//!
+//! Passwords go into SCRAM as they are, without SASLprep: one outside ASCII may have to be
+//! written in its normalized form. An option this client cannot honour is refused.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -181,30 +185,54 @@ struct Config {
     ports: Vec<u16>,
     ssl: SslMode,
     connect_timeout: Option<Duration>,
+    keepalive: Keepalive,
 }
 
-fn percent_decode(text: &str) -> Result<Vec<u8>, Error> {
+/// Finds a connection whose other end is gone while a query waits for its answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Keepalive {
+    on: bool,
+    /// Seconds of silence before the first probe, seconds between probes, their number.
+    idle: u32,
+    interval: u32,
+    probes: u32,
+}
+
+const KEEPALIVE: Keepalive = Keepalive {
+    on: true,
+    idle: 60,
+    interval: 15,
+    probes: 4,
+};
+
+/// TLS and authentication together, when the URL has no `connect_timeout`.
+const HANDSHAKE: Duration = Duration::from_secs(60);
+/// The longest message a server sends (its allocation limit).
+const LONGEST: usize = 0x3fff_ffff;
+
+/// A `%` that starts no code stands for itself. Nothing of the text is ever in an error: it
+/// may be a password.
+fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = text
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-                .ok_or_else(|| Error::config(format!("invalid percent encoding in `{text}`")))?;
-            out.push(hex);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+            let digit = |at: usize| (*bytes.get(at)? as char).to_digit(16);
+            if let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
         }
+        out.push(bytes[i]);
+        i += 1;
     }
-    Ok(out)
+    out
 }
 
 fn decoded(text: &str) -> Result<String, Error> {
-    String::from_utf8(percent_decode(text)?).map_err(|_| Error::config("invalid UTF-8 in the URL"))
+    String::from_utf8(percent_decode(text)).map_err(|_| Error::config("invalid UTF-8 in the URL"))
 }
 
 impl Config {
@@ -219,6 +247,7 @@ impl Config {
             ports: Vec::new(),
             ssl: SslMode::Prefer,
             connect_timeout: None,
+            keepalive: KEEPALIVE,
         };
         let rest = text
             .strip_prefix("postgresql://")
@@ -231,26 +260,27 @@ impl Config {
     }
 
     fn url(&mut self, rest: &str) -> Result<(), Error> {
+        // Credentials end at the first `@`: a password may have `/` and `?` in it.
+        let rest = match rest.split_once('@') {
+            Some((credentials, rest)) => {
+                match credentials.split_once(':') {
+                    Some((user, password)) => {
+                        self.user = Some(decoded(user)?);
+                        self.password = Some(percent_decode(password));
+                    }
+                    None => self.user = Some(decoded(credentials)?),
+                }
+                rest
+            }
+            None => rest,
+        };
         let (rest, query) = match rest.split_once('?') {
             Some((rest, query)) => (rest, Some(query)),
             None => (rest, None),
         };
-        let (authority, path) = match rest.split_once('/') {
-            Some((authority, path)) => (authority, Some(path)),
+        let (hosts, path) = match rest.split_once('/') {
+            Some((hosts, path)) => (hosts, Some(path)),
             None => (rest, None),
-        };
-        let hosts = match authority.rsplit_once('@') {
-            Some((credentials, hosts)) => {
-                match credentials.split_once(':') {
-                    Some((user, password)) => {
-                        self.user = Some(decoded(user)?);
-                        self.password = Some(percent_decode(password)?);
-                    }
-                    None => self.user = Some(decoded(credentials)?),
-                }
-                hosts
-            }
-            None => authority,
         };
         for host in hosts.split(',').filter(|h| !h.is_empty()) {
             let (name, port) = if let Some(inner) = host.strip_prefix('[') {
@@ -281,7 +311,7 @@ impl Config {
         {
             let (key, value) = pair
                 .split_once('=')
-                .ok_or_else(|| Error::config(format!("invalid parameter `{pair}`")))?;
+                .ok_or_else(|| Error::config("a URL parameter without `=`"))?;
             self.set(&decoded(key)?, &decoded(value)?)?;
         }
         Ok(())
@@ -303,7 +333,7 @@ impl Config {
                 chars.next();
             }
             if chars.next() != Some('=') {
-                return Err(Error::config(format!("expected `=` after `{key}`")));
+                return Err(Error::config("a key without `=`"));
             }
             while chars.peek().is_some_and(|c| c.is_whitespace()) {
                 chars.next();
@@ -345,8 +375,7 @@ impl Config {
                     self.ports.push(if port.is_empty() {
                         5432
                     } else {
-                        port.parse()
-                            .map_err(|_| Error::config(format!("invalid port `{port}`")))?
+                        port.parse().map_err(|_| Error::config("invalid port"))?
                     });
                 }
             }
@@ -356,31 +385,47 @@ impl Config {
                     "prefer" => SslMode::Prefer,
                     "require" => SslMode::Require,
                     _ => {
-                        return Err(Error::config(format!(
-                            "invalid value for option `sslmode`: `{value}`"
-                        )));
+                        return Err(Error::config(
+                            "sslmode is one of disable, prefer and require",
+                        ));
                     }
                 }
             }
             "connect_timeout" => {
                 let seconds: i64 = value
                     .parse()
-                    .map_err(|_| Error::config(format!("invalid connect_timeout `{value}`")))?;
+                    .map_err(|_| Error::config("invalid connect_timeout"))?;
                 self.connect_timeout = (seconds > 0).then(|| Duration::from_secs(seconds as u64));
             }
-            // Accepted and not needed by a short-lived client.
-            "keepalives"
-            | "keepalives_idle"
-            | "keepalives_interval"
-            | "keepalives_retries"
+            "keepalives" => self.keepalive.on = value != "0",
+            "keepalives_idle" | "keepalives_interval" | "keepalives_retries" => {
+                let number: i64 = value
+                    .parse()
+                    .map_err(|_| Error::config(format!("invalid {key}")))?;
+                // As libpq: zero and less mean the default.
+                if let Some(number) = u32::try_from(number).ok().filter(|n| *n > 0) {
+                    match key {
+                        "keepalives_idle" => self.keepalive.idle = number,
+                        "keepalives_interval" => self.keepalive.interval = number,
+                        _ => self.keepalive.probes = number,
+                    }
+                }
+            }
+            // The values that ask for nothing beyond what is done.
+            "channel_binding" if matches!(value, "disable" | "prefer") => {}
+            "target_session_attrs" if value == "any" => {}
+            "load_balance_hosts" if value == "disable" => {}
+            "sslnegotiation" if value == "postgres" => {}
+            "channel_binding"
             | "target_session_attrs"
-            | "channel_binding"
             | "load_balance_hosts"
-            | "tcp_user_timeout"
             | "sslnegotiation"
             | "sslrootcert"
-            | "hostaddr" => {}
-            _ => return Err(Error::config(format!("unknown option `{key}`"))),
+            | "hostaddr"
+            | "tcp_user_timeout" => {
+                return Err(Error::config(format!("this `{key}` is not supported")));
+            }
+            _ => return Err(Error::config("unknown option")),
         }
         Ok(())
     }
@@ -388,26 +433,95 @@ impl Config {
 
 // ---------------------------------------------------------------- transport
 
-enum Stream {
-    Plain(TcpStream),
+enum Raw {
+    Tcp(TcpStream),
     Unix(UnixStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
-impl Stream {
+/// While `until` is set, every read ends by then: a handshake of many reads has one deadline.
+struct Socket {
+    raw: Raw,
+    until: Option<Instant>,
+}
+
+impl Socket {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            Stream::Plain(socket) => socket.set_read_timeout(timeout),
-            Stream::Unix(socket) => socket.set_read_timeout(timeout),
-            Stream::Tls(tls) => tls.sock.set_read_timeout(timeout),
+        match &self.raw {
+            Raw::Tcp(socket) => socket.set_read_timeout(timeout),
+            Raw::Unix(socket) => socket.set_read_timeout(timeout),
         }
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        match self {
-            Stream::Plain(socket) => socket.set_nonblocking(on),
-            Stream::Unix(socket) => socket.set_nonblocking(on),
-            Stream::Tls(tls) => tls.sock.set_nonblocking(on),
+        match &self.raw {
+            Raw::Tcp(socket) => socket.set_nonblocking(on),
+            Raw::Unix(socket) => socket.set_nonblocking(on),
         }
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let late = || io::Error::new(io::ErrorKind::TimedOut, "no answer to the handshake");
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(late());
+            }
+            self.set_read_timeout(Some(left))?;
+        }
+        let read = match &mut self.raw {
+            Raw::Tcp(socket) => socket.read(buf),
+            Raw::Unix(socket) => socket.read(buf),
+        };
+        match read {
+            Err(error) if self.until.is_some() && error.kind() == io::ErrorKind::WouldBlock => {
+                Err(late())
+            }
+            read => read,
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.raw {
+            Raw::Tcp(socket) => socket.write(buf),
+            Raw::Unix(socket) => socket.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.raw {
+            Raw::Tcp(socket) => socket.flush(),
+            Raw::Unix(socket) => socket.flush(),
+        }
+    }
+}
+
+enum Stream {
+    Plain(Socket),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Socket>>),
+}
+
+impl Stream {
+    fn socket(&self) -> &Socket {
+        match self {
+            Stream::Plain(socket) => socket,
+            Stream::Tls(tls) => &tls.sock,
+        }
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.socket().set_read_timeout(timeout)
+    }
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        self.socket().set_nonblocking(on)
+    }
+    /// The handshake is over: reads wait as long as a query takes.
+    fn settled(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Plain(socket) => socket.until = None,
+            Stream::Tls(tls) => tls.sock.until = None,
+        }
+        self.set_read_timeout(None)
     }
 }
 
@@ -415,7 +529,6 @@ impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(socket) => socket.read(buf),
-            Stream::Unix(socket) => socket.read(buf),
             Stream::Tls(tls) => tls.read(buf),
         }
     }
@@ -425,14 +538,12 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(socket) => socket.write(buf),
-            Stream::Unix(socket) => socket.write(buf),
             Stream::Tls(tls) => tls.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Stream::Plain(socket) => socket.flush(),
-            Stream::Unix(socket) => socket.flush(),
             Stream::Tls(tls) => tls.flush(),
         }
     }
@@ -556,6 +667,38 @@ impl Drop for Client {
     }
 }
 
+fn keep_alive(socket: &TcpStream, keepalive: Keepalive) -> io::Result<()> {
+    if !keepalive.on {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let idle = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    let idle = libc::TCP_KEEPIDLE;
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, idle, keepalive.idle),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, keepalive.interval),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, keepalive.probes),
+    ] {
+        let value = value as libc::c_int;
+        // SAFETY: the descriptor is open while `socket` is borrowed; the option is an int.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn tcp(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
     for addr in (host, port).to_socket_addrs()? {
@@ -611,12 +754,19 @@ impl Client {
         port: u16,
         tls: &Option<Arc<rustls::ClientConfig>>,
     ) -> Result<Client, Error> {
+        let socket = |raw| Socket {
+            raw,
+            until: Some(Instant::now() + config.connect_timeout.unwrap_or(HANDSHAKE)),
+        };
         let stream = if host.starts_with('/') {
             let path = format!("{}/.s.PGSQL.{port}", host.trim_end_matches('/'));
-            Stream::Unix(UnixStream::connect(path).map_err(|e| Error::new(Kind::Connect(e)))?)
+            let unix = UnixStream::connect(path).map_err(|e| Error::new(Kind::Connect(e)))?;
+            Stream::Plain(socket(Raw::Unix(unix)))
         } else {
-            let mut socket = tcp(host, port, config.connect_timeout)
+            let tcp = tcp(host, port, config.connect_timeout)
+                .and_then(|tcp| keep_alive(&tcp, config.keepalive).map(|()| tcp))
                 .map_err(|e| Error::new(Kind::Connect(e)))?;
+            let mut socket = socket(Raw::Tcp(tcp));
             if config.ssl == SslMode::Disable || (config.ssl == SslMode::Prefer && tls.is_none()) {
                 Stream::Plain(socket)
             } else {
@@ -663,6 +813,7 @@ impl Client {
             broken: false,
         };
         client.startup(config)?;
+        client.stream.settled()?;
         Ok(client)
     }
 
@@ -698,13 +849,20 @@ impl Client {
                 .ok_or_else(|| Error::new(Kind::Auth("password missing".into())))
         };
         let mut scram: Option<Scram> = None;
+        let mut authenticated = false;
         loop {
             let message = self.message()?;
             match message.kind {
                 b'R' => {
                     let mut fields = Fields(&message.body);
                     match fields.i32()? {
-                        0 => {}
+                        // Whoever answers without its signature does not know the password.
+                        0 if scram.as_ref().is_some_and(|scram| !scram.verified) => {
+                            return Err(Error::new(Kind::Auth(
+                                "SCRAM: the server did not prove itself".into(),
+                            )));
+                        }
+                        0 => authenticated = true,
                         3 => {
                             let mut out = Out::default();
                             let at = out.begin(b'p');
@@ -762,7 +920,7 @@ impl Client {
                         }
                         12 => {
                             scram
-                                .as_ref()
+                                .as_mut()
                                 .ok_or_else(|| Error::protocol("SASL final before start"))?
                                 .verify(fields.0)?;
                         }
@@ -774,7 +932,7 @@ impl Client {
                     }
                 }
                 b'K' => {}
-                b'Z' => return Ok(()),
+                b'Z' if authenticated => return Ok(()),
                 b'E' => return Err(Error::new(Kind::Db(DbError::parse(&message.body)))),
                 other => {
                     return Err(Error::protocol(format!(
@@ -798,18 +956,22 @@ impl Client {
     }
 
     /// A complete message already buffered.
-    fn buffered(&mut self) -> Option<Message> {
+    fn buffered(&mut self) -> Result<Option<Message>, Error> {
         if self.input.len() < 5 {
-            return None;
+            return Ok(None);
         }
         let len = u32::from_be_bytes(self.input[1..5].try_into().expect("4 bytes")) as usize;
+        if !(4..=LONGEST).contains(&len) {
+            self.broken = true;
+            return Err(Error::protocol("a message of an impossible length"));
+        }
         if self.input.len() < 1 + len {
-            return None;
+            return Ok(None);
         }
         let kind = self.input[0];
         let body = self.input[5..1 + len].to_vec();
         self.input.drain(..1 + len);
-        Some(Message { kind, body })
+        Ok(Some(Message { kind, body }))
     }
 
     fn fill(&mut self) -> io::Result<()> {
@@ -855,7 +1017,7 @@ impl Client {
     /// The next synchronous message, blocking.
     fn message(&mut self) -> Result<Message, Error> {
         loop {
-            while let Some(message) = self.buffered() {
+            while let Some(message) = self.buffered()? {
                 if let Some(message) = self.sort(message)? {
                     return Ok(message);
                 }
@@ -874,7 +1036,11 @@ impl Client {
     ) -> Result<(), Error> {
         let mut failure = None;
         loop {
-            let message = self.message()?;
+            let message = match self.message() {
+                Ok(message) => message,
+                // A server that closes says why first.
+                Err(error) => return Err(failure.unwrap_or(error)),
+            };
             match message.kind {
                 b'Z' => return failure.map_or(Ok(()), Err),
                 b'E' => {
@@ -1087,7 +1253,7 @@ impl Client {
             }
             _ => Error::protocol("the statement is not a COPY"),
         };
-        self.until_ready(|_| Ok(()))?;
+        let _ = self.until_ready(|_| Ok(()));
         Err(error)
     }
 
@@ -1107,9 +1273,12 @@ impl Client {
             if let Some(found) = self.notifications.pop_front() {
                 return Ok(Some(found));
             }
-            if let Some(message) = self.buffered() {
+            if let Some(message) = self.buffered()? {
                 if let Some(message) = self.sort(message)? {
                     self.broken = true;
+                    if message.kind == b'E' {
+                        return Err(Error::new(Kind::Db(DbError::parse(&message.body))));
+                    }
                     return Err(Error::protocol(format!(
                         "{:?} outside a query",
                         message.kind as char
@@ -1315,7 +1484,7 @@ impl CopyOut<'_> {
                 b'E' => {
                     self.done = true;
                     let error = Error::new(Kind::Db(DbError::parse(&message.body)));
-                    self.client.until_ready(|_| Ok(()))?;
+                    let _ = self.client.until_ready(|_| Ok(()));
                     return Err(error);
                 }
                 other => {
@@ -1920,6 +2089,8 @@ struct Scram {
     /// client-first-bare, server-first, client-final-without-proof.
     auth: String,
     salted: [u8; 32],
+    /// The server proved that it knows the password.
+    verified: bool,
 }
 
 impl Scram {
@@ -1933,6 +2104,7 @@ impl Scram {
             nonce: base64(&random),
             auth: String::new(),
             salted: [0; 32],
+            verified: false,
         })
     }
 
@@ -1977,7 +2149,11 @@ impl Scram {
         Ok(format!("{without_proof},p={}", base64(&proof)))
     }
 
-    fn verify(&self, server_final: &[u8]) -> Result<(), Error> {
+    fn verify(&mut self, server_final: &[u8]) -> Result<(), Error> {
+        // Before the exchange the key is zeros, and anybody can sign with it.
+        if self.auth.is_empty() {
+            return Err(Error::protocol("SASL final before the exchange"));
+        }
         let text = String::from_utf8_lossy(server_final);
         if let Some(error) = text.strip_prefix("e=") {
             return Err(Error::new(Kind::Auth(format!("SCRAM: {error}"))));
@@ -1992,6 +2168,7 @@ impl Scram {
                 "SCRAM: server signature mismatch".into(),
             )));
         }
+        self.verified = true;
         Ok(())
     }
 }
@@ -2138,6 +2315,44 @@ mod tests {
         assert_eq!(config.ssl, SslMode::Disable);
         assert!(Config::parse("postgres://h/?sslmode=verify-full").is_err());
         assert!(Config::parse("postgres://h/?nope=1").is_err());
+        // A password as it was typed: only `@` and `%` with two digits need a code.
+        let config = Config::parse("postgres://u:Zm9v/YmFy?=100%real%2@h:1/d").unwrap();
+        assert_eq!(
+            config.password.as_deref(),
+            Some(&b"Zm9v/YmFy?=100%real%2"[..])
+        );
+        assert_eq!(
+            (config.hosts, config.ports),
+            (vec!["h".to_owned()], vec![1])
+        );
+        // Without the `@` it is no password any more, and still not shown.
+        for text in [
+            "postgres://u:s3cret/x",
+            "postgres://h/d?s3cret",
+            "postgres://h/d?s3cret=1",
+            "password=a s3cret",
+            "password=a s3cret=1",
+        ] {
+            let error = Config::parse(text).unwrap_err().to_string();
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+        for option in [
+            "channel_binding=require",
+            "sslrootcert=/x",
+            "hostaddr=127.0.0.1",
+            "target_session_attrs=read-write",
+        ] {
+            let parsed = Config::parse(&format!("postgres://h/?{option}"));
+            assert!(parsed.is_err(), "{option}");
+        }
+        let config = Config::parse("host=h keepalives_idle=9 keepalives_retries=0").unwrap();
+        assert_eq!(
+            config.keepalive,
+            Keepalive {
+                idle: 9,
+                ..KEEPALIVE
+            }
+        );
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -2175,15 +2390,197 @@ mod tests {
             nonce: "rOprNGfwEbeRWgbNEkqO".into(),
             auth: String::new(),
             salted: [0; 32],
+            verified: false,
         };
+        // A signature anybody can make before the exchange.
+        let zeros = hmac(&hmac(&[0; 32], b"Server Key"), b"");
+        let early = format!("v={}", base64(&zeros));
+        assert!(scram.verify(early.as_bytes()).is_err());
         // The RFC's client-first carries n=user; Postgres sends n= empty, so
-        // the proof differs from the RFC's but the server signature checks.
+        // the proof and the signature differ from the RFC's (computed with hashlib).
         let last = scram
             .client_final(b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
             .unwrap();
-        assert!(last.starts_with("c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p="));
+        assert_eq!(
+            last,
+            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+             p=qvT2SWdEH5Q06albL+hjSYuUhCG7VndFyzIb7CK4n9k="
+        );
         assert!(scram.verify(b"v=bogus").is_err());
         assert!(scram.verify(b"e=invalid-proof").is_err());
+        assert!(!scram.verified);
+        let signature = b"v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=";
+        scram.verify(signature).unwrap();
+        assert!(scram.verified);
+    }
+
+    fn told(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Out::default();
+        let at = out.begin(kind);
+        out.0.extend(body);
+        out.end(at);
+        out.0
+    }
+
+    /// A server of one connection: `answer` gets what the client sent each time.
+    fn server(
+        mut answer: impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut said = [0; 4096];
+            while let Ok(n @ 1..) = socket.read(&mut said) {
+                match answer(&said[..n]) {
+                    // The client may be gone by now.
+                    Some(bytes) => drop(socket.write_all(&bytes)),
+                    None => return,
+                }
+            }
+        });
+        (
+            format!("postgres://u:pencil@127.0.0.1:{port}/d?sslmode=disable&connect_timeout=2"),
+            thread,
+        )
+    }
+
+    #[test]
+    fn a_server_that_skips_its_signature_is_refused() {
+        let mut turn = 0;
+        let (url, thread) = server(move |said| {
+            turn += 1;
+            Some(match turn {
+                1 => told(b'R', b"\0\0\0\x0aSCRAM-SHA-256\0\0"),
+                2 => {
+                    let text = String::from_utf8_lossy(said).into_owned();
+                    let nonce = text.rsplit_once("r=").unwrap().1;
+                    let first = format!("r={nonce}more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+                    told(b'R', &[&b"\0\0\0\x0b"[..], first.as_bytes()].concat())
+                }
+                _ => [told(b'R', &[0; 4]), told(b'Z', b"I")].concat(),
+            })
+        });
+        let error = Client::connect(&url, None).unwrap_err().to_string();
+        assert!(error.contains("did not prove itself"), "{error}");
+        thread.join().unwrap();
+        // Nor one that asks for nothing and is ready.
+        let (url, thread) = server(|_| Some(told(b'Z', b"I")));
+        assert!(Client::connect(&url, None).is_err());
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_message_of_an_impossible_length_is_an_error() {
+        for length in [[0, 0, 0, 3], [0xff; 4]] {
+            let (url, thread) = server(move |_| Some([&b"R"[..], &length].concat()));
+            let error = Client::connect(&url, None).unwrap_err().to_string();
+            assert!(error.contains("impossible length"), "{error}");
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_silent_server_is_given_up() {
+        // The TLS question, and then the startup message.
+        for mode in ["require", "disable"] {
+            let (url, thread) = server(|_| Some(Vec::new()));
+            let started = Instant::now();
+            let url = url.replace("disable", mode);
+            let error = Client::connect(&url, None).unwrap_err().to_string();
+            assert!(error.contains("no answer"), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_that_closes_is_quoted() {
+        let mut turn = 0;
+        let (url, thread) = server(move |_| {
+            turn += 1;
+            match turn {
+                1 => Some([told(b'R', &[0; 4]), told(b'Z', b"I")].concat()),
+                2 => Some(told(b'E', b"SFATAL\0C57P01\0Mgoing down\0\0")),
+                _ => None,
+            }
+        });
+        let mut client = Client::connect(&url, None).unwrap();
+        let mut waits = client.wait_notification(Some(Duration::from_millis(50)));
+        assert!(matches!(waits, Ok(None)), "{waits:?}");
+        client.send(&Out(told(b'Q', b"\0"))).unwrap();
+        waits = client.wait_notification(Some(Duration::from_secs(10)));
+        let error = waits.unwrap_err().to_string();
+        assert!(error.contains("going down"), "{error}");
+        drop(client);
+        thread.join().unwrap();
+
+        // In a query, with the connection closed right after.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut said = [0; 4096];
+            for answer in [
+                [told(b'R', &[0; 4]), told(b'Z', b"I")].concat(),
+                told(b'E', b"SFATAL\0C57P01\0Mgoing down\0\0"),
+            ] {
+                assert!(socket.read(&mut said).unwrap() > 0);
+                socket.write_all(&answer).unwrap();
+            }
+        });
+        let url = format!("postgres://u@127.0.0.1:{port}/d?sslmode=disable");
+        let mut client = Client::connect(&url, None).unwrap();
+        let error = client.batch_execute("select 1").unwrap_err().to_string();
+        assert!(error.contains("going down"), "{error}");
+        thread.join().unwrap();
+    }
+
+    /// scripts/test-pg-tls.sh: a server that asks for a password over TLS.
+    #[test]
+    fn a_password_over_tls_on_a_server() {
+        let Ok(url) = std::env::var("CITRUS_TEST_PG_TLS") else {
+            return;
+        };
+        let trusted = std::fs::read(std::env::var("CITRUS_TEST_PG_CERT").unwrap()).unwrap();
+        let tls = |certificates: Vec<Vec<u8>>| {
+            let mut roots = rustls::RootCertStore::empty();
+            for certificate in certificates {
+                roots.add(certificate.into()).unwrap();
+            }
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Some(Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            ))
+        };
+        let mut client = Client::connect(&url, tls(vec![trusted.clone()])).unwrap();
+        let row = client
+            .query_one(
+                "select ssl::text from pg_stat_ssl where pid = pg_backend_pid()",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, &str>(0), "true");
+        let big = "x".repeat(3_000_000);
+        let row = client.query_one("select $1::text", &[&big]).unwrap();
+        assert_eq!(row.get::<_, &str>(0), big);
+        assert!(client.wait_notification(None).unwrap().is_none());
+        // A stranger's certificate, a wrong password, and no TLS at all.
+        let error = Client::connect(&url, tls(Vec::new())).unwrap_err();
+        assert!(matches!(&*error.0, Kind::Tls(_)), "{error}");
+        let wrong = url.replace("p%2Fss", "other");
+        assert_ne!(wrong, url);
+        let error = Client::connect(&wrong, tls(vec![trusted])).unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&SqlState(Cow::Borrowed("28P01"))),
+            "{error}"
+        );
+        assert!(Client::connect(&url, None).is_err());
     }
 
     /// Against a real server (CITRUS_TEST_STATE, as the CLI tests): every
