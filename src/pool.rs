@@ -2386,16 +2386,21 @@ fn serve(
         }
         // Two builds side by side on a nearly full disk fill it, and the cap then removes
         // what the next one needs (25.12: 42 GiB removed and written again in a night).
-        if turn.limit > 0 && !running_checks.is_empty() && one_tree(&machine.cache) {
+        // A lock that came through is used all the same: its work waited its turn, and given
+        // back unused it would be asked for again and again.
+        let one_tree = one_tree(&machine.cache);
+        let own_turn = !lease.is_empty() || turn_file.is_some();
+        if turn.limit > 0 && !running_checks.is_empty() && one_tree && !own_turn {
             turn.limit = 0;
             turn.relief = None;
-            turn.queue_lock = false;
-            turn.queue_mac_turn = false;
             turn.status = format!(
-                "under {} GiB free: one build at a time; {}",
-                crate::sched::TRIM_BELOW_GIB,
+                "little free space: one build at a time until {} GiB; {}",
+                crate::sched::TWO_TREES_GIB,
                 turn.status
             );
+        }
+        if room.drain && !own_turn {
+            turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
         }
         if let Some(why) = room.status {
             turn.status = [why, turn.status].join("; ");
@@ -4667,15 +4672,15 @@ fn execute(
         if run.quick {
             1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
-            // Short of space only the first tree keeps a whole build cache (`cache-caps.py`).
-            machine
-                .slots
-                .min(if one_tree(&machine.cache) { 1 } else { 2 })
+            machine.slots.min(2)
         } else {
             machine.slots
         },
         &checks.join(","),
         run.priority,
+        // Short of space only the first tree keeps a whole build cache (`cache-caps.py`);
+        // the second serves when a local iOS build holds the first.
+        one_tree(&machine.cache),
     )?;
     emit(
         client,
@@ -5510,13 +5515,26 @@ fn growth_floor_gib() -> f64 {
 
 /// A nearly full Mac builds in one tree: two do not both keep their build cache.
 fn one_tree(cache: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && crate::disk::free_bytes(cache)
-            .is_some_and(|free| free >> 30 < crate::sched::TRIM_BELOW_GIB)
+    static ONE: AtomicBool = AtomicBool::new(true);
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(free) = crate::disk::free_bytes(cache) else {
+        return false;
+    };
+    let one = keeps_one_tree(free >> 30, ONE.load(Ordering::SeqCst));
+    ONE.store(one, Ordering::SeqCst);
+    one
+}
+
+fn keeps_one_tree(free_gib: u64, one: bool) -> bool {
+    free_gib < crate::sched::TRIM_BELOW_GIB || one && free_gib < crate::sched::TWO_TREES_GIB
 }
 
 /// A check held for space this long goes alone, as before there were estimates: the caps
 /// and other cleaners had their time, and the disk may never get the room it asks for.
+/// For as long again nothing but releases starts before it. If it did not go by then,
+/// space was not what held it, and the clock begins anew.
 const HELD_FOR_SPACE: Duration = Duration::from_secs(20 * 60);
 
 /// What the free space leaves for new checks, by what they usually write (`growth`).
@@ -5526,6 +5544,8 @@ struct Room {
     waiting: BTreeMap<String, f64>,
     /// Two of the checks that fit one by one would not fit together.
     one_at_a_time: bool,
+    /// A check held too long is next: only releases start until nothing runs.
+    drain: bool,
     /// Why, while such a check is in the queue.
     status: Option<String>,
 }
@@ -5548,6 +5568,7 @@ impl Room {
         Room {
             waiting,
             one_at_a_time,
+            drain: false,
             status: None,
         }
     }
@@ -5565,49 +5586,43 @@ impl Room {
         let free = free as f64 / (1u64 << 30) as f64;
         let growth = crate::growth::load(&machine.cache);
         let mut room = Room::of(&growth, free, growth_floor_gib(), running);
-        if room.waiting.is_empty() {
-            held.clear();
+        // Also those that fit by now: a check leaves the clock when it leaves the queue.
+        let mut checks: Vec<String> = room.waiting.keys().cloned().collect();
+        checks.extend(held.keys().cloned());
+        if checks.is_empty() {
             return Ok(room);
         }
-        let checks: Vec<&String> = room.waiting.keys().collect();
-        let queued: Vec<String> = client
-            .query(
-                &format!(
-                    "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
-                     where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
-                       and j.check_name = any($5) order by 1"
-                ),
-                &[
-                    &machine.labels,
-                    &machine.container,
-                    &machine.docker,
-                    &(machine.native || !machine.docker),
-                    &checks,
-                ],
-            )?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        held.retain(|check, _| queued.contains(check));
-        for check in &queued {
+        let queued = queued_here(client, machine, &checks)?;
+        held.retain(|check, since| queued.contains(check) && since.elapsed() < HELD_FOR_SPACE * 2);
+        for check in queued.iter().filter(|c| room.waiting.contains_key(*c)) {
             held.entry(check.clone()).or_insert_with(Instant::now);
         }
-        if let Some(check) = goes_alone(held, running, HELD_FOR_SPACE) {
-            room.waiting.remove(&check);
-            room.one_at_a_time = true;
+        if let Some(check) = next_alone(held, HELD_FOR_SPACE) {
+            let minutes = HELD_FOR_SPACE.as_secs() / 60;
+            if running.is_empty() {
+                // Everything but this check and the releases is held for the moment.
+                room.waiting = others_queued(client, machine, &check)?
+                    .into_iter()
+                    .map(|other| (other, 0.0))
+                    .collect();
+                room.one_at_a_time = true;
+            } else {
+                room.drain = true;
+            }
             room.status = Some(format!(
-                "{check} waited {} min for space and goes alone at {free:.0} GiB free",
-                HELD_FOR_SPACE.as_secs() / 60
+                "{check} waited {minutes} min for space and goes alone next ({free:.0} GiB free)"
             ));
-        } else if !queued.is_empty() {
+        } else {
             let told: Vec<String> = queued
                 .iter()
-                .map(|check| format!("{check} needs {:.1}", room.waiting[check]))
+                .filter_map(|check| Some(format!("{check} needs {:.1}", room.waiting.get(check)?)))
                 .collect();
-            room.status = Some(format!(
-                "{free:.0} GiB free, not enough for what these checks write: {}",
-                told.join(", ")
-            ));
+            if !told.is_empty() {
+                room.status = Some(format!(
+                    "{free:.0} GiB free, not enough for what these checks write: {}",
+                    told.join(", ")
+                ));
+            }
         }
         Ok(room)
     }
@@ -5623,14 +5638,49 @@ impl Room {
     }
 }
 
-/// The check held longest, once nothing runs beside it and it waited `limit`.
-fn goes_alone(
-    held: &BTreeMap<String, Instant>,
-    running: &[String],
-    limit: Duration,
-) -> Option<String> {
+/// Which of `checks` wait in the queue for a machine like this one.
+fn queued_here(client: &mut Client, machine: &Machine, checks: &[String]) -> Result<Vec<String>> {
+    let rows = client.query(
+        &format!(
+            "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+               and j.check_name = any($5) order by 1"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &machine.docker,
+            &(machine.native || !machine.docker),
+            &checks,
+        ],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Every other check in the queue but those of releases.
+fn others_queued(client: &mut Client, machine: &Machine, check: &str) -> Result<Vec<String>> {
+    let rows = client.query(
+        &format!(
+            "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+               and j.check_name <> $5 and r.priority < $6"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &machine.docker,
+            &(machine.native || !machine.docker),
+            &check,
+            &crate::lanes::RELEASE,
+        ],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// The check held longest, once it waited `limit`.
+fn next_alone(held: &BTreeMap<String, Instant>, limit: Duration) -> Option<String> {
     let (check, since) = held.iter().min_by_key(|(_, since)| **since)?;
-    (running.is_empty() && since.elapsed() >= limit).then(|| check.clone())
+    (since.elapsed() >= limit).then(|| check.clone())
 }
 
 #[test]
@@ -5662,13 +5712,23 @@ fn two_builds_share_the_free_space() {
 
 #[test]
 fn a_check_held_for_space_is_not_held_for_ever() {
-    let held = BTreeMap::from([("backend.db".to_owned(), Instant::now())]);
-    let running = ["userbot.db".to_owned()];
-    assert_eq!(goes_alone(&held, &[], HELD_FOR_SPACE), None);
-    let due = goes_alone(&held, &[], Duration::ZERO);
+    let now = Instant::now();
+    let held = BTreeMap::from([
+        ("backend.db".to_owned(), now),
+        ("a.db".to_owned(), now + Duration::from_millis(1)),
+    ]);
+    assert_eq!(next_alone(&held, HELD_FOR_SPACE), None);
+    let due = next_alone(&held, Duration::ZERO);
     assert_eq!(due.as_deref(), Some("backend.db"));
-    // Never beside another build.
-    assert_eq!(goes_alone(&held, &running, Duration::ZERO), None);
+}
+
+#[test]
+fn a_second_tree_comes_back_with_room_to_fill_it() {
+    assert!(keeps_one_tree(19, false));
+    assert!(!keeps_one_tree(20, false));
+    // 25.12: the trim of the second tree gave 4 GiB back.
+    assert!(keeps_one_tree(24, true));
+    assert!(!keeps_one_tree(28, true));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.

@@ -399,13 +399,21 @@ impl std::error::Error for NoSlot {}
 /// whose last batch shared most checks with `work` (a comma-separated list; its
 /// build directories are warm for them), else the lowest free.
 pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
-    claim_within(root, count, work, 0, WAIT)
+    claim_within(root, count, work, (0, false), WAIT)
 }
 
 /// [`claim`] for an agent's batch: of the batches of this process that wait for a
 /// slot of `root`, the highest priority gets the next one, then the longest wait.
-pub fn claim_by_priority(root: &Path, count: usize, work: &str, priority: i32) -> Result<Slot> {
-    claim_within(root, count, work, priority, WAIT)
+///
+/// `lowest`: the lowest free slot, whatever it built last.
+pub fn claim_by_priority(
+    root: &Path,
+    count: usize,
+    work: &str,
+    priority: i32,
+    lowest: bool,
+) -> Result<Slot> {
+    claim_within(root, count, work, (priority, lowest), WAIT)
 }
 
 /// Who of this process waits for a slot: its root, priority and turn of arrival.
@@ -444,7 +452,7 @@ fn claim_within(
     root: &Path,
     count: usize,
     work: &str,
-    priority: i32,
+    (priority, lowest): (i32, bool),
     wait: Duration,
 ) -> Result<Slot> {
     std::fs::create_dir_all(root)?;
@@ -459,7 +467,8 @@ fn claim_within(
         order.sort_by_key(|index| {
             let last = std::fs::read_to_string(root.join(index.to_string()).join("last-work"))
                 .unwrap_or_default();
-            (std::cmp::Reverse(overlap(&last, work)), *index)
+            let shared = if lowest { 0 } else { overlap(&last, work) };
+            (std::cmp::Reverse(shared), *index)
         });
         for index in order {
             let dir = root.join(index.to_string());
@@ -908,7 +917,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(unheld(&tree).is_none());
-        let error = claim_within(&root, 1, "a", 0, Duration::from_millis(300)).unwrap_err();
+        let error =
+            claim_within(&root, 1, "a", (0, false), Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(by_hand);
         assert_eq!(claim(&root, 1, "a").unwrap().index, 0);
@@ -923,8 +933,14 @@ mod tests {
         let next = claim(dir.path(), 2, "build-ios").unwrap();
         assert_eq!((waiting.index, next.index), (0, 1));
         // With both held, a third batch gets none (and goes back to the queue).
-        let error =
-            claim_within(dir.path(), 2, "build-ios", 0, Duration::from_millis(300)).unwrap_err();
+        let error = claim_within(
+            dir.path(),
+            2,
+            "build-ios",
+            (0, false),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(next);
         assert_eq!(claim(dir.path(), 2, "build-ios").unwrap().index, 1);

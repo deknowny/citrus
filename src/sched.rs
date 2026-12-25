@@ -57,6 +57,9 @@ pub const DEVICE_WAIT: &str = "waiting for the Mac before a device: ";
 /// Free space the heavy lane needs on local volumes (GiB).
 pub const HEAVY_DISK_GIB: u64 = 16;
 pub const TRIM_BELOW_GIB: u64 = HEAVY_DISK_GIB + 4;
+/// Two trees again only with room for the second to fill its trimmed build cache: at the
+/// same limit it would be emptied and filled in turns.
+pub const TWO_TREES_GIB: u64 = TRIM_BELOW_GIB + 8;
 /// The note of a waiter short of the free space it asked for itself
 /// ([`DiskLimits`]); such a waiter holds nobody back. "waiting for": builds
 /// that do not know it leave it out of the turn on the Mac lease.

@@ -432,7 +432,11 @@ mod tests {
             total: one,
         };
         prune_until_removed(dir.path(), limits, &idle.join("debug/deps/libb.rlib"));
-        assert!(!idle.join("debug/deps/libb.rlib").exists());
+        assert!(
+            !idle.join("debug/deps/libb.rlib").exists(),
+            "still there; the slot is free: {}",
+            may_delete(dir.path(), &idle).is_some()
+        );
         assert!(used.join("debug/deps/liba.rlib").exists());
     }
 
