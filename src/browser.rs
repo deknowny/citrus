@@ -278,7 +278,13 @@ trait Surface {
     /// not say, which is no proof that it is gone).
     fn launch(&self) -> Result<Option<String>>;
     fn open(&self, url: &str) -> Result<Id>;
-    fn page(&self, id: &Id) -> Page;
+    fn page(&self, id: &Id) -> Page {
+        self.look(id).0
+    }
+    /// What the page says and how many tabs its window has (0: not known).
+    /// The number stands apart: a form that objects or a page that is silent
+    /// must not hide that a tab of somebody else is there.
+    fn look(&self, id: &Id) -> (Page, usize);
     /// Take away the objection of the page to closing.
     fn discard(&self, id: &Id);
     fn close(&self, id: &Id);
@@ -439,26 +445,29 @@ impl Surface for Safari {
         Ok(id)
     }
 
-    fn page(&self, id: &Id) -> Page {
+    fn look(&self, id: &Id) -> (Page, usize) {
         let Id::Window(id) = id else {
-            return Page::Unknown;
+            return (Page::Unknown, 0);
         };
         match self.launch() {
             Ok(Some(_)) => {}
-            Ok(None) => return Page::Gone,
-            Err(_) => return Page::Unknown,
+            Ok(None) => return (Page::Gone, 0),
+            Err(_) => return (Page::Unknown, 0),
         }
-        let there = self.script(&[&format!(
-            "return (count of (every window whose id is {id}))"
-        )]);
-        match there.as_deref().map(str::trim) {
-            Ok("0") => return Page::Gone,
-            Ok(_) => {}
-            Err(_) => return Page::Unknown,
-        }
+        // Safari knows its tabs also when a page does not answer.
+        let there = self.script(&[
+            &format!("if (count of (every window whose id is {id})) is 0 then return 0"),
+            &format!("return (count of tabs of window id {id})"),
+        ]);
+        let tabs = match there.as_deref().map(|text| text.trim().parse::<usize>()) {
+            // A closed window may stay in the list, without tabs.
+            Ok(Ok(0)) => return (Page::Gone, 0),
+            Ok(Ok(tabs)) => tabs,
+            _ => return (Page::Unknown, 0),
+        };
         match self.ask(*id, UNSAVED_JS) {
-            Ok(answers) => window_page(&answers),
-            Err(_) => Page::Unknown,
+            Ok(answers) => (window_page(&answers), tabs),
+            Err(_) => (Page::Unknown, tabs),
         }
     }
 
@@ -742,27 +751,28 @@ impl Surface for Chrome {
         tab["id"].as_str().context("Chrome opened no tab")?.parse()
     }
 
-    fn page(&self, id: &Id) -> Page {
+    fn look(&self, id: &Id) -> (Page, usize) {
         let Id::Tab(id) = id else {
-            return Page::Unknown;
+            return (Page::Unknown, 0);
         };
         let pages = match self.pages() {
             Ok(pages) => pages,
-            Err(_) if self.refused() => return Page::Gone,
-            Err(_) => return Page::Unknown,
+            Err(_) if self.refused() => return (Page::Gone, 0),
+            Err(_) => return (Page::Unknown, 0),
         };
         let Some(page) = pages.iter().find(|page| page["id"] == id.as_str()) else {
-            return Page::Gone;
+            return (Page::Gone, 0);
         };
         if blank(page["url"].as_str().unwrap_or_default()) {
-            return Page::Clean;
+            return (Page::Clean, 1);
         }
-        match self.evaluate(id, UNSAVED_JS).as_deref() {
+        let page = match self.evaluate(id, UNSAVED_JS).as_deref() {
             Ok("clean") => Page::Clean,
             Ok("frame") => Page::Frame,
             Ok(_) => Page::Unsaved,
             Err(_) => Page::Unknown,
-        }
+        };
+        (page, 1)
     }
 
     fn discard(&self, id: &Id) {
@@ -858,7 +868,7 @@ fn forget(window: &Id) {
 /// it ended. An error text means the window and the lease stay.
 fn finish(
     surface: &dyn Surface,
-    lease: &Lease,
+    lease: &mut Lease,
     reason: &str,
     discard: bool,
 ) -> std::result::Result<(), &'static str> {
@@ -874,8 +884,12 @@ fn finish(
             if discard {
                 surface.discard(&lease.window);
             }
-            let page = surface.page(&lease.window);
-            if lease.shared && !discard && !matches!(page, Page::Gone | Page::Tabs) {
+            let (page, tabs) = surface.look(&lease.window);
+            if tabs > 1 && !lease.shared {
+                lease.shared = true;
+                let _ = save(lease);
+            }
+            if lease.shared && !discard && tabs == 1 {
                 journal(lease, HANDED_OVER);
                 forget(&lease.window);
                 return Ok(());
@@ -884,6 +898,7 @@ fn finish(
                 Page::Unsaved => return Err("unsaved form"),
                 Page::Unknown if !discard => return Err("the page does not answer"),
                 Page::Tabs if !discard => return Err(OTHER_TABS),
+                _ if tabs > 1 && !discard => return Err(OTHER_TABS),
                 Page::Frame if !discard && reason != RELEASED => {
                     return Err("a frame of another site cannot be asked");
                 }
@@ -908,10 +923,19 @@ const OTHER_TABS: &str = "it has other tabs: close yours in the window";
 /// The end of a lease whose window went on with a tab of somebody else.
 const HANDED_OVER: &str = "left to its other tab";
 
+/// The end of a lease in words: the window may be open still.
+fn farewell(window: &Id) -> &'static str {
+    let last = ended().into_iter().rev().find(|end| end.window == *window);
+    if last.is_some_and(|end| end.reason == HANDED_OVER) {
+        "the lease is over, but the window stays open: it had other tabs and one is left. If that tab is yours, close it yourself"
+    } else {
+        "closed"
+    }
+}
+
 /// Write down why the window outlives its lease.
 fn keep(lease: &mut Lease, why: &str) -> Result<()> {
     lease.kept = Some(why.to_owned());
-    lease.shared |= why == OTHER_TABS;
     save(lease)
 }
 
@@ -936,7 +960,7 @@ fn sweep_app(app: App, surface: &dyn Surface) -> usize {
         if alive(lease.pid) {
             continue;
         }
-        match finish(surface, &lease, "holder died", false) {
+        match finish(surface, &mut lease, "holder died", false) {
             Ok(()) => swept += 1,
             Err(why) if lease.kept.as_deref() != Some(why) => {
                 let _ = keep(&mut lease, why);
@@ -1103,9 +1127,9 @@ fn hold_window(
         match reason {
             Some(reason) if signal || asked.is_some() || now >= again => {
                 let discard = asked.as_deref() == Some(DISCARD);
-                match finish(surface, &lease, reason, discard) {
+                match finish(surface, &mut lease, reason, discard) {
                     Ok(()) => {
-                        println!("browser window {window} closed ({reason})");
+                        println!("browser window {window} ({reason}): {}", farewell(&window));
                         return Ok(0);
                     }
                     Err(why) => {
@@ -1182,7 +1206,7 @@ pub fn release(windows: &[Id], all: bool, discard: bool) -> Result<i32> {
                 }
             }
         } else {
-            let left = finish(&*surface(lease.app), &lease, RELEASED, discard).err();
+            let left = finish(&*surface(lease.app), &mut lease, RELEASED, discard).err();
             if let Some(why) = left {
                 keep(&mut lease, why)?;
             }
@@ -1195,9 +1219,10 @@ pub fn release(windows: &[Id], all: bool, discard: bool) -> Result<i32> {
             code = 1;
         } else {
             println!(
-                "released browser window {window} ({}, held {:.0} s)",
+                "released browser window {window} ({}, held {:.0} s): {}",
                 lease.label,
-                crate::lanes::now() - lease.since
+                crate::lanes::now() - lease.since,
+                farewell(window)
             );
         }
     }
@@ -1606,8 +1631,26 @@ pub fn unmanaged(command: &str, cwd: &std::path::Path) -> Option<&'static str> {
 /// page or the browser itself. Read with its quotes: the address mostly has them.
 fn opens_page(text: &str) -> bool {
     commands(text).iter().any(|words| {
-        let open = |word: &String| word == "open" || word.ends_with("/open");
-        let Some(at) = words.iter().position(open) else {
+        // Past assignments and wrappers (`nohup`, `timeout 5`, `nice -n 5`).
+        let wrapper = |word: &String| {
+            matches!(
+                word.rsplit('/').next().unwrap_or(word),
+                "env"
+                    | "exec"
+                    | "time"
+                    | "nice"
+                    | "nohup"
+                    | "caffeinate"
+                    | "command"
+                    | "sudo"
+                    | "timeout"
+                    | "gtimeout"
+            ) || word.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+                || word.contains('=') && !word.starts_with('/')
+        };
+        let first = words.iter().position(|word| !wrapper(word));
+        let open = |at: &usize| words[*at] == "open" || words[*at].ends_with("/open");
+        let Some(at) = first.filter(open) else {
             // The script of `bash -c '…'`.
             let script = words.iter().position(|word| word == "-c");
             let script = script.and_then(|at| words.get(at + 1));
@@ -1686,6 +1729,8 @@ mod tests {
         pages: RefCell<Vec<(i64, Page)>>,
         stuck: bool,
         stubborn: bool,
+        /// Tabs in each window (less than one: one).
+        tabs: RefCell<usize>,
         closed: RefCell<Vec<i64>>,
     }
 
@@ -1721,12 +1766,18 @@ mod tests {
                 .map(|(id, _)| Id::Window(*id))
                 .context("no window")
         }
-        fn page(&self, id: &Id) -> Page {
-            self.pages
+        fn look(&self, id: &Id) -> (Page, usize) {
+            let page = self
+                .pages
                 .borrow()
                 .iter()
                 .find(|(open, _)| *open == number(id))
-                .map_or(Page::Gone, |(_, page)| *page)
+                .map_or(Page::Gone, |(_, page)| *page);
+            match page {
+                Page::Gone => (page, 0),
+                Page::Tabs => (page, 2),
+                _ => (page, (*self.tabs.borrow()).max(1)),
+            }
         }
         fn discard(&self, _id: &Id) {
             if !self.stubborn {
@@ -1855,19 +1906,19 @@ mod tests {
         let _alone = alone();
         let mut browser = Fake::with(&[(8, Page::Unsaved)]);
         browser.stubborn = true;
-        let held = lease(8, me());
+        let mut held = lease(8, me());
         save(&held).unwrap();
         assert_eq!(
-            finish(&browser, &held, "released", false),
+            finish(&browser, &mut held, "released", false),
             Err("unsaved form")
         );
         assert_eq!(
-            finish(&browser, &held, RELEASED, true),
+            finish(&browser, &mut held, RELEASED, true),
             Err("unsaved form"),
             "a page that still objects after a discard would open a dialog"
         );
         browser.stubborn = false;
-        assert_eq!(finish(&browser, &held, RELEASED, true), Ok(()));
+        assert_eq!(finish(&browser, &mut held, RELEASED, true), Ok(()));
     }
 
     #[test]
@@ -1876,9 +1927,9 @@ mod tests {
         let browser = Fake::with(&[(8, Page::Tabs)]);
         let mut held = lease(8, dead());
         for reason in ["time", "owner gone", "signal", "holder died", RELEASED] {
-            assert_eq!(finish(&browser, &held, reason, false), Err(OTHER_TABS));
+            assert_eq!(finish(&browser, &mut held, reason, false), Err(OTHER_TABS));
         }
-        keep(&mut held, OTHER_TABS).unwrap();
+        assert!(held.shared && leases()[0].shared, "written down at once");
         // One tab is closed; the other may be the owner's.
         browser.pages.borrow_mut()[0].1 = Page::Clean;
         assert_eq!(sweep_app(App::Safari, &browser), 1);
@@ -1890,19 +1941,40 @@ mod tests {
         let mut held = lease(9, me());
         held.shared = true;
         browser.pages.borrow_mut()[0].1 = Page::Clean;
-        assert_eq!(finish(&browser, &held, RELEASED, true), Ok(()));
+        assert_eq!(finish(&browser, &mut held, RELEASED, true), Ok(()));
         assert_eq!(*browser.closed.borrow(), [9], "a discard closes it all");
+    }
+
+    #[test]
+    fn a_form_or_a_silent_page_does_not_hide_the_other_tab() {
+        for page in [Page::Unsaved, Page::Unknown] {
+            let _alone = alone();
+            let browser = Fake::with(&[(8, page)]);
+            *browser.tabs.borrow_mut() = 2;
+            let mut held = lease(8, me());
+            assert!(finish(&browser, &mut held, RELEASED, false).is_err());
+            // The form is sent and its tab closed: the owner's is left.
+            browser.pages.borrow_mut()[0].1 = Page::Clean;
+            *browser.tabs.borrow_mut() = 1;
+            assert_eq!(finish(&browser, &mut held, RELEASED, false), Ok(()));
+            assert!(browser.closed.borrow().is_empty());
+            assert_eq!(reasons(), [HANDED_OVER]);
+            assert!(farewell(&Id::Window(8)).contains("stays open"));
+        }
     }
 
     #[test]
     fn a_frame_that_cannot_be_asked_closes_on_release() {
         let _alone = alone();
         let browser = Fake::with(&[(8, Page::Frame)]);
-        let held = lease(8, me());
+        let mut held = lease(8, me());
         for reason in ["time", "owner gone", "signal", "holder died"] {
-            assert!(finish(&browser, &held, reason, false).is_err(), "{reason}");
+            assert!(
+                finish(&browser, &mut held, reason, false).is_err(),
+                "{reason}"
+            );
         }
-        assert_eq!(finish(&browser, &held, RELEASED, false), Ok(()));
+        assert_eq!(finish(&browser, &mut held, RELEASED, false), Ok(()));
         assert_eq!(*browser.closed.borrow(), [8]);
     }
 
@@ -1978,9 +2050,9 @@ mod tests {
         let _alone = alone();
         let mut browser = Fake::with(&[(9, Page::Clean)]);
         browser.stuck = true;
-        let held = lease(9, me());
+        let mut held = lease(9, me());
         save(&held).unwrap();
-        assert!(finish(&browser, &held, "released", false).is_err());
+        assert!(finish(&browser, &mut held, "released", false).is_err());
         assert!(reasons().is_empty());
         assert_eq!(leases().len(), 1);
     }
@@ -2218,6 +2290,7 @@ mod tests {
             "open \"https://x.com\"",
             "open -a \"Safari\" 'https://x.com'",
             "open -na 'Google Chrome'",
+            "nohup /usr/bin/open 'https://x.com'",
             "bash -c 'open \"https://x.com\"'",
             "bash neww.py",
             "bash -n lease.py; python3 neww.py",
@@ -2238,6 +2311,9 @@ mod tests {
             "wc -l neww.py",
             "cp neww.py other.py",
             "ruff check neww.py",
+            "head neww.py",
+            "chmod +x neww.py",
+            "open report.pdf; grep open \"https://x.com\"",
             "bash -n neww.py",
             "open report.pdf; echo \"open https://x.com\"",
             "python3 -I lease.py",
