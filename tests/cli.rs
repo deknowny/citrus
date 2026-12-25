@@ -9622,6 +9622,33 @@ fn main() -> Result<(), String> {
     assert_eq!(same[1]["run"], "", "{}", same[1]);
 }
 
+/// 25.12: a processor started by a launchd job had no gh in its PATH and failed every PR.
+#[test]
+fn a_queue_processor_without_gh_leaves_the_pull_requests_queued() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["wide"]);
+    let root = queue.project.root();
+    let lock = fs::File::create(root.join(".git/citrus/queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let id = queue.add(1);
+    drop(lock);
+    let work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(root)
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .env("CITRUS_GH", "/nowhere/gh")
+        .output()
+        .unwrap();
+    assert!(!work.status.success());
+    let said = String::from_utf8_lossy(&work.stdout).into_owned();
+    assert!(said.contains("its PRs stay queued"), "{said}");
+    let (list, _) = queue.at(&["queue"]);
+    assert_eq!(list["queue"][0]["state"], "queued", "{list}");
+    // The next one has it.
+    queue.landed(&id);
+}
+
 /// 23.12: main itself was red, and every batch was halved down to branches that broke nothing.
 #[test]
 fn a_red_base_stops_the_queue_until_its_fix_lands_first() {
@@ -10017,6 +10044,61 @@ fn a_stopped_queue_goes_on_with_its_heavy_check_and_leaves_no_run_behind() {
     queue.landed(&heavy);
     let (shown, _) = queue.at(&["show", heavy_run.as_str().unwrap()]);
     assert_eq!(shown["run"]["state"], "passed", "{shown}");
+}
+
+/// 24.12: the one branch that broke a batch could not leave a paused queue whose processor
+/// was stopped: its state had to be changed in the database.
+#[test]
+fn an_entry_a_stopped_processor_left_checking_can_be_cancelled() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["heavy"]);
+    queue.pull(2, &["docs"]);
+    let project = &queue.project;
+    let state_dir = project.root().join(".git/citrus");
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let heavy = queue.add(1);
+    drop(lock);
+    let mut processor = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(project.root())
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let run = queue.until_checked(&heavy)["run"].clone();
+    let (_, code) = queue.at(&["queue", "pause", "a red batch"]);
+    assert_eq!(code, 0);
+    // Its processor would land it.
+    let (refused, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_ne!(code, 0, "{refused}");
+    assert_eq!(queue.entry(&heavy)["state"], "checking");
+    processor.kill().unwrap();
+    processor.wait().unwrap();
+
+    // The processor may have merged it and stopped before it said so.
+    let mark = queue.github.path().join("merged-1");
+    fs::write(&mark, "0\n").unwrap();
+    let (landed, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_ne!(code, 0, "{landed}");
+    let error = landed["error"].as_str().unwrap();
+    assert!(error.contains("already landed"), "{landed}");
+    fs::remove_file(&mark).unwrap();
+
+    let (cancelled, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_eq!(code, 0, "{cancelled}");
+    assert_eq!(cancelled["queue"]["state"], "cancelled", "{cancelled}");
+    let (shown, _) = queue.at(&["show", run.as_str().unwrap()]);
+    assert_eq!(shown["run"]["state"], "cancelled", "{shown}");
+    let light = queue.add(2);
+    assert_eq!(queue.entry(&light)["state"], "queued");
+
+    let (_, code) = queue.at(&["queue", "resume"]);
+    assert_eq!(code, 0);
+    queue.landed(&light);
+    let (still, _) = queue.at(&["queue", "wait", &heavy]);
+    assert_eq!(still["queue"]["state"], "cancelled", "{still}");
 }
 
 /// The kernel's first rule goes on and off with one command.

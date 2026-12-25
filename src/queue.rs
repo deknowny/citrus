@@ -255,6 +255,118 @@ pub fn paused(context: &Context) -> Option<String> {
     pause::reason(&context.repo.state_dir())
 }
 
+/// Take an entry out of the queue. A processor lands what it checks, so an entry being
+/// checked leaves only when none runs: one stopped in a paused queue leaves its batch
+/// `checking`, and until `resume` nobody puts it back (24.12). False: it does not leave.
+pub fn cancel(context: &Context, id: &str) -> Result<bool> {
+    if cancel_waiting(context, id)? {
+        return Ok(true);
+    }
+    // Held until the entry is out: a processor that starts now would land it.
+    let Some(lock) = try_lock(&lock_path(context))? else {
+        // One that has just started put it back.
+        return cancel_waiting(context, id);
+    };
+    let cancelled = cancel_left(context, id);
+    drop(lock);
+    // One that found the lock taken has left.
+    if !context.store.queue_in(READY_STATES)?.is_empty() {
+        ensure_processor(context)?;
+    }
+    cancelled
+}
+
+const CANCELLED: &str = "cancelled by its owner";
+
+fn cancel_waiting(context: &Context, id: &str) -> Result<bool> {
+    context
+        .store
+        .queue_move(id, &["queued"], "cancelled", CANCELLED)
+}
+
+/// Cancel an entry that a stopped processor left; the caller holds the queue's lock.
+fn cancel_left(context: &Context, id: &str) -> Result<bool> {
+    let store = &context.store;
+    let Some(entry) = store
+        .queue_entry(id)?
+        .filter(|entry| entry.state == "checking")
+    else {
+        return cancel_waiting(context, id);
+    };
+    // Other clones of this origin share the state and have locks of their own.
+    let Some(batch) = left_batch(context, &entry)? else {
+        bail!(
+            "{id} is checking, and no batch of this clone has it: cancel it where its queue runs; if that is here, `citrus queue resume` puts it back"
+        );
+    };
+    if landed_unrecorded(context, &entry)? {
+        bail!("{id} has already landed: `citrus queue resume` records it");
+    }
+    let cancelled = store.queue_move(id, &["checking"], "cancelled", CANCELLED)?;
+    if cancelled {
+        // Only the run started for the batch: a check may have joined somebody's own run.
+        // Without this entry the batch is another one, so nobody reads the verdict.
+        if let Err(error) = stop_batch_run(context, &batch) {
+            eprintln!("citrus: {id} left the queue, its run goes on: {error:#}");
+        }
+        if entry.base.starts_with(github::BASE_PREFIX)
+            && let Err(error) = github::check_stopped(context, &entry)
+        {
+            eprintln!("citrus: {id} GitHub status: {error:#}");
+        }
+    }
+    Ok(cancelled)
+}
+
+/// The batch with `entry` that a processor of this clone was checking.
+fn left_batch(context: &Context, entry: &QueueEntry) -> Result<Option<SavedBatch>> {
+    let mut found = None;
+    for tree in QUEUE_SLOTS.into_iter().chain([github::TREE, side::TREE]) {
+        if let Some(batch) = read_batch(context, &dir(context).join(tree))?
+            && batch.entries.contains(&entry.id)
+        {
+            if entry.batch == batch.id {
+                return Ok(Some(batch));
+            }
+            // Stopped before the entry was told its new batch.
+            found = Some(batch);
+        }
+    }
+    Ok(found)
+}
+
+fn stop_batch_run(context: &Context, batch: &SavedBatch) -> Result<()> {
+    if let Some(run) = context.store.run_by_key(&batch.run_key())? {
+        let run = context.reconcile(run)?;
+        if !run.finished() {
+            context.cancel(&run)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the processor was stopped after it landed `entry` and before it said so.
+fn landed_unrecorded(context: &Context, entry: &QueueEntry) -> Result<bool> {
+    if entry.base.starts_with(github::BASE_PREFIX) {
+        return github::merged(context, entry);
+    }
+    let root = &context.repo.root;
+    let (remote, branch) = crate::integrate::split_base(context, &entry.base);
+    if let Some(remote) = remote {
+        git_in(root, &["fetch", "--quiet", &remote, &branch])?;
+    }
+    let inside = crate::repo::git()
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", "--is-ancestor", &entry.commit, &entry.base])
+        .status()?;
+    match inside.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("cannot tell whether {} is in {}", entry.commit, entry.base),
+    }
+}
+
 /// Start a processor unless one runs or the queue is paused; it leaves when nothing is left
 /// to do.
 pub fn ensure_processor(context: &Context) -> Result<()> {
@@ -731,6 +843,8 @@ pub fn work(context: &Context) -> Result<()> {
             return hand_over(&pin, &binary);
         }
         if base.starts_with(github::BASE_PREFIX) {
+            // The PRs are not at fault: they wait for a processor that has gh.
+            crate::repo::gh().context("the queue processor leaves, its PRs stay queued")?;
             github::land_all(context, &batch);
             continue;
         }

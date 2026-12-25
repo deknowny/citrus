@@ -21,6 +21,7 @@ mod devices;
 mod disk;
 mod dockerfile;
 mod doctor;
+mod evidence;
 mod exec;
 mod governor;
 mod hygiene;
@@ -381,6 +382,11 @@ enum Command {
         /// Also remove the whole target of other worktrees idle for this many days.
         #[arg(long, value_name = "DAYS")]
         remove_idle: Option<u64>,
+    },
+    /// The proofs of passed checks: archive the old ones, put an archive back.
+    Evidence {
+        #[command(subcommand)]
+        action: EvidenceAction,
     },
     /// How Citrus has been used: runs, reuse, time saved.
     Stats {
@@ -1125,7 +1131,8 @@ enum QueueAction {
         #[arg(long)]
         release: bool,
     },
-    /// Take a waiting entry (default: this worktree's) out of the queue.
+    /// Take a waiting entry (default: this worktree's) out of the queue, or one that a
+    /// stopped processor left checking.
     Cancel { entry: Option<String> },
     /// Start no more batches until `resume`, whoever asks; the running one ends.
     Pause {
@@ -1138,6 +1145,24 @@ enum QueueAction {
     /// The queue processor (started by `queue add`).
     #[command(hide = true)]
     Work,
+}
+
+#[derive(Subcommand, Debug)]
+enum EvidenceAction {
+    /// Move old proofs of every repository to compressed files now (the agent does it daily
+    /// where `~/.config/citrus/evidence-days` says so). The newest of each check stays.
+    Archive {
+        /// Keep this many days instead of the setting's.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3650))]
+        days: Option<u64>,
+    },
+    /// Put an archive's proofs back; those already there stay as they are.
+    Restore {
+        file: std::path::PathBuf,
+        /// The repository's schema in the state database (default: from the file's name).
+        #[arg(long, value_name = "SCHEMA")]
+        into: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2458,6 +2483,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                 json,
             );
         }
+        Some(Command::Evidence { action }) => return evidence_command(action, json),
         Some(Command::Pool { action }) => return pool_command(action.as_ref(), json),
         Some(Command::Lane { action }) => return lane_command(action, json),
         Some(Command::Quiet {
@@ -3072,6 +3098,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Migrate { .. } => unreachable!("handled before state opens"),
         Command::ExecSteps { .. } => unreachable!("handled before the configuration loads"),
         Command::Agent { .. }
+        | Command::Evidence { .. }
         | Command::Pool { .. }
         | Command::Lane { .. }
         | Command::Quiet { .. }
@@ -4547,14 +4574,10 @@ fn queue_command(
         }
         QueueAction::Cancel { entry } => {
             let entry = entry_of(context, entry)?;
-            if !context.store.queue_move(
-                &entry.id,
-                &["queued"],
-                "cancelled",
-                "cancelled by its owner",
-            )? {
+            if !queue::cancel(context, &entry.id)? {
+                let entry = entry_of(context, Some(entry.id))?;
                 anyhow::bail!(
-                    "{} is {}: only a waiting entry leaves the queue",
+                    "{} is {}: only a waiting entry leaves the queue, or one whose processor stopped",
                     entry.id,
                     entry.state
                 );
@@ -4580,6 +4603,67 @@ fn queue_command(
             Ok(0)
         }
     }
+}
+
+fn evidence_command(action: &EvidenceAction, json: bool) -> Result<i32> {
+    match action {
+        EvidenceAction::Archive { days } => {
+            let keep = match (evidence::Keep::load()?, days) {
+                (Some(keep), days) => evidence::Keep {
+                    days: days.unwrap_or(keep.days),
+                    ..keep
+                },
+                (None, Some(days)) => evidence::Keep {
+                    days: *days,
+                    dir: evidence::Keep::default_dir(&evidence::home()?),
+                },
+                (None, None) => anyhow::bail!(
+                    "~/.config/citrus/evidence-days does not say how many days to keep: pass --days"
+                ),
+            };
+            let evidence::Pass { done, failed } = evidence::archive_all(&keep, &|| false)?;
+            if json {
+                let files: Vec<Value> = done
+                    .iter()
+                    .map(|one| json!({"schema": one.schema, "file": one.file, "rows": one.rows}))
+                    .collect();
+                println!(
+                    "{}",
+                    json!({"schema": SCHEMA, "archived": files, "failed": failed})
+                );
+            } else if done.is_empty() && failed.is_empty() {
+                println!("nothing is older than {} days", keep.days);
+            }
+            if !json {
+                for one in &done {
+                    println!(
+                        "{} rows of {} in {}",
+                        one.rows,
+                        one.schema,
+                        one.file.display()
+                    );
+                }
+                for line in &failed {
+                    eprintln!("citrus: {line}");
+                }
+            }
+            if !failed.is_empty() {
+                return Ok(1);
+            }
+        }
+        EvidenceAction::Restore { file, into } => {
+            let (restored, rows) = evidence::restore(file, into.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    json!({"schema": SCHEMA, "restored": restored, "rows": rows})
+                );
+            } else {
+                println!("{restored} of {rows} rows put back; the others were there");
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn tasks_command(context: &Context, all: bool, base: Option<String>, json: bool) -> Result<i32> {
