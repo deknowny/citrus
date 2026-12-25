@@ -7,6 +7,77 @@ pub(super) fn path() -> Option<std::path::PathBuf> {
     std::env::var_os("CITRUS_BORROWED_RELEASE").map(Into::into)
 }
 
+pub(super) fn broker_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("CITRUS_BORROWED_ROOT").map(Into::into)
+}
+
+pub(super) fn broker_ready() -> Result<()> {
+    let dir = executable_dir()?;
+    ensure!(
+        path().as_deref() == Some(&dir),
+        "invalid signed broker path"
+    );
+    let generation = dir
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("missing broker generation")?
+        .parse::<u64>()?;
+    let store = dir.parent().context("missing signed broker store")?;
+    let mut readiness = tempfile::NamedTempFile::new_in(store)?;
+    writeln!(readiness, "{generation}")?;
+    readiness.persist(store.join("broker-ready"))?;
+    log(&format!("broker ready generation={generation}"));
+    Ok(())
+}
+
+pub(super) fn signed_update(c: &mut Client, current: i64) -> Result<bool> {
+    static REJECTED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let head: i64 = c.query_one("select borrowed.generation()", &[])?.get(0);
+    if head <= current || head == REJECTED.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let Some(row) = c.query_opt(
+        "select build,manifest,signature from borrowed.release_info() where generation=$1",
+        &[&head],
+    )?
+    else {
+        return Ok(false);
+    };
+    let build: String = row.get(0);
+    let manifest: Vec<u8> = row.get(1);
+    let signature: Vec<u8> = row.get(2);
+    let broker_header = format!("CITRUS_MACBOOK_BROKER_V2 {head} {build}\n");
+    let worker_header = format!("CITRUS_MACBOOK_V1 {head} {build}\n");
+    let valid_role = manifest.starts_with(broker_header.as_bytes())
+        || (broker_root().is_none() && manifest.starts_with(worker_header.as_bytes()));
+    if valid_role {
+        let files = tempfile::tempdir()?;
+        let message = files.path().join("manifest");
+        let proof = files.path().join("signature");
+        fs::write(&message, manifest)?;
+        fs::write(&proof, signature)?;
+        if Command::new("/usr/bin/openssl")
+            .env_clear()
+            .args(["dgst", "-sha256", "-verify"])
+            .arg(root()?.join("release.pem"))
+            .arg("-signature")
+            .arg(proof)
+            .arg(message)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Ok(true);
+        }
+    }
+    log(&format!(
+        "ignored unauthenticated or incompatible generation={head}"
+    ));
+    REJECTED.store(head, Ordering::Relaxed);
+    Ok(false)
+}
+
 pub(crate) fn fetch(to: &Path) -> Result<()> {
     let mut c = pool::borrowed_connection(&pool::url().context("missing borrowed credentials")?)?;
     let Some(row) = c.query_opt("select * from borrowed.release_info()", &[])? else {
@@ -48,7 +119,7 @@ pub(crate) fn fetch(to: &Path) -> Result<()> {
 // The fixed broker owns network access. The signed worker is started only
 // inside native.sb, with no pool credentials and a private work directory.
 pub(crate) fn task(args: &[String]) -> Result<i32> {
-    let script = root()?.join("native.sh");
+    let script = executable_dir()?.join("native.sh");
     if args.is_empty() {
         ensure!(
             Command::new("/bin/bash")

@@ -168,11 +168,15 @@ fn report(c: &mut Client, job: &Job, action: &str, start: Instant) -> Result<boo
     .get(0))
 }
 
-fn root() -> Result<std::path::PathBuf> {
+fn executable_dir() -> Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?
         .parent()
         .context("missing installation")?
         .to_owned())
+}
+
+fn root() -> Result<std::path::PathBuf> {
+    release::broker_root().map_or_else(executable_dir, Ok)
 }
 
 // A fresh TLS registration is required. The probe additionally
@@ -223,9 +227,13 @@ fn probe(group: u32) -> Option<i32> {
     if STOP.load(Ordering::SeqCst) {
         return None;
     }
-    let mut guard = Command::new(root().ok()?.join("probe"));
+    let signed_broker = release::broker_root().is_some();
+    let mut guard = Command::new(executable_dir().ok()?.join("probe"));
     guard.env_remove("CITRUS_CONDITION_ONLY");
-    if release::path().is_some() {
+    // Both the supervisor and its probe have passed the launcher's signature
+    // checks when the broker itself is supplied by the signed channel.
+    let condition_release = if signed_broker { None } else { release::path() };
+    if condition_release.is_some() {
         guard
             .env_remove("CITRUS_BATTERY_MIN_PERCENT")
             .env_remove("CITRUS_BATTERY_CORE_PERCENT");
@@ -239,7 +247,7 @@ fn probe(group: u32) -> Option<i32> {
         .map(str::to_owned);
     // A replacement may tighten the trusted probe, never waive its LAN,
     // pause, power, temperature or aggregate memory checks.
-    let output = match (output, release::path()) {
+    let output = match (output, condition_release) {
         (Ok(hard), Some(dir)) if hard.status.success() => {
             let cap = admission(hard.status.code(), &hard.stdout, group)?;
             match release::condition(&dir, group) {
@@ -474,6 +482,11 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
         std::process::id()
     ));
     let tools = root()?.join("native");
+    if release::broker_root().is_some() {
+        ensure!(tools.is_dir(), "missing native broker tools");
+        pool::borrowed_connection(&url)?.query_one("select borrowed.generation()", &[])?;
+        release::broker_ready()?;
+    }
     if tools.is_dir() {
         return native::serve(&url, share, slots, &tools);
     }
