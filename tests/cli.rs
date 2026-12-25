@@ -9623,6 +9623,7 @@ fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>
             r#"#!/bin/sh
 g() {{ git -C '{repo}' -c user.name=t -c user.email=t@t "$@"; }}
 end=$4
+if test -e '{state}/away'; then echo 'gh: Server Error (HTTP 502)' >&2; exit 1; fi
 n=$(echo "$end" | sed -n 's|.*/pulls/\([0-9]*\).*|\1|p')
 case "$end" in
 */merge)
@@ -9797,6 +9798,47 @@ fn a_queue_processor_without_gh_leaves_the_pull_requests_queued() {
     assert_eq!(list["queue"][0]["state"], "queued", "{list}");
     // The next one has it.
     queue.landed(&id);
+}
+
+/// 25.12: one failed call to GitHub failed the PR, and someone had to queue it again.
+#[test]
+fn pull_requests_wait_out_an_outage_of_github_and_land_on_the_check_they_have() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["wide"]);
+    queue.pull(2, &["wide"]);
+    let root = queue.project.root();
+    let lock = fs::File::create(root.join(".git/citrus/queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let ids = [queue.add(1), queue.add(2)];
+    drop(lock);
+    let mut work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(root)
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let checked = queue.until_checked(&ids[0]);
+    let away = queue.github.path().join("away");
+    fs::write(&away, "").unwrap();
+    let waits = |id: &str| {
+        let entry = queue.entry(id);
+        assert_ne!(entry["state"], "failed", "{entry}");
+        entry["state"] == "queued" && entry["note"].as_str().unwrap().contains("GitHub is away")
+    };
+    let mut looks = 0;
+    while !(waits(&ids[0]) && waits(&ids[1])) {
+        looks += 1;
+        assert!(looks < 120, "{}", queue.entry(&ids[0]));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    fs::remove_file(&away).unwrap();
+    for id in &ids {
+        let landed = queue.landed(id);
+        assert_eq!(landed["run"], checked["run"], "checked twice: {landed}");
+    }
+    assert!(work.wait().unwrap().success());
 }
 
 /// 23.12: main itself was red, and every batch was halved down to branches that broke nothing.
