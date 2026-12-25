@@ -164,7 +164,7 @@ impl Hold {
             self.done();
             return Ok(());
         };
-        match self.next(batch.len(), limited_for()) {
+        match self.next(batch.len(), limited_for(context, batch)) {
             Next::Wait(seconds) => {
                 log(&format!(
                     "GitHub is away ({error:#}); the PRs stay queued, again in {seconds} s"
@@ -189,9 +189,13 @@ impl Hold {
 }
 
 /// `Hold::next` explains the value. This call answers, and costs nothing, also when the
-/// limit is used up.
-fn limited_for() -> Option<u64> {
+/// limit is used up. Git goes another way than the API: both have to answer.
+fn limited_for(context: &Context, batch: &[QueueEntry]) -> Option<u64> {
     let limits: serde_json::Value = api("rate_limit", &[]).ok()?;
+    let base = batch.first()?.base.strip_prefix(BASE_PREFIX)?;
+    if base_tip(context, base).is_err_and(|error| is_away(&error)) {
+        return None;
+    }
     Some(limit_seconds(&limits, crate::manifest::now()))
 }
 
@@ -443,7 +447,7 @@ pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) -> Result<()> 
             Ok(Together::Done) => return Ok(()),
             Ok(Together::Split) => {}
             Err(error) if is_away(&error) => {
-                put_back(context, entries);
+                put_back(context, entries, &error);
                 return Err(error);
             }
             Err(error) => log(&format!("PR batch: {error:#}; taking it apart")),
@@ -478,7 +482,7 @@ pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) -> Result<()> 
     };
     if let Err(error) = land(context, entry) {
         if is_away(&error) {
-            put_back(context, entries);
+            put_back(context, entries, &error);
             return Err(error);
         }
         log(&format!("{} PR queue: {error:#}", entry.id));
@@ -496,14 +500,15 @@ pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) -> Result<()> 
 }
 
 /// The next try follows the check these entries already have (`saved_check`).
-fn put_back(context: &Context, entries: &[QueueEntry]) {
+fn put_back(context: &Context, entries: &[QueueEntry], error: &anyhow::Error) {
+    // `citrus queue` shows it: a rejected token waits for a person.
+    let note = format!("GitHub is away; tried again when it answers: {error:#}");
     for entry in entries {
-        if let Err(error) = context.store.queue_move(
-            &entry.id,
-            &["queued", "checking"],
-            "queued",
-            "GitHub is away; tried again when it answers",
-        ) {
+        if let Err(error) =
+            context
+                .store
+                .queue_move(&entry.id, &["queued", "checking"], "queued", &note)
+        {
             log(&format!("{}: {error:#}", entry.id));
         }
     }
