@@ -1125,7 +1125,8 @@ enum QueueAction {
         #[arg(long)]
         release: bool,
     },
-    /// Take a waiting entry (default: this worktree's) out of the queue.
+    /// Take a waiting entry (default: this worktree's) out of the queue, or one that a
+    /// stopped processor left checking.
     Cancel { entry: Option<String> },
     /// Start no more batches until `resume`, whoever asks; the running one ends.
     Pause {
@@ -4547,14 +4548,10 @@ fn queue_command(
         }
         QueueAction::Cancel { entry } => {
             let entry = entry_of(context, entry)?;
-            if !context.store.queue_move(
-                &entry.id,
-                &["queued"],
-                "cancelled",
-                "cancelled by its owner",
-            )? {
+            if !queue::cancel(context, &entry.id)? {
+                let entry = entry_of(context, Some(entry.id))?;
                 anyhow::bail!(
-                    "{} is {}: only a waiting entry leaves the queue",
+                    "{} is {}: only a waiting entry leaves the queue, or one whose processor stopped",
                     entry.id,
                     entry.state
                 );

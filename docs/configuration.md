@@ -98,8 +98,11 @@ minutes, also lets it go on.
 `citrus queue pause <reason>` starts no more batches in this clone until
 `citrus queue resume`, whoever looks or adds. A running processor ends its batch,
 follows the releases of what it merged and leaves. If it is stopped before that,
-those releases wait for `resume` too. `citrus queue` and `citrus status` show the
-reason. An older Citrus does not know the pause.
+those releases wait for `resume` too. A batch it was checking stays `checking` until
+`resume` goes on with it. Before that `citrus queue cancel <entry>`, in the clone whose
+queue it is, takes one entry out and stops the run of its batch.
+`citrus queue` and `citrus status` show the reason. An older Citrus does not know the
+pause.
 
 Entries whose checks all usually pass within three minutes form batches of
 their own and take turns with the heavy ones; the merge checks are the same.
