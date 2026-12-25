@@ -938,6 +938,30 @@ fn passed_over(entry: &Entry) -> bool {
     kept_out(entry) || (device_waits(entry) && !crate::sched::waits_for_build(&entry.note))
 }
 
+/// Its last look found the load above the limit.
+fn waits_for_load(entry: &Entry) -> bool {
+    entry.started.is_none() && entry.note.starts_with("load ")
+}
+
+/// `peers` without the load notes of `lane` when the command that starts there
+/// has just measured a `load` within the limit: they are from an earlier look
+/// (25.12 05:36). A release or a member of a batch measures none, and then a
+/// note may well be true.
+fn after_load(
+    lane: &str,
+    peers: &[(&'static str, Entry)],
+    load: Option<f64>,
+) -> Vec<(&'static str, Entry)> {
+    let fell = load.is_some() && crate::sched::overloaded(load).is_none();
+    let mut peers = peers.to_vec();
+    for (peer, entry) in &mut peers {
+        if fell && *peer == lane && waits_for_load(entry) {
+            entry.note.clear();
+        }
+    }
+    peers
+}
+
 /// The two lanes whose turn on the Mac the kernel can decide.
 const TURN_LANES: &[&str] = &["mac-sim", "mac-xcode"];
 
@@ -1084,6 +1108,7 @@ fn shadow_mac_turn(
     peers: &[(&'static str, Entry)],
     last_turn: Option<&str>,
     heavy_builds: u32,
+    load: Option<f64>,
     at: f64,
 ) {
     // What runs beside the waiters takes places of its lane.
@@ -1103,7 +1128,8 @@ fn shadow_mac_turn(
         .iter()
         .map(|lane| (*lane, policy(lane).capacity))
         .collect();
-    let waiters = kernel_waiters(id, peers.iter().chain(&running));
+    let fresh = after_load(lane, peers, load);
+    let waiters = kernel_waiters(id, fresh.iter().chain(&running));
     let memory =
         crate::admission::sample().map(|memory| (memory.pressure_free_percent, memory.swapping()));
     let kernel = crate::kernel::shadow::mac_turn(
@@ -1137,6 +1163,18 @@ fn shadow_mac_turn(
             .unwrap_or_default()
     };
     let agree = kernel.as_deref() == Some(id);
+    // Two of `heavy` look by themselves, and the one behind may look first. Its
+    // own name, to be counted apart: a real overtaking would look the same.
+    let load_note = || {
+        let cleared = |(peer, old): &(&'static str, Entry), new: &Entry| {
+            !agree && *peer == lane && kernel.as_deref() == Some(&*old.id) && old.note != new.note
+        };
+        peers
+            .iter()
+            .zip(&fresh)
+            .any(|(old, (_, new))| cleared(old, new))
+            .then_some("load-note")
+    };
     // A difference keeps what the kernel saw: 22.12 its reasons had to be put
     // together from the lanes' history.
     let saw: Vec<serde_json::Value> = waiters
@@ -1162,7 +1200,7 @@ fn shadow_mac_turn(
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
         "agree": agree,
-        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at),
+        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at).or_else(load_note),
         "turn_agree": turn_agree,
         "turn_known": turn_known,
         "contested": contested(peers),
@@ -3054,6 +3092,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 &peers,
                 last_turn.as_deref(),
                 heavy_builds,
+                view.load,
                 at,
             );
         }
@@ -5196,6 +5235,65 @@ pub(crate) mod tests {
         assert_eq!(known("heavy", "mac-xcode", OWNER_BUILD), None);
         assert_eq!(known("heavy", "mac-sim", MERGE_QUEUE), None);
         assert_eq!(known("mac-xcode", "heavy", RELEASE), None);
+    }
+
+    /// The three differences of 25.12, as the lanes saw them.
+    #[test]
+    fn a_waiter_held_by_the_load_does_not_close_its_lane_to_the_kernel() {
+        let waits = |lane, class: &str, id: &str, priority, waited: f64, note: &str| {
+            let entry = Entry {
+                host: host(),
+                class: class.into(),
+                note: note.into(),
+                ..entry(id, priority, 10_000.0 - waited, false)
+            };
+            (lane, entry)
+        };
+        let device = |load| format!("{}load {load} > 60", crate::sched::DEVICE_WAIT);
+        let kernel = |id: &str, peers: &[(&'static str, Entry)]| {
+            crate::kernel::shadow::mac_turn(
+                &host(),
+                &kernel_waiters(id, peers),
+                &[("heavy", 2), ("mac-sim", 1), ("mac-xcode", 1)],
+                Some("mac-sim"),
+                2,
+                None,
+                10_000.0,
+            )
+        };
+        // 13:51: the simulator ahead waits for the load, the one behind started.
+        let mut peers = vec![
+            waits("mac-sim", "sim", "ahead", OWNER_BUILD, 245.0, &device(63)),
+            waits("mac-sim", "sim", "started", OWNER_BUILD, 235.0, ""),
+        ];
+        assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
+        let turn = kernel_pair_turn("started", &peers, Some("mac-sim"), 10_000.0);
+        assert_eq!(turn.as_deref(), Some("started"));
+        // 10:00: the same with a heavy command that waits for the load too.
+        peers.push(waits("heavy", "heavy", "heavy", 0, 445.0, "load 61 > 60"));
+        assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
+        // 05:36: heavy has two places. The one ahead needs no Mac lock and takes
+        // the first; the swiftc behind it looked before it once the load fell.
+        let mut peers = [
+            waits("heavy", "heavy", "ahead", 0, 198.0, "load 61 > 60"),
+            waits("heavy", "swift", "started", 0, 51.0, ""),
+            waits("mac-sim", "sim", "device", 0, 42.0, &device(61)),
+        ];
+        let fresh = |peers: &[(&'static str, Entry)], load| after_load("heavy", peers, load);
+        assert_eq!(kernel("started", &peers), None);
+        let after = fresh(&peers, Some(59.0));
+        assert_eq!(kernel("started", &after).as_deref(), Some("started"));
+        assert_eq!(after[2], peers[2], "a device keeps its own note");
+        // A release passes at any load, a batch measures none: the notes hold.
+        for load in [Some(85.0), None] {
+            assert_eq!(fresh(&peers, load), peers);
+        }
+        // Another lane's start says nothing about heavy.
+        assert_eq!(after_load("mac-sim", &peers, Some(59.0)), peers);
+        // Two that need the lock: the kernel names the one ahead.
+        peers[0].1.class = "swift".into();
+        let after = fresh(&peers, Some(59.0));
+        assert_eq!(kernel("started", &after).as_deref(), Some("ahead"));
     }
 
     #[test]
