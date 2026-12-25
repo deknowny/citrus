@@ -2,6 +2,8 @@
 # Citrus' own PostgreSQL client against a server that wants SCRAM-SHA-256 over TLS: the state
 # tests use one that trusts everybody. Needs PostgreSQL's programs, openssl and a built test.
 set -euo pipefail
+# Without a locale the server on macOS starts a thread and refuses to run.
+export LC_ALL=C
 bin=${CITRUS_POSTGRES_BIN:-}
 for dir in "$bin" /usr/lib/postgresql/*/bin /opt/homebrew/opt/postgresql@17/bin; do
   [[ -n "$dir" && -x "$dir/initdb" ]] && bin=$dir
