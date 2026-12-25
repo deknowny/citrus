@@ -2375,6 +2375,19 @@ fn serve(
         if room.one_at_a_time {
             turn.limit = turn.limit.min(1);
         }
+        // Two builds side by side on a nearly full disk fill it, and the cap then removes
+        // what the next one needs (25.12: 42 GiB removed and written again in a night).
+        if turn.limit > 0 && !running_checks.is_empty() && one_tree(&machine.cache) {
+            turn.limit = 0;
+            turn.relief = None;
+            turn.queue_lock = false;
+            turn.queue_mac_turn = false;
+            turn.status = format!(
+                "under {} GiB free: one build at a time; {}",
+                crate::sched::TRIM_BELOW_GIB,
+                turn.status
+            );
+        }
         if let Some(why) = room.status(client, machine)? {
             turn.status = [why, turn.status].join("; ");
             turn.status
@@ -2563,7 +2576,10 @@ fn serve(
             let (url, machine) = (url.to_owned(), machine.clone());
             let (free, fatal) = (free.clone(), fatal.clone());
             let name = batch.clone();
-            running_checks.insert(batch.clone(), checks.clone());
+            // The quick place reads files and builds nothing.
+            if !run.quick {
+                running_checks.insert(batch.clone(), checks.clone());
+            }
             workers.push((
                 std::thread::spawn(move || {
                     let result = work(&url, &machine, &run, &checks, &batch, &free, reservation);
@@ -4642,7 +4658,8 @@ fn execute(
         if run.quick {
             1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
-            machine.slots.min(2)
+            // Short of space only the first tree keeps a whole build cache (`cache-caps.py`).
+            machine.slots.min(if one_tree(&machine.cache) { 1 } else { 2 })
         } else {
             machine.slots
         },
@@ -5479,6 +5496,13 @@ fn growth_floor_gib() -> f64 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(disk_floor_gib)
+}
+
+/// A nearly full Mac builds in one tree: two do not both keep their build cache.
+fn one_tree(cache: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && crate::disk::free_bytes(cache)
+            .is_some_and(|free| free >> 30 < crate::sched::TRIM_BELOW_GIB)
 }
 
 /// What the free space leaves for new checks, by what they usually write (`growth`).

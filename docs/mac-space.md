@@ -25,6 +25,8 @@ To stop the job, unload its plist with launchctl bootout and move it out of ~/Li
 
 The pool agent takes no checks below `CITRUS_AGENT_MIN_FREE_GIB`. It also remembers what each check of a minute or longer wrote into the Cargo target of its slot (`growth.json` in the agent's cache, the last ten runs). A check whose largest run would leave less than `CITRUS_AGENT_GROWTH_FLOOR_GIB` (default: the first limit) stays in the queue, and so does one that does not fit beside the running ones. Smaller checks go on, and another machine may take the waiting one. `citrus pool --text` names the check and the free space it needs. A check without a finished run is not held.
 
+Below 20 GiB free a Mac agent runs one build at a time, always in the first tree of the repository: only that tree keeps a whole build cache then (`cache-caps.py`). Checks of a few seconds go on beside it.
+
 ## Cargo cache ceilings
 
 `scripts/cache-caps.py` keeps every Cargo target Citrus owns on Mac Home under a ceiling: agent slot targets 6 GiB each, `rust-release-oci` 10, `mthell-target` and `android-cargo-target` 3, `oci-prototype-target` 1, a merge-queue checkout's `queue/target` 8. Over the ceiling it drops incremental sessions, then whole compilation units (`<crate>-<hash>` in `deps/`, `.fingerprint/`, `build/`) least recently used first; Cargo rebuilds a removed unit on demand. A target is trimmed only while the script holds its Cargo build locks and, for a slot, the slot lock, so a running build is skipped and a starting one waits. Other `~/.cache/citrus` entries are reported with `--report`, never removed.
