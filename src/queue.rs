@@ -846,6 +846,7 @@ pub fn work(context: &Context) -> Result<()> {
             .store
             .queue_move(&entry.id, &["checking"], state, &note)?;
     }
+    let mut hold = github::Hold::default();
     loop {
         let releasing = advance_releases(context)?;
         // Paused: no next batch. What was merged is still followed to its release.
@@ -853,7 +854,7 @@ pub fn work(context: &Context) -> Result<()> {
             Some(_) => Vec::new(),
             None => context.store.queue_in(&["queued"])?,
         };
-        let queued = red::may_go(context, &waiting)?;
+        let queued = red::may_go(context, &hold.may_go(waiting.clone()))?;
         let Some((base, batch)) = pick_batch(context, &queued) else {
             if !waiting.is_empty() {
                 red::wait();
@@ -877,7 +878,9 @@ pub fn work(context: &Context) -> Result<()> {
         if base.starts_with(github::BASE_PREFIX) {
             // The PRs are not at fault: they wait for a processor that has gh.
             crate::repo::gh().context("the queue processor leaves, its PRs stay queued")?;
-            github::land_all(context, &batch);
+            let batch = hold.part(batch);
+            let landed = github::land_all(context, &batch);
+            hold.after(context, &batch, landed)?;
             continue;
         }
         if let Err(error) = land(context, &base, batch.clone(), true) {
