@@ -2387,18 +2387,29 @@ fn serve(
         }
         // Two builds side by side on a nearly full disk fill it, and the cap then removes
         // what the next one needs (25.12: 42 GiB removed and written again in a night).
-        // A lock that came through is used all the same: its work waited its turn, and given
-        // back unused it would be asked for again and again.
-        let one_tree = one_tree(&machine.cache);
+        // A lock that came through is used all the same, or it would be asked for again and
+        // again; its work then waits for the first tree like any other. So none is asked for
+        // while something runs.
+        let space = tree_space(&machine.cache);
         let own_turn = !lease.is_empty() || turn_file.is_some();
-        if turn.limit > 0 && !running_checks.is_empty() && one_tree && !own_turn {
-            turn.limit = 0;
-            turn.relief = None;
-            turn.status = format!(
-                "little free space: one build at a time until {} GiB; {}",
-                crate::sched::TWO_TREES_GIB,
-                turn.status
-            );
+        if !running_checks.is_empty() && !another_tree(space, 0) {
+            turn.queue_lock = false;
+            turn.queue_mac_turn = false;
+            if turn.limit > 0 && !own_turn {
+                turn.relief = None;
+                let beside = if another_tree(space, crate::lanes::RELEASE) {
+                    turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
+                    "only releases beside it"
+                } else {
+                    turn.limit = 0;
+                    "nothing beside it"
+                };
+                turn.status = format!(
+                    "little free space: one build at a time until {} GiB, {beside}; {}",
+                    crate::sched::TWO_TREES_GIB,
+                    turn.status
+                );
+            }
         }
         if room.drain && !own_turn {
             turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
@@ -3596,6 +3607,11 @@ pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
     let url = repo.git(&["remote", "get-url", &remote])?;
     let cache = cache_root();
     let key = short_hash(&url);
+    let slots = if another_tree(tree_space(&cache), crate::lanes::inherited_priority()) {
+        slots
+    } else {
+        1
+    };
     let slot = crate::slots::claim(&cache.join("slots").join(&key), slots, "local-ios")?;
     slot.name_holder("local-ios");
     let mirror = cache.join("repos").join(format!("{key}.git"));
@@ -4672,6 +4688,8 @@ fn execute(
         }),
         if run.quick {
             1
+        } else if !another_tree(tree_space(&machine.cache), run.priority) {
+            1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
             machine.slots.min(2)
         } else {
@@ -4679,9 +4697,6 @@ fn execute(
         },
         &checks.join(","),
         run.priority,
-        // Short of space only the first tree keeps a whole build cache (`cache-caps.py`);
-        // the second serves when a local iOS build holds the first.
-        one_tree(&machine.cache),
     )?;
     emit(
         client,
@@ -5514,13 +5529,22 @@ fn growth_floor_gib() -> f64 {
         .unwrap_or_else(disk_floor_gib)
 }
 
-/// A nearly full Mac builds in one tree: two do not both keep their build cache.
-fn one_tree(cache: &Path) -> bool {
-    cfg!(target_os = "macos") && crate::disk::free_bytes(cache).is_some_and(keeps_one_tree)
+/// Whether a build of `priority` may use another tree than the first. Two do not both keep
+/// their build cache on a nearly full Mac (`cache-caps.py`), so below 28 GiB only a release
+/// may, and below 20 nothing (lead 25.12). Everything else waits for the first tree.
+fn another_tree(free_gib: Option<u64>, priority: i32) -> bool {
+    free_gib.is_none_or(|free| {
+        free >= crate::sched::TWO_TREES_GIB
+            || free >= crate::sched::TRIM_BELOW_GIB && priority >= crate::lanes::RELEASE
+    })
 }
 
-fn keeps_one_tree(free_bytes: u64) -> bool {
-    free_bytes >> 30 < crate::sched::TWO_TREES_GIB
+/// Free space where the number of trees depends on it.
+fn tree_space(cache: &Path) -> Option<u64> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    crate::disk::free_bytes(cache).map(|free| free >> 30)
 }
 
 /// A check held for space this long goes alone, as before there were estimates: the caps
@@ -5798,8 +5822,14 @@ fn a_check_something_else_holds_gives_its_turn_back() {
 
 #[test]
 fn a_second_tree_needs_room_to_fill_it() {
-    assert!(keeps_one_tree((28 << 30) - 1));
-    assert!(!keeps_one_tree(28 << 30));
+    use crate::lanes::{MERGE_QUEUE, RELEASE};
+    assert!(!another_tree(Some(27), 0));
+    assert!(!another_tree(Some(27), MERGE_QUEUE));
+    assert!(another_tree(Some(27), RELEASE));
+    assert!(another_tree(Some(20), RELEASE));
+    assert!(!another_tree(Some(19), RELEASE));
+    assert!(another_tree(Some(28), 0));
+    assert!(another_tree(None, 0));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.
