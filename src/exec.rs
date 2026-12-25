@@ -701,7 +701,7 @@ impl Context {
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let (started, id) = (clock.as_secs(), run_id(clock));
+        let (started, id) = (clock.as_secs(), run_id(clock, random16()));
         crate::repo::private_dir(&self.repo.log_dir())?;
         let log = self.repo.log_dir().join(format!("{id}.log"));
         let mut run = Run {
@@ -995,7 +995,7 @@ impl Context {
             return Ok(found);
         }
         for other in self.store.active()? {
-            if (other.started, other.id.as_str()) >= (run.started, run.id.as_str()) {
+            if !leads(&other, run) {
                 continue;
             }
             let other = self.reconcile(other)?;
@@ -2058,12 +2058,22 @@ pub fn unique() -> String {
     )
 }
 
-/// `r-20261225-075825-0f82`: the end is the part of the second. A run keeps its start in whole
-/// seconds, so of two runs started in one second the lesser id is the earlier: `leaders` goes
-/// by it, and a random end gave the checks to the later run half of the time (25.12).
-fn run_id(clock: std::time::Duration) -> String {
+/// `r-20261225-075825-0f82c4d7`: the part of the second, then a random tail. A run keeps its
+/// start in whole seconds, so of two runs started in one second the lesser id is the earlier:
+/// `leads` goes by it, and a random end gave the checks to the later run half of the time
+/// (25.12). The tail keeps apart runs started at one moment: the pool takes a run with a known
+/// id for its own.
+fn run_id(clock: std::time::Duration, tail: u16) -> String {
     let part = u64::from(clock.subsec_nanos()) * 0x1_0000 / 1_000_000_000;
-    format!("r-{}-{part:04x}", compact_utc(clock.as_secs()))
+    format!("r-{}-{part:04x}{tail:04x}", compact_utc(clock.as_secs()))
+}
+
+/// Whether `run` may wait for a check of `other`: only for an earlier run, so that no two wait
+/// for each other. A local run works while it holds the turn of its checkout, and `run` holds
+/// it now: another local run of that checkout has not begun and waits for `run` to end.
+fn leads(other: &Run, run: &Run) -> bool {
+    let turn = other.mode != "remote" && run.mode != "remote" && other.worktree == run.worktree;
+    !turn && (other.started, other.id.as_str()) < (run.started, run.id.as_str())
 }
 
 pub fn random16() -> u16 {
@@ -2083,13 +2093,48 @@ mod tests {
     fn runs_of_one_second_are_named_in_the_order_they_started() {
         use std::time::Duration;
 
-        let ids: Vec<String> = [0, 1, 9, 250, 500, 999, 1000]
-            .map(|ms| super::run_id(Duration::from_millis(1_798_185_505_000 + ms)))
-            .into();
+        let at = |ms, tail| super::run_id(Duration::from_millis(1_798_185_505_000 + ms), tail);
+        let ids = [
+            at(0, 0xffff),
+            at(1, 0),
+            at(9, 0xffff),
+            at(250, 0),
+            at(999, 0xffff),
+            at(1000, 0),
+        ];
         assert!(ids.is_sorted(), "{ids:?}");
-        assert_eq!(ids[0], "r-20261225-075825-0000");
-        assert_eq!(ids[5], "r-20261225-075825-ffbe");
-        assert_eq!(ids[6], "r-20261225-075826-0000");
+        assert_eq!(ids[0], "r-20261225-075825-0000ffff");
+        assert_eq!(ids[4], "r-20261225-075825-ffbeffff");
+        assert_eq!(ids[5], "r-20261225-075826-00000000");
+        assert_ne!(at(9, 1), at(9, 2));
+    }
+
+    #[test]
+    fn a_run_waits_only_for_an_earlier_one_that_can_work() {
+        let run = |id: &str, worktree: &str, mode: &str| crate::state::Run {
+            id: id.into(),
+            key: None,
+            worktree: worktree.into(),
+            branch: String::new(),
+            agent: String::new(),
+            mode: mode.into(),
+            state: "running".into(),
+            note: String::new(),
+            snapshot: String::new(),
+            base: None,
+            pid: None,
+            started: 1,
+            ended: None,
+            exit: None,
+            log: String::new(),
+            linked_log: None,
+        };
+        let mine = run("r-b", "/a", "local");
+        assert!(super::leads(&run("r-a", "/b", "local"), &mine));
+        assert!(!super::leads(&run("r-c", "/b", "local"), &mine));
+        // The pool works beside the checkout's turn; a local run of it waits for `mine`.
+        assert!(super::leads(&run("r-a", "/a", "remote"), &mine));
+        assert!(!super::leads(&run("r-a", "/a", "local"), &mine));
     }
 
     #[test]

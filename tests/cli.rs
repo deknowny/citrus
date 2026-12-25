@@ -8800,7 +8800,7 @@ fn a_run_joins_the_one_started_before_it_in_the_same_second() {
     fs::write(other.join("other/y"), "elsewhere\n").unwrap();
     let queue_dir = tempfile::tempdir().unwrap();
     let at = |dir: &Path, args: &[&str]| citrus_at(dir, queue_dir.path(), args).0;
-    // `r-20261225-075825-0f82`: all but the end is the second it started in.
+    // `r-20261225-075825-0f82c4d7`: all but the end is the second it started in.
     let second = |id: &str| id.rsplit_once('-').unwrap().0.to_owned();
     let mut same = 0;
     for _ in 0..30 {
@@ -8835,6 +8835,7 @@ fn a_run_joins_the_one_started_before_it_in_the_same_second() {
             break;
         }
     }
+    assert!(same > 0, "no two runs started in one second");
 }
 
 #[test]
