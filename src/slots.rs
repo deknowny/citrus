@@ -398,26 +398,45 @@ impl std::error::Error for NoSlot {}
 /// A free slot of `root` (`<agent cache>/slots/<repository>`), of `count`: the one
 /// whose last batch shared most checks with `work` (a comma-separated list; its
 /// build directories are warm for them), else the lowest free.
+#[cfg(test)]
 pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
-    claim_within(root, count, work, (0, false), WAIT)
+    claim_within(root, count, work, 0, WAIT)
 }
 
-/// [`claim`] for an agent's batch: of the batches of this process that wait for a
+/// A slot for a command run by hand. Alone it holds nothing yet and may wait long; inside a
+/// lane it holds what the build in the slot may need, so it gives up as soon as a batch.
+pub fn claim_by_hand(root: &Path, count: usize, work: &str, in_lane: bool) -> Result<Slot> {
+    let slot = claim_within(root, count, work, 0, hand_wait(in_lane));
+    if in_lane {
+        return slot.context("take the slot first and the lane inside it: citrus cache ios-run -- citrus lane run <lane> -- <command>");
+    }
+    slot
+}
+
+fn hand_wait(in_lane: bool) -> Duration {
+    if in_lane { TREE_WAIT } else { 4 * WAIT }
+}
+
+/// A slot of `root` for an agent's batch: of the batches of this process that wait for a
 /// slot of `root`, the highest priority gets the next one, then the longest wait.
-///
-/// `lowest`: the first slot, whatever it built last; another one after [`FIRST_WAIT`].
-pub fn claim_by_priority(
-    root: &Path,
-    count: usize,
-    work: &str,
-    priority: i32,
-    lowest: bool,
-) -> Result<Slot> {
-    claim_within(root, count, work, (priority, lowest), WAIT)
+pub fn claim_by_priority(root: &Path, count: usize, work: &str, priority: i32) -> Result<Slot> {
+    claim_within(root, count, work, priority, batch_wait())
 }
 
-/// A trim holds the first slot for seconds, a local iOS build for much longer.
-const FIRST_WAIT: Duration = Duration::from_secs(60);
+/// How long a batch waits for its tree. On a Mac it holds a lock (Xcode, Docker) or a share
+/// of the memory by then, and what builds in the tree may be waiting for just that: a local
+/// iOS build takes its tree first and the lock after. So the batch gives up soon and lets
+/// go of everything; the check goes back to the queue.
+fn batch_wait() -> Duration {
+    if cfg!(target_os = "macos") {
+        TREE_WAIT
+    } else {
+        WAIT
+    }
+}
+
+/// Longer than a trim holds a slot, and the pause of an agent whose batch got no tree.
+pub const TREE_WAIT: Duration = Duration::from_secs(60);
 
 /// Who of this process waits for a slot: its root, priority and turn of arrival.
 static WAITING: Mutex<Vec<(PathBuf, i32, u64)>> = Mutex::new(Vec::new());
@@ -455,7 +474,7 @@ fn claim_within(
     root: &Path,
     count: usize,
     work: &str,
-    (priority, lowest): (i32, bool),
+    priority: i32,
     wait: Duration,
 ) -> Result<Slot> {
     std::fs::create_dir_all(root)?;
@@ -470,12 +489,8 @@ fn claim_within(
         order.sort_by_key(|index| {
             let last = std::fs::read_to_string(root.join(index.to_string()).join("last-work"))
                 .unwrap_or_default();
-            let shared = if lowest { 0 } else { overlap(&last, work) };
-            (std::cmp::Reverse(shared), *index)
+            (std::cmp::Reverse(overlap(&last, work)), *index)
         });
-        if lowest && started.elapsed() < FIRST_WAIT.min(wait) {
-            order.truncate(1);
-        }
         for index in order {
             let dir = root.join(index.to_string());
             if let Some(lock) = try_lock(&root.join(format!("{index}.lock")))? {
@@ -923,8 +938,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(unheld(&tree).is_none());
-        let error =
-            claim_within(&root, 1, "a", (0, false), Duration::from_millis(300)).unwrap_err();
+        let error = claim_within(&root, 1, "a", 0, Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(by_hand);
         assert_eq!(claim(&root, 1, "a").unwrap().index, 0);
@@ -939,14 +953,8 @@ mod tests {
         let next = claim(dir.path(), 2, "build-ios").unwrap();
         assert_eq!((waiting.index, next.index), (0, 1));
         // With both held, a third batch gets none (and goes back to the queue).
-        let error = claim_within(
-            dir.path(),
-            2,
-            "build-ios",
-            (0, false),
-            Duration::from_millis(300),
-        )
-        .unwrap_err();
+        let error =
+            claim_within(dir.path(), 2, "build-ios", 0, Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(next);
         assert_eq!(claim(dir.path(), 2, "build-ios").unwrap().index, 1);
@@ -976,7 +984,7 @@ mod tests {
             for (turn, priority) in [56, 60, 58, 60].into_iter().enumerate() {
                 let (send, root) = (send.clone(), dir.path());
                 scope.spawn(move || {
-                    let slot = claim_by_priority(root, 1, "check", priority, false).unwrap();
+                    let slot = claim_by_priority(root, 1, "check", priority).unwrap();
                     send.send((priority, turn)).unwrap();
                     drop(slot);
                 });
@@ -988,20 +996,46 @@ mod tests {
         assert_eq!(order, [(60, 1), (60, 3), (58, 2), (56, 0)]);
     }
 
+    /// Short of space the agent claims with one slot: the second stays empty, a release with
+    /// two takes it, and the check that waits gets the first.
     #[test]
-    fn short_of_space_the_first_slot_is_preferred_and_never_waited_for_alone() {
+    fn a_claim_of_one_slot_waits_for_the_first() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
-        let zero = claim(dir.path(), 2, "a").unwrap();
-        drop(claim(dir.path(), 2, "b").unwrap());
+        let within = |count, priority| {
+            claim_within(dir.path(), count, "b", priority, Duration::from_millis(300))
+        };
+        let zero = within(1, 0).unwrap();
+        assert!(within(1, 0).unwrap_err().is::<NoSlot>());
+        assert_eq!(within(2, 50).unwrap().index, 1);
         drop(zero);
-        let lowest =
-            |wait| claim_within(dir.path(), 2, "b", (0, true), Duration::from_millis(wait));
         // The second built "b" last; the first is taken all the same.
-        let zero = lowest(300).unwrap();
-        assert_eq!(zero.index, 0);
-        assert_eq!(lowest(0).unwrap().index, 1);
-        drop(zero);
+        assert_eq!(within(1, 0).unwrap().index, 0);
+    }
+
+    /// 25.12: the holder of the only tree wants the lock of the batch that waits for the tree.
+    #[test]
+    fn a_batch_that_gets_no_tree_lets_its_lock_go() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let build = claim(dir.path(), 1, "local-ios").unwrap();
+        let xcode = dir.path().join("mac-xcode.lock");
+        let held = try_lock(&xcode).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            assert!(try_lock(&xcode).unwrap().is_none());
+            scope.spawn(|| {
+                let _held = held;
+                let wait = Duration::from_millis(300);
+                let error = claim_within(dir.path(), 1, "check", 0, wait).unwrap_err();
+                assert!(error.is::<NoSlot>(), "{error:#}");
+            });
+        });
+        assert!(soon(|| try_lock(&xcode).unwrap()).is_some());
+        drop(build);
+        #[cfg(target_os = "macos")]
+        assert_eq!(batch_wait(), TREE_WAIT);
+        assert_eq!(hand_wait(true), TREE_WAIT);
+        assert!(hand_wait(false) > WAIT);
     }
 
     #[test]

@@ -2132,7 +2132,15 @@ fn serve(
                 .iter()
                 .any(|(_, name, _)| Some(name) == batch.as_ref())
         };
+        let no_tree = NO_TREE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let got_no_tree = |batch: &Option<String>| {
+            batch.is_some() && no_tree.as_ref().map(|(_, name)| name) == batch.as_ref()
+        };
         if handoff.running && !alive_batch(&handoff_batch) {
+            handoff.ended(got_no_tree(&handoff_batch), Instant::now());
             handoff.running = false;
             handoff_batch = None;
             handoff.released = Some(Instant::now());
@@ -2142,6 +2150,7 @@ fn serve(
             );
         }
         if mac_turn.running && !alive_batch(&mac_turn_batch) {
+            mac_turn.ended(got_no_tree(&mac_turn_batch), Instant::now());
             mac_turn.running = false;
             mac_turn_batch = None;
             mac_turn.released = Some(Instant::now());
@@ -2387,15 +2396,33 @@ fn serve(
         }
         // Two builds side by side on a nearly full disk fill it, and the cap then removes
         // what the next one needs (25.12: 42 GiB removed and written again in a night).
-        // A lock that came through is used all the same: its work waited its turn, and given
-        // back unused it would be asked for again and again.
-        let one_tree = one_tree(&machine.cache);
+        // A lock that came through is used all the same, or it would be asked for again and
+        // again; its work then waits for the first tree like any other. So none is asked for
+        // while something runs.
+        let space = tree_space(&machine.cache);
         let own_turn = !lease.is_empty() || turn_file.is_some();
-        if turn.limit > 0 && !running_checks.is_empty() && one_tree && !own_turn {
-            turn.limit = 0;
+        let one_tree = !another_tree(space, 0);
+        let now = Instant::now();
+        let taken =
+            !running_checks.is_empty() || no_tree_lately(no_tree.as_ref().map(|(at, _)| *at), now);
+        if one_tree && taken {
+            turn.queue_lock = false;
+            turn.queue_mac_turn = false;
+        }
+        // Work that had its lock and got no tree goes before the next ordinary check: that
+        // one would be in the tree again when the lock comes.
+        let owed = handoff.owed(turn.queue_lock, now) || mac_turn.owed(turn.queue_mac_turn, now);
+        if one_tree && (taken || owed) && turn.limit > 0 && !own_turn {
             turn.relief = None;
+            let beside = if another_tree(space, crate::lanes::RELEASE) {
+                turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
+                "only releases beside it"
+            } else {
+                turn.limit = 0;
+                "nothing beside it"
+            };
             turn.status = format!(
-                "little free space: one build at a time until {} GiB; {}",
+                "little free space: one build at a time until {} GiB, {beside}; {}",
                 crate::sched::TWO_TREES_GIB,
                 turn.status
             );
@@ -2744,6 +2771,12 @@ fn work(
             && (error.downcast_ref::<Stopped>().is_some()
                 || error.downcast_ref::<crate::slots::NoSlot>().is_some())
         {
+            if !run.quick && error.is::<crate::slots::NoSlot>() {
+                *NO_TREE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((Instant::now(), batch.to_owned()));
+            }
             // Another agent takes them; nothing ran to completion here.
             client.execute(
                 "update citrus.jobs set state = 'queued', agent = null, claimed = null
@@ -2867,9 +2900,26 @@ struct LockHandoff {
     pending: Option<(PathBuf, mpsc::Receiver<std::io::Result<std::fs::File>>)>,
     running: bool,
     released: Option<Instant>,
+    /// Since when its work has had the lock and no tree to build in.
+    no_tree: Option<Instant>,
 }
 
 impl LockHandoff {
+    /// The batch that had the lock is over.
+    fn ended(&mut self, got_no_tree: bool, now: Instant) {
+        let earlier = self.no_tree.filter(|since| now - *since < HELD_FOR_SPACE);
+        self.no_tree = got_no_tree.then(|| earlier.unwrap_or(now));
+    }
+
+    /// Whether the tree is kept for its work while the lock is on its way: for so long at
+    /// most, as whoever holds the lock may not need the tree at all.
+    fn owed(&self, asks_now: bool, now: Instant) -> bool {
+        (asks_now || self.pending.is_some())
+            && self
+                .no_tree
+                .is_some_and(|since| now.saturating_duration_since(since) < HELD_FOR_SPACE)
+    }
+
     fn enqueue(&mut self, path: &Path) -> Result<()> {
         let (send, receive) = mpsc::channel();
         let file = std::fs::File::open(path)?;
@@ -3596,7 +3646,14 @@ pub fn local_ios(slots: usize, argv: &[std::ffi::OsString]) -> Result<i32> {
     let url = repo.git(&["remote", "get-url", &remote])?;
     let cache = cache_root();
     let key = short_hash(&url);
-    let slot = crate::slots::claim(&cache.join("slots").join(&key), slots, "local-ios")?;
+    let slots = if another_tree(tree_space(&cache), crate::lanes::inherited_priority()) {
+        slots
+    } else {
+        1
+    };
+    let in_lane = std::env::var_os("CITRUS_LANE").is_some_and(|lanes| !lanes.is_empty());
+    let trees = cache.join("slots").join(&key);
+    let slot = crate::slots::claim_by_hand(&trees, slots, "local-ios", in_lane)?;
     slot.name_holder("local-ios");
     let mirror = cache.join("repos").join(format!("{key}.git"));
     std::fs::create_dir_all(&mirror)?;
@@ -4670,7 +4727,7 @@ fn execute(
         } else {
             trees
         }),
-        if run.quick {
+        if run.quick || !another_tree(tree_space(&machine.cache), run.priority) {
             1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
             machine.slots.min(2)
@@ -4679,9 +4736,6 @@ fn execute(
         },
         &checks.join(","),
         run.priority,
-        // Short of space only the first tree keeps a whole build cache (`cache-caps.py`);
-        // the second serves when a local iOS build holds the first.
-        one_tree(&machine.cache),
     )?;
     emit(
         client,
@@ -5514,22 +5568,32 @@ fn growth_floor_gib() -> f64 {
         .unwrap_or_else(disk_floor_gib)
 }
 
-/// A nearly full Mac builds in one tree: two do not both keep their build cache.
-fn one_tree(cache: &Path) -> bool {
-    static ONE: AtomicBool = AtomicBool::new(true);
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    let Some(free) = crate::disk::free_bytes(cache) else {
-        return false;
-    };
-    let one = keeps_one_tree(free >> 30, ONE.load(Ordering::SeqCst));
-    ONE.store(one, Ordering::SeqCst);
-    one
+/// Whether a build of `priority` may use another tree than the first. Two do not both keep
+/// their build cache on a nearly full Mac (`cache-caps.py`), so below 28 GiB only a release
+/// may, and below 20 nothing (lead 25.12). Everything else waits for the first tree.
+fn another_tree(free_gib: Option<u64>, priority: i32) -> bool {
+    free_gib.is_none_or(|free| {
+        free >= crate::sched::TWO_TREES_GIB
+            || free >= crate::sched::TRIM_BELOW_GIB && crate::lanes::is_release(priority)
+    })
 }
 
-fn keeps_one_tree(free_gib: u64, one: bool) -> bool {
-    free_gib < crate::sched::TRIM_BELOW_GIB || one && free_gib < crate::sched::TWO_TREES_GIB
+/// When a batch of this agent last gave up waiting for a tree: something else builds there.
+static NO_TREE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// For a minute after that an agent short of space takes only releases: the next check
+/// would take a lock or memory from what builds in the tree, and wait like the last one.
+fn no_tree_lately(at: Option<Instant>, now: Instant) -> bool {
+    cfg!(target_os = "macos")
+        && at.is_some_and(|at| now.saturating_duration_since(at) < crate::slots::TREE_WAIT)
+}
+
+/// Free space where the number of trees depends on it.
+fn tree_space(cache: &Path) -> Option<u64> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    crate::disk::free_bytes(cache).map(|free| free >> 30)
 }
 
 /// A check held for space this long goes alone, as before there were estimates: the caps
@@ -5806,12 +5870,47 @@ fn a_check_something_else_holds_gives_its_turn_back() {
 }
 
 #[test]
-fn a_second_tree_comes_back_with_room_to_fill_it() {
-    assert!(keeps_one_tree(19, false));
-    assert!(!keeps_one_tree(20, false));
-    // 25.12: the trim of the second tree gave 4 GiB back.
-    assert!(keeps_one_tree(24, true));
-    assert!(!keeps_one_tree(28, true));
+fn a_second_tree_needs_room_to_fill_it() {
+    use crate::lanes::{MERGE_QUEUE, RELEASE};
+    assert!(!another_tree(Some(27), 0));
+    assert!(!another_tree(Some(27), MERGE_QUEUE));
+    assert!(another_tree(Some(27), RELEASE));
+    assert!(another_tree(Some(20), RELEASE));
+    // The release gates of older requesters.
+    assert!(another_tree(Some(27), 20));
+    assert!(!another_tree(Some(19), RELEASE));
+    assert!(another_tree(Some(28), 0));
+    assert!(another_tree(None, 0));
+}
+
+/// Ordinary checks took the tree each time the lock was on its way.
+#[test]
+fn work_that_had_its_lock_and_no_tree_goes_before_ordinary_checks() {
+    let start = Instant::now();
+    let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+    let mut turn = LockHandoff::default();
+    assert!(!turn.owed(true, start));
+    turn.ended(true, start);
+    // Nothing is kept until the lock is asked for.
+    assert!(!turn.owed(false, at(1)));
+    assert!(turn.owed(true, at(1)));
+    // A second miss does not prolong it; after that others go, and a later miss counts anew.
+    turn.ended(true, at(10));
+    assert!(turn.owed(true, at(19)));
+    assert!(!turn.owed(true, at(20)));
+    turn.ended(true, at(30));
+    assert!(turn.owed(true, at(49)));
+    turn.ended(false, at(49));
+    assert!(!turn.owed(true, at(49)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_batch_without_a_tree_is_not_followed_by_the_next_at_once() {
+    let at = Instant::now();
+    assert!(!no_tree_lately(None, at));
+    assert!(no_tree_lately(Some(at), at + Duration::from_secs(59)));
+    assert!(!no_tree_lately(Some(at), at + Duration::from_secs(60)));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.

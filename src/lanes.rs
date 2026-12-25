@@ -90,6 +90,12 @@ pub fn priority_name(value: i32) -> &'static str {
         .map_or("agent-check", |(name, _)| name)
 }
 
+/// Whether checks of this priority are a release's; older requesters send their release
+/// gates at 20.
+pub fn is_release(priority: i32) -> bool {
+    priority >= RELEASE || priority == 20
+}
+
 pub fn inherited_priority() -> i32 {
     match std::env::var("CITRUS_RUN_PRIORITY")
         .ok()
