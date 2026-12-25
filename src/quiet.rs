@@ -20,7 +20,7 @@ pub const MAX_MINUTES: u64 = 60;
 /// How long opening waits for what runs already, by default.
 pub const DRAIN_MINUTES: u64 = 30;
 const ID_ENV: &str = "CITRUS_QUIET_ID";
-const NOTE: &str = "quiet window";
+pub const NOTE: &str = "quiet window";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Window {

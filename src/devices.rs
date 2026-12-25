@@ -627,6 +627,7 @@ fn acquire(
         let room = max.saturating_sub(held_count(config, &kind.platform));
         if room >= count {
             let mut taken = Vec::new();
+            let offered = candidates.clone();
             for device in candidates {
                 if taken.len() == count {
                     break;
@@ -643,6 +644,7 @@ fn acquire(
                 }
             }
             if taken.len() == count {
+                shadow_device(&kind.name, &offered, &taken[0].0);
                 return Ok(taken);
             }
         }
@@ -658,6 +660,26 @@ fn acquire(
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// Shadow of the kernel's device rule: which of `offered` it leases.
+fn shadow_device(kind: &str, offered: &[String], taken: &str) {
+    let held: std::collections::BTreeSet<String> = offered
+        .iter()
+        .filter(|device| *device != taken && holder(device).is_some())
+        .cloned()
+        .collect();
+    let Some(kernel) = crate::shadow::guarded(|| crate::kernel::asks::device(kind, offered, &held))
+    else {
+        return;
+    };
+    crate::shadow::record(
+        "device",
+        &serde_json::json!(taken),
+        &serde_json::json!(kernel),
+        None,
+        serde_json::json!({"kind": kind, "offered": offered, "held": held}),
+    );
 }
 
 fn write_holder(holder: &Holder) {
@@ -991,6 +1013,7 @@ pub fn run(request: &RunRequest, raw: &[String]) -> Result<i32> {
             perf: false,
             exclusive: false,
             device: true,
+            disk: Default::default(),
         });
     }
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -1748,6 +1771,7 @@ pub fn unmanaged(command: &str) -> Option<String> {
     if command.contains("citrus device") || command.contains(ADMIN_ENV) {
         return None;
     }
+    let command = crate::lanes::without_written_text(command);
     for segment in command.split([';', '|', '&', '(', ')', '`', '\n', '{', '}']) {
         let words: Vec<&str> = segment
             .split_whitespace()

@@ -141,6 +141,9 @@ pub struct Report {
     pub batch_splits: usize,
     /// Broken entries a precheck stopped before any batch.
     pub prechecked_out: usize,
+    /// Most times one waiter saw a later command of its own lane, class and
+    /// priority (or lower) start first.
+    pub max_overtaken: u32,
     pub violations: Vec<String>,
     /// Hash of every decision with its time: equal runs, equal digests.
     pub digest: u64,
@@ -211,7 +214,14 @@ struct World {
     idle: BTreeMap<String, Ms>,
     /// Members of each running batch, by leader.
     batches: BTreeMap<Id, Vec<Id>>,
+    /// How often each waiter was overtaken ([`Report::max_overtaken`]).
+    overtaken: BTreeMap<Id, u32>,
 }
+
+/// Nobody starves: a waiter that could run sees at most this many later
+/// commands of its kind start before it. `heavy` lets an old check pass after
+/// every two owner builds, so the number is not zero.
+const OVERTAKEN_LIMIT: u32 = 8;
 
 fn macs() -> Vec<Machine> {
     vec![
@@ -414,6 +424,15 @@ impl World {
                 }
             }
         }
+        self.nobody_starves(decisions);
+        self.disk_comes_back();
+        for decision in decisions {
+            if let Decision::Reclaim { id, .. } = decision
+                && self.kernel.resources.get(id).is_some_and(|r| r.unsaved)
+            {
+                self.violation(format!("{id} deleted with unsaved work"));
+            }
+        }
         // Ownerless, expired and out-of-lane resources are on their way out.
         let stray: Vec<String> = self
             .kernel
@@ -439,6 +458,89 @@ impl World {
             }
         }
         if let Some(text) = twice {
+            self.violation(text);
+        }
+    }
+
+    /// Each start is held against the waiters it passed: same lane, class and
+    /// host, not lower priority, there before it, and free to run there.
+    fn nobody_starves(&mut self, decisions: &[Decision]) {
+        let now = self.kernel.now;
+        let mut passed: Vec<Id> = Vec::new();
+        for decision in decisions {
+            let Decision::Start { id, machine, .. } = decision else {
+                continue;
+            };
+            let (Some(first), Some(m)) =
+                (self.kernel.tasks.get(id), self.kernel.machines.get(machine))
+            else {
+                continue;
+            };
+            passed.extend(
+                self.kernel
+                    .tasks
+                    .values()
+                    .filter(|t| t.waiting())
+                    .filter(|t| {
+                        t.work.lane == first.work.lane
+                            && t.work.class == first.work.class
+                            && t.work.host == first.work.host
+                            && t.work.device == first.work.device
+                            && t.work.cores <= first.work.cores
+                            && t.work.priority >= first.work.priority
+                            && (t.enqueued, t.seq) < (first.enqueued, first.seq)
+                    })
+                    .filter(|t| rules::held_back(t, &self.kernel.tasks, now).is_none())
+                    .filter(|t| rules::machine_refuses(&self.kernel.config, m, &t.work).is_none())
+                    .map(|t| t.work.id.clone()),
+            );
+        }
+        for id in passed {
+            let count = self.overtaken.entry(id.clone()).or_default();
+            *count += 1;
+            let count = *count;
+            self.report.max_overtaken = self.report.max_overtaken.max(count);
+            if count == OVERTAKEN_LIMIT + 1 {
+                self.violation(format!("{id} starves: {count} later commands went first"));
+            }
+        }
+    }
+
+    /// Free disk under the floor lasts only while nothing can be deleted: every
+    /// cache nobody uses is already on its way out.
+    fn disk_comes_back(&mut self) {
+        let floor = self.kernel.config.disk_floor_gib;
+        let now = self.kernel.now;
+        let mut left = Vec::new();
+        for machine in self.kernel.machines.values() {
+            let mine: Vec<&Resource> = self
+                .kernel
+                .resources
+                .values()
+                .filter(|r| r.machine == machine.name)
+                .collect();
+            let leaving: u64 = mine
+                .iter()
+                .filter(|r| self.kernel.reclaiming.contains(&r.id))
+                .map(|r| r.disk_gib)
+                .sum();
+            if machine.disk_free_gib + leaving >= floor {
+                continue;
+            }
+            let unused = mine.iter().find(|r| {
+                r.kind == ResourceKind::Cache
+                    && !self.kernel.reclaiming.contains(&r.id)
+                    && (!rules::owner_live(&self.kernel, r.owner.as_deref())
+                        || now - r.used > rules::CACHE_IDLE)
+            });
+            if let Some(cache) = unused {
+                left.push(format!(
+                    "{} under the disk floor keeps unused {}",
+                    machine.name, cache.id
+                ));
+            }
+        }
+        for text in left {
             self.violation(text);
         }
     }
@@ -484,8 +586,29 @@ impl World {
                             cores: 0,
                             used: at,
                             ttl: 0,
+                            unsaved: false,
                         })),
                     );
+                }
+                // A build leaves its outputs on the disk, whoever started it.
+                if matches!(plan.class.as_str(), "swift" | "cargo") {
+                    let machine = self.kernel.tasks[&id]
+                        .running_on()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let outputs = Resource {
+                        id: format!("outputs:{id}:{epoch}"),
+                        kind: ResourceKind::Cache,
+                        machine,
+                        owner: Some(id.clone()),
+                        disk_gib: self.rng.range(1, 5) as u64,
+                        ram_gib: 0,
+                        cores: 0,
+                        used: at,
+                        ttl: 0,
+                        unsaved: false,
+                    };
+                    self.at(at, Sim::Kernel(Event::Resource(outputs)));
                 }
                 if !plan.hangs {
                     self.at(
@@ -755,6 +878,7 @@ impl World {
                 cores: 0,
                 used: at,
                 ttl: 0,
+                unsaved: false,
             };
             self.feed(at, Event::Resource(cache));
         }
@@ -770,6 +894,7 @@ impl World {
                 cores: 4,
                 used: at,
                 ttl: 0,
+                unsaved: false,
             };
             self.feed(at, Event::Resource(process));
         }
@@ -931,6 +1056,7 @@ pub fn run(scenario: &Scenario) -> Report {
         abandoned: std::collections::BTreeSet::new(),
         idle: BTreeMap::new(),
         batches: BTreeMap::new(),
+        overtaken: BTreeMap::new(),
     };
     for machine in macs() {
         world.disk_total.insert(machine.name.clone(), 300);
@@ -951,16 +1077,20 @@ pub fn run(scenario: &Scenario) -> Report {
         let start = world.rng.range(0, scenario.horizon / 2);
         world.at(start, Sim::Kernel(Event::AgentUp { name: name.clone() }));
         world.next_id += 1;
+        let size = world.rng.range(3, 20) as u64;
+        // A crash may leave the only copy of the work.
+        let unsaved = behavior == Behavior::Crashes && world.rng.chance(50);
         let worktree = Resource {
             id: format!("worktree:{name}"),
             kind: ResourceKind::Worktree,
             machine: if index % 3 == 0 { "macbook" } else { "machome" }.into(),
             owner: Some(name.clone()),
-            disk_gib: world.rng.range(3, 20) as u64,
+            disk_gib: if unsaved { 3 } else { size },
             ram_gib: 0,
             cores: 0,
             used: start,
             ttl: 0,
+            unsaved,
         };
         world.at(start, Sim::Kernel(Event::Resource(worktree)));
         world.at(start + SECOND, Sim::AgentSubmit { agent: index });
@@ -1006,6 +1136,7 @@ pub fn run(scenario: &Scenario) -> Report {
                 cores: 0,
                 used: fill,
                 ttl: 0,
+                unsaved: false,
             })),
         );
     }
@@ -1066,14 +1197,21 @@ fn finish(mut world: World) -> Report {
         }
     }
     for resource in world.kernel.resources.values() {
-        if resource.kind != ResourceKind::Cache {
+        if resource.kind != ResourceKind::Cache && !resource.unsaved {
             report
                 .violations
                 .push(format!("{} left after everyone ended", resource.id));
         }
     }
     for (name, machine) in &world.kernel.machines {
-        if machine.disk_free_gib < world.kernel.config.disk_norm_gib {
+        let unsaved: u64 = world
+            .kernel
+            .resources
+            .values()
+            .filter(|r| r.machine == *name && r.unsaved)
+            .map(|r| r.disk_gib)
+            .sum();
+        if machine.disk_free_gib + unsaved < world.kernel.config.disk_norm_gib {
             report.violations.push(format!(
                 "{name} ends with {} GiB free, under the norm",
                 machine.disk_free_gib

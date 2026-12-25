@@ -2,8 +2,13 @@
 
 ## Unreleased
 
-- `citrus lane` and `citrus device` always run the installed build, also in a
-  checkout that pins another one: the lanes and devices are the machine's.
+- `citrus lane run --disk-free <GiB>` starts the command only with that much free
+  space; until then it holds no lock and lets others pass. `--disk-stop <GiB>` stops
+  it when less stays free for about 10 seconds: exit 137, outcome `disk`.
+- `citrus lane`, `citrus device`, `citrus work`, `citrus works` and `citrus tasks`
+  always run the installed build, also in a checkout that pins another one: lanes,
+  devices and the board are shared. With `--unit` a work command keeps the pin.
+  So does the board where the installed build cannot read the configuration.
 - `citrus lane shadow` names one more known difference: `heavy` and `mac-sim`
   have no rule between them below the merge queue, the first to look goes.
 - `citrus queue pause <reason>` holds the merge queue until `citrus queue resume`:

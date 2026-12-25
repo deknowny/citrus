@@ -16,8 +16,9 @@
 //! ~/.config/citrus/budget.json), see docs/budget.md.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read as _, Write as _};
-use std::process::{Command, Stdio};
+use std::io::{Read, Write as _};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -850,8 +851,73 @@ pub fn plan(
 /// Run a short command; its stdout (stdin optional), killed after `limit`.
 pub fn run_command(argv: &[String], input: Option<&str>, limit: Duration) -> Result<String> {
     let (program, args) = argv.split_first().context("an empty command")?;
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    let (status, out, err) = output_within(command, input, limit)?;
+    ensure!(
+        status.success(),
+        "{program} exited with {status}: {}",
+        tail(&err)
+    );
+    Ok(out)
+}
+
+/// Give `text` to a command that tells somebody. What it prints is no matter,
+/// nor that something it started goes on: its exit status is the answer.
+pub fn tell(argv: &[String], text: &str, limit: Duration) -> Result<()> {
+    let (program, args) = argv.split_first().context("an empty command")?;
+    let mut command = Command::new(program);
+    command.args(args);
+    let ended = end_within(command, Some(text), limit)?;
+    if !ended.status.success() {
+        let err = ended.err.recv_timeout(Duration::from_secs(1));
+        let err = String::from_utf8_lossy(&err.unwrap_or_default()).into_owned();
+        bail!("{program} exited with {}: {}", ended.status, tail(&err));
+    }
+    Ok(())
+}
+
+/// The last 300 characters.
+fn tail(text: &str) -> String {
+    let text: Vec<char> = text.trim().chars().collect();
+    text[text.len().saturating_sub(300)..].iter().collect()
+}
+
+/// The exit status, stdout and stderr of a command that has `limit` for them.
+pub fn output_within(
+    command: Command,
+    input: Option<&str>,
+    limit: Duration,
+) -> Result<(ExitStatus, String, String)> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let started = Instant::now();
+    let ended = end_within(command, input, limit)?;
+    let text = |from: Receiver<Vec<u8>>| -> Result<String> {
+        let left = limit
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(1));
+        // A process it left behind may keep the pipe open for hours.
+        let bytes = from
+            .recv_timeout(left)
+            .ok()
+            .with_context(|| format!("{program} ended and left its output open"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    Ok((ended.status, text(ended.out)?, text(ended.err)?))
+}
+
+struct Ended {
+    status: ExitStatus,
+    out: Receiver<Vec<u8>>,
+    err: Receiver<Vec<u8>>,
+}
+
+/// Its pipes are served while it runs: one that fills a pipe nobody reads, or
+/// reads no stdin, would never end.
+fn end_within(mut command: Command, input: Option<&str>, limit: Duration) -> Result<Ended> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let started = Instant::now();
+    let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -861,43 +927,37 @@ pub fn run_command(argv: &[String], input: Option<&str>, limit: Duration) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("start {program}"))?;
-    if let Some(input) = input
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin.write_all(input.as_bytes())?;
+    let out = read_aside(child.stdout.take().context("no stdout")?);
+    let err = read_aside(child.stderr.take().context("no stderr")?);
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let input = input.to_owned();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
     }
-    let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            let mut out = String::new();
-            let mut err = String::new();
-            if let Some(mut stdout) = child.stdout.take() {
-                stdout.read_to_string(&mut out)?;
-            }
-            if let Some(mut stderr) = child.stderr.take() {
-                stderr.read_to_string(&mut err)?;
-            }
-            ensure!(
-                status.success(),
-                "{program} exited with {status}: {}",
-                err.trim()
-                    .chars()
-                    .rev()
-                    .take(300)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
-            );
-            return Ok(out);
+            return Ok(Ended { status, out, err });
         }
         if started.elapsed() > limit {
             let _ = child.kill();
-            let _ = child.wait();
+            // One stuck in the kernel does not even die of that.
+            std::thread::spawn(move || child.wait());
             bail!("{program} did not answer within {}s", limit.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Read a pipe to its end on a thread of its own.
+fn read_aside(mut pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    receive
 }
 
 /// A usage command's answer.
@@ -1026,6 +1086,18 @@ pub fn agents(config: &Config) -> Result<Vec<(i64, i64, String, bool)>> {
 /// holds no slot; `ps` adds flags after the letter (`T+`, `Ts`).
 pub fn is_stopped(state: &str) -> bool {
     state.starts_with(['T', 't'])
+}
+
+/// Ask a process to end; one that is gone has ended.
+pub fn terminate(pid: i64) -> Result<()> {
+    // SAFETY: kill with a pid and a signal number; no memory is shared.
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let error = std::io::Error::last_os_error();
+    ensure!(
+        result == 0 || error.raw_os_error() == Some(libc::ESRCH),
+        "signal {pid}: {error}"
+    );
+    Ok(())
 }
 
 /// Stop (`pause`) or continue an agent.
@@ -1561,7 +1633,7 @@ pub fn tick(store: &crate::state::Store, config: &Config, dry_run: bool) -> Resu
     if let Some(text) = &text
         && !config.notify.is_empty()
     {
-        run_command(&config.notify, Some(text), Duration::from_secs(60)).context("notify")?;
+        tell(&config.notify, text, Duration::from_secs(60)).context("notify")?;
     }
     Ok((evaluation, fresh, text))
 }
@@ -1571,6 +1643,34 @@ mod tests {
     use super::*;
 
     const HOUR: i64 = 3600;
+
+    #[test]
+    fn a_short_command_may_say_much_and_must_not_hang() {
+        let shell = |text: &str| ["sh", "-c", text].map(str::to_owned);
+        let run =
+            |text: &str, seconds| run_command(&shell(text), None, Duration::from_secs(seconds));
+        // More than a pipe holds.
+        let much = "head -c 300000 /dev/zero | tr '\\0' x";
+        assert_eq!(run(much, 30).unwrap().len(), 300_000);
+        let error = run("echo why >&2; exit 3", 30).unwrap_err().to_string();
+        assert!(error.contains("why"), "{error}");
+        let started = Instant::now();
+        assert!(run("sleep 60", 1).is_err());
+        // It ended, but what it started keeps the output open.
+        assert!(run("sleep 8 & echo started", 2).is_err());
+        // Somebody was told all the same; one that reads no stdin is no failure.
+        let long = "x".repeat(300_000);
+        tell(&shell("sleep 8 & exit 0"), &long, Duration::from_secs(20)).unwrap();
+        assert!(
+            tell(
+                &shell("cat > /dev/null; exit 1"),
+                &long,
+                Duration::from_secs(20)
+            )
+            .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
 
     fn config() -> Config {
         serde_json::from_str(

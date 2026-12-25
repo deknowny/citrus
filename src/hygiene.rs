@@ -346,7 +346,8 @@ mod tests {
     fn prune_until_removed(cache: &Path, limits: Limits, expected: &Path) {
         // Other tests spawn processes in parallel. A child can briefly inherit
         // a slot lock between fork and exec, so pruning may skip it for a pass.
-        for _ in 0..50 {
+        // On a busy CI runner half a second of passes was not enough (25.12).
+        for _ in 0..1000 {
             prune(cache, limits);
             if !expected.exists() {
                 return;
@@ -431,7 +432,11 @@ mod tests {
             total: one,
         };
         prune_until_removed(dir.path(), limits, &idle.join("debug/deps/libb.rlib"));
-        assert!(!idle.join("debug/deps/libb.rlib").exists());
+        assert!(
+            !idle.join("debug/deps/libb.rlib").exists(),
+            "still there; the slot is free: {}",
+            may_delete(dir.path(), &idle).is_some()
+        );
         assert!(used.join("debug/deps/liba.rlib").exists());
     }
 

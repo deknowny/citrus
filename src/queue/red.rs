@@ -3,6 +3,8 @@
 //! run on the base alone. Red there too: the entries go back unblamed, no batch starts on
 //! this base, and the machine's keeper is told once. An urgent entry (`queue add --solo`) is
 //! still checked: the one that mends the base lands first, the base moves, the queue goes on.
+//! A check only a signal selects judges a change against the base; the base alone is no
+//! change, so its red is always the entries' own.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -38,12 +40,27 @@ fn key(base: &str) -> String {
 }
 
 fn read(context: &Context, base: &str) -> Result<Option<Stop>> {
-    context
+    let stop: Option<Stop> = context
         .store
         .fact(&key(base))?
         .filter(|(value, _)| !value.is_empty())
-        .map(|(value, _)| serde_json::from_str(&value).map_err(Into::into))
-        .transpose()
+        .map(|(value, _)| serde_json::from_str(&value))
+        .transpose()?;
+    // An older build may have stopped the queue on a check of changes.
+    Ok(stop.and_then(|mut stop| {
+        stop.checks.retain(|check| !of_changes(context, check));
+        (!stop.checks.is_empty()).then_some(stop)
+    }))
+}
+
+/// Only a signal of the planner selects it.
+fn of_changes(context: &Context, check: &str) -> bool {
+    context
+        .manifest
+        .targets
+        .get(check)
+        .and_then(|target| target.when.as_ref())
+        .is_some_and(crate::model::Cond::needs_signal)
 }
 
 fn save(context: &Context, base: &str, stop: Option<&Stop>) -> Result<()> {
@@ -126,6 +143,10 @@ pub(super) fn stops(
     entries: &[QueueEntry],
     checks: &[String],
 ) -> Result<bool> {
+    let (own, checks): (Vec<String>, Vec<String>) = checks
+        .iter()
+        .cloned()
+        .partition(|check| of_changes(context, check));
     if checks.is_empty() {
         return Ok(false);
     }
@@ -157,7 +178,7 @@ pub(super) fn stops(
     if !checks.iter().any(on_base) {
         return Ok(false);
     }
-    let own_fault = entries.len() == 1 && !checks.iter().all(on_base);
+    let own_fault = entries.len() == 1 && !(own.is_empty() && checks.iter().all(on_base));
     let first = known.is_none();
     let mut stop = known.unwrap_or_else(|| Stop {
         tip: tip.to_owned(),

@@ -98,11 +98,12 @@ Working today, every day on our pool:
 
 - lanes with leases for the Mac (`mac-xcode`, `mac-sim`, `heavy`) and memory
   pressure admission; shims and a hook that refuse Xcode work outside a lane;
-  heavy processes outside Citrus (`cargo`, `rustc`, `node`) are shown in
-  `citrus status`;
+  builds outside Citrus (`cargo`, `gradle`, `swift`, `bazel`, `xcodebuild`) are
+  shown in `citrus status`;
 - `citrus lane book mac-sim heavy --at 07:05 --minutes 30 --label …` keeps lanes
   for one task: others wait, or do not start what would run into it; `--after`
   chains tasks, `lane shift` moves the rest of the plan, an unused booking lapses;
+  `--disk-free 22 --disk-stop 15` holds for every command of the booking;
 - a device pool: `citrus device run|hold` hands out a simulator or an emulator,
   erased or restored from a saved state, and shuts it down afterwards; a device,
   also one started by `citrus lane run mac-sim|android-emu`, waits for releases,
@@ -112,6 +113,9 @@ Working today, every day on our pool:
 - `citrus pool hold 'userbot.%' --minutes 30 --reason "…" [--jobs 1]` keeps some
   checks back on purpose; it ends by itself, and `citrus pool` shows who holds
   them and names checks no machine can take;
+- `citrus lane run mac-xcode --disk-free 22 --disk-stop 15 -- <command>`: the
+  command starts with 22 GiB free, lets others pass while it waits, and is
+  stopped under 15;
 - disk floor and cache budgets (`citrus cache gc`, the hourly space reclaim);
 - honest reuse of checks, a merge queue that checks branches in batches,
   releases with postcheck and rollback;
@@ -187,7 +191,7 @@ their results shared, reusable and short.
 | `citrus version reserve <start> --scope …` / `check` / `source` / `list` | Release versions held by one committed source; a retry gets the same one, another source the next free one ([docs/releases.md](docs/releases.md#versions)) |
 | `citrus diff <env>` / `citrus apply <env> --approve` | What an environment runs versus what HEAD builds; build what is missing by input key and roll it out by digest ([docs/design/declarative.md](docs/design/declarative.md)) |
 | `citrus release start <unit> --approve` | Release a unit from HEAD: version → build → deploy → postcheck with gates, an environment lock, recovery of interrupted steps and rollback ([docs/releases.md](docs/releases.md)) |
-| `citrus lane run <lane> -- <command>` / `lane status` | Run heavy work under a lease on a machine lane (`mac-xcode`, `mac-sim`, `heavy`); who holds, who waits and for how long |
+| `citrus lane run <lane> -- <command>` / `lane status` | Run heavy work under a lease on a machine lane (`mac-xcode`, `mac-sim`, `heavy`); who holds, who waits and for how long. `--disk-free <GiB>` starts it only with that much free space, `--disk-stop <GiB>` stops it when less is left |
 | `citrus device run\|hold --kind iphone\|android …` | A simulator or emulator from the pool for one command or several steps, erased or restored from a saved state, shut down afterwards |
 | `citrus worktree new <task>` | A worktree owned by Citrus, removed once its branch has landed |
 | `citrus pool status` | Machines, slots, memory and the longest wait of each class |

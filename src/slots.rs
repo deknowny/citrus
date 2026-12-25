@@ -398,15 +398,45 @@ impl std::error::Error for NoSlot {}
 /// A free slot of `root` (`<agent cache>/slots/<repository>`), of `count`: the one
 /// whose last batch shared most checks with `work` (a comma-separated list; its
 /// build directories are warm for them), else the lowest free.
+#[cfg(test)]
 pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
     claim_within(root, count, work, 0, WAIT)
 }
 
-/// [`claim`] for an agent's batch: of the batches of this process that wait for a
+/// A slot for a command run by hand. Alone it holds nothing yet and may wait long; inside a
+/// lane it holds what the build in the slot may need, so it gives up as soon as a batch.
+pub fn claim_by_hand(root: &Path, count: usize, work: &str, in_lane: bool) -> Result<Slot> {
+    let slot = claim_within(root, count, work, 0, hand_wait(in_lane));
+    if in_lane {
+        return slot.context("take the slot first and the lane inside it: citrus cache ios-run -- citrus lane run <lane> -- <command>");
+    }
+    slot
+}
+
+fn hand_wait(in_lane: bool) -> Duration {
+    if in_lane { TREE_WAIT } else { 4 * WAIT }
+}
+
+/// A slot of `root` for an agent's batch: of the batches of this process that wait for a
 /// slot of `root`, the highest priority gets the next one, then the longest wait.
 pub fn claim_by_priority(root: &Path, count: usize, work: &str, priority: i32) -> Result<Slot> {
-    claim_within(root, count, work, priority, WAIT)
+    claim_within(root, count, work, priority, batch_wait())
 }
+
+/// How long a batch waits for its tree. On a Mac it holds a lock (Xcode, Docker) or a share
+/// of the memory by then, and what builds in the tree may be waiting for just that: a local
+/// iOS build takes its tree first and the lock after. So the batch gives up soon and lets
+/// go of everything; the check goes back to the queue.
+fn batch_wait() -> Duration {
+    if cfg!(target_os = "macos") {
+        TREE_WAIT
+    } else {
+        WAIT
+    }
+}
+
+/// Longer than a trim holds a slot, and the pause of an agent whose batch got no tree.
+pub const TREE_WAIT: Duration = Duration::from_secs(60);
 
 /// Who of this process waits for a slot: its root, priority and turn of arrival.
 static WAITING: Mutex<Vec<(PathBuf, i32, u64)>> = Mutex::new(Vec::new());
@@ -964,6 +994,48 @@ mod tests {
         });
         let order: Vec<(i32, usize)> = order.try_iter().collect();
         assert_eq!(order, [(60, 1), (60, 3), (58, 2), (56, 0)]);
+    }
+
+    /// Short of space the agent claims with one slot: the second stays empty, a release with
+    /// two takes it, and the check that waits gets the first.
+    #[test]
+    fn a_claim_of_one_slot_waits_for_the_first() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let within = |count, priority| {
+            claim_within(dir.path(), count, "b", priority, Duration::from_millis(300))
+        };
+        let zero = within(1, 0).unwrap();
+        assert!(within(1, 0).unwrap_err().is::<NoSlot>());
+        assert_eq!(within(2, 50).unwrap().index, 1);
+        drop(zero);
+        // The second built "b" last; the first is taken all the same.
+        assert_eq!(within(1, 0).unwrap().index, 0);
+    }
+
+    /// 25.12: the holder of the only tree wants the lock of the batch that waits for the tree.
+    #[test]
+    fn a_batch_that_gets_no_tree_lets_its_lock_go() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let build = claim(dir.path(), 1, "local-ios").unwrap();
+        let xcode = dir.path().join("mac-xcode.lock");
+        let held = try_lock(&xcode).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            assert!(try_lock(&xcode).unwrap().is_none());
+            scope.spawn(|| {
+                let _held = held;
+                let wait = Duration::from_millis(300);
+                let error = claim_within(dir.path(), 1, "check", 0, wait).unwrap_err();
+                assert!(error.is::<NoSlot>(), "{error:#}");
+            });
+        });
+        assert!(soon(|| try_lock(&xcode).unwrap()).is_some());
+        drop(build);
+        #[cfg(target_os = "macos")]
+        assert_eq!(batch_wait(), TREE_WAIT);
+        assert_eq!(hand_wait(true), TREE_WAIT);
+        assert!(hand_wait(false) > WAIT);
     }
 
     #[test]

@@ -7110,7 +7110,7 @@ fn a_light_entry_does_not_wait_for_a_heavy_one_queued_before_it() {
 }
 
 #[test]
-fn lanes_and_devices_stay_with_the_installed_build() {
+fn lanes_devices_and_the_board_stay_with_the_installed_build() {
     use std::os::unix::fs::PermissionsExt as _;
     let project = Project::new("");
     let pin = "0123456789abcdef0123456789abcdef01234567";
@@ -7134,6 +7134,13 @@ fn lanes_and_devices_stay_with_the_installed_build() {
     assert!(pinned(&["status"]));
     assert!(!pinned(&["device", "--help"]));
     assert!(!pinned(&["--json", "lane", "--help"]));
+    assert!(!pinned(&["work", "show", "--help"]));
+    assert!(!pinned(&["works", "--help"]));
+    assert!(!pinned(&["tasks", "--help"]));
+    assert!(pinned(&["work", "new", "x", "--unit", "shop"]));
+    // A configuration only the pinned build can read.
+    fs::write(project.root().join("citrus.hrs"), "not a configuration {").unwrap();
+    assert!(pinned(&["works"]));
 }
 
 #[test]
@@ -7560,6 +7567,112 @@ fn any_command_of_a_device_lane_waits_for_a_release() {
     }
 }
 
+/// `citrus lane run --disk-free --disk-stop`: the command waits for its own
+/// space without holding the lane, and is stopped with its group under the limit.
+#[test]
+fn a_lane_command_keeps_its_own_disk_limits() {
+    let lanes = tempfile::tempdir().unwrap();
+    let file = |name: &str| lanes.path().join(name);
+    let free = |gib: &str| {
+        // Whole at once: a look in between must not read an empty file.
+        fs::write(file("free.new"), gib).unwrap();
+        fs::rename(file("free.new"), file("free")).unwrap();
+    };
+    let citrus = |args: &[&str]| {
+        let mut command = citrus_command();
+        command
+            .env("CITRUS_LANES_DIR", lanes.path())
+            .env("CITRUS_TEST_DISK_FREE", file("free"))
+            // Not the pool slot's tree the tests themselves run in.
+            .current_dir(lanes.path())
+            .args(["--text", "lane"])
+            .args(args);
+        command
+    };
+    let wait = |what: &str, ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let text = |name: &str| fs::read_to_string(file(name)).unwrap_or_default();
+
+    free("30");
+    let refused = citrus(&["run", "bench", "--disk-free", "15", "--disk-stop", "22"])
+        .args(["--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("--disk-stop 22 is over --disk-free 15"),
+        "{said}"
+    );
+    // Waiting inside a lane or a pool job would hold what others need.
+    for (name, inside) in [
+        ("CITRUS_LANE", "the lane work"),
+        ("CITRUS_POOL_RUN", "a pool job"),
+    ] {
+        let refused = citrus(&["run", "bench", "--disk-free", "22", "--", "true"])
+            .env(name, "work")
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2));
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            said.contains(&format!("do not work inside {inside}")),
+            "{said}"
+        );
+    }
+
+    free("18");
+    let mut build = citrus(&["run", "bench", "--disk-free", "22", "--disk-stop", "15"])
+        .args(["--label", "build", "--", "sh", "-c"])
+        .arg("sleep 300 & echo $! > worker.new; mv worker.new worker; wait")
+        .stderr(fs::File::create(file("said")).unwrap())
+        .spawn()
+        .unwrap();
+    let why = "waiting for disk: 18.0 GiB free, needs 22 GiB";
+    wait("the build did not say why it waits", &mut || {
+        text("said").contains(why)
+    });
+    let status = citrus(&["status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains(why), "{status}");
+    // The lane has one place, and the command behind the build gets it.
+    let mut other = citrus(&["run", "bench", "--", "true"]).spawn().unwrap();
+    wait("a command with enough space was held back", &mut || {
+        other
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    assert!(!file("worker").exists());
+
+    free("22");
+    wait("the build did not start", &mut || file("worker").exists());
+    free("14");
+    let mut code = None;
+    wait("the build was not stopped", &mut || {
+        code = build.try_wait().unwrap();
+        code.is_some()
+    });
+    let said = text("said");
+    assert_eq!(code.unwrap().code(), Some(137), "{said}");
+    assert!(
+        said.contains("build has 14.0 GiB of disk left, under its --disk-stop 15"),
+        "{said}"
+    );
+    let worker: i32 = text("worker").trim().parse().unwrap();
+    // SAFETY: signal 0 only checks for existence.
+    wait("a worker outlived the lane", &mut || unsafe {
+        libc::kill(worker, 0) != 0
+    });
+    let history = text("history.jsonl");
+    assert!(history.contains("\"outcome\":\"disk\""), "{history}");
+}
+
 /// `citrus lane book`: another's command waits while the booking is open, the
 /// task's own runs, and the end of the booking lets the other go.
 #[test]
@@ -7589,7 +7702,16 @@ fn a_booked_lane_runs_only_its_task() {
         )
     };
     assert!(said(&["run", "bench", "--", "true"]).0);
-    let (booked, text) = said(&["book", "bench", "--minutes", "30", "--label", "calls"]);
+    let (booked, text) = said(&[
+        "book",
+        "bench",
+        "--minutes",
+        "30",
+        "--label",
+        "calls",
+        "--disk-free",
+        "1000000",
+    ]);
     assert!(booked, "{text}");
     let id = text
         .split_whitespace()
@@ -7610,18 +7732,39 @@ fn a_booked_lane_runs_only_its_task() {
         assert!(Instant::now() < deadline, "the other command did not wait");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The task comes later and passes the one that waits.
-    let own = citrus(&["run", "bench", "--", "touch", "own"])
+    // The task comes later and passes the one that waits; a disk limit of its
+    // own goes before the booking's.
+    let own = citrus(&["run", "bench", "--disk-free", "1", "--", "touch", "own"])
         .env("CITRUS_BOOKING", &id)
         .status()
         .unwrap();
     assert!(own.success() && file("own").exists());
+    // The disk limits of the booking reach a command that names none.
+    let starved = citrus(&["run", "bench", "--", "touch", "starved"])
+        .env("CITRUS_BOOKING", &id)
+        .stderr(fs::File::create(file("starved-said")).unwrap())
+        .spawn();
+    let mut starved = starved.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string(file("starved-said"))
+        .unwrap()
+        .contains("needs 1000000 GiB")
+    {
+        assert!(Instant::now() < deadline, "the booking's limit is not used");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!file("starved").exists());
     assert!(!file("other").exists());
     let (_, status) = said(&["status"]);
     assert!(status.contains("calls (in use)"), "{status}");
     assert!(said(&["unbook", &id]).0);
     assert!(other.wait().unwrap().success());
     assert!(file("other").exists());
+    // The booking is over; the space is short all the same.
+    assert!(starved.try_wait().unwrap().is_none());
+    starved.kill().unwrap();
+    starved.wait().unwrap();
+    assert!(!file("starved").exists());
 }
 
 /// 24.12: a command queued before the limit was raised kept waiting under the
@@ -8643,6 +8786,58 @@ fn a_run_waits_for_the_run_already_checking_the_same_inputs() {
     assert_eq!(row["evidence_run"], first["run"]["id"], "{second}");
 }
 
+/// 25.12: a run keeps its start in whole seconds. Of two runs started in one second the random
+/// end of the id chose the first one, and half of the time the later run checked again.
+#[test]
+fn a_run_joins_the_one_started_before_it_in_the_same_second() {
+    let project = Project::new(
+        "#[paths(\"src/*.txt\")]\ncheck waits {\n    run!(\"sh -c 'sleep 60'\")?;\n}\n",
+    );
+    let other = project.root().with_extension("same-second");
+    let _ = fs::remove_dir_all(&other);
+    let dir = other.to_str().unwrap();
+    project.git(&["worktree", "add", "-q", "--detach", dir, "HEAD"]);
+    fs::write(other.join("other/y"), "elsewhere\n").unwrap();
+    let queue_dir = tempfile::tempdir().unwrap();
+    let at = |dir: &Path, args: &[&str]| citrus_at(dir, queue_dir.path(), args).0;
+    // `r-20261225-075825-0f82c4d7`: all but the end is the second it started in.
+    let second = |id: &str| id.rsplit_once('-').unwrap().0.to_owned();
+    let mut same = 0;
+    for _ in 0..30 {
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(Duration::from_nanos(1_000_000_000 - u64::from(past)));
+        let [first, later] = [project.root(), other.as_path()].map(|dir| {
+            let run = at(dir, &["run", "waits", "--detach"]);
+            run["run"]["id"].as_str().unwrap().to_owned()
+        });
+        let started = Instant::now();
+        let shown = loop {
+            let shown = at(&other, &["show", &later]);
+            if target(&shown, "waits")["result"] != "pending" {
+                break shown;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{shown}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let row = target(&shown, "waits");
+        assert_eq!(
+            row["reason"], "joined",
+            "{later} beside {first}, {same} pairs of one second before: {shown}"
+        );
+        assert_eq!(row["evidence_run"], first, "{shown}");
+        at(&other, &["cancel", &later]);
+        at(project.root(), &["cancel", &first]);
+        same += usize::from(second(&first) == second(&later));
+        if same == 8 {
+            break;
+        }
+    }
+    assert!(same > 0, "no two runs started in one second");
+}
+
 #[test]
 fn a_queued_branch_marked_for_release_is_released_after_it_lands() {
     let project = release_project();
@@ -9473,6 +9668,7 @@ fn fake_github(origin: &Path) -> (tempfile::TempDir, Vec<(&'static str, String)>
             r#"#!/bin/sh
 g() {{ git -C '{repo}' -c user.name=t -c user.email=t@t "$@"; }}
 end=$4
+if test -e '{state}/away'; then echo 'gh: Server Error (HTTP 502)' >&2; exit 1; fi
 n=$(echo "$end" | sed -n 's|.*/pulls/\([0-9]*\).*|\1|p')
 case "$end" in
 */merge)
@@ -9622,6 +9818,74 @@ fn main() -> Result<(), String> {
     assert_eq!(same[1]["run"], "", "{}", same[1]);
 }
 
+/// 25.12: a processor started by a launchd job had no gh in its PATH and failed every PR.
+#[test]
+fn a_queue_processor_without_gh_leaves_the_pull_requests_queued() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["wide"]);
+    let root = queue.project.root();
+    let lock = fs::File::create(root.join(".git/citrus/queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let id = queue.add(1);
+    drop(lock);
+    let work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(root)
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .env("CITRUS_GH", "/nowhere/gh")
+        .output()
+        .unwrap();
+    assert!(!work.status.success());
+    let said = String::from_utf8_lossy(&work.stdout).into_owned();
+    assert!(said.contains("its PRs stay queued"), "{said}");
+    let (list, _) = queue.at(&["queue"]);
+    assert_eq!(list["queue"][0]["state"], "queued", "{list}");
+    // The next one has it.
+    queue.landed(&id);
+}
+
+/// 25.12: one failed call to GitHub failed the PR, and someone had to queue it again.
+#[test]
+fn pull_requests_wait_out_an_outage_of_github_and_land_on_the_check_they_have() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["wide"]);
+    queue.pull(2, &["wide"]);
+    let root = queue.project.root();
+    let lock = fs::File::create(root.join(".git/citrus/queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let ids = [queue.add(1), queue.add(2)];
+    drop(lock);
+    let mut work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(root)
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let checked = queue.until_checked(&ids[0]);
+    let away = queue.github.path().join("away");
+    fs::write(&away, "").unwrap();
+    let waits = |id: &str| {
+        let entry = queue.entry(id);
+        assert_ne!(entry["state"], "failed", "{entry}");
+        entry["state"] == "queued" && entry["note"].as_str().unwrap().contains("GitHub is away")
+    };
+    let mut looks = 0;
+    while !(waits(&ids[0]) && waits(&ids[1])) {
+        looks += 1;
+        assert!(looks < 120, "{}", queue.entry(&ids[0]));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    fs::remove_file(&away).unwrap();
+    for id in &ids {
+        let landed = queue.landed(id);
+        assert_eq!(landed["run"], checked["run"], "checked twice: {landed}");
+    }
+    assert!(work.wait().unwrap().success());
+}
+
 /// 23.12: main itself was red, and every batch was halved down to branches that broke nothing.
 #[test]
 fn a_red_base_stops_the_queue_until_its_fix_lands_first() {
@@ -9717,6 +9981,143 @@ fn main() -> Result<(), String> {
     assert!(told.contains("break main: check."), "{told}");
 }
 
+/// Two PRs queued together: the first has a migration numbered below main's last, which the
+/// planner sees and selects `order` for; `slow` is of the migrations, `quick` of the second.
+struct LateMigration {
+    project: Project,
+    env: Vec<(&'static str, String)>,
+    queue_dir: tempfile::TempDir,
+    late: PathBuf,
+    _github: tempfile::TempDir,
+}
+
+impl LateMigration {
+    fn queued(order: &str, slow: &str, cached: bool) -> Self {
+        let project = Project::hrs(
+            &r#"
+fn main() -> Result<(), String> {
+    ci::signals("sh signals.sh")?;
+    let order = ci::check("order")?;
+    ci::when(order, "{\"signal\":\"migrations-out-of-order\"}")?;
+    ci::command(order, "ORDER")?;
+    let slow = ci::check("slow")?;
+    ci::paths(slow, vec!["migrations/**".to_string()])?;
+    ci::cache(slow, CACHED)?;
+    ci::command(slow, "SLOW")?;
+    let quick = ci::check("quick")?;
+    ci::paths(quick, vec!["quick/**".to_string()])?;
+    ci::command(quick, "sh -c 'exit 0'")?;
+    Ok(())
+}
+"#
+            .replace("ORDER", order)
+            .replace("SLOW", slow)
+            .replace("CACHED", &cached.to_string()),
+        );
+        fs::write(
+            project.root().join("signals.sh"),
+            "test ! -e migrations/0001-late.sql || echo 'SIGNAL migrations-out-of-order'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(project.root().join("migrations")).unwrap();
+        fs::write(project.root().join("migrations/0002-last.sql"), "x\n").unwrap();
+        project.git(&["add", "signals.sh", "migrations"]);
+        project.git(&["commit", "-q", "-m", "signals"]);
+        let origin = with_origin(&project);
+        let (github, env) = fake_github(&origin);
+        let mut trees = Vec::new();
+        for (number, path) in [(1, "migrations/0001-late.sql"), (2, "quick/fine")] {
+            let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+            let pushed = Command::new("git")
+                .args(["push", "-q", origin.to_str().unwrap()])
+                .arg(format!("HEAD:refs/pull/{number}/head"))
+                .current_dir(&tree)
+                .status()
+                .unwrap();
+            assert!(pushed.success());
+            trees.push(tree);
+        }
+        project.git(&["remote", "set-url", "origin", &github_url(&github)]);
+        let queued = Self {
+            project,
+            env,
+            queue_dir: tempfile::tempdir().unwrap(),
+            late: trees.remove(0),
+            _github: github,
+        };
+        let (added, code) = queued.at(queued.project.root(), &["queue", "add", "--pr", "1", "2"]);
+        assert_eq!(code, 0, "{added}");
+        queued
+    }
+
+    fn at(&self, dir: &Path, args: &[&str]) -> (Value, i32) {
+        let env: Vec<(&str, &str)> = self.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        citrus_at_env(dir, self.queue_dir.path(), args, &env)
+    }
+
+    /// The entry of a PR once `ready`.
+    fn until(&self, number: usize, ready: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let (list, _) = self.at(self.project.root(), &["queue", "list"]);
+            let entry = list["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["branch"] == format!("pr-{number}"))
+                .unwrap_or_else(|| panic!("{list}"))
+                .clone();
+            if ready(&entry) {
+                return entry;
+            }
+            assert!(started.elapsed() < Duration::from_secs(240), "{list}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    fn settled(&self, number: usize) -> Value {
+        self.until(number, |entry| {
+            matches!(entry["state"].as_str(), Some("failed" | "merged"))
+        })
+    }
+}
+
+/// 25.12: the order check fails wherever the pool has no base to compare with: the queue ran
+/// it on main too, called main red and named nobody. Before that it waited for the rest of
+/// the batch.
+#[test]
+fn a_late_migration_blames_its_pr_and_not_main() {
+    let marks = tempfile::tempdir().unwrap();
+    let ended = marks.path().join("slow-ended");
+    let queued = LateMigration::queued(
+        "sh -c 'git rev-parse -q --verify no-base-here'",
+        &format!("sh -c 'sleep 15; echo x >> {}'", ended.display()),
+        false,
+    );
+    let (bad, fine) = (queued.settled(1), queued.settled(2));
+    assert_eq!(bad["state"], "failed", "{bad}");
+    assert_eq!(fine["state"], "merged", "{fine}");
+    // The batch did not wait for it; the PR alone was checked to the end.
+    assert_eq!(fs::read_to_string(&ended).unwrap(), "x\n");
+}
+
+/// An agent's run joined a check of the batch: cancelling it with the batch would make it red
+/// for the agent, and nobody had checked it.
+#[test]
+fn a_red_batch_is_not_cancelled_under_a_run_that_joined_it() {
+    let queued = LateMigration::queued("sh -c 'sleep 10; exit 1'", "sleep 14", true);
+    queued.until(1, |entry| {
+        entry["run"].as_str().is_some_and(|run| !run.is_empty())
+    });
+    let (ran, code) = queued.at(&queued.late, &["run", "slow", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+    let row = target(&ran, "slow");
+    assert_eq!(row["reason"], "joined", "{ran}");
+    assert_eq!(row["result"], "passed", "{ran}");
+    assert_eq!(queued.settled(1)["state"], "failed");
+    assert_eq!(queued.settled(2)["state"], "merged");
+}
+
 /// 23.12: GitHub still named the main from before the previous merge as the PR's base, so the
 /// PR was checked without that merge and landed on it.
 #[test]
@@ -9760,6 +10161,29 @@ fn main() -> Result<(), String> {
     assert!(note.starts_with("merged through"), "{first}");
     let second = land("2");
     assert_eq!(second["state"], "failed", "{second}");
+}
+
+/// Several PRs in one command: none is queued when one of them cannot be, and
+/// the processor finds all of them waiting.
+#[test]
+fn several_pull_requests_are_queued_together_or_not_at_all() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["docs"]);
+    queue.pull(2, &["docs"]);
+    let (refused, code) = queue.at(&["queue", "add", "--pr", "1", "2", "9"]);
+    assert_ne!(code, 0, "{refused}");
+    let (listed, _) = queue.at(&["queue", "list"]);
+    assert_eq!(listed["queue"].as_array().unwrap().len(), 0, "{listed}");
+
+    let (added, code) = queue.at(&["queue", "add", "--pr", "1", "2", "1", "--wait"]);
+    assert_eq!(code, 0, "{added}");
+    let entries = added["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{added}");
+    for entry in entries {
+        assert_eq!(entry["state"], "merged", "{entry}");
+    }
+    assert_ne!(entries[0]["batch"], "", "{added}");
+    assert_eq!(entries[0]["batch"], entries[1]["batch"], "{added}");
 }
 
 /// PRs of a project with a slow check, a quick one and one between them.
@@ -10017,6 +10441,61 @@ fn a_stopped_queue_goes_on_with_its_heavy_check_and_leaves_no_run_behind() {
     queue.landed(&heavy);
     let (shown, _) = queue.at(&["show", heavy_run.as_str().unwrap()]);
     assert_eq!(shown["run"]["state"], "passed", "{shown}");
+}
+
+/// 24.12: the one branch that broke a batch could not leave a paused queue whose processor
+/// was stopped: its state had to be changed in the database.
+#[test]
+fn an_entry_a_stopped_processor_left_checking_can_be_cancelled() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["heavy"]);
+    queue.pull(2, &["docs"]);
+    let project = &queue.project;
+    let state_dir = project.root().join(".git/citrus");
+    let lock = fs::File::create(state_dir.join("queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let heavy = queue.add(1);
+    drop(lock);
+    let mut processor = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(project.root())
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let run = queue.until_checked(&heavy)["run"].clone();
+    let (_, code) = queue.at(&["queue", "pause", "a red batch"]);
+    assert_eq!(code, 0);
+    // Its processor would land it.
+    let (refused, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_ne!(code, 0, "{refused}");
+    assert_eq!(queue.entry(&heavy)["state"], "checking");
+    processor.kill().unwrap();
+    processor.wait().unwrap();
+
+    // The processor may have merged it and stopped before it said so.
+    let mark = queue.github.path().join("merged-1");
+    fs::write(&mark, "0\n").unwrap();
+    let (landed, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_ne!(code, 0, "{landed}");
+    let error = landed["error"].as_str().unwrap();
+    assert!(error.contains("already landed"), "{landed}");
+    fs::remove_file(&mark).unwrap();
+
+    let (cancelled, code) = queue.at(&["queue", "cancel", &heavy]);
+    assert_eq!(code, 0, "{cancelled}");
+    assert_eq!(cancelled["queue"]["state"], "cancelled", "{cancelled}");
+    let (shown, _) = queue.at(&["show", run.as_str().unwrap()]);
+    assert_eq!(shown["run"]["state"], "cancelled", "{shown}");
+    let light = queue.add(2);
+    assert_eq!(queue.entry(&light)["state"], "queued");
+
+    let (_, code) = queue.at(&["queue", "resume"]);
+    assert_eq!(code, 0);
+    queue.landed(&light);
+    let (still, _) = queue.at(&["queue", "wait", &heavy]);
+    assert_eq!(still["queue"]["state"], "cancelled", "{still}");
 }
 
 /// The kernel's first rule goes on and off with one command.

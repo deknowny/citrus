@@ -39,19 +39,35 @@ fn platform() -> String {
 /// Lanes and devices belong to the machine: every project goes by the rules of the
 /// installed build. 23.12: `device run` in a checkout with an older pin took the
 /// simulator lane by that build's rules: 26 of the day's 98 kernel shadow records.
-fn of_the_machine(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
-    args.find(|arg| arg != "--json" && arg != "--text")
-        .is_some_and(|command| command == "lane" || command == "device")
+/// The board is one for all checkouts too, and asked all day: 24.12 the sessions in
+/// a checkout 1156 commits behind paid 2 s of CPU for a card, not 0.03. A release
+/// unit is a name in the project's configuration: that is for the pinned build.
+fn of_the_machine(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    let mut args = args.skip_while(|arg| arg == "--json" || arg == "--text");
+    let Some(command) = args.next() else {
+        return false;
+    };
+    match command.to_str() {
+        Some("lane" | "device" | "works" | "tasks") => true,
+        Some("work") => !args.any(|arg| arg.to_string_lossy().starts_with("--unit")),
+        _ => false,
+    }
 }
 
 /// Hand the command over to the pinned build unless this is it. Returns
 /// only when this process should run the command itself.
 pub fn handover() -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    if std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty()) {
+    if of_the_machine(std::env::args_os().skip(1)) {
         return Ok(());
     }
-    if of_the_machine(std::env::args_os().skip(1)) {
+    to_the_pinned()
+}
+
+/// [`handover`], whatever the command is: the installed build could not read the
+/// project's configuration, the pinned one was chosen for it.
+pub fn to_the_pinned() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("CITRUS_NO_PIN").is_some_and(|value| !value.is_empty()) {
         return Ok(());
     }
     let own = std::env::current_exe()?;
