@@ -731,6 +731,8 @@ pub fn work(context: &Context) -> Result<()> {
             return hand_over(&pin, &binary);
         }
         if base.starts_with(github::BASE_PREFIX) {
+            // The PRs are not at fault: they wait for a processor that has gh.
+            crate::repo::gh().context("the queue processor leaves, its PRs stay queued")?;
             github::land_all(context, &batch);
             continue;
         }

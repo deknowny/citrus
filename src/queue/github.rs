@@ -138,7 +138,7 @@ impl GitHub {
 }
 
 fn api<T: serde::de::DeserializeOwned>(endpoint: &str, args: &[&str]) -> Result<T> {
-    let output = std::process::Command::new("gh")
+    let output = std::process::Command::new(crate::repo::gh()?)
         .args(["api", "--hostname", "github.com", endpoint])
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")

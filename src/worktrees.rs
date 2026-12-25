@@ -577,8 +577,11 @@ fn closed_prs(repo: &Path) -> HashSet<String> {
     let Some(slug) = github_slug(url.trim()) else {
         return HashSet::new();
     };
+    let Ok(gh) = crate::repo::gh() else {
+        return HashSet::new();
+    };
     let Some(out) = run(
-        "gh",
+        &gh.to_string_lossy(),
         &[
             "pr",
             "list",
