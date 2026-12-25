@@ -181,12 +181,15 @@ pub fn unservable<'a>(checks: &'a [(String, Vec<String>)], agents: &[AgentLabels
         .collect()
 }
 
-/// SQL `LIKE` (`%`, `_`), as the claim query applies `--decline`.
+/// SQL `LIKE` (`%`, `_`, `\` before a literal one), as the claim query applies `--decline`.
 pub fn like_match(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     while j < t.len() {
-        if i < p.len() && (p[i] == '_' || p[i] == t[j]) {
+        if i + 1 < p.len() && p[i] == '\\' && p[i + 1] == t[j] {
+            i += 2;
+            j += 1;
+        } else if i < p.len() && p[i] != '\\' && (p[i] == '_' || p[i] == t[j]) {
             i += 1;
             j += 1;
         } else if i < p.len() && p[i] == '%' {
@@ -2021,6 +2024,9 @@ fn serve(
     let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Each batch: its thread, its name, whether it is the agent's own lock turn.
     let mut workers: Vec<(std::thread::JoinHandle<()>, String, bool)> = Vec::new();
+    // The checks of each batch that runs.
+    let mut running_checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut held_for_space = SpaceQueue::default();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
@@ -2052,6 +2058,7 @@ fn serve(
         classes: None,
         quick: false,
     };
+    let handoff_decline = handoff_filter.decline.clone();
     let mut normal_filter = ClaimFilter {
         decline: machine.decline.clone(),
         ..ClaimFilter::default()
@@ -2101,6 +2108,7 @@ fn serve(
     let mut batches = 0usize;
     let result = loop {
         workers.retain(|(worker, _, _)| !worker.is_finished());
+        running_checks.retain(|batch, _| workers.iter().any(|(_, name, _)| name == batch));
         running.store(
             machine.slots - free.load(Ordering::SeqCst),
             Ordering::SeqCst,
@@ -2257,6 +2265,23 @@ fn serve(
         lock_work_filter.defer_macos = delivery_backlog;
         docker_turn_filter.defer_macos = delivery_backlog;
         let free_now = free.load(Ordering::SeqCst);
+        // Checks that would write the disk under the floor are left in the queue, as if
+        // declined; the others go on.
+        let beside: Vec<String> = running_checks.values().flatten().cloned().collect();
+        let room = if short.is_none() {
+            Room::look(client, machine, &beside, &mut held_for_space)?
+        } else {
+            Room::default()
+        };
+        for (filter, base) in [
+            (&mut handoff_filter, &handoff_decline),
+            (&mut lock_work_filter, &handoff_decline),
+            (&mut normal_filter, &machine.decline),
+            (&mut docker_turn_filter, &machine.decline),
+        ] {
+            filter.decline = base.iter().cloned().chain(room.names()).collect();
+        }
+        let relief_decline = normal_filter.decline.clone();
         // The Docker executor builds its image outside the interactive shims.
         // Reserve before claiming and keep the descriptor through the batch.
         let mut mac_guard = if mac && free_now > 0 && turn_file.is_none() && short.is_none() {
@@ -2356,7 +2381,33 @@ fn serve(
             exclusive_holder,
             overload_relief: long_overload && !alive_batch(&relief_batch),
         };
-        let turn = crate::sched::agent_turn(&view);
+        let mut turn = crate::sched::agent_turn(&view);
+        if room.one_at_a_time {
+            turn.limit = turn.limit.min(1);
+        }
+        // Two builds side by side on a nearly full disk fill it, and the cap then removes
+        // what the next one needs (25.12: 42 GiB removed and written again in a night).
+        // A lock that came through is used all the same: its work waited its turn, and given
+        // back unused it would be asked for again and again.
+        let one_tree = one_tree(&machine.cache);
+        let own_turn = !lease.is_empty() || turn_file.is_some();
+        if turn.limit > 0 && !running_checks.is_empty() && one_tree && !own_turn {
+            turn.limit = 0;
+            turn.relief = None;
+            turn.status = format!(
+                "little free space: one build at a time until {} GiB; {}",
+                crate::sched::TWO_TREES_GIB,
+                turn.status
+            );
+        }
+        if room.drain && !own_turn {
+            turn.min_priority = turn.min_priority.max(crate::lanes::RELEASE);
+        }
+        if let Some(why) = room.status {
+            turn.status = [why, turn.status].join("; ");
+            turn.status
+                .truncate(turn.status.trim_end_matches("; ").len());
+        }
         if turn.cancel_turns {
             handoff.cancel_pending();
             mac_turn.cancel_pending();
@@ -2467,7 +2518,7 @@ fn serve(
         let claimed = match (claimed, turn.relief) {
             (None, Some(classes)) if lease.is_empty() && turn_file.is_none() => {
                 let filter = ClaimFilter {
-                    decline: machine.decline.clone(),
+                    decline: relief_decline,
                     classes: Some(classes),
                     ..ClaimFilter::default()
                 };
@@ -2540,6 +2591,10 @@ fn serve(
             let (url, machine) = (url.to_owned(), machine.clone());
             let (free, fatal) = (free.clone(), fatal.clone());
             let name = batch.clone();
+            // The quick place reads files and builds nothing.
+            if !run.quick {
+                running_checks.insert(batch.clone(), checks.clone());
+            }
             workers.push((
                 std::thread::spawn(move || {
                     let result = work(&url, &machine, &run, &checks, &batch, &free, reservation);
@@ -4624,6 +4679,9 @@ fn execute(
         },
         &checks.join(","),
         run.priority,
+        // Short of space only the first tree keeps a whole build cache (`cache-caps.py`);
+        // the second serves when a local iOS build holds the first.
+        one_tree(&machine.cache),
     )?;
     emit(
         client,
@@ -5235,6 +5293,18 @@ fn execute(
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
     }
+    // Also of a check stopped halfway: want of space is what stops one. A batch of several
+    // does not tell which of them wrote it.
+    if !in_container
+        && let [check] = checks
+        && resource_started.elapsed() >= Duration::from_secs(60)
+    {
+        let since = std::time::SystemTime::now() - resource_started.elapsed();
+        let bytes = crate::growth::written(&slot.cache("cargo-target"), since);
+        if let Err(error) = crate::growth::record(&machine.cache, check, bytes) {
+            eprintln!("citrus agent {}: growth of {check}: {error}", machine.name);
+        }
+    }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
         return Err(Stopped.into());
@@ -5434,6 +5504,314 @@ fn disk_floor_gib() -> f64 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(10.0)
+}
+
+/// Free space that must be left once a check has written what it usually writes.
+fn growth_floor_gib() -> f64 {
+    std::env::var("CITRUS_AGENT_GROWTH_FLOOR_GIB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(disk_floor_gib)
+}
+
+/// A nearly full Mac builds in one tree: two do not both keep their build cache.
+fn one_tree(cache: &Path) -> bool {
+    static ONE: AtomicBool = AtomicBool::new(true);
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(free) = crate::disk::free_bytes(cache) else {
+        return false;
+    };
+    let one = keeps_one_tree(free >> 30, ONE.load(Ordering::SeqCst));
+    ONE.store(one, Ordering::SeqCst);
+    one
+}
+
+fn keeps_one_tree(free_gib: u64, one: bool) -> bool {
+    free_gib < crate::sched::TRIM_BELOW_GIB || one && free_gib < crate::sched::TWO_TREES_GIB
+}
+
+/// A check held for space this long goes alone, as before there were estimates: the caps
+/// and other cleaners had their time, and the disk may never get the room it asks for.
+const HELD_FOR_SPACE: Duration = Duration::from_secs(20 * 60);
+/// With nothing beside it the check starts at once, unless something other than space holds
+/// it (a busy Xcode lock): then the others go on, and its clock begins anew.
+const ALONE_WAITS: Duration = Duration::from_secs(90);
+
+/// Who waits for space and whose turn it is.
+#[derive(Default)]
+struct SpaceQueue {
+    /// Since when each queued check is short of space without a break.
+    held: BTreeMap<String, Instant>,
+    /// The check that goes alone, and since when nothing runs beside it.
+    next: Option<(String, Option<Instant>)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum SpaceTurn {
+    None,
+    /// Only releases start until nothing runs.
+    Drain(String),
+    /// Of the ordinary checks only this one starts.
+    Alone(String),
+}
+
+impl SpaceQueue {
+    /// `short`: the checks in the queue that do not fit now; `queued`: is it in the queue.
+    fn turn(
+        &mut self,
+        short: &[String],
+        queued: impl Fn(&str) -> bool,
+        idle: bool,
+        now: Instant,
+    ) -> SpaceTurn {
+        self.held.retain(|check, _| short.contains(check));
+        for check in short {
+            self.held.entry(check.clone()).or_insert(now);
+        }
+        if self.next.as_ref().is_some_and(|(check, _)| !queued(check)) {
+            self.next = None;
+        }
+        if self.next.is_none() {
+            self.next = self
+                .held
+                .iter()
+                .min_by_key(|(_, since)| **since)
+                .filter(|(_, since)| now.duration_since(**since) >= HELD_FOR_SPACE)
+                .map(|(check, _)| (check.clone(), None));
+        }
+        let Some((check, alone)) = &mut self.next else {
+            return SpaceTurn::None;
+        };
+        if !idle {
+            *alone = None;
+            return SpaceTurn::Drain(check.clone());
+        }
+        if now.duration_since(*alone.get_or_insert(now)) < ALONE_WAITS {
+            return SpaceTurn::Alone(check.clone());
+        }
+        self.held.remove(check);
+        self.next = None;
+        SpaceTurn::None
+    }
+}
+
+/// What the free space leaves for new checks, by what they usually write (`growth`).
+#[derive(Default)]
+struct Room {
+    /// Check -> free space it waits for (GiB).
+    waiting: BTreeMap<String, f64>,
+    /// Two of the checks that fit one by one would not fit together.
+    one_at_a_time: bool,
+    /// A check held too long is next: only releases start until nothing runs.
+    drain: bool,
+    /// Why, while such a check is in the queue.
+    status: Option<String>,
+}
+
+impl Room {
+    fn of(growth: &crate::growth::Growth, free: f64, floor: f64, running: &[String]) -> Room {
+        let waiting = crate::growth::too_big(growth, free, floor, running);
+        let size = |check: &str| crate::growth::largest(growth, check);
+        let first = growth
+            .keys()
+            .filter(|check| !waiting.contains_key(*check))
+            .max_by(|a, b| size(a).total_cmp(&size(b)));
+        let one_at_a_time = first.is_some_and(|first| {
+            let mut both = running.to_vec();
+            both.push(first.clone());
+            crate::growth::too_big(growth, free, floor, &both)
+                .keys()
+                .any(|check| check != first && !waiting.contains_key(check))
+        });
+        Room {
+            waiting,
+            one_at_a_time,
+            drain: false,
+            status: None,
+        }
+    }
+
+    fn look(
+        client: &mut Client,
+        machine: &Machine,
+        running: &[String],
+        space: &mut SpaceQueue,
+    ) -> Result<Room> {
+        let Some(free) = crate::disk::free_bytes(&machine.cache) else {
+            return Ok(Room::default());
+        };
+        let free = free as f64 / (1u64 << 30) as f64;
+        let growth = crate::growth::load(&machine.cache);
+        let mut room = Room::of(&growth, free, growth_floor_gib(), running);
+        let mut checks: Vec<String> = room.waiting.keys().cloned().collect();
+        checks.extend(space.next.iter().map(|(check, _)| check.clone()));
+        let queued = if checks.is_empty() {
+            Vec::new()
+        } else {
+            queued_here(client, machine, &checks)?
+        };
+        let short: Vec<String> = queued
+            .iter()
+            .filter(|check| room.waiting.contains_key(*check))
+            .cloned()
+            .collect();
+        let is_queued = |check: &str| queued.iter().any(|one| one == check);
+        let turn = space.turn(&short, is_queued, running.is_empty(), Instant::now());
+        match &turn {
+            SpaceTurn::None => {}
+            SpaceTurn::Drain(_) => room.drain = true,
+            SpaceTurn::Alone(check) => {
+                room.waiting = others_queued(client, machine, check)?
+                    .into_iter()
+                    .map(|other| (other, 0.0))
+                    .collect();
+                room.one_at_a_time = true;
+            }
+        }
+        if let SpaceTurn::Drain(check) | SpaceTurn::Alone(check) = turn {
+            room.status = Some(format!(
+                "{check} waited {} min for space and goes alone next ({free:.0} GiB free)",
+                HELD_FOR_SPACE.as_secs() / 60
+            ));
+        } else if !short.is_empty() {
+            let told: Vec<String> = short
+                .iter()
+                .map(|check| format!("{check} needs {:.1}", room.waiting[check]))
+                .collect();
+            room.status = Some(format!(
+                "{free:.0} GiB free, not enough for what these checks write: {}",
+                told.join(", ")
+            ));
+        }
+        Ok(room)
+    }
+
+    /// Names for a filter's `decline` (`LIKE` patterns).
+    fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.waiting.keys().map(|check| {
+            check
+                .replace('\\', "\\\\")
+                .replace('_', "\\_")
+                .replace('%', "\\%")
+        })
+    }
+}
+
+/// Which of `checks` wait in the queue for a machine like this one.
+fn queued_here(client: &mut Client, machine: &Machine, checks: &[String]) -> Result<Vec<String>> {
+    let rows = client.query(
+        &format!(
+            "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+               and j.check_name = any($5) order by 1"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &machine.docker,
+            &(machine.native || !machine.docker),
+            &checks,
+        ],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Every other check in the queue, but no name a release waits for as well.
+fn others_queued(client: &mut Client, machine: &Machine, check: &str) -> Result<Vec<String>> {
+    let rows = client.query(
+        &format!(
+            "select j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+               and j.check_name <> $5
+             group by 1 having max(r.priority) < $6"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &machine.docker,
+            &(machine.native || !machine.docker),
+            &check,
+            &crate::lanes::RELEASE,
+        ],
+    )?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+#[test]
+fn two_builds_share_the_free_space() {
+    let growth = crate::growth::known(&[("backend.db", &[4096]), ("userbot.db", &[2048])]);
+    let room = |free, running: &[&str]| {
+        let running: Vec<String> = running.iter().map(|check| (*check).to_owned()).collect();
+        let room = Room::of(&growth, free, 14.0, &running);
+        (
+            room.names().collect::<Vec<_>>().join(" "),
+            room.one_at_a_time,
+        )
+    };
+    // One of the two fits: no pair to split.
+    assert_eq!(room(17.0, &[]), ("backend.db".into(), false));
+    // Either fits, both do not.
+    assert_eq!(room(19.0, &[]), (String::new(), true));
+    let beside = room(19.0, &["backend.db"]);
+    assert_eq!(beside.0, "backend.db userbot.db");
+    assert_eq!(room(30.0, &[]), (String::new(), false));
+    // The only big check known is no pair with itself.
+    let one = crate::growth::known(&[("backend.db", &[4096])]);
+    assert!(!Room::of(&one, 21.0, 14.0, &[]).one_at_a_time);
+    // A name is matched as it is.
+    let odd = crate::growth::known(&[("a_b", &[4096])]);
+    let names: Vec<String> = Room::of(&odd, 1.0, 14.0, &[]).names().collect();
+    assert!(like_match(&names[0], "a_b") && !like_match(&names[0], "a-b"));
+}
+
+#[test]
+fn a_check_held_for_space_is_not_held_for_ever() {
+    let start = Instant::now();
+    let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+    let db = || "backend.db".to_owned();
+    let short = [db()];
+    let yes = |_: &str| true;
+    let mut space = SpaceQueue::default();
+    assert_eq!(space.turn(&short, yes, false, at(0)), SpaceTurn::None);
+    // It fitted for a moment: the clock begins anew, nobody is held back for it.
+    assert_eq!(space.turn(&[], yes, false, at(10)), SpaceTurn::None);
+    assert_eq!(space.turn(&short, yes, false, at(11)), SpaceTurn::None);
+    assert_eq!(space.turn(&short, yes, true, at(30)), SpaceTurn::None);
+    // However long the running one takes, the turn stays, and then it is this check's.
+    assert_eq!(
+        space.turn(&short, yes, false, at(31)),
+        SpaceTurn::Drain(db())
+    );
+    assert_eq!(space.turn(&[], yes, false, at(80)), SpaceTurn::Drain(db()));
+    assert_eq!(space.turn(&[], yes, true, at(81)), SpaceTurn::Alone(db()));
+    // Taken: the others go on.
+    assert_eq!(space.turn(&[], |_| false, false, at(82)), SpaceTurn::None);
+}
+
+#[test]
+fn a_check_something_else_holds_gives_its_turn_back() {
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let short = ["build-ios".to_owned()];
+    let mut space = SpaceQueue::default();
+    let mut turn = |seconds| space.turn(&short, |_| true, true, at(seconds));
+    assert_eq!(turn(0), SpaceTurn::None);
+    assert_eq!(turn(1200), SpaceTurn::Alone("build-ios".into()));
+    assert_eq!(turn(1290), SpaceTurn::None);
+    assert_eq!(turn(1300), SpaceTurn::None);
+    assert_eq!(turn(2400), SpaceTurn::None);
+    assert_eq!(turn(2500), SpaceTurn::Alone("build-ios".into()));
+}
+
+#[test]
+fn a_second_tree_comes_back_with_room_to_fill_it() {
+    assert!(keeps_one_tree(19, false));
+    assert!(!keeps_one_tree(20, false));
+    // 25.12: the trim of the second tree gave 4 GiB back.
+    assert!(keeps_one_tree(24, true));
+    assert!(!keeps_one_tree(28, true));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.

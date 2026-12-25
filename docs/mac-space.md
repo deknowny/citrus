@@ -21,6 +21,12 @@ New zsh sessions resolve cargo and pnpm through host adapters after agent lane a
 
 To stop the job, unload its plist with launchctl bootout and move it out of ~/Library/LaunchAgents. Remove the host-cache.zsh source lines to stop routing new shells. The old jobs remain disabled until explicitly enabled.
 
+## Space for the check that starts
+
+The pool agent takes no checks below `CITRUS_AGENT_MIN_FREE_GIB`. It also remembers what each check of a minute or longer wrote into the Cargo target of its slot (`growth.json` in the agent's cache: the last ten runs of three days, batches of one check only). That is an upper estimate: a file written again counts whole. A check whose largest run would leave less than `CITRUS_AGENT_GROWTH_FLOOR_GIB` (default: the first limit) stays in the queue, and so does one that does not fit beside the running ones. Smaller checks go on, and another machine may take the waiting one. After 20 minutes only releases start before it, and it goes alone once nothing else runs. `citrus pool --text` names the check and the free space it needs.
+
+Below 20 GiB free, and from then on until 28, a Mac agent runs one build at a time, in the first tree of the repository when that is free: only it keeps a whole build cache then (`cache-caps.py`). Checks of a few seconds go on beside it.
+
 ## Cargo cache ceilings
 
 `scripts/cache-caps.py` keeps every Cargo target Citrus owns on Mac Home under a ceiling: agent slot targets 6 GiB each, `rust-release-oci` 10, `mthell-target` and `android-cargo-target` 3, `oci-prototype-target` 1, a merge-queue checkout's `queue/target` 8. Over the ceiling it drops incremental sessions, then whole compilation units (`<crate>-<hash>` in `deps/`, `.fingerprint/`, `build/`) least recently used first; Cargo rebuilds a removed unit on demand. A target is trimmed only while the script holds its Cargo build locks and, for a slot, the slot lock, so a running build is skipped and a starting one waits. Other `~/.cache/citrus` entries are reported with `--report`, never removed.
