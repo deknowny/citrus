@@ -943,6 +943,25 @@ fn waits_for_load(entry: &Entry) -> bool {
     entry.started.is_none() && entry.note.starts_with("load ")
 }
 
+/// `peers` without the load notes of `lane` when the command that starts there
+/// has just measured a `load` within the limit: they are from an earlier look
+/// (25.12 05:36). A release or a member of a batch measures none, and then a
+/// note may well be true.
+fn after_load(
+    lane: &str,
+    peers: &[(&'static str, Entry)],
+    load: Option<f64>,
+) -> Vec<(&'static str, Entry)> {
+    let fell = load.is_some() && crate::sched::overloaded(load).is_none();
+    let mut peers = peers.to_vec();
+    for (peer, entry) in &mut peers {
+        if fell && *peer == lane && waits_for_load(entry) {
+            entry.note.clear();
+        }
+    }
+    peers
+}
+
 /// The two lanes whose turn on the Mac the kernel can decide.
 const TURN_LANES: &[&str] = &["mac-sim", "mac-xcode"];
 
@@ -976,16 +995,12 @@ pub fn set_kernel_turn(on: bool) -> Result<()> {
 /// `entries` as the kernel sees them when `id` could start now: it has passed
 /// every gate, so its note from an earlier look does not count (21.12 16:09).
 /// Waiters their lane passes over stay out: to the kernel a held one closes
-/// its whole lane, also for the ready one behind it. A load that let `id` pass
-/// is no longer above the limit for the others of its lane (25.12 05:36).
+/// its whole lane, also for the ready one behind it.
 fn kernel_waiters<'a>(
     id: &str,
     entries: impl IntoIterator<Item = &'a (&'static str, Entry)>,
 ) -> Vec<crate::kernel::shadow::Waiter> {
     let here = host();
-    let entries: Vec<&(&'static str, Entry)> = entries.into_iter().collect();
-    let own = entries.iter().find(|(_, entry)| entry.id == id);
-    let own = own.map(|(lane, _)| *lane);
     entries
         .into_iter()
         .filter(|(_, entry)| entry.host == here)
@@ -998,7 +1013,7 @@ fn kernel_waiters<'a>(
             class: entry.class.clone(),
             enqueued: entry.enqueued,
             started: entry.id != id && entry.started.is_some(),
-            note: if entry.id == id || own == Some(*lane) && waits_for_load(entry) {
+            note: if entry.id == id {
                 String::new()
             } else {
                 entry.note.clone()
@@ -1043,8 +1058,7 @@ fn known_difference(
     let (lane, entry) = find(id)?;
     let (pick_lane, pick) = find(pick?)?;
     if lane == pick_lane {
-        // `heavy` has two places, and its first two waiters look by themselves.
-        return waits_for_load(pick).then_some("first-to-poll");
+        return None;
     }
     let lock_wait = crate::kernel::rules::HEAVY_LOCK_WAIT as f64 / 1000.0;
     if *pick_lane == "heavy"
@@ -1094,6 +1108,7 @@ fn shadow_mac_turn(
     peers: &[(&'static str, Entry)],
     last_turn: Option<&str>,
     heavy_builds: u32,
+    load: Option<f64>,
     at: f64,
 ) {
     // What runs beside the waiters takes places of its lane.
@@ -1113,7 +1128,8 @@ fn shadow_mac_turn(
         .iter()
         .map(|lane| (*lane, policy(lane).capacity))
         .collect();
-    let waiters = kernel_waiters(id, peers.iter().chain(&running));
+    let fresh = after_load(lane, peers, load);
+    let waiters = kernel_waiters(id, fresh.iter().chain(&running));
     let memory =
         crate::admission::sample().map(|memory| (memory.pressure_free_percent, memory.swapping()));
     let kernel = crate::kernel::shadow::mac_turn(
@@ -1147,6 +1163,18 @@ fn shadow_mac_turn(
             .unwrap_or_default()
     };
     let agree = kernel.as_deref() == Some(id);
+    // Two of `heavy` look by themselves, and the one behind may look first. Its
+    // own name, to be counted apart: a real overtaking would look the same.
+    let load_note = || {
+        let cleared = |(peer, old): &(&'static str, Entry), new: &Entry| {
+            !agree && *peer == lane && kernel.as_deref() == Some(&*old.id) && old.note != new.note
+        };
+        peers
+            .iter()
+            .zip(&fresh)
+            .any(|(old, (_, new))| cleared(old, new))
+            .then_some("load-note")
+    };
     // A difference keeps what the kernel saw: 22.12 its reasons had to be put
     // together from the lanes' history.
     let saw: Vec<serde_json::Value> = waiters
@@ -1172,7 +1200,7 @@ fn shadow_mac_turn(
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
         "agree": agree,
-        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at),
+        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at).or_else(load_note),
         "turn_agree": turn_agree,
         "turn_known": turn_known,
         "contested": contested(peers),
@@ -3064,6 +3092,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 &peers,
                 last_turn.as_deref(),
                 heavy_builds,
+                view.load,
                 at,
             );
         }
@@ -5245,24 +5274,26 @@ pub(crate) mod tests {
         assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
         // 05:36: heavy has two places. The one ahead needs no Mac lock and takes
         // the first; the swiftc behind it looked before it once the load fell.
-        let peers = [
+        let mut peers = [
             waits("heavy", "heavy", "ahead", 0, 198.0, "load 61 > 60"),
             waits("heavy", "swift", "started", 0, 51.0, ""),
             waits("mac-sim", "sim", "device", 0, 42.0, &device(61)),
         ];
-        assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
-        // Two that need the lock race for it; the kernel names the one ahead.
-        let mut peers = peers;
+        let fresh = |peers: &[(&'static str, Entry)], load| after_load("heavy", peers, load);
+        assert_eq!(kernel("started", &peers), None);
+        let after = fresh(&peers, Some(59.0));
+        assert_eq!(kernel("started", &after).as_deref(), Some("started"));
+        assert_eq!(after[2], peers[2], "a device keeps its own note");
+        // A release passes at any load, a batch measures none: the notes hold.
+        for load in [Some(85.0), None] {
+            assert_eq!(fresh(&peers, load), peers);
+        }
+        // Another lane's start says nothing about heavy.
+        assert_eq!(after_load("mac-sim", &peers, Some(59.0)), peers);
+        // Two that need the lock: the kernel names the one ahead.
         peers[0].1.class = "swift".into();
-        let pick = kernel("started", &peers);
-        assert_eq!(pick.as_deref(), Some("ahead"));
-        let known = |peers: &[(&'static str, Entry)]| {
-            known_difference("started", pick.as_deref(), peers, None, 10_000.0)
-        };
-        assert_eq!(known(&peers), Some("first-to-poll"));
-        // Past one that waits for nothing it would be a real difference.
-        peers[0].1.note.clear();
-        assert_eq!(known(&peers), None);
+        let after = fresh(&peers, Some(59.0));
+        assert_eq!(kernel("started", &after).as_deref(), Some("ahead"));
     }
 
     #[test]
