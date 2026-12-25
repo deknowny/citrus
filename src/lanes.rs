@@ -55,6 +55,10 @@ pub const PRIORITIES: &[(&str, i32)] = &[
 /// An entry that stopped beating this long is gone (its process hangs or
 /// lives on another machine that stopped).
 pub const STALE: f64 = 120.0;
+/// But a command that runs here, with its holder alive, has this long: on a
+/// Mac at load 300 a holder came to no beat in two minutes (25.12 19:44 and
+/// 20:00), and its neighbours ended a live build and started beside it.
+const SILENT: f64 = 900.0;
 /// A holder whose own process is gone while its command still runs has this
 /// long since its last beat (it beats every 5 s): then the command is stopped
 /// and the place is free. 24.12 06:07: a killed booking kept mac-xcode for a
@@ -579,11 +583,29 @@ impl Queue {
                 // The limit the holder itself keeps, not the lane's: a two-hour
                 // build must not be ended here at minute 62.
                 let ttl = effective_ttl(&self.lane, entry.priority, self.ttl, false);
-                let stale = at - entry.beat > STALE
-                    || (ttl > 0
-                        && entry
-                            .started
-                            .is_some_and(|started| at - started > ttl as f64 + STALE));
+                // Whoever looks here is alive: its own late beat must not end
+                // its own command.
+                if entry.host == here
+                    && entry.pid == i64::from(std::process::id())
+                    && entry.started.is_some()
+                {
+                    return false;
+                }
+                // No child yet: it is being started.
+                let runs = entry.host == here
+                    && entry.started.is_some()
+                    && alive(entry.pid)
+                    && (entry.child == 0 || alive(entry.child));
+                // A live holder keeps the limit itself.
+                let stale = if runs {
+                    at - entry.beat > SILENT
+                } else {
+                    at - entry.beat > STALE
+                        || (ttl > 0
+                            && entry
+                                .started
+                                .is_some_and(|started| at - started > ttl as f64 + STALE))
+                };
                 let dead = entry.host == here
                     && !alive(entry.pid)
                     && (!alive(entry.child) || at - entry.beat > ORPHAN);
@@ -2081,14 +2103,29 @@ pub fn history(since: f64) -> Vec<Finished> {
 /// The process table: pid → (parent, command).
 fn processes() -> BTreeMap<i64, (i64, String)> {
     let Ok(output) = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,command="])
+        .args(PROCESSES)
         .stderr(Stdio::null())
         .output()
     else {
         return BTreeMap::new();
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
+    process_table(&String::from_utf8_lossy(&output.stdout))
+}
+
+const PROCESSES: [&str; 3] = ["-A", "-o", "pid=,ppid=,command="];
+
+/// [`processes`] for a holder between two beats: the look comes again in a
+/// second, and a `ps` that hangs on a busy Mac must not keep it from beating.
+fn processes_soon() -> BTreeMap<i64, (i64, String)> {
+    let mut command = Command::new("ps");
+    command.args(PROCESSES);
+    crate::budget::output_within(command, None, BEAT)
+        .map(|(_, out, _)| process_table(&out))
+        .unwrap_or_default()
+}
+
+fn process_table(text: &str) -> BTreeMap<i64, (i64, String)> {
+    text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let pid = words.next()?.parse().ok()?;
@@ -3406,7 +3443,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             && last_look.elapsed() >= Duration::from_secs(1)
         {
             last_look = std::time::Instant::now();
-            if descendant_takes(&processes(), child_pid, path) {
+            if descendant_takes(&processes_soon(), child_pid, path) {
                 legacy = None;
             }
         }
@@ -5959,13 +5996,40 @@ pub(crate) mod tests {
         };
         queue.entries[0].pid = pid;
         queue.entries[0].child = pid;
-        // Late beats of a busy Mac are no reason either.
-        queue.entries[0].beat = now() - ORPHAN * 3.0;
+        // Late beats of a busy Mac are no reason either, nor is the lane's
+        // limit: a live holder keeps that itself.
+        queue.ttl = 3600;
+        let mut kept = true;
+        for silent in [ORPHAN * 3.0, STALE * 3.0] {
+            queue.entries[0].beat = now() - silent;
+            queue.entries[0].started = Some(now() - 3600.0 - STALE - 60.0);
+            queue.prune();
+            kept &= queue.entries.len() == 1 && alive(pid);
+        }
+        // Between its start and the first beat with the command's pid.
+        queue.entries[0].child = 0;
         queue.prune();
-        let kept = queue.entries.len() == 1 && alive(pid);
+        kept &= queue.entries.len() == 1;
+        // One that only waits is not worth a wait of the others.
+        let mut waiter = entry("waiter", 0, 2.0, false);
+        waiter.beat = now() - STALE - 1.0;
+        queue.entries.push(waiter);
+        queue.prune();
+        kept &= queue.entries.len() == 1;
+        // Silent for good: it hangs, and the lane goes on.
+        queue.entries[0].beat = now() - SILENT - 1.0;
+        queue.prune();
+        let freed = queue.entries.is_empty();
+        // But never by its own look, after a sleep of the Mac.
+        let mut own = entry("own", 0, 1.0, true);
+        own.beat = now() - SILENT * 4.0;
+        queue.entries.push(own);
+        queue.prune();
+        kept &= queue.entries.len() == 1;
         // SAFETY: the process this test started.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         assert!(kept);
+        assert!(freed);
     }
 
     #[test]
@@ -6028,6 +6092,8 @@ pub(crate) mod tests {
         let running = |id: &str, priority: i32| {
             let mut entry = entry(id, priority, 1.0, true);
             entry.started = Some(now() - 4200.0);
+            // A live holder of this machine keeps the limit itself.
+            entry.host = "elsewhere".into();
             entry
         };
         let mut queue = Queue {
