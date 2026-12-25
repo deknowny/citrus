@@ -646,10 +646,13 @@ impl Surface for Chrome {
     }
 
     fn open(&self, url: &str) -> Result<Id> {
+        // Chrome unescapes the query once: a `%` of the address itself survives only escaped.
         let url: String = url
             .bytes()
             .map(|byte| match byte {
-                b'!'..=b'~' => char::from(byte).to_string(),
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    char::from(byte).to_string()
+                }
                 _ => format!("%{byte:02X}"),
             })
             .collect();
@@ -1782,7 +1785,7 @@ mod tests {
                     "Target is closing".to_owned()
                 } else if head.contains("/json/version") {
                     r#"{"webSocketDebuggerUrl":"ws://x/devtools/browser/launch-1"}"#.to_owned()
-                } else if head.starts_with("PUT /json/new?https://a/%22") {
+                } else if head.starts_with("PUT /json/new?https%3A%2F%2Fa%2F%2520%D1%8B") {
                     format!(r#"{{"id":"{tab}"}}"#)
                 } else if open {
                     format!(
@@ -1805,7 +1808,7 @@ mod tests {
     fn a_chrome_tab_is_opened_asked_and_closed() {
         let browser = chrome("clean");
         assert_eq!(browser.launch().as_deref(), Some("launch-1"));
-        let id = browser.open("https://a/\"").unwrap();
+        let id = browser.open("https://a/%20ы").unwrap();
         assert_eq!(browser.windows().unwrap().len(), 1, "a worker is no tab");
         assert_eq!(browser.page(&id), Page::Clean);
         assert!(close_window(&browser, &id, false));
