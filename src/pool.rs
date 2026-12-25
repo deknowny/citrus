@@ -2281,6 +2281,7 @@ fn serve(
         ] {
             filter.decline = base.iter().cloned().chain(room.names()).collect();
         }
+        let relief_decline = normal_filter.decline.clone();
         // The Docker executor builds its image outside the interactive shims.
         // Reserve before claiming and keep the descriptor through the batch.
         let mut mac_guard = if mac && free_now > 0 && turn_file.is_none() && short.is_none() {
@@ -2517,7 +2518,7 @@ fn serve(
         let claimed = match (claimed, turn.relief) {
             (None, Some(classes)) if lease.is_empty() && turn_file.is_none() => {
                 let filter = ClaimFilter {
-                    decline: normal_filter.decline.clone(),
+                    decline: relief_decline,
                     classes: Some(classes),
                     ..ClaimFilter::default()
                 };
