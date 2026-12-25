@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build: the `postgres` and `tokio-postgres-rustls` crates, and tokio with them, give way to a
+  synchronous client on std and rustls (`src/pg.rs`): 142 packages in the lock file became 56.
 - Build: `anyhow`, `tempfile`, `hex` and `toml` are gone. Citrus uses its own small modules
   on std (`src/error.rs`, `src/tempfile.rs`, `src/hex.rs`, `src/toml.rs`); messages, the
   digests of lock-file entries and temporary file permissions stay as they were.

@@ -1539,7 +1539,7 @@ fn never_started(lane: &str, label: &str, waited: f64) -> String {
 }
 
 /// Only releases that can use the next lease reserve it against pool claims.
-pub fn release_waiting_label(client: &mut postgres::Client) -> Result<Option<String>> {
+pub fn release_waiting_label(client: &mut crate::pg::Client) -> Result<Option<String>> {
     let releases: Vec<_> = mac_waiters()?
         .into_iter()
         .filter(|(_, entry)| waiting_release(entry) && !disk_waits(entry))
