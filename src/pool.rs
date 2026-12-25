@@ -181,12 +181,15 @@ pub fn unservable<'a>(checks: &'a [(String, Vec<String>)], agents: &[AgentLabels
         .collect()
 }
 
-/// SQL `LIKE` (`%`, `_`), as the claim query applies `--decline`.
+/// SQL `LIKE` (`%`, `_`, `\` before a literal one), as the claim query applies `--decline`.
 pub fn like_match(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     while j < t.len() {
-        if i < p.len() && (p[i] == '_' || p[i] == t[j]) {
+        if i + 1 < p.len() && p[i] == '\\' && p[i + 1] == t[j] {
+            i += 2;
+            j += 1;
+        } else if i < p.len() && p[i] != '\\' && (p[i] == '_' || p[i] == t[j]) {
             i += 1;
             j += 1;
         } else if i < p.len() && p[i] == '%' {
@@ -2023,6 +2026,7 @@ fn serve(
     let mut workers: Vec<(std::thread::JoinHandle<()>, String, bool)> = Vec::new();
     // The checks of each batch that runs.
     let mut running_checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut held_for_space: BTreeMap<String, Instant> = BTreeMap::new();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
@@ -2263,14 +2267,19 @@ fn serve(
         let free_now = free.load(Ordering::SeqCst);
         // Checks that would write the disk under the floor are left in the queue, as if
         // declined; the others go on.
-        let room = Room::look(&machine.cache, running_checks.values().flatten());
+        let beside: Vec<String> = running_checks.values().flatten().cloned().collect();
+        let room = if short.is_none() {
+            Room::look(client, machine, &beside, &mut held_for_space)?
+        } else {
+            Room::default()
+        };
         for (filter, base) in [
             (&mut handoff_filter, &handoff_decline),
             (&mut lock_work_filter, &handoff_decline),
             (&mut normal_filter, &machine.decline),
             (&mut docker_turn_filter, &machine.decline),
         ] {
-            filter.decline = base.iter().chain(room.waiting.keys()).cloned().collect();
+            filter.decline = base.iter().cloned().chain(room.names()).collect();
         }
         // The Docker executor builds its image outside the interactive shims.
         // Reserve before claiming and keep the descriptor through the batch.
@@ -2388,7 +2397,7 @@ fn serve(
                 turn.status
             );
         }
-        if let Some(why) = room.status(client, machine)? {
+        if let Some(why) = room.status {
             turn.status = [why, turn.status].join("; ");
             turn.status
                 .truncate(turn.status.trim_end_matches("; ").len());
@@ -5278,6 +5287,18 @@ fn execute(
     if let Some(lease) = shared_cargo_lease {
         let _ = lease.set_modified(std::time::SystemTime::now());
     }
+    // Also of a check stopped halfway: want of space is what stops one. A batch of several
+    // does not tell which of them wrote it.
+    if !in_container
+        && let [check] = checks
+        && resource_started.elapsed() >= Duration::from_secs(60)
+    {
+        let since = std::time::SystemTime::now() - resource_started.elapsed();
+        let bytes = crate::growth::written(&slot.cache("cargo-target"), since);
+        if let Err(error) = crate::growth::record(&machine.cache, check, bytes) {
+            eprintln!("citrus agent {}: growth of {check}: {error}", machine.name);
+        }
+    }
     if stopped {
         emit(client, &run.id, &machine.name, &pending)?;
         return Err(Stopped.into());
@@ -5309,19 +5330,6 @@ fn execute(
         }
     }
     emit(client, &run.id, &machine.name, &pending)?;
-    // What a build wrote belongs to the longest check of the batch.
-    if !in_container
-        && resource_started.elapsed() >= Duration::from_secs(60)
-        && let Some((check, _)) = reported
-            .iter()
-            .max_by(|(_, (_, a)), (_, (_, b))| a.unwrap_or(0.0).total_cmp(&b.unwrap_or(0.0)))
-    {
-        let since = std::time::SystemTime::now() - resource_started.elapsed();
-        let bytes = crate::growth::written(&slot.cache("cargo-target"), since);
-        if let Err(error) = crate::growth::record(&machine.cache, check, bytes) {
-            eprintln!("citrus agent {}: growth of {check}: {error}", machine.name);
-        }
-    }
     if let Some(check) = reservation.and_then(|lease| lease.check.as_ref()) {
         let passed = reported
             .get(&check.label)
@@ -5507,107 +5515,160 @@ fn one_tree(cache: &Path) -> bool {
             .is_some_and(|free| free >> 30 < crate::sched::TRIM_BELOW_GIB)
 }
 
+/// A check held for space this long goes alone, as before there were estimates: the caps
+/// and other cleaners had their time, and the disk may never get the room it asks for.
+const HELD_FOR_SPACE: Duration = Duration::from_secs(20 * 60);
+
 /// What the free space leaves for new checks, by what they usually write (`growth`).
 #[derive(Default)]
 struct Room {
-    free: f64,
     /// Check -> free space it waits for (GiB).
     waiting: BTreeMap<String, f64>,
     /// Two of the checks that fit one by one would not fit together.
     one_at_a_time: bool,
+    /// Why, while such a check is in the queue.
+    status: Option<String>,
 }
 
 impl Room {
-    fn look<'a>(cache: &Path, running: impl Iterator<Item = &'a String>) -> Room {
-        let Some(free) = crate::disk::free_bytes(cache) else {
-            return Room::default();
+    fn of(growth: &crate::growth::Growth, free: f64, floor: f64, running: &[String]) -> Room {
+        let waiting = crate::growth::too_big(growth, free, floor, running);
+        let size = |check: &str| crate::growth::largest(growth, check);
+        let first = growth
+            .keys()
+            .filter(|check| !waiting.contains_key(*check))
+            .max_by(|a, b| size(a).total_cmp(&size(b)));
+        let one_at_a_time = first.is_some_and(|first| {
+            let mut both = running.to_vec();
+            both.push(first.clone());
+            crate::growth::too_big(growth, free, floor, &both)
+                .keys()
+                .any(|check| check != first && !waiting.contains_key(check))
+        });
+        Room {
+            waiting,
+            one_at_a_time,
+            status: None,
+        }
+    }
+
+    /// `held`: since when each queued check waits for space.
+    fn look(
+        client: &mut Client,
+        machine: &Machine,
+        running: &[String],
+        held: &mut BTreeMap<String, Instant>,
+    ) -> Result<Room> {
+        let Some(free) = crate::disk::free_bytes(&machine.cache) else {
+            return Ok(Room::default());
         };
         let free = free as f64 / (1u64 << 30) as f64;
-        let running: Vec<String> = running.cloned().collect();
-        Room::of(
-            &crate::growth::load(cache),
-            free,
-            growth_floor_gib(),
-            running,
-        )
-    }
-
-    fn of(growth: &crate::growth::Growth, free: f64, floor: f64, mut running: Vec<String>) -> Room {
-        let too_big = |running: &[String]| -> BTreeMap<String, f64> {
-            crate::growth::too_big(growth, free, floor, running)
-                .into_iter()
-                .collect()
-        };
-        let waiting = too_big(&running);
-        let first = growth
-            .iter()
-            .filter(|(check, _)| !waiting.contains_key(*check))
-            .max_by_key(|(_, runs)| runs.iter().max().copied())
-            .map(|(check, _)| check.clone());
-        running.extend(first);
-        Room {
-            free,
-            one_at_a_time: too_big(&running).len() > waiting.len(),
-            waiting,
+        let growth = crate::growth::load(&machine.cache);
+        let mut room = Room::of(&growth, free, growth_floor_gib(), running);
+        if room.waiting.is_empty() {
+            held.clear();
+            return Ok(room);
         }
-    }
-
-    /// Said only while such a check is in the queue.
-    fn status(&self, client: &mut Client, machine: &Machine) -> Result<Option<String>> {
-        if self.waiting.is_empty() {
-            return Ok(None);
-        }
-        let checks: Vec<&String> = self.waiting.keys().collect();
-        let queued = client.query(
-            &format!(
-                "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
-                 where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
-                   and j.check_name = any($5) order by 1"
-            ),
-            &[
-                &machine.labels,
-                &machine.container,
-                &machine.docker,
-                &(machine.native || !machine.docker),
-                &checks,
-            ],
-        )?;
-        let told: Vec<String> = queued
+        let checks: Vec<&String> = room.waiting.keys().collect();
+        let queued: Vec<String> = client
+            .query(
+                &format!(
+                    "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+                     where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
+                       and j.check_name = any($5) order by 1"
+                ),
+                &[
+                    &machine.labels,
+                    &machine.container,
+                    &machine.docker,
+                    &(machine.native || !machine.docker),
+                    &checks,
+                ],
+            )?
             .iter()
-            .map(|row| {
-                let check: String = row.get(0);
-                format!("{check} needs {:.1} GiB free", self.waiting[&check])
-            })
+            .map(|row| row.get(0))
             .collect();
-        Ok((!told.is_empty()).then(|| {
-            format!(
-                "{:.0} GiB free, less than its last runs wrote and the reserve: {}",
-                self.free,
+        held.retain(|check, _| queued.contains(check));
+        for check in &queued {
+            held.entry(check.clone()).or_insert_with(Instant::now);
+        }
+        if let Some(check) = goes_alone(held, running, HELD_FOR_SPACE) {
+            room.waiting.remove(&check);
+            room.one_at_a_time = true;
+            room.status = Some(format!(
+                "{check} waited {} min for space and goes alone at {free:.0} GiB free",
+                HELD_FOR_SPACE.as_secs() / 60
+            ));
+        } else if !queued.is_empty() {
+            let told: Vec<String> = queued
+                .iter()
+                .map(|check| format!("{check} needs {:.1}", room.waiting[check]))
+                .collect();
+            room.status = Some(format!(
+                "{free:.0} GiB free, not enough for what these checks write: {}",
                 told.join(", ")
-            )
-        }))
+            ));
+        }
+        Ok(room)
     }
+
+    /// Names for a filter's `decline` (`LIKE` patterns).
+    fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.waiting.keys().map(|check| {
+            check
+                .replace('\\', "\\\\")
+                .replace('_', "\\_")
+                .replace('%', "\\%")
+        })
+    }
+}
+
+/// The check held longest, once nothing runs beside it and it waited `limit`.
+fn goes_alone(
+    held: &BTreeMap<String, Instant>,
+    running: &[String],
+    limit: Duration,
+) -> Option<String> {
+    let (check, since) = held.iter().min_by_key(|(_, since)| **since)?;
+    (running.is_empty() && since.elapsed() >= limit).then(|| check.clone())
 }
 
 #[test]
 fn two_builds_share_the_free_space() {
-    let growth = crate::growth::Growth::from([
-        ("backend.db".to_owned(), vec![4096]),
-        ("userbot.db".to_owned(), vec![2048]),
-    ]);
+    let growth = crate::growth::known(&[("backend.db", &[4096]), ("userbot.db", &[2048])]);
     let room = |free, running: &[&str]| {
-        let running = running.iter().map(|check| (*check).to_owned()).collect();
-        let room = Room::of(&growth, free, 14.0, running);
+        let running: Vec<String> = running.iter().map(|check| (*check).to_owned()).collect();
+        let room = Room::of(&growth, free, 14.0, &running);
         (
-            room.waiting.into_keys().collect::<Vec<_>>(),
+            room.names().collect::<Vec<_>>().join(" "),
             room.one_at_a_time,
         )
     };
-    assert_eq!(room(17.0, &[]), (vec!["backend.db".to_owned()], true));
+    // One of the two fits: no pair to split.
+    assert_eq!(room(17.0, &[]), ("backend.db".into(), false));
     // Either fits, both do not.
-    assert_eq!(room(19.0, &[]), (vec![], true));
-    assert_eq!(room(19.0, &["backend.db"]).0, ["backend.db", "userbot.db"]);
-    assert_eq!(room(30.0, &[]), (vec![], false));
+    assert_eq!(room(19.0, &[]), (String::new(), true));
+    let beside = room(19.0, &["backend.db"]);
+    assert_eq!(beside.0, "backend.db userbot.db");
+    assert_eq!(room(30.0, &[]), (String::new(), false));
+    // The only big check known is no pair with itself.
+    let one = crate::growth::known(&[("backend.db", &[4096])]);
+    assert!(!Room::of(&one, 21.0, 14.0, &[]).one_at_a_time);
+    // A name is matched as it is.
+    let odd = crate::growth::known(&[("a_b", &[4096])]);
+    let names: Vec<String> = Room::of(&odd, 1.0, 14.0, &[]).names().collect();
+    assert!(like_match(&names[0], "a_b") && !like_match(&names[0], "a-b"));
+}
+
+#[test]
+fn a_check_held_for_space_is_not_held_for_ever() {
+    let held = BTreeMap::from([("backend.db".to_owned(), Instant::now())]);
+    let running = ["userbot.db".to_owned()];
+    assert_eq!(goes_alone(&held, &[], HELD_FOR_SPACE), None);
+    let due = goes_alone(&held, &[], Duration::ZERO);
+    assert_eq!(due.as_deref(), Some("backend.db"));
+    // Never beside another build.
+    assert_eq!(goes_alone(&held, &running, Duration::ZERO), None);
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.

@@ -23,7 +23,7 @@ To stop the job, unload its plist with launchctl bootout and move it out of ~/Li
 
 ## Space for the check that starts
 
-The pool agent takes no checks below `CITRUS_AGENT_MIN_FREE_GIB`. It also remembers what each check of a minute or longer wrote into the Cargo target of its slot (`growth.json` in the agent's cache, the last ten runs). A check whose largest run would leave less than `CITRUS_AGENT_GROWTH_FLOOR_GIB` (default: the first limit) stays in the queue, and so does one that does not fit beside the running ones. Smaller checks go on, and another machine may take the waiting one. `citrus pool --text` names the check and the free space it needs. A check without a finished run is not held.
+The pool agent takes no checks below `CITRUS_AGENT_MIN_FREE_GIB`. It also remembers what each check of a minute or longer wrote into the Cargo target of its slot (`growth.json` in the agent's cache: the last ten runs of three days, batches of one check only). That is an upper estimate: a file written again counts whole. A check whose largest run would leave less than `CITRUS_AGENT_GROWTH_FLOOR_GIB` (default: the first limit) stays in the queue, and so does one that does not fit beside the running ones. Smaller checks go on, and another machine may take the waiting one. After 20 minutes it goes anyway, alone, once nothing else runs. `citrus pool --text` names the check and the free space it needs.
 
 Below 20 GiB free a Mac agent runs one build at a time, always in the first tree of the repository: only that tree keeps a whole build cache then (`cache-caps.py`). Checks of a few seconds go on beside it.
 
