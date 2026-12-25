@@ -1730,6 +1730,39 @@ enum Meanwhile<'a> {
     Light(Box<side::Side<'a>>),
 }
 
+/// Cancel the rest of `run` once a check of it failed. Not while somebody's own run waits
+/// for one of its checks: a cancelled one would be red there without having been checked.
+fn stop_at_red(context: &Context, run: &str) -> Result<bool> {
+    let Some(first) = context
+        .store
+        .targets(run)?
+        .into_iter()
+        .find(|target| target.result == "failed")
+    else {
+        return Ok(false);
+    };
+    let current = context.store.run(run)?.context("batch run disappeared")?;
+    if current.finished() {
+        return Ok(true);
+    }
+    for other in context.store.active()? {
+        if context
+            .store
+            .targets(&other.id)?
+            .iter()
+            .any(|row| row.result == "joined" && row.evidence_run.as_deref() == Some(run))
+        {
+            return Ok(false);
+        }
+    }
+    log(&format!(
+        "run {run}: {} is red; cancelling the rest",
+        first.target
+    ));
+    context.cancel(&current)?;
+    Ok(true)
+}
+
 /// Check the current batch. Several entries are halved at the first red check: the others
 /// are cancelled, not waited for (25.12: a check of a second was red for 37 minutes while
 /// the rest of its batch waited for the pool, and the queue with them). A single entry is
@@ -1772,24 +1805,12 @@ fn check(
         if child.try_wait()?.is_some() {
             break;
         }
-        if !red
-            && !timed_out
-            && entries.len() > 1
-            && let Some(first) = context
-                .store
-                .targets(&run)?
-                .into_iter()
-                .find(|target| target.result == "failed")
-        {
-            red = true;
-            let current = context.store.run(&run)?.context("batch run disappeared")?;
-            if !current.finished() {
-                log(&format!(
-                    "run {run}: {} is red; cancelling the rest",
-                    first.target
-                ));
-                context.cancel(&current)?;
-            }
+        if !red && !timed_out && entries.len() > 1 {
+            red = stop_at_red(context, &run).unwrap_or_else(|error| {
+                // Asked again at the next look.
+                log(&format!("run {run}: {error:#}"));
+                false
+            });
         }
         if !timed_out && let Some(limit) = deadline {
             let current = context.store.run(&run)?.context("batch run disappeared")?;
