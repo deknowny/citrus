@@ -156,15 +156,20 @@ for tag in $(git cat-file --batch-all-objects --batch-check='%(objecttype) %(obj
     break
 done
 # The compiler the snapshot pins. A newer one than the bundled 1.98.1 comes from the signed
-# broker (borrowed_toolchain.rs). Without it the check goes back to Home: another compiler
-# would prove nothing. Archives are named here as "# citrus-toolchain VERSION SHA256" lines.
-rust_wanted=$(sed -n 's/^channel *= *"\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' rust-toolchain.toml 2>/dev/null | head -1)
-if [ -n "$rust_wanted" ] && [ -x "$tools/rust/bin/rustc" ] \
-    && [ "$("$tools/rust/bin/rustc" --version | cut -d' ' -f2)" != "$rust_wanted" ]; then
+# broker (borrowed_toolchain.rs), named here as a "# citrus-toolchain VERSION SHA256" line.
+# Without it a Rust check goes back to Home: another compiler would prove nothing.
+if [ -f rust-toolchain.toml ]; then
+    rust_wanted=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*//p' rust-toolchain.toml | sed 's/[[:space:]]*#.*//' | tr -d "\"'" | head -1)
     rust_dir="${CITRUS_RUST_TOOLCHAINS:-/nonexistent}/$rust_wanted"
-    [ -x "$rust_dir/bin/rustc" ] || { echo "Rust $rust_wanted is not installed here" >&2; exit 1; }
-    echo "stage Rust $rust_wanted" >&2
-    export PATH="$rust_dir/bin:$PATH"
+    if [[ "$rust_wanted" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -x "$rust_dir/bin/rustc" ]; then
+        echo "stage Rust $rust_wanted" >&2
+        export PATH="$rust_dir/bin:$PATH"
+    elif [ "$("$tools/rust/bin/rustc" --version | cut -d' ' -f2)" != "$rust_wanted" ]; then
+        case "$target" in
+            docs.*|ci.*|citrus.plan-tests|game.*|web.*|webapp.*|*.webapp-build|build-android|android-apk) ;;
+            *) echo "Rust '$rust_wanted' is not installed here, back to Home" >&2; exit 1 ;;
+        esac
+    fi
 fi
 # Exact, read-only host-tool probes. No build flags, credentials, signing
 # or device access are inherited from the project or the invoking account.

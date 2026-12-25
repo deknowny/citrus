@@ -122,9 +122,10 @@ serves its own version. Another one arrives without an administrator:
 2. Insert the archive into `borrowed.toolchains` (toolchains.sql) under the printed digest.
 3. Put the line into `native.sh` and publish a signed V2 generation.
 
-Before taking jobs the broker downloads the archives named in the signed script, checks each
-digest and unpacks them into `toolchains/VERSION`, which jobs can only read. It removes
-versions the script no longer names. When a version is missing, its checks go back to Home.
+The broker first removes versions the signed script no longer names. Then, beside the jobs, it
+downloads the archives, checks each digest and unpacks them into `toolchains/VERSION`, which
+jobs can only read. A failed or hanging download is tried again after five minutes. Until a
+version is there, the Rust checks that need it go back to Home.
 
 ### Android preflight on Home
 

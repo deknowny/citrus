@@ -34,8 +34,12 @@ pub(super) fn dir() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var("HOME")?).join("toolchains"))
 }
 
-/// Installs what the script names and removes the rest. Runs before the first job is taken.
-/// A failure costs only the checks that need the missing version.
+/// A download that takes longer is given up; the archive takes about two minutes.
+const ATTEMPT: Duration = Duration::from_secs(900);
+const PAUSE: Duration = Duration::from_secs(300);
+
+/// Removes what the script does not name, before the first job is taken, and installs the
+/// rest beside the jobs. Until a version is there, only the checks that need it go to Home.
 pub(super) fn prepare(url: &str) {
     let result = (|| {
         let Some(release) = release::path() else {
@@ -43,28 +47,54 @@ pub(super) fn prepare(url: &str) {
         };
         let store = dir()?;
         fs::create_dir_all(&store)?;
-        let wanted = named(&fs::read_to_string(release.join("native.sh"))?);
+        let mut wanted = named(&fs::read_to_string(release.join("native.sh"))?);
         remove_others(&store, &wanted)?;
-        for (version, sha) in &wanted {
-            if installed(&store, version, sha) {
-                continue;
-            }
-            log(&format!("downloading Rust {version}"));
-            let mut c = pool::borrowed_connection(url)?;
-            install(&store, version, sha, |n| {
-                Ok(
-                    c.query_one("select borrowed.toolchain_part($1,$2)", &[sha, &n])?
-                        .get(0),
-                )
-            })?;
-            log(&format!("installed Rust {version}"));
+        wanted.retain(|(version, sha)| !installed(&store, version, sha));
+        if !wanted.is_empty() {
+            let url = url.to_owned();
+            std::thread::spawn(move || keep_trying(&url, &store, &wanted));
         }
-        Ok(())
+        anyhow::Ok(())
     })();
     if let Err(error) = result {
-        let error: anyhow::Error = error;
-        log(&format!("toolchain not installed: {error:#}"));
+        log(&format!("toolchains: {error:#}"));
     }
+}
+
+/// Each attempt has its own thread: a connection the laptop slept through may never answer.
+/// The thread left behind sees its deadline at the next part and installs nothing.
+fn keep_trying(url: &str, store: &Path, wanted: &[(String, String)]) {
+    while !STOP.load(Ordering::SeqCst) {
+        let deadline = Instant::now() + ATTEMPT;
+        let (send, done) = std::sync::mpsc::channel();
+        let (url, to, list) = (url.to_owned(), store.to_owned(), wanted.to_vec());
+        std::thread::spawn(move || send.send(download(&url, &to, &list, deadline)));
+        match done.recv_timeout(ATTEMPT) {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => log(&format!("toolchain not installed: {error:#}")),
+            Err(_) => log("toolchain not installed: the download hangs"),
+        }
+        std::thread::sleep(PAUSE);
+    }
+}
+
+fn download(url: &str, store: &Path, wanted: &[(String, String)], deadline: Instant) -> Result<()> {
+    for (version, sha) in wanted {
+        if installed(store, version, sha) {
+            continue;
+        }
+        log(&format!("downloading Rust {version}"));
+        let mut c = pool::borrowed_connection(url)?;
+        install(store, version, sha, |n| {
+            ensure!(Instant::now() < deadline, "out of time");
+            Ok(
+                c.query_one("select borrowed.toolchain_part($1,$2)", &[sha, &n])?
+                    .get(0),
+            )
+        })?;
+        log(&format!("installed Rust {version}"));
+    }
+    Ok(())
 }
 
 fn installed(store: &Path, version: &str, sha: &str) -> bool {
@@ -125,12 +155,14 @@ fn install(
         to.join("bin/rustc").is_file() && to.join("bin/cargo").is_file(),
         "toolchain without a compiler"
     );
-    fs::write(to.join(".sha256"), sha)?;
-    let target = store.join(version);
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    fs::rename(to, target)?;
+    // The mark must not outlive a power cut that the files did not.
+    // SAFETY: sync takes no arguments and cannot fail.
+    unsafe { libc::sync() };
+    let mut mark = fs::File::create_new(to.join(".sha256"))?;
+    mark.write_all(sha.as_bytes())?;
+    mark.sync_all()?;
+    // Jobs may be running: a version in place is never replaced. Rename fails on one.
+    fs::rename(to, store.join(version))?;
     Ok(())
 }
 
@@ -179,6 +211,8 @@ mod tests {
         install(store.path(), "1.101.0", &sha, parts).unwrap();
         assert!(installed(store.path(), "1.101.0", &sha));
         assert!(store.path().join("1.101.0/bin/rustc").is_file());
+        // A second one never replaces it: jobs may be using it.
+        assert!(install(store.path(), "1.101.0", &sha, parts).is_err());
         // Nothing but the toolchain itself stays behind.
         assert_eq!(fs::read_dir(store.path()).unwrap().count(), 1);
 
