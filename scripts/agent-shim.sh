@@ -48,6 +48,16 @@ fi
 if [ "$tool" = cargo ] && [ -z "${CARGO_INCREMENTAL:-}" ]; then
     export CARGO_INCREMENTAL=0
 fi
+# With ~/.config/citrus/browser-only an agent's script opens Safari windows only
+# through `citrus browser hold`, which closes them. The owner's own terminal has
+# no agent marks and never gets here.
+if [ "$tool" = osascript ] && [ -e "${HOME:-}/.config/citrus/browser-only" ]; then
+    case "$*" in
+        *Safari*'make new document'*|*Safari*'make new tab'*)
+            printf 'citrus: a Safari window opens only through a lease: citrus browser hold --url <page> --minutes 30 --label "<task>" (in the background), then citrus browser release\n' >&2
+            exit 64 ;;
+    esac
+fi
 # This Mac already has an owner-facing Citrus Xcode shim. Avoid a second
 # lease when the agent shim is responsible for admitting the invocation.
 case "$tool" in

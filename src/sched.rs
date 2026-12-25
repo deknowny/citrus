@@ -695,7 +695,7 @@ pub fn lane_gate(v: &LaneView) -> Gate {
         && !v.mac
         && matches!(
             v.lane.as_str(),
-            crate::browser::LANE | crate::devices::ANDROID_LANE
+            crate::browser::LANE | crate::browser::CHROME_LANE | crate::devices::ANDROID_LANE
         )
         && v.priority < RELEASE
         && blocked.is_none()

@@ -791,10 +791,14 @@ struct DeviceLease {
 
 #[derive(Subcommand, Debug)]
 enum BrowserAction {
-    /// Wait for the browser lane, open one Safari window and hold it (run it in
-    /// the background); prints `ready browser window <id>`; ends at --minutes,
-    /// `citrus browser release`, or when the agent session is gone.
+    /// Wait for the browser's lane, open one Safari window (or a tab of the
+    /// signed-in Chrome) and hold it (run it in the background); prints
+    /// `ready browser window <id>`; ends at --minutes, `citrus browser release`,
+    /// or when the agent session is gone. An unsaved form is never closed.
     Hold {
+        /// safari, or chrome: the one signed in to Google and Yandex.
+        #[arg(long, default_value = "safari")]
+        app: String,
         /// Page to open (default about:blank).
         #[arg(long)]
         url: Option<String>,
@@ -809,11 +813,21 @@ enum BrowserAction {
     },
     /// Close windows: the ones this session holds, the named ones, or --all.
     Release {
-        windows: Vec<i64>,
+        windows: Vec<browser::Id>,
         #[arg(long)]
         all: bool,
+        /// Close even with an unsaved form: what is typed there is lost.
+        #[arg(long)]
+        discard: bool,
     },
-    /// Leases now and the journal: who held a window and how long.
+    /// Give this session's windows (or the named ones) N more minutes from now.
+    Extend {
+        windows: Vec<browser::Id>,
+        #[arg(long, default_value_t = browser::DEFAULT_MINUTES)]
+        minutes: u64,
+    },
+    /// Every open window and whose it is, their memory, leases and the journal.
+    /// Closes what ended leases left behind; other windows are only shown.
     Status {
         /// Journal of the last N days.
         #[arg(long, default_value_t = 1.0)]
@@ -822,6 +836,8 @@ enum BrowserAction {
     /// The lane's command behind `hold`.
     #[command(hide = true)]
     Session {
+        #[arg(long, default_value = "safari")]
+        app: String,
         #[arg(long)]
         minutes: u64,
         #[arg(long)]
@@ -836,17 +852,24 @@ enum BrowserAction {
 fn browser_command(action: &BrowserAction, json: bool) -> Result<i32> {
     match action {
         BrowserAction::Hold {
+            app,
             url,
             minutes,
             label,
             priority,
         } => browser::hold(
+            browser::App::parse(app)?,
             label.as_deref(),
             *minutes,
             url.as_deref(),
             lanes::priority_value(priority)?,
         ),
-        BrowserAction::Release { windows, all } => browser::release(windows, *all),
+        BrowserAction::Release {
+            windows,
+            all,
+            discard,
+        } => browser::release(windows, *all, *discard),
+        BrowserAction::Extend { windows, minutes } => browser::extend(windows, *minutes),
         BrowserAction::Status { days } => {
             let status = browser::status(days * 86400.0);
             if json {
@@ -854,30 +877,52 @@ fn browser_command(action: &BrowserAction, json: bool) -> Result<i32> {
             } else {
                 let leases = status["leases"].as_array().cloned().unwrap_or_default();
                 println!(
-                    "browser · {}/{} windows held · {} ended, {:.0} min held in total",
+                    "browser · {} held · {} outside leases (more than {} is too many) · Safari {} MiB, Chrome {} MiB · {} headless · {} ended, {:.0} min held in total",
                     leases.len(),
-                    browser::CAPACITY,
+                    status["outside"],
+                    browser::OUTSIDE_LIMIT,
+                    status["memory"]["safari_mib"],
+                    status["memory"]["chrome_mib"],
+                    status["hidden"].as_array().map_or(0, Vec::len),
                     status["ended"],
                     status["held_seconds"].as_f64().unwrap_or(0.0) / 60.0
                 );
                 for lease in leases {
                     println!(
-                        "  window {} · {} · owner {} · {:.0} min",
+                        "  window {} · {} · owner {} · {:.0} min{}",
                         lease["window"],
                         lease["label"].as_str().unwrap_or(""),
                         lease["owner"],
-                        (manifest::now() as f64 - lease["since"].as_f64().unwrap_or(0.0)) / 60.0
+                        (manifest::now() as f64 - lease["since"].as_f64().unwrap_or(0.0)) / 60.0,
+                        lease["kept"]
+                            .as_str()
+                            .map(|why| format!(" · still open: {why}"))
+                            .unwrap_or_default()
                     );
+                }
+                for app in ["safari", "chrome"] {
+                    for open in status[app]["windows"].as_array().into_iter().flatten() {
+                        if open["state"] != "leased" {
+                            println!(
+                                "  {app} {} · {} · {} {}",
+                                open["id"],
+                                open["place"].as_str().unwrap_or(""),
+                                open["state"].as_str().unwrap_or(""),
+                                open["label"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
                 }
             }
             Ok(0)
         }
         BrowserAction::Session {
+            app,
             minutes,
             owner,
             url,
             label,
-        } => browser::session(*minutes, *owner, url, label),
+        } => browser::session(browser::App::parse(app)?, *minutes, *owner, url, label),
     }
 }
 

@@ -414,6 +414,16 @@ pub fn policies() -> BTreeMap<String, Policy> {
             ttl: crate::browser::MAX_MINUTES * 60,
             ..Policy::default()
         });
+    known
+        .entry(crate::browser::CHROME_LANE.into())
+        .or_insert_with(|| Policy {
+            name: crate::browser::CHROME_LANE.into(),
+            capacity: crate::browser::CHROME_CAPACITY,
+            about: "The signed-in Chrome on the Mac: one tab per lease (citrus browser hold --app chrome)"
+                .into(),
+            ttl: crate::browser::MAX_MINUTES * 60,
+            ..Policy::default()
+        });
     known.insert(
         "heavy".into(),
         Policy {
@@ -2831,8 +2841,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let mut gate = crate::sched::lane_gate(&view);
         // The browser lane is no Mac lane (no lease), but a window is memory:
         // it waits like a build when the Mac is short (owner 20.12, hub 24836).
-        if first && request.lane == crate::browser::LANE && gate == crate::sched::Gate::Go {
-            view.memory_blocked = crate::admission::blocked_for(priority, "browser");
+        if first && crate::browser::is_lane(request.lane) && gate == crate::sched::Gate::Go {
+            let class = crate::admission::class(request.lane, "");
+            view.memory_blocked = crate::admission::blocked_for(priority, class);
             gate = crate::sched::lane_gate(&view);
         }
         // Neither is the lane of emulators, and one takes as much as a build.
@@ -3922,7 +3933,15 @@ pub fn hook(input: &str) -> (i32, String) {
         });
         return (0, output.to_string());
     }
-    let (what, reason) = if let Some(what) = heavy(command) {
+    let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
+    let window = crate::browser::unmanaged(command, &cwd);
+    if let Some(what) = window {
+        record_violation(what, command);
+    }
+    let window = window.filter(|_| crate::browser::enforced());
+    let (what, reason) = if let Some(what) = window {
+        (what.to_owned(), crate::browser::refusal(what))
+    } else if let Some(what) = heavy(command) {
         let reason = format!(
             "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
             shell_quote(command)
@@ -3937,7 +3956,9 @@ pub fn hook(input: &str) -> (i32, String) {
     } else {
         return (0, String::new());
     };
-    record_violation(&what, command);
+    if window.is_none() {
+        record_violation(&what, command);
+    }
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -4458,6 +4479,7 @@ pub fn install_agent_shims() -> Result<PathBuf> {
         "docker",
         "playwright",
         "next",
+        "osascript",
     ] {
         let temporary = bin.join(format!(".{name}.{}", std::process::id()));
         std::fs::write(&temporary, include_str!("../scripts/agent-shim.sh"))?;
@@ -4493,7 +4515,7 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::process::CommandExt as _;
 
@@ -4867,7 +4889,7 @@ mod tests {
     }
 
     /// Every test's lane files in one temporary directory, never the user's.
-    fn isolate() -> &'static Path {
+    pub(crate) fn isolate() -> &'static Path {
         static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
         // SAFETY: every test sets the same value before reading it.
