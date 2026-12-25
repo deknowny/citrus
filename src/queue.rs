@@ -1730,9 +1730,10 @@ enum Meanwhile<'a> {
     Light(Box<side::Side<'a>>),
 }
 
-/// Check the current batch. With entries to blame the first red check is the verdict: the
-/// others are cancelled, not waited for (25.12: a check of a second was red for 37 minutes
-/// while the rest of its batch waited for the pool, and the queue with them).
+/// Check the current batch. Several entries are halved at the first red check: the others
+/// are cancelled, not waited for (25.12: a check of a second was red for 37 minutes while
+/// the rest of its batch waited for the pool, and the queue with them). A single entry is
+/// checked to the end: its author sees everything there is to mend.
 fn check(
     context: &Context,
     mut meanwhile: Meanwhile,
@@ -1773,7 +1774,7 @@ fn check(
         }
         if !red
             && !timed_out
-            && !entries.is_empty()
+            && entries.len() > 1
             && let Some(first) = context
                 .store
                 .targets(&run)?

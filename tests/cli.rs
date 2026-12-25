@@ -9929,39 +9929,47 @@ fn main() -> Result<(), String> {
     assert!(told.contains("break main: check."), "{told}");
 }
 
-/// 25.12: a check only a signal selects failed on main itself, as on any tree, and the queue
-/// stopped there instead of naming the PR; before that it waited for the rest of the batch.
+/// 25.12: one PR of a batch had a migration numbered below main's last. The planner saw it and
+/// selected the order check, which fails wherever the pool has no base to compare with: the
+/// queue ran it on main too, called main red and named nobody. Before that it waited for the
+/// rest of the batch.
 #[test]
-fn a_red_check_of_changes_blames_its_pr_at_once() {
+fn a_late_migration_blames_its_pr_and_not_main() {
+    let marks = tempfile::tempdir().unwrap();
+    let ended = marks.path().join("slow-ended");
     let project = Project::hrs(
-        r#"
+        &r#"
 fn main() -> Result<(), String> {
     ci::signals("sh signals.sh")?;
     let order = ci::check("order")?;
-    ci::when(order, "{\"signal\":\"out-of-order\"}")?;
-    ci::command(order, "sh -c 'exit 1'")?;
+    ci::when(order, "{\"signal\":\"migrations-out-of-order\"}")?;
+    ci::command(order, "sh -c 'git rev-parse -q --verify no-base-here'")?;
     let slow = ci::check("slow")?;
-    ci::paths(slow, vec!["slow/**".to_string()])?;
-    ci::command(slow, "sleep 600")?;
+    ci::paths(slow, vec!["migrations/**".to_string()])?;
+    ci::cache(slow, false)?;
+    ci::command(slow, "sh -c 'sleep 15; echo x >> ENDED'")?;
     let quick = ci::check("quick")?;
     ci::paths(quick, vec!["quick/**".to_string()])?;
     ci::command(quick, "sh -c 'exit 0'")?;
     Ok(())
 }
-"#,
+"#
+        .replace("ENDED", ended.to_str().unwrap()),
     );
     fs::write(
         project.root().join("signals.sh"),
-        "test ! -e slow/bad || echo 'SIGNAL out-of-order'\n",
+        "test ! -e migrations/0001-late.sql || echo 'SIGNAL migrations-out-of-order'\n",
     )
     .unwrap();
-    project.git(&["add", "signals.sh"]);
+    fs::create_dir_all(project.root().join("migrations")).unwrap();
+    fs::write(project.root().join("migrations/0002-last.sql"), "x\n").unwrap();
+    project.git(&["add", "signals.sh", "migrations"]);
     project.git(&["commit", "-q", "-m", "signals"]);
     let origin = with_origin(&project);
     let (github, env) = fake_github(&origin);
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let queue_dir = tempfile::tempdir().unwrap();
-    for (number, path) in [(1, "slow/bad"), (2, "quick/fine")] {
+    for (number, path) in [(1, "migrations/0001-late.sql"), (2, "quick/fine")] {
         let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
         let pushed = Command::new("git")
             .args(["push", "-q", origin.to_str().unwrap()])
@@ -9994,6 +10002,8 @@ fn main() -> Result<(), String> {
     let (bad, fine) = (settled(1), settled(2));
     assert_eq!(bad["state"], "failed", "{bad}");
     assert_eq!(fine["state"], "merged", "{fine}");
+    // The batch did not wait for it; the PR alone was checked to the end.
+    assert_eq!(fs::read_to_string(&ended).unwrap(), "x\n");
 }
 
 /// 23.12: GitHub still named the main from before the previous merge as the PR's base, so the
