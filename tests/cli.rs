@@ -8786,6 +8786,57 @@ fn a_run_waits_for_the_run_already_checking_the_same_inputs() {
     assert_eq!(row["evidence_run"], first["run"]["id"], "{second}");
 }
 
+/// 25.12: a run keeps its start in whole seconds. Of two runs started in one second the random
+/// end of the id chose the first one, and half of the time the later run checked again.
+#[test]
+fn a_run_joins_the_one_started_before_it_in_the_same_second() {
+    let project = Project::new(
+        "#[paths(\"src/*.txt\")]\ncheck waits {\n    run!(\"sh -c 'sleep 60'\")?;\n}\n",
+    );
+    let other = project.root().with_extension("same-second");
+    let _ = fs::remove_dir_all(&other);
+    let dir = other.to_str().unwrap();
+    project.git(&["worktree", "add", "-q", "--detach", dir, "HEAD"]);
+    fs::write(other.join("other/y"), "elsewhere\n").unwrap();
+    let queue_dir = tempfile::tempdir().unwrap();
+    let at = |dir: &Path, args: &[&str]| citrus_at(dir, queue_dir.path(), args).0;
+    // `r-20261225-075825-0f82`: all but the end is the second it started in.
+    let second = |id: &str| id.rsplit_once('-').unwrap().0.to_owned();
+    let mut same = 0;
+    for _ in 0..30 {
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(Duration::from_nanos(1_000_000_000 - u64::from(past)));
+        let [first, later] = [project.root(), other.as_path()].map(|dir| {
+            let run = at(dir, &["run", "waits", "--detach"]);
+            run["run"]["id"].as_str().unwrap().to_owned()
+        });
+        let started = Instant::now();
+        let shown = loop {
+            let shown = at(&other, &["show", &later]);
+            if target(&shown, "waits")["result"] != "pending" {
+                break shown;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{shown}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let row = target(&shown, "waits");
+        assert_eq!(
+            row["reason"], "joined",
+            "{later} beside {first}, {same} pairs of one second before: {shown}"
+        );
+        assert_eq!(row["evidence_run"], first, "{shown}");
+        at(&other, &["cancel", &later]);
+        at(project.root(), &["cancel", &first]);
+        same += usize::from(second(&first) == second(&later));
+        if same == 8 {
+            break;
+        }
+    }
+}
+
 #[test]
 fn a_queued_branch_marked_for_release_is_released_after_it_lands() {
     let project = release_project();
