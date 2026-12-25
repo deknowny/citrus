@@ -698,8 +698,10 @@ impl Context {
         {
             mode = self.pool_run_mode(&pending, request.mode);
         }
-        let started = now();
-        let id = format!("r-{}-{:04x}", compact_utc(started), random16());
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let (started, id) = (clock.as_secs(), run_id(clock));
         crate::repo::private_dir(&self.repo.log_dir())?;
         let log = self.repo.log_dir().join(format!("{id}.log"));
         let mut run = Run {
@@ -2056,6 +2058,14 @@ pub fn unique() -> String {
     )
 }
 
+/// `r-20261225-075825-0f82`: the end is the part of the second. A run keeps its start in whole
+/// seconds, so of two runs started in one second the lesser id is the earlier: `leaders` goes
+/// by it, and a random end gave the checks to the later run half of the time (25.12).
+fn run_id(clock: std::time::Duration) -> String {
+    let part = u64::from(clock.subsec_nanos()) * 0x1_0000 / 1_000_000_000;
+    format!("r-{}-{part:04x}", compact_utc(clock.as_secs()))
+}
+
 pub fn random16() -> u16 {
     let mut bytes = [0u8; 2];
     if fs::File::open("/dev/urandom")
@@ -2069,6 +2079,19 @@ pub fn random16() -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runs_of_one_second_are_named_in_the_order_they_started() {
+        use std::time::Duration;
+
+        let ids: Vec<String> = [0, 1, 9, 250, 500, 999, 1000]
+            .map(|ms| super::run_id(Duration::from_millis(1_798_185_505_000 + ms)))
+            .into();
+        assert!(ids.is_sorted(), "{ids:?}");
+        assert_eq!(ids[0], "r-20261225-075825-0000");
+        assert_eq!(ids[5], "r-20261225-075825-ffbe");
+        assert_eq!(ids[6], "r-20261225-075826-0000");
+    }
+
     #[test]
     fn board_config_cache_is_invalidated_by_an_import_edit() {
         use super::BoardConfig;
