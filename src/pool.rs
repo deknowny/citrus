@@ -271,7 +271,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -396,6 +396,17 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- Checks an agent never takes (`--decline`, SQL like patterns): a
         -- requester treats a check every live agent declines as unservable.
         alter table citrus.agents add column if not exists decline text[] not null default '{}';
+        -- Checks kept back on purpose (`citrus pool hold`): by whom, why and until when.
+        create table if not exists citrus.holds (
+            id text primary key,
+            checks text[] not null,
+            keep text[] not null default '{}',
+            jobs integer not null default 0,
+            reason text not null,
+            owner text not null default '',
+            created timestamptz not null default now(),
+            until timestamptz not null
+        );
         create table if not exists citrus.meta (version integer not null);
         delete from citrus.meta;
         insert into citrus.meta (version) values (SCHEMA_VERSION);
@@ -1191,12 +1202,150 @@ pub struct Overview {
     pub queued: i64,
     pub waits: crate::admission::Waits,
     pub running: Vec<(String, String, String)>,
+    /// Open holds (`citrus pool hold`).
+    pub holds: Vec<Hold>,
+    /// Queued checks a hold covers: they wait on purpose.
+    pub held: i64,
+    /// Queued checks no agent of the last day can take, for whatever they require.
+    pub no_agent: Vec<Unserved>,
+}
+
+/// Checks kept back on purpose.
+#[derive(Debug, serde::Serialize)]
+pub struct Hold {
+    pub id: String,
+    pub checks: Vec<String>,
+    pub keep: Vec<String>,
+    /// How many of them may run at once.
+    pub jobs: i32,
+    pub reason: String,
+    pub owner: String,
+    pub minutes_left: f64,
+    pub waiting: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Unserved {
+    pub run: String,
+    pub check: String,
+    pub requires: Vec<String>,
+    pub waited_seconds: f64,
+}
+
+/// The longest hold: a night. Whoever needs more opens it again.
+pub const HOLD_MINUTES: u32 = 8 * 60;
+
+/// `citrus pool hold`: agents take none of `checks` (SQL `like` patterns), or
+/// at most `jobs` at once, for `minutes`. It ends by itself, so nothing stays
+/// behind a script that stopped. 24.12 checks were parked with a label no
+/// machine has: five of them waited six hours after the script had ended.
+pub fn hold(
+    checks: &[String],
+    keep: &[String],
+    jobs: u32,
+    minutes: u32,
+    reason: &str,
+) -> Result<String> {
+    if checks.is_empty() {
+        bail!("say which checks: citrus pool hold 'userbot.%' --minutes 30 --reason \"…\"");
+    }
+    if reason.trim().is_empty() {
+        bail!("say why: the others see the reason in `citrus pool`");
+    }
+    if !(1..=HOLD_MINUTES).contains(&minutes) {
+        bail!("a hold lasts 1 to {HOLD_MINUTES} minutes");
+    }
+    let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
+    let mut client = connect(&url)?;
+    let id = format!("h-{}", crate::lanes::new_id());
+    let owner = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    client.execute(
+        "insert into citrus.holds (id, checks, keep, jobs, reason, owner, until)
+         values ($1, $2, $3, $4, $5, $6, now() + make_interval(mins => $7))",
+        &[
+            &id,
+            &checks,
+            &keep,
+            &i32::try_from(jobs)?,
+            &reason.trim(),
+            &owner,
+            &i32::try_from(minutes)?,
+        ],
+    )?;
+    Ok(id)
+}
+
+/// `citrus pool unhold ID`. The row stays as a record of the night.
+pub fn unhold(id: &str) -> Result<()> {
+    let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
+    let mut client = connect(&url)?;
+    let ended = client.execute(
+        "update citrus.holds set until = now() where id = $1 and until > now()",
+        &[&id],
+    )?;
+    if ended == 0 {
+        bail!("no open hold `{id}` (`citrus pool` lists them)");
+    }
+    notify(&mut client, "citrus_jobs", id)
+}
+
+fn open_holds(client: &mut Client) -> Result<Vec<Hold>> {
+    Ok(client
+        .query(
+            "select h.id, h.checks, h.keep, h.jobs, h.reason, h.owner,
+                    extract(epoch from h.until - now())::float8 / 60,
+                    (select count(*) from citrus.jobs j join citrus.runs r on r.id = j.run
+                     where j.state = 'queued' and r.state = 'open' and r.priority < 50
+                       and j.check_name like any(h.checks)
+                       and not (r.id like any(h.keep) or r.ref_name like any(h.keep)))
+             from citrus.holds h where h.until > now() order by h.created",
+            &[],
+        )?
+        .iter()
+        .map(|row| Hold {
+            id: row.get(0),
+            checks: row.get(1),
+            keep: row.get(2),
+            jobs: row.get(3),
+            reason: row.get(4),
+            owner: row.get(5),
+            minutes_left: row.get(6),
+            waiting: row.get(7),
+        })
+        .collect())
+}
+
+/// Queued checks whose requirements no agent seen within a day offers.
+fn unserved(client: &mut Client, agents: &[AgentRow]) -> Result<Vec<Unserved>> {
+    let queued = client.query(
+        "select j.run, j.check_name, j.requires,
+                extract(epoch from now() - r.created)::float8
+         from citrus.jobs j join citrus.runs r on r.id = j.run
+         where j.state = 'queued' and r.state = 'open' order by r.created, j.check_name",
+        &[],
+    )?;
+    Ok(queued
+        .iter()
+        .map(|row| Unserved {
+            run: row.get(0),
+            check: row.get(1),
+            requires: row.get(2),
+            waited_seconds: row.get(3),
+        })
+        .filter(|check| {
+            !agents
+                .iter()
+                .any(|agent| agent_fits(&check.requires, &agent.labels, &agent.container))
+        })
+        .collect())
 }
 
 pub fn overview() -> Result<Overview> {
     let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
     let mut client = connect(&url)?;
-    let agents = client
+    let agents: Vec<AgentRow> = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
                     extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
@@ -1259,7 +1408,21 @@ pub fn overview() -> Result<Overview> {
             )
         })
         .collect();
+    let holds = open_holds(&mut client)?;
+    let held: i64 = client
+        .query_one(
+            &format!(
+                "select count(*) from citrus.jobs j join citrus.runs r on r.id = j.run
+                 where j.state = 'queued' and r.state = 'open' and {UNDER_HOLD}"
+            ),
+            &[],
+        )?
+        .get(0);
+    let no_agent = unserved(&mut client, &agents)?;
     Ok(Overview {
+        holds,
+        held,
+        no_agent,
         waits,
         pool: redact(&url),
         agents,
@@ -2289,8 +2452,19 @@ fn serve(
             }
             (claimed, _) => claimed,
         };
+        let budgeted = host.is_some();
         drop(host);
         drop(pool_claim);
+        if let Some((run, checks, _)) = &claimed
+            && !run.quick
+            && !relieved
+            && let Err(error) = shadow_claim(client, machine, filter, run, checks, budgeted)
+        {
+            eprintln!(
+                "citrus agent {}: no shadow of a claim: {error:#}",
+                machine.name
+            );
+        }
         if let Some((run, checks, reservation)) = claimed {
             if !run.heavy_lease {
                 mac_guard = None;
@@ -2749,8 +2923,26 @@ const JOB_CLASS: &str = "case when r.image is not null or 'docker'=any(j.require
  when 'macos'=any(j.requires) then 'swift' else coalesce(j.resource_class,'heavy') end";
 
 // Keep eligibility identical when looking for aged work and claiming it.
-const CLAIM_FITS: &str = "(case when r.image is null then j.requires <@ $1::text[]
-    else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)";
+const CLAIM_FITS: &str = "((case when r.image is null then j.requires <@ $1::text[]
+    else ($3 and j.requires <@ $2::text[]) or ($4 and j.requires <@ $1::text[]) end)
+    and not exists (select 1 from citrus.holds h where h.until > now()
+        and not ('borrowed' = any($1::text[]))
+        and j.check_name like any(h.checks) and r.priority < 50
+        and not (r.id like any(h.keep) or r.ref_name like any(h.keep))
+        and (select count(*) from citrus.jobs b join citrus.agents a on a.name = b.agent
+             where b.state = 'claimed' and b.check_name like any(h.checks)
+               and not ('borrowed' = any(a.labels))) >= h.jobs))";
+
+/// Checks one claim takes. `--jobs` of a hold counts what is claimed already, so
+/// while such a hold is open every claim takes one check.
+const CLAIM_LIMIT: &str = "(select case when exists (select 1 from citrus.holds h
+    where h.until > now() and h.jobs > 0) then 1 else $5::bigint end)";
+
+/// A queued check (`j` of `r`) an open hold covers. Release checks (`lanes::RELEASE`
+/// and up) pass every hold.
+const UNDER_HOLD: &str = "exists (select 1 from citrus.holds h where h.until > now()
+    and j.check_name like any(h.checks) and r.priority < 50
+    and not (r.id like any(h.keep) or r.ref_name like any(h.keep)))";
 
 #[derive(Default)]
 struct ClaimFilter {
@@ -2819,7 +3011,7 @@ fn claim(
                and not (j.check_name like any($8::text[]))
                and ($12::text[] is null or ({JOB_CLASS})=any($12))
                and (not $11 or r.priority >= 10 or not ('macos' = any(j.requires)))
-             order by coalesce(d.seconds, 90) desc, j.check_name limit $5 for update of j skip locked)
+             order by coalesce(d.seconds, 90) desc, j.check_name limit {CLAIM_LIMIT} for update of j skip locked)
          update citrus.jobs j set state = 'claimed', agent = $6, claimed = now()
          from picked where j.run = picked.run and j.check_name = picked.check_name
          returning j.run, j.check_name,picked.class"
@@ -3035,6 +3227,107 @@ fn claim_budgeted(
     });
     tx.commit()?;
     Ok(Some((run, checks, Some(reservation))))
+}
+
+/// Shadow of the kernel's claim rule: which run it takes a check of, among what
+/// was queued with the claimed ones. The facts (labels, holds, admission) are
+/// read by the claim's own condition; the order and the machine's state are the
+/// kernel's.
+fn shadow_claim(
+    client: &mut Client,
+    machine: &Machine,
+    filter: &ClaimFilter,
+    run: &RunRow,
+    checks: &[String],
+    budgeted: bool,
+) -> Result<()> {
+    let rows = client.query(
+        &format!(
+            "select j.run, j.check_name, ({JOB_CLASS}), r.priority,
+                    (extract(epoch from now() - r.created) * 1000)::bigint,
+                    {CLAIM_FITS} or j.run = $5,
+                    r.build_locks && $6::text[], 'macos' = any(j.requires)
+             from citrus.jobs j join citrus.runs r on r.id = j.run
+             where r.state = 'open' and (j.state = 'queued' or (j.run = $5 and j.check_name = any($7)))
+             order by r.created limit 500"
+        ),
+        &[
+            &machine.labels,
+            &machine.container,
+            &(machine.docker && !run.low_priority),
+            &(machine.native || !machine.docker),
+            &run.id,
+            &filter.build_locks,
+            &checks,
+        ],
+    )?;
+    let queued: Vec<crate::kernel::asks::QueuedCheck> = rows
+        .iter()
+        .map(|row| {
+            let (check, class): (String, String) = (row.get(1), row.get(2));
+            let (priority, waited): (i32, i64) = (row.get(3), row.get(4));
+            let (fits, locked, macos): (bool, Option<bool>, bool) =
+                (row.get(5), row.get(6), row.get(7));
+            let declined = filter
+                .decline
+                .iter()
+                .any(|pattern| like_match(pattern, &check));
+            let blocked = if !fits {
+                Some("labels or a hold")
+            } else if declined {
+                Some("no admission")
+            } else if locked == Some(true) {
+                Some("its build lock is taken")
+            } else if filter.defer_macos && macos && priority < 10 {
+                Some("macOS work is deferred")
+            } else if waited < i64::from(filter.min_age) * 1000 {
+                Some("left to another machine first")
+            } else if filter
+                .classes
+                .as_ref()
+                .is_some_and(|classes| !classes.contains(&class.as_str()))
+            {
+                Some("another class has the turn")
+            } else {
+                None
+            };
+            crate::kernel::asks::QueuedCheck {
+                run: row.get(0),
+                check,
+                class,
+                priority,
+                waited,
+                blocked: blocked.map(str::to_owned),
+            }
+        })
+        .collect();
+    let here = crate::kernel::asks::bare_machine(&machine.name);
+    let Some(kernel) = crate::shadow::guarded(|| crate::kernel::asks::claim(&here, &queued)) else {
+        return Ok(());
+    };
+    let ahead: Vec<_> = queued
+        .iter()
+        .filter(|check| Some(&check.run) == kernel.as_ref() || check.run == run.id)
+        .take(12)
+        .map(|check| {
+            serde_json::json!({
+                "run": check.run, "check": check.check, "class": check.class,
+                "priority": check.priority, "waited_s": check.waited / 1000,
+                "blocked": check.blocked,
+            })
+        })
+        .collect();
+    crate::shadow::record(
+        "claim",
+        &serde_json::json!(run.id),
+        &serde_json::json!(kernel),
+        None,
+        serde_json::json!({
+            "machine": machine.name, "budgeted": budgeted,
+            "queued": queued.len(), "checks": ahead,
+        }),
+    );
+    Ok(())
 }
 
 fn emit(client: &mut Client, run: &str, agent: &str, lines: &[String]) -> Result<()> {
@@ -4284,7 +4577,7 @@ fn execute(
     // A tree of its own for the batch, at a path that stays the same between runs.
     // The quick place keeps its own: both ordinary trees are in long checks.
     let trees = short_hash(&run.repo);
-    let slot = crate::slots::claim(
+    let slot = crate::slots::claim_by_priority(
         &machine.cache.join("slots").join(if run.quick {
             format!("{trees}-quick")
         } else {
@@ -4298,6 +4591,7 @@ fn execute(
             machine.slots
         },
         &checks.join(","),
+        run.priority,
     )?;
     emit(
         client,
@@ -4958,6 +5252,7 @@ fn execute(
             short_place: false,
             memory_mib: None,
             cpu_seconds: None,
+            device_held: Default::default(),
         });
         if let Some(line) = usage.report(&check.label) {
             emit(client, &run.id, &machine.name, &[line])?;
@@ -5126,8 +5421,13 @@ fn disk_short_of(free: u64, total: u64, floor: f64, waiting: bool) -> Option<Str
     let (margin_gib, margin_used) = if waiting { (2.0, 0.02) } else { (0.0, 0.0) };
     let small = gib(total) < 200.0;
     (gib(free) < floor + margin_gib || (small && used > 0.95 - margin_used)).then(|| {
+        // What it waits for: the margin counts from the first refusal on.
+        let mut need = floor + 2.0;
+        if small {
+            need = need.max(gib(total) * 0.07);
+        }
         format!(
-            "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used; a batch needs {floor:.0} GiB)",
+            "disk low: {:.1} GiB free of {:.0} GiB ({:.0}% used); checks start again at {need:.0} GiB",
             gib(free),
             gib(total),
             used * 100.0
@@ -5141,6 +5441,9 @@ fn the_used_share_guards_only_small_disks() {
     // 13.12: 28 GiB free of 460, floor 22, waiting: not short.
     assert_eq!(disk_short_of(gib(28), gib(460), 22.0, true), None);
     assert!(disk_short_of(gib(23), gib(460), 22.0, true).is_some());
+    // 24.12: at 17 GiB it said "needs 16" and went on waiting for 18.
+    let said = disk_short_of(gib(17), gib(460), 16.0, true).unwrap();
+    assert!(said.ends_with("start again at 18 GiB"), "{said}");
     // A 100 GiB disk at 96% used is short even above the floor.
     assert!(disk_short_of(gib(4), gib(100), 2.0, false).is_some());
 }
@@ -5286,6 +5589,12 @@ mod tests {
         ] {
             assert!(bin.join(name).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_release_passes_every_hold() {
+        let least = format!("r.priority < {}", crate::lanes::RELEASE);
+        assert!(CLAIM_FITS.contains(&least) && UNDER_HOLD.contains(&least));
     }
 
     #[test]

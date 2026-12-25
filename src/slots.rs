@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a batch waits for a free slot before giving up.
@@ -397,13 +399,62 @@ impl std::error::Error for NoSlot {}
 /// whose last batch shared most checks with `work` (a comma-separated list; its
 /// build directories are warm for them), else the lowest free.
 pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
-    claim_within(root, count, work, WAIT)
+    claim_within(root, count, work, 0, WAIT)
 }
 
-fn claim_within(root: &Path, count: usize, work: &str, wait: Duration) -> Result<Slot> {
+/// [`claim`] for an agent's batch: of the batches of this process that wait for a
+/// slot of `root`, the highest priority gets the next one, then the longest wait.
+pub fn claim_by_priority(root: &Path, count: usize, work: &str, priority: i32) -> Result<Slot> {
+    claim_within(root, count, work, priority, WAIT)
+}
+
+/// Who of this process waits for a slot: its root, priority and turn of arrival.
+static WAITING: Mutex<Vec<(PathBuf, i32, u64)>> = Mutex::new(Vec::new());
+
+/// A place among [`WAITING`], given up when it is dropped.
+struct Place(u64);
+
+impl Place {
+    fn take(root: &Path, priority: i32) -> Place {
+        static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+        let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+        let arrival = ARRIVALS.fetch_add(1, Ordering::Relaxed);
+        waiting.push((root.to_owned(), priority, arrival));
+        Place(arrival)
+    }
+
+    fn first(&self, root: &Path) -> bool {
+        let waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting
+            .iter()
+            .filter(|(of, _, _)| of == root)
+            .min_by_key(|(_, priority, arrival)| (std::cmp::Reverse(*priority), *arrival))
+            .is_none_or(|(_, _, arrival)| *arrival == self.0)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.retain(|(_, _, arrival)| *arrival != self.0);
+    }
+}
+
+fn claim_within(
+    root: &Path,
+    count: usize,
+    work: &str,
+    priority: i32,
+    wait: Duration,
+) -> Result<Slot> {
     std::fs::create_dir_all(root)?;
     let started = Instant::now();
+    let place = Place::take(root, priority);
     loop {
+        if !place.first(root) && started.elapsed() <= wait {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let mut order: Vec<usize> = (0..count.max(1)).collect();
         order.sort_by_key(|index| {
             let last = std::fs::read_to_string(root.join(index.to_string()).join("last-work"))
@@ -857,7 +908,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(unheld(&tree).is_none());
-        let error = claim_within(&root, 1, "a", Duration::from_millis(300)).unwrap_err();
+        let error = claim_within(&root, 1, "a", 0, Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(by_hand);
         assert_eq!(claim(&root, 1, "a").unwrap().index, 0);
@@ -873,10 +924,46 @@ mod tests {
         assert_eq!((waiting.index, next.index), (0, 1));
         // With both held, a third batch gets none (and goes back to the queue).
         let error =
-            claim_within(dir.path(), 2, "build-ios", Duration::from_millis(300)).unwrap_err();
+            claim_within(dir.path(), 2, "build-ios", 0, Duration::from_millis(300)).unwrap_err();
         assert!(error.downcast_ref::<NoSlot>().is_some(), "{error:#}");
         drop(next);
         assert_eq!(claim(dir.path(), 2, "build-ios").unwrap().index, 1);
+    }
+
+    /// 24.12: four checks were claimed for two trees, and the one of priority 60
+    /// watched later ones of 56 to 58 take the trees.
+    #[test]
+    fn the_highest_priority_waiting_gets_the_next_slot() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let held = claim(dir.path(), 1, "held").unwrap();
+        let waiting = |count: usize| {
+            soon(|| {
+                let places = WAITING.lock().unwrap();
+                (places
+                    .iter()
+                    .filter(|(root, ..)| root == dir.path())
+                    .count()
+                    == count)
+                    .then_some(())
+            })
+            .unwrap();
+        };
+        let (send, order) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for (turn, priority) in [56, 60, 58, 60].into_iter().enumerate() {
+                let (send, root) = (send.clone(), dir.path());
+                scope.spawn(move || {
+                    let slot = claim_by_priority(root, 1, "check", priority).unwrap();
+                    send.send((priority, turn)).unwrap();
+                    drop(slot);
+                });
+                waiting(turn + 1);
+            }
+            drop(held);
+        });
+        let order: Vec<(i32, usize)> = order.try_iter().collect();
+        assert_eq!(order, [(60, 1), (60, 3), (58, 2), (56, 0)]);
     }
 
     #[test]

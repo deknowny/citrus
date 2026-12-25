@@ -55,7 +55,9 @@ drains, a cache fills the disk.
 After every step: `Kernel::check` (one Mac lock holder, lane capacity, cores,
 devices, nothing before its dependency, riders have a live leader), no start
 against the battery or disk policy, nothing reclaimable left unreclaimed, one
-run per identical work. At the end: every command ended, no resource of an
+run per identical work. A waiter that could run sees at most eight later
+commands of its kind start first, a disk under the floor keeps no unused cache,
+and a worktree with unsaved work is never deleted. At the end: every command ended, no resource of an
 ended owner left, disk at or above the norm.
 
 `citrus lane simulate --cases N` runs N scenarios and prints metrics (time to
@@ -73,4 +75,20 @@ broken invariant; `cargo test kernel::` runs 300 (CITRUS_FUZZ_CASES for more).
    the kernel; `citrus lane kernel-turn off` takes it back at once. After a
    week the lanes' own rule goes. Then, one at a time: pool claims, disk and
    battery gates, device leases, resource reclaim, merge-queue batches.
-3. Each step keeps the shadow for the next rule.
+3. Each step keeps the shadow for the next rule. The later rules are asked one
+   at a time (`kernel::asks`) beside the decision they would replace, and both
+   answers go to `kernel-shadow-rules.jsonl`; `citrus lane shadow` counts them
+   under `rules`:
+
+   | Rule | Asked when | Compared |
+   |---|---|---|
+   | `claim` | the pool agent claimed checks | the run they came from |
+   | `disk` | a `heavy` command starts or waits for space | start or wait |
+   | `device` | a device is leased | which one |
+   | `cleanup` | `citrus worktree gc` | the worktrees removed |
+   | `batch` | the merge queue picks a batch | its entries |
+
+   A rule nobody asked in a day has zero decisions: that is no clean day.
+   `known` names a rule the kernel does not have yet (an entry checked alone,
+   the turn of light entries). The battery of the borrowed MacBook is decided
+   by its own agent and is not compared.

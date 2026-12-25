@@ -840,6 +840,8 @@ pub fn gc(dry: bool) -> Result<GcReport> {
     };
     let live = live_paths();
     let now = now_secs();
+    // Shadow of the kernel's cleanup rule: (worktree, removed here, by the kernel).
+    let mut shadow: Vec<(String, bool, bool)> = Vec::new();
     for repo in repos() {
         let wts = agent_worktrees(&repo);
         if wts.is_empty() {
@@ -849,7 +851,18 @@ pub fn gc(dry: bool) -> Result<GcReport> {
             continue;
         };
         for (path, branch) in wts {
-            let (why, ok) = match classify(&path, &branch, &mut ctx, &live, now) {
+            let class = classify(&path, &branch, &mut ctx, &live, now);
+            let (ended, unsaved) = match &class {
+                Class::Finished { saved, .. } => (true, *saved == Saved::No),
+                _ => (false, false),
+            };
+            let idle = ((now - touched(&path)).max(0.0) * 1000.0) as i64;
+            shadow.push((
+                path.to_string_lossy().into_owned(),
+                ended && !unsaved,
+                crate::kernel::asks::removes_worktree(ended, unsaved, idle),
+            ));
+            let (why, ok) = match class {
                 Class::Finished { why, saved } => (why, saved),
                 _ => continue,
             };
@@ -885,6 +898,22 @@ pub fn gc(dry: bool) -> Result<GcReport> {
             }
             report.removed.push((path, label, why.to_string(), mb));
         }
+    }
+    if !dry && !shadow.is_empty() {
+        let removed = |kernel: bool| -> Vec<&str> {
+            shadow
+                .iter()
+                .filter(|row| if kernel { row.2 } else { row.1 })
+                .map(|row| row.0.as_str())
+                .collect()
+        };
+        crate::shadow::record(
+            "cleanup",
+            &serde_json::json!(removed(false)),
+            &serde_json::json!(removed(true)),
+            None,
+            serde_json::json!({"worktrees": shadow.len()}),
+        );
     }
     let kept: String = report
         .held

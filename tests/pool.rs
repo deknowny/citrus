@@ -149,6 +149,18 @@ fn agent_with(
     labels: &str,
     env: &[(&str, &str)],
 ) -> Agent {
+    agent_idle(dir, pool, cache, name, labels, env, "4")
+}
+
+fn agent_idle(
+    dir: &Path,
+    pool: &str,
+    cache: &Path,
+    name: &str,
+    labels: &str,
+    env: &[(&str, &str)],
+    idle_seconds: &str,
+) -> Agent {
     let child = citrus(
         dir,
         pool,
@@ -163,7 +175,7 @@ fn agent_with(
             "--labels",
             labels,
             "--idle-exit",
-            "4",
+            idle_seconds,
         ],
     )
     .envs(env.iter().copied())
@@ -1994,4 +2006,137 @@ check kept {
     assert_eq!(result(&done, "lost")["result"], "not_run", "{done}");
     assert_eq!(result(&done, "kept")["result"], "passed", "{done}");
     let _ = agent.wait();
+}
+
+/// `citrus pool hold` keeps matching checks back and says so; the end of the
+/// hold lets them go. A check whose label no machine has is named, not counted
+/// as ordinary waiting.
+#[test]
+fn held_checks_wait_until_the_hold_ends() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let cache = work.path().join("agents");
+    let project = project_with(
+        work.path(),
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck kepta {\n    run!(\"sleep 2\")?;\n}\n\n\
+         #[paths(\"src/**\")]\ncheck keptb {\n    run!(\"sleep 2\")?;\n}\n\n\
+         #[paths(\"src/**\")]\ncheck other {\n    run!(\"true\")?;\n}\n",
+    );
+    let mut agent = agent_idle(
+        &project,
+        &pool,
+        &cache.join("one"),
+        "one",
+        "plain",
+        &[],
+        "20",
+    );
+    let pool_command = |args: &[&str]| {
+        let output = citrus_command()
+            .arg("pool")
+            .args(args)
+            .current_dir(&project)
+            .env("CITRUS_POOL", &pool)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let overview = || -> Value {
+        serde_json::from_str::<Value>(&pool_command(&["--json"])).unwrap()["pool"].clone()
+    };
+    let opened = pool_command(&["hold", "kept%", "--minutes", "5", "--reason", "calls"]);
+    let id = opened
+        .split_whitespace()
+        .find(|word| word.starts_with("h-"))
+        .unwrap()
+        .trim_end_matches(':')
+        .to_owned();
+    let run = citrus(
+        &project,
+        &pool,
+        &cache,
+        &["run", "--remote", "--force", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let mut states = || -> Vec<(String, String)> {
+        client
+            .query(
+                "select check_name, state from citrus.jobs
+                 where check_name in ('kepta', 'keptb', 'other') order by 1",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+    let started = std::time::Instant::now();
+    while !states().contains(&("other".into(), "done".into())) {
+        assert!(started.elapsed().as_secs() < 120, "`other` is not held");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // The free agent asks several times more and still gets nothing.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(
+        states(),
+        [("kepta", "queued"), ("keptb", "queued"), ("other", "done")]
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    );
+    let shown = overview();
+    assert_eq!(shown["held"], 2, "{shown}");
+    assert_eq!(shown["holds"][0]["reason"], "calls", "{shown}");
+    assert_eq!(shown["no_agent"], serde_json::json!([]), "{shown}");
+    // One at a time: the narrower hold opens before the closed one ends.
+    pool_command(&[
+        "hold",
+        "kept%",
+        "--minutes",
+        "5",
+        "--reason",
+        "disk",
+        "--jobs",
+        "1",
+    ]);
+    pool_command(&["unhold", &id]);
+    let mut most = 0;
+    while states().iter().any(|(_, state)| state != "done") {
+        assert!(started.elapsed().as_secs() < 180, "{:?}", states());
+        most = most.max(states().iter().filter(|(_, s)| s == "claimed").count());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(most, 1, "the held checks ran one at a time");
+    let output = run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", json(&output));
+    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    client
+        .batch_execute(
+            "update citrus.holds set until = now();
+             insert into citrus.runs (id, repo, commit_sha, ref_name, version)
+                 values ('parked', 'parked', 'head', 'ref', 'version');
+             insert into citrus.jobs (run, check_name, requires)
+                 values ('parked', 'lost', array['nowhere']);",
+        )
+        .unwrap();
+    let shown = overview();
+    client
+        .batch_execute("delete from citrus.runs where id = 'parked'")
+        .unwrap();
+    assert_eq!(shown["holds"], serde_json::json!([]), "{shown}");
+    assert_eq!(shown["no_agent"][0]["check"], "lost", "{shown}");
+    assert!(agent.wait().unwrap().success());
 }

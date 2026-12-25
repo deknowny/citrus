@@ -9,6 +9,7 @@
 mod admission;
 mod apply;
 mod batch;
+mod booking;
 mod browser;
 mod budget;
 mod cas;
@@ -51,6 +52,7 @@ mod resources;
 mod sched;
 #[cfg(test)]
 mod sched_matrix;
+mod shadow;
 mod slots;
 mod state;
 mod swiftbuild;
@@ -918,7 +920,7 @@ enum DeviceAction {
     /// Shut down booted pool devices nobody leases; drop states over the cap (LRU),
     /// except those in ~/.config/citrus/protected-paths (no list: none are dropped).
     Gc,
-    /// Exit 0 when ID (udid, serial, device name or `booted`) is leased now (the xcrun shim asks).
+    /// Exit 0 when ID (udid, serial, device name or `booted`) is leased now by this session (the xcrun shim asks).
     #[command(hide = true)]
     Leased { id: String },
 }
@@ -1005,6 +1007,39 @@ enum LaneAction {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Keep LANES for one task at a set time.
+    ///
+    /// Others wait while the booking is open, and do not start before it what
+    /// usually runs longer than the time left; releases pass. The task's own
+    /// commands run from --dir or with CITRUS_BOOKING=<id>. Unused for ten
+    /// minutes, a booking lapses.
+    Book {
+        #[arg(required = true)]
+        lanes: Vec<String>,
+        /// HH:MM (the next one) or +MINUTES; now by default.
+        #[arg(long)]
+        at: Option<String>,
+        /// Start when this booking is over, whenever that is.
+        #[arg(long)]
+        after: Option<String>,
+        /// 1 to 120.
+        #[arg(long)]
+        minutes: u32,
+        /// What the others see while they wait.
+        #[arg(long)]
+        label: String,
+        /// The task's directory.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// Move a booking and every later one by MINUTES (may be negative).
+    Shift {
+        id: String,
+        #[arg(allow_negative_numbers = true)]
+        minutes: i32,
+    },
+    /// End a booking: the task is done or will not come.
+    Unbook { id: String },
     /// Who holds and waits for each lane, and wait/run times.
     Status {
         /// Times over the last N days.
@@ -1345,6 +1380,28 @@ enum PoolAction {
     Drain { name: String },
     /// Let a drained agent take checks again (when it runs).
     Resume { name: String },
+    /// Keep matching checks back for a while: agents take none of them, or
+    /// --jobs at once. Checks of a release pass. It ends by itself; `citrus
+    /// pool` shows it. A borrowed machine (the MacBook) goes on taking its own.
+    Hold {
+        /// SQL `like` patterns of check names: 'userbot.%' '%.clippy'.
+        #[arg(required = true)]
+        checks: Vec<String>,
+        /// 1 to 480.
+        #[arg(long)]
+        minutes: u32,
+        /// What the others see.
+        #[arg(long)]
+        reason: String,
+        /// How many of them may run at once.
+        #[arg(long, default_value_t = 0)]
+        jobs: u32,
+        /// Runs that pass the hold: `like` patterns of a run id or ref, repeatable.
+        #[arg(long)]
+        except: Vec<String>,
+    },
+    /// End a hold before its time.
+    Unhold { id: String },
     /// Store a Citrus build for the commit it reports, so agents and
     /// launchers take it instead of compiling that version.
     Publish {
@@ -1671,19 +1728,66 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 device: false,
             })
         }
+        LaneAction::Book {
+            lanes: names,
+            at,
+            after,
+            minutes,
+            label,
+            dir,
+        } => {
+            let known = lanes::lanes();
+            if let Some(name) = names.iter().find(|name| !known.contains(name)) {
+                anyhow::bail!("no lane `{name}`; one of {}", known.join(", "));
+            }
+            let shown = booking::add(&booking::New {
+                lanes: names,
+                at: at.as_deref(),
+                after: after.as_deref(),
+                minutes: *minutes,
+                label,
+                dir: dir.as_deref(),
+            })?;
+            println!("{}", booking::describe(&shown, lanes::now()));
+            println!(
+                "run its commands with {}={}{}",
+                booking::ID_ENV,
+                shown.booking.id,
+                if shown.booking.dir.is_empty() {
+                    String::new()
+                } else {
+                    format!(" or from {}", shown.booking.dir)
+                }
+            );
+            Ok(0)
+        }
+        LaneAction::Shift { id, minutes } => {
+            println!("moved {} by {minutes} min", booking::shift(id, *minutes)?);
+            Ok(0)
+        }
+        LaneAction::Unbook { id } => {
+            booking::cancel(id)?;
+            println!("booking {id} ended");
+            Ok(0)
+        }
         LaneAction::Status { days } => {
-            let states = lanes::states();
+            let mut states = lanes::states();
+            lanes::explain(&mut states);
+            let bookings = booking::open()?;
             let times = lanes::times(manifest::now() as f64 - days * 86400.0);
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({"schema": SCHEMA, "lanes": states, "times": times})
+                        &json!({"schema": SCHEMA, "lanes": states, "times": times, "bookings": bookings})
                     )?
                 );
                 return Ok(0);
             }
             print_lanes(&states);
+            for shown in &bookings {
+                println!("  {}", booking::describe(shown, lanes::now()));
+            }
             print_lane_times(&times);
             Ok(0)
         }
@@ -1935,6 +2039,25 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             println!("agent {name} takes checks again");
             return Ok(0);
         }
+        Some(PoolAction::Hold {
+            checks,
+            minutes,
+            reason,
+            jobs,
+            except,
+        }) => {
+            let id = pool::hold(checks, except, *jobs, *minutes, reason)?;
+            println!(
+                "hold {id}: {} for {minutes} min, {jobs} at once; `citrus pool unhold {id}` ends it",
+                checks.join(" ")
+            );
+            return Ok(0);
+        }
+        Some(PoolAction::Unhold { id }) => {
+            pool::unhold(id)?;
+            println!("hold {id} ended");
+            return Ok(0);
+        }
         Some(PoolAction::Publish { file, platform }) => {
             let (commit, platform, sha) = pool::publish_binary(file, platform.as_deref())?;
             println!(
@@ -2067,6 +2190,27 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     );
     for (run, check, agent) in &overview.running {
         println!("  {run} {check} on {agent}");
+    }
+    for hold in &overview.holds {
+        println!(
+            "held on purpose: {} · {} waiting, {} at once · {} · {:.0} min left · {} ({})",
+            hold.checks.join(" "),
+            hold.waiting,
+            hold.jobs,
+            hold.reason,
+            hold.minutes_left.ceil(),
+            hold.id,
+            hold.owner
+        );
+    }
+    for check in &overview.no_agent {
+        println!(
+            "no machine can take {} {}: requires {} · waiting {:.0} min",
+            check.run,
+            check.check,
+            check.requires.join(","),
+            check.waited_seconds / 60.0
+        );
     }
     for line in combine::status_lines() {
         println!("{line}");

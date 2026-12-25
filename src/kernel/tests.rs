@@ -437,6 +437,7 @@ fn disk_under_the_norm_trims_least_recently_used_caches() {
         cores: 0,
         used,
         ttl: 0,
+        unsaved: false,
     };
     k.step(1, Event::Resource(cache("new", 100, 30)));
     k.step(2, Event::Resource(cache("old", 1, 15)));
@@ -499,6 +500,7 @@ fn bypass_processes_and_orphans_are_reclaimed() {
         cores: 4,
         used: 0,
         ttl: 0,
+        unsaved: false,
     };
     let d = k.step(
         1,
@@ -842,6 +844,46 @@ fn a_hog_is_stopped_when_memory_runs_out() {
             .any(|d| matches!(d, Decision::Stop { id, .. } if id == "hog"))
     );
     assert!(k.tasks["fair"].running_on().is_some());
+}
+
+/// A large check of the pool among a stream of small ones: each small one fits
+/// where the last ended, the large one never would.
+#[test]
+fn a_large_command_is_not_passed_forever() {
+    let mut k = kernel();
+    let small = |n: Ms| Work {
+        cores: 4,
+        ..work(&format!("small{n}"), "pool", "light", 0)
+    };
+    k.step(0, Event::Submit(small(0)));
+    k.step(1, Event::Submit(small(1)));
+    k.step(
+        2,
+        Event::Submit(Work {
+            cores: 10,
+            ..work("large", "pool", "light", 0)
+        }),
+    );
+    // A new small one every ten minutes, each runs twenty.
+    for n in 2..12 {
+        let at = (n - 1) * 10 * MINUTE;
+        k.step(at, Event::Submit(small(n)));
+        k.step(
+            at + 1,
+            Event::Finished {
+                id: format!("small{}", n - 2),
+                ok: true,
+            },
+        );
+        for task in k.tasks.values_mut() {
+            task.beat = at + 1;
+        }
+        if k.tasks["large"].running_on().is_some() {
+            assert!(at <= rules::ROOM_WAIT + 30 * MINUTE, "started at {at}");
+            return;
+        }
+    }
+    panic!("passed by small commands for two hours");
 }
 
 /// 21.12 19:00: one PyTorch command of `heavy` (3 GiB reserved) grew to 48 GiB
@@ -1254,6 +1296,45 @@ fn fuzz_misbehaving_agents() {
         failures.len(),
         failures[..failures.len().min(10)].join("\n")
     );
+}
+
+/// An agent that crashed may leave the only copy of its work: neither its end,
+/// nor a full disk, nor a lifetime takes it.
+#[test]
+fn unsaved_work_is_never_reclaimed() {
+    let mut k = kernel();
+    k.step(0, Event::AgentUp { name: "a".into() });
+    let worktree = |id: &str, unsaved| Resource {
+        id: id.into(),
+        kind: ResourceKind::Worktree,
+        machine: "machome".into(),
+        owner: Some("a".into()),
+        disk_gib: 5,
+        ram_gib: 0,
+        cores: 0,
+        used: 0,
+        ttl: HOUR,
+        unsaved,
+    };
+    k.step(1, Event::Resource(worktree("saved", false)));
+    k.step(1, Event::Resource(worktree("unsaved", true)));
+    k.step(2, Event::AgentGone { name: "a".into() });
+    k.step(
+        3,
+        Event::Disk {
+            machine: "machome".into(),
+            free_gib: 1,
+        },
+    );
+    let d = k.step(2 * HOUR, Event::Tick);
+    let gone: Vec<&str> = d
+        .iter()
+        .filter_map(|d| match d {
+            Decision::Reclaim { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gone, ["saved"]);
 }
 
 /// Owner 20.12 (hub 24836): work fits in RAM. A Mac in swap or under memory

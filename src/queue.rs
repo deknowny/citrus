@@ -721,6 +721,7 @@ pub fn work(context: &Context) -> Result<()> {
             }
             break;
         };
+        shadow_batch(context, &queued, &base, &batch);
         // The next batch goes with the Citrus its base pins, whoever started
         // this processor: a waiter on an older build (14.12: three times in
         // one night) or a processor that just landed a new pin.
@@ -859,6 +860,43 @@ fn pick_batch(context: &Context, queued: &[QueueEntry]) -> Option<(String, Vec<Q
             .collect();
         (batch.first()?.base.clone(), batch)
     })
+}
+
+/// Shadow of the kernel's batch rule: the entries it checks together, of the
+/// same base. It has no rule yet for what `known` names.
+fn shadow_batch(context: &Context, queued: &[QueueEntry], base: &str, batch: &[QueueEntry]) {
+    let same: Vec<&QueueEntry> = queued.iter().filter(|entry| entry.base == base).collect();
+    let ids: Vec<(String, i32)> = same
+        .iter()
+        .map(|entry| (entry.id.clone(), crate::lanes::MERGE_QUEUE))
+        .collect();
+    let Some(mut kernel) =
+        crate::shadow::guarded(|| crate::kernel::asks::batch(&ids, batch_size()))
+    else {
+        return;
+    };
+    let mut did: Vec<String> = batch.iter().map(|entry| entry.id.clone()).collect();
+    // One run checks them all: the order inside a batch is not a decision.
+    kernel.sort();
+    did.sort();
+    let known = if batch.iter().any(|entry| entry.solo) {
+        Some("alone")
+    } else if batch.iter().any(|entry| only_ci_config(context, entry)) {
+        Some("urgent")
+    } else if same.len() > batch_size() {
+        Some("product-order")
+    } else if same.iter().any(|entry| is_light(context, entry)) {
+        Some("weight-turn")
+    } else {
+        None
+    };
+    crate::shadow::record(
+        "batch",
+        &serde_json::json!(did),
+        &serde_json::json!(kernel),
+        known,
+        serde_json::json!({"base": base, "queued": queued.len(), "same_base": same.len()}),
+    );
 }
 
 fn light_seconds() -> i64 {

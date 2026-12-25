@@ -100,9 +100,18 @@ Working today, every day on our pool:
   pressure admission; shims and a hook that refuse Xcode work outside a lane;
   heavy processes outside Citrus (`cargo`, `rustc`, `node`) are shown in
   `citrus status`;
+- `citrus lane book mac-sim heavy --at 07:05 --minutes 30 --label …` keeps lanes
+  for one task: others wait, or do not start what would run into it; `--after`
+  chains tasks, `lane shift` moves the rest of the plan, an unused booking lapses;
 - a device pool: `citrus device run|hold` hands out a simulator or an emulator,
-  erased or restored from a saved state, and shuts it down afterwards;
+  erased or restored from a saved state, and shuts it down afterwards; a device,
+  also one started by `citrus lane run mac-sim|android-emu`, waits for releases,
+  Xcode builds, a load under 60 and memory; `citrus quiet <minutes> -- <command>`
+  gives a measurement the whole machine;
 - worktrees created through Citrus and removed after their branch has landed;
+- `citrus pool hold 'userbot.%' --minutes 30 --reason "…" [--jobs 1]` keeps some
+  checks back on purpose; it ends by itself, and `citrus pool` shows who holds
+  them and names checks no machine can take;
 - disk floor and cache budgets (`citrus cache gc`, the hourly space reclaim);
 - honest reuse of checks, a merge queue that checks branches in batches,
   releases with postcheck and rollback;

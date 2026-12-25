@@ -52,6 +52,11 @@ pub const PRIORITIES: &[(&str, i32)] = &[
 /// An entry that stopped beating this long is gone (its process hangs or
 /// lives on another machine that stopped).
 pub const STALE: f64 = 120.0;
+/// A holder whose own process is gone while its command still runs has this
+/// long since its last beat (it beats every 5 s): then the command is stopped
+/// and the place is free. 24.12 06:07: a killed booking kept mac-xcode for a
+/// minute and a half more, though its Mac lock was free at once.
+const ORPHAN: f64 = 15.0;
 const BEAT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
 
@@ -183,6 +188,22 @@ pub struct Entry {
     /// It runs in that place, beside the lane's capacity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub short_place: bool,
+    /// What it uses at its last beat, with everything it started: memory in
+    /// MiB and cores (none before the first look, and from older builds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<f64>,
+}
+
+/// Cores used between two looks at the processes of a command. One that ended
+/// in between is not counted, one that started counts from its start.
+fn cores_between(before: &BTreeMap<i64, f64>, after: &BTreeMap<i64, f64>, seconds: f64) -> f64 {
+    let used: f64 = after
+        .iter()
+        .map(|(pid, cpu)| (cpu - before.get(pid).copied().unwrap_or(0.0)).max(0.0))
+        .sum();
+    used / seconds.max(0.1)
 }
 
 /// The longest a `--perf` command keeps the pool from new checks (14.12:
@@ -216,6 +237,9 @@ pub struct Finished {
     /// talked to (Bazel, sccache) or left running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_seconds: Option<f64>,
+    /// Seconds a device waited for the Mac, by [`device_hold`] (the rule of 24.12).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_held: std::collections::BTreeMap<String, f64>,
 }
 
 /// Processor seconds of this process's ended children and theirs.
@@ -289,10 +313,10 @@ const MEMORY_LOOK: Duration = Duration::from_secs(2);
 
 /// The command's memory (MiB), and why it must stop for it
 /// (`kernel::rules::memory_ceiling`) with its processes. `CITRUS_LANE_MEMORY_MIB` can only lower the ceiling.
-fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, Vec<i32>)>) {
+fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Vec<i32>, Option<String>) {
     use crate::kernel::rules;
     let Ok(child) = i32::try_from(child) else {
-        return (0, None);
+        return (0, Vec::new(), None);
     };
     let (used, pids) = crate::admission::tree_footprint(child);
     let own = std::env::var("CITRUS_LANE_MEMORY_MIB")
@@ -300,7 +324,7 @@ fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, 
         .and_then(|value| value.parse::<u64>().ok());
     if let Some(own) = own.filter(|own| used > *own) {
         let why = format!("uses {used} MiB, over its own CITRUS_LANE_MEMORY_MIB={own}");
-        return (used, Some((why, pids)));
+        return (used, pids, Some(why));
     }
     let reserved = crate::admission::reserved_gib(class);
     // The system sample costs three commands: only a command well over its
@@ -311,7 +335,7 @@ fn over_memory(child: i64, class: &str, priority: i32) -> (u64, Option<(String, 
         .map(|memory| memory.pressure_free_percent);
     let total = crate::admission::total_gib();
     let why = rules::memory_ceiling(used, reserved, total, free, priority);
-    (used, why.map(|why| (why, pids)))
+    (used, pids, why)
 }
 
 pub(crate) fn alive(pid: i64) -> bool {
@@ -541,7 +565,9 @@ impl Queue {
                         && entry
                             .started
                             .is_some_and(|started| at - started > ttl as f64 + STALE));
-                let dead = entry.host == here && !alive(entry.pid) && !alive(entry.child);
+                let dead = entry.host == here
+                    && !alive(entry.pid)
+                    && (!alive(entry.child) || at - entry.beat > ORPHAN);
                 stale || dead
             });
         self.entries = kept;
@@ -567,6 +593,7 @@ impl Queue {
                 short_place: entry.short_place,
                 memory_mib: None,
                 cpu_seconds: None,
+                device_held: Default::default(),
             });
         }
     }
@@ -827,6 +854,9 @@ const MAC_TURN_WAIT: f64 = 900.0;
 /// `had_last_turn`: Some(true) when the current lane took the last Mac turn,
 /// Some(false) when the other lane did, None when unknown. Both heads must
 /// reach the same answer, or each yields to the other and neither starts.
+///
+/// A peer its own lane passes over (a booking, a device behind a release or a
+/// load) is no head of that lane.
 fn yields_mac_lease<'a>(
     current: &Entry,
     peers: impl IntoIterator<Item = &'a Entry>,
@@ -835,7 +865,7 @@ fn yields_mac_lease<'a>(
 ) -> bool {
     let Some(peer) = peers
         .into_iter()
-        .filter(|entry| entry.started.is_none())
+        .filter(|entry| entry.started.is_none() && !passed_over(entry))
         .min_by(|left, right| {
             right
                 .priority
@@ -846,7 +876,8 @@ fn yields_mac_lease<'a>(
     else {
         return false;
     };
-    if peer.note.starts_with("waiting for ") || peer.note.starts_with("delivery queue unavailable")
+    if (peer.note.starts_with("waiting for ") && !device_waits(peer))
+        || peer.note.starts_with("delivery queue unavailable")
     {
         return false;
     }
@@ -864,6 +895,17 @@ fn yields_mac_lease<'a>(
             .total_cmp(&current.enqueued)
             .then(peer.id.cmp(&current.id))
             .is_lt()
+}
+
+/// A waiter that a booking or a quiet window keeps out.
+fn kept_out(entry: &Entry) -> bool {
+    entry.note.starts_with(crate::booking::NOTE) || entry.note.starts_with(crate::quiet::NOTE)
+}
+
+/// A waiter that cannot take the Mac lock when it frees: it is kept out, or its
+/// device waits for a release or for the load to fall.
+fn passed_over(entry: &Entry) -> bool {
+    kept_out(entry) || (device_waits(entry) && !crate::sched::waits_for_build(&entry.note))
 }
 
 /// The two lanes whose turn on the Mac the kernel can decide.
@@ -988,6 +1030,17 @@ fn known_difference(
     undecided.then_some("first-to-poll")
 }
 
+/// Whether both mac-sim and mac-xcode had a command waiting: only then there
+/// was a turn to decide, and an agreement says something about the kernel.
+fn contested(peers: &[(&'static str, Entry)]) -> bool {
+    let here = host();
+    TURN_LANES.iter().all(|lane| {
+        peers
+            .iter()
+            .any(|(peer, entry)| peer == lane && entry.host == here && entry.started.is_none())
+    })
+}
+
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
 /// takes the free Mac lock, ask the kernel whom it would have given the lock
 /// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
@@ -1078,6 +1131,7 @@ fn shadow_mac_turn(
         "known": known_difference(id, kernel.as_deref(), peers, last_turn, at),
         "turn_agree": turn_agree,
         "turn_known": turn_known,
+        "contested": contested(peers),
         "kernel_turn": kernel_turn(),
         "waiters": waiters.iter().filter(|waiter| !waiter.started).count(),
         "saw": saw,
@@ -1091,6 +1145,34 @@ fn shadow_mac_turn(
     {
         let _ = file.write_all(format!("{line}\n").as_bytes());
     }
+}
+
+/// Shadow of the kernel's disk rule for a command that starts (`go`) or waits
+/// for free space.
+fn shadow_disk(cwd: &Path, lane: &str, class: &str, priority: i32, go: bool) {
+    let free = [cwd, home().as_path()]
+        .into_iter()
+        .filter_map(crate::disk::free_bytes)
+        .min()
+        .unwrap_or(0);
+    let mut machine = crate::kernel::asks::bare_machine(&host());
+    machine.disk_free_gib = free >> 30;
+    let Some(refused) =
+        crate::shadow::guarded(|| crate::kernel::asks::disk(&machine, lane, class, priority))
+    else {
+        return;
+    };
+    let word = |go: bool| serde_json::json!(if go { "start" } else { "wait" });
+    crate::shadow::record(
+        "disk",
+        &word(go),
+        &word(refused.is_none()),
+        None,
+        serde_json::json!({
+            "lane": lane, "class": class, "priority": priority,
+            "free_gib": free >> 30, "refused": refused,
+        }),
+    );
 }
 
 /// Agreement of the kernel's shadow Mac turns with the lanes since `seconds` ago.
@@ -1112,6 +1194,10 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
             .filter(|line| line["turn_agree"] == serde_json::Value::Bool(agree))
             .count()
     };
+    let contested = lines
+        .iter()
+        .filter(|line| line["contested"] == true && line["turn_agree"].is_boolean())
+        .count();
     // Differences whose reason is known, by reason ([`known_difference`]).
     let known = |agree: &str, reason: &str| {
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
@@ -1130,6 +1216,8 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
             "decided_by": if kernel_turn() { "kernel" } else { "lanes" },
             "agree": turn(true),
             "differ": turn(false),
+            // Turns both lanes waited for (written since 24.12).
+            "contested": contested,
             "known": turn_known,
             "unexplained": turn(false) - turn_known.values().sum::<usize>(),
         },
@@ -1139,6 +1227,8 @@ pub fn shadow_summary(seconds: f64) -> serde_json::Value {
         "known": known,
         "unexplained": differ.len() - known.values().sum::<usize>(),
         "last_differences": differ.iter().rev().take(10).collect::<Vec<_>>(),
+        // Claims, disk, devices, cleanup and batches: not decided by the kernel.
+        "rules": crate::shadow::summary(since),
     })
 }
 
@@ -1573,7 +1663,7 @@ fn device_wait() -> Option<String> {
             }
             if entry.priority >= RELEASE {
                 release.get_or_insert(entry.label);
-            } else if entry.started.is_some() && !entry.short_place {
+            } else if entry.started.is_some() && xcode_build(lane, &entry) {
                 build.get_or_insert(format!("{} in {lane}", entry.label));
             }
         }
@@ -1583,6 +1673,32 @@ fn device_wait() -> Option<String> {
         build.as_deref(),
         crate::pool::load_average(),
     )
+}
+
+/// An Xcode build, in its own lane or in heavy. Beside another heavy command a device may
+/// boot: the load and the memory still hold it (lead 24.12: waiting for every heavy build
+/// would have cost 11 minutes at the median).
+fn xcode_build(lane: &str, entry: &Entry) -> bool {
+    lane == "mac-xcode" || entry.class == "swift"
+}
+
+/// What kept a device waiting, for the history.
+fn device_hold(why: &str, memory: Option<&str>) -> Option<&'static str> {
+    match why.strip_prefix(crate::sched::DEVICE_WAIT) {
+        Some(why) if why.starts_with("release ") => Some("release"),
+        Some(why) if why.starts_with("load ") => Some("load"),
+        Some(_) => Some("xcode"),
+        // The first look at the memory takes two seconds: nothing is short yet.
+        None => memory
+            .filter(|short| *short == why && !short.starts_with("sampling"))
+            .map(|_| "memory"),
+    }
+}
+
+/// Every command of these lanes drives a simulator or an emulator, also one that came by
+/// `citrus lane run` (24.12: 120 of 165 in three days, past the rule for `citrus device`).
+fn device_lane(lane: &str) -> bool {
+    matches!(lane, "mac-sim" | crate::devices::ANDROID_LANE)
 }
 
 /// A device that waits for the Mac. It must not hold back the lane: the heavy
@@ -1613,7 +1729,11 @@ fn shorter_limit(a: u64, b: u64) -> u64 {
 
 /// Someone more urgent waits in a Mac lane.
 fn more_urgent_waits(priority: i32) -> bool {
-    mac_waiters().is_ok_and(|waiting| waiting.iter().any(|(_, entry)| entry.priority > priority))
+    mac_waiters().is_ok_and(|waiting| {
+        waiting
+            .iter()
+            .any(|(_, entry)| entry.priority > priority && !kept_out(entry))
+    })
 }
 
 /// CPU seconds used by the processes of a lane's command: its descendants, its
@@ -2110,6 +2230,7 @@ pub fn run(request: &Request) -> Result<i32> {
     run_at_priority(
         &Request {
             priority,
+            device: request.device || device_lane(request.lane),
             ..*request
         },
         None,
@@ -2125,6 +2246,7 @@ pub fn run_local(request: &Request, workload: &[String]) -> Result<i32> {
     run_at_priority(
         &Request {
             priority,
+            device: request.device || device_lane(request.lane),
             ..*request
         },
         Some(workload),
@@ -2310,6 +2432,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         && !request.exclusive
         && !request.perf
         && known_short(&history(enqueued - 30.0 * 86400.0), request.lane, &label);
+    let expected =
+        crate::booking::expected(&history(enqueued - 30.0 * 86400.0), request.lane, &label);
     let in_short_place = std::cell::Cell::new(false);
     let memory_mib = std::cell::Cell::new(None::<u64>);
     let cpu_before = std::cell::Cell::new(None::<f64>);
@@ -2341,9 +2465,12 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             release: release.clone(),
             short,
             short_place: in_short_place.get(),
+            memory_mib: None,
+            cores: None,
         });
         queue.save()?;
     }
+    let device_held = std::cell::RefCell::new(std::collections::BTreeMap::new());
     let leave = |outcome: &str, started: Option<f64>, exit: Option<i32>, peak| {
         if let Ok(mut queue) = Queue::open(request.lane) {
             queue.entries.retain(|entry| entry.id != id);
@@ -2365,11 +2492,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 cpu_seconds: cpu_before
                     .get()
                     .map(|before| (children_cpu() - before).max(0.0)),
+                device_held: device_held.borrow().clone(),
             });
         }
     };
     // Wait for the turn.
     let mut note = WaitNote::default();
+    let mut held_since = None::<(&'static str, f64)>;
     let mut legacy: Option<File> = None;
     // An owner build, the merge queue, a release or any Mac waiter that aged
     // past half an hour (17.12: mac-sim waited 98 min behind back-to-back
@@ -2378,6 +2507,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     // ends (13.12: back-to-back pool Docker batches held a merge-queue run in
     // heavy for 35 minutes).
     let mut lease_turn: Option<File> = None;
+    let mut disk_wait_told = false;
     let gate_heavy = cfg!(target_os = "macos") && request.lane == "heavy";
     // Work that already runs is let through: in a lane it would wait for its
     // own holder, in a pool batch it would hold a slot.
@@ -2442,6 +2572,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 *lane == "mac-xcode"
                     && entry.priority > priority
                     && !skip_release(lane, entry)
+                    && !passed_over(entry)
                     && !entry.note.starts_with("waiting for ")
                     && !entry.note.starts_with("delivery queue unavailable")
             });
@@ -2457,7 +2588,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             .then(device_wait)
             .flatten();
         let mut queue = Queue::open(request.lane)?;
-        let capacity = policy.capacity;
+        // Read again on every look: a limit raised while this command waits
+        // lets it in at once (24.12: one waited on under the old limit while
+        // a newcomer took the new place).
+        let capacity = crate::lanes::policy(request.lane).capacity;
         if queue.find(&id).is_none() {
             // Removed as stale (this process was suspended): queue again.
             queue.entries.push(Entry {
@@ -2480,6 +2614,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 release: release.clone(),
                 short,
                 short_place: in_short_place.get(),
+                memory_mib: None,
+                cores: None,
             });
         }
         let release_block = if mac {
@@ -2492,7 +2628,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let quiet_window = crate::quiet::mine(request.perf, &cwd);
         let eligible = |entry: &Entry| {
             (!mac || !skip_release(request.lane, entry))
-                && (entry.id == id || !device_waits(entry))
+                && (entry.id == id
+                    || !(device_waits(entry) || entry.note.starts_with(crate::booking::NOTE)))
                 && (entry.id == id
                     || quiet_window.as_ref().is_none_or(|window| {
                         !crate::quiet::keeps_out(window, entry.perf, &entry.cwd)
@@ -2550,7 +2687,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             first,
             release_waiting_elsewhere: release_reserved,
             release_building: release_building.clone(),
-            quiet: crate::quiet::blocks(request.perf, &cwd),
+            quiet: crate::quiet::blocks(request.perf, &cwd).or_else(|| {
+                (new_work && priority < RELEASE)
+                    .then(|| crate::booking::blocks(request.lane, &cwd, expected))
+                    .flatten()
+            }),
             backlog: release_block.or_else(|| backlog.clone()).or(yield_to),
             memory_blocked: None,
             cpu_short: false,
@@ -2687,8 +2828,19 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         // legacy lock) stops this waiter: waiting for disk, memory or a
         // release, it lets the pool and the release go (13.12: a merge-queue
         // build waiting for disk held it 20 minutes).
-        if !matches!(&gate, crate::sched::Gate::Wait(why)
-            if why == "Mac build or simulator active" || why == LEGACY_WAIT)
+        // A device that waits for an Xcode build waits for the same lock.
+        let after_build = first
+            && needs_mac_lease
+            && !view.release_waiting_elsewhere
+            && view.backlog.is_none()
+            && (request.exclusive || priority >= OWNER_BUILD || waited >= 1200.0)
+            && matches!(&gate, crate::sched::Gate::Wait(why) if crate::sched::waits_for_build(why));
+        if after_build && lease_turn.is_none() {
+            lease_turn = take_lease_turn();
+        }
+        if !after_build
+            && !matches!(&gate, crate::sched::Gate::Wait(why)
+                if why == "Mac build or simulator active" || why == LEGACY_WAIT)
         {
             drop(lease_turn.take());
         }
@@ -2709,6 +2861,17 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let blocked = blocked.as_deref();
         let go = first && blocked.is_none();
         let at = now();
+        if let Some((why, since)) = held_since.take() {
+            *device_held
+                .borrow_mut()
+                .entry(why.to_owned())
+                .or_insert(0.0) += at - since;
+        }
+        if request.device && new_work {
+            held_since = blocked
+                .and_then(|why| device_hold(why, view.memory_blocked))
+                .map(|why| (why, at));
+        }
         let ahead: Vec<String> = queue
             .entries
             .iter()
@@ -2751,6 +2914,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             record_mac_turn(request.lane);
         }
         drop(queue);
+        // The disk rule beside the gate above: at the start, and once per wait.
+        if mac && gate_heavy && (!budgeted || heavy) && (go || view.disk_short && !disk_wait_told) {
+            disk_wait_told |= view.disk_short;
+            shadow_disk(&here, request.lane, command_class, priority, go);
+        }
         if go && needs_mac_lease {
             shadow_mac_turn(
                 request.lane,
@@ -2766,6 +2934,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
             _exclusive_guard = exclusive_guard;
             reservation = reserved;
             drop(lease_turn.take());
+            crate::booking::started(request.lane, &cwd);
             break at;
         }
         if !first {
@@ -2905,6 +3074,10 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
     let mut last_look = std::time::Instant::now();
     let mut last_memory = std::time::Instant::now();
     let mut over = 0;
+    // For `lane status`: what the command uses now.
+    let mut memory_now = None;
+    let mut own_pids: Vec<i32> = Vec::new();
+    let mut cpu_seen: Option<(std::time::Instant, BTreeMap<i64, f64>)> = None;
     let mut forwarded = 0;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -2962,12 +3135,13 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         if last_memory.elapsed() >= MEMORY_LOOK {
             last_memory = std::time::Instant::now();
             // Two looks in a row: a short peak of a linker is not a runaway.
-            let (used, found) = over_memory(child_pid, command_class, request.priority);
+            let (used, pids, found) = over_memory(child_pid, command_class, request.priority);
             if used > 0 {
+                memory_now = Some(used);
                 memory_mib.set(memory_mib.get().max(Some(used)));
             }
             over = if found.is_some() { over + 1 } else { 0 };
-            if let Some((why, pids)) = found
+            if let Some(why) = found
                 && over >= 2
             {
                 eprintln!(
@@ -2986,9 +3160,19 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                 leave("memory", Some(started), Some(137), Some(monitor.peak));
                 return Ok(137);
             }
+            own_pids = pids;
         }
         if last_beat.elapsed() >= BEAT {
             last_beat = std::time::Instant::now();
+            let cpu: BTreeMap<i64, f64> = own_pids
+                .iter()
+                .map(|pid| i64::from(*pid))
+                .filter_map(|pid| Some((pid, crate::progress::process_cpu(pid)?.own)))
+                .collect();
+            let cores = cpu_seen
+                .as_ref()
+                .map(|(at, before)| cores_between(before, &cpu, at.elapsed().as_secs_f64()));
+            cpu_seen = (!cpu.is_empty()).then(|| (std::time::Instant::now(), cpu));
             if let Ok(mut queue) = Queue::open(request.lane) {
                 let at = now();
                 // An older checkout may have put its own shorter limit into the
@@ -3023,6 +3207,8 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
                     release: release.clone(),
                     short,
                     short_place: in_short_place.get(),
+                    memory_mib: memory_now,
+                    cores,
                 };
                 match queue.find(&id) {
                     Some(known) => *known = entry,
@@ -3157,6 +3343,51 @@ pub fn times(since: f64) -> Vec<Times> {
         .collect()
 }
 
+/// Says what a waiter without a reason of its own waits for. Only for showing:
+/// the queue file keeps the note empty, the lanes read that as "ready to go".
+pub fn explain(states: &mut [LaneState]) {
+    for state in states {
+        let holders: Vec<&str> = state
+            .running
+            .iter()
+            .filter(|entry| !entry.short_place)
+            .map(|entry| entry.label.as_str())
+            .collect();
+        let full = (holders.len() >= state.capacity).then(|| {
+            format!(
+                "{} of {} places taken: {}",
+                holders.len(),
+                state.capacity,
+                holders.join(", ")
+            )
+        });
+        for (ahead, entry) in state.waiting.iter_mut().enumerate() {
+            if !entry.note.is_empty() {
+                continue;
+            }
+            if let Some(full) = &full {
+                entry.note = full.clone();
+            } else if ahead > 0 {
+                entry.note = format!("{ahead} ahead in the queue");
+            }
+        }
+    }
+}
+
+/// ` · 3.2 GiB, 4.1 cores`, as far as known.
+fn uses(entry: &Entry) -> String {
+    let memory = entry
+        .memory_mib
+        .map(|mib| format!("{:.1} GiB", mib as f64 / 1024.0));
+    let cores = entry.cores.map(|cores| format!("{cores:.1} cores"));
+    let known: Vec<String> = memory.into_iter().chain(cores).collect();
+    if known.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", known.join(", "))
+    }
+}
+
 pub fn describe_entry(entry: &Entry) -> String {
     let at = now();
     let age = |seconds: f64| crate::report::age(seconds.max(0.0) as i64);
@@ -3166,11 +3397,12 @@ pub fn describe_entry(entry: &Entry) -> String {
         .unwrap_or_default();
     match entry.started {
         Some(started) => format!(
-            "{} · {} · {} · running {}{}{}",
+            "{} · {} · {} · running {}{}{}{}",
             entry.label,
             priority_name(entry.priority),
             place,
             age(at - entry.began.unwrap_or(started)),
+            uses(entry),
             if entry.note.is_empty() { "" } else { " · " },
             entry.note
         ),
@@ -3231,6 +3463,26 @@ pub fn heavy(command: &str) -> Option<String> {
 /// The command line without here-document bodies: they are a program's
 /// input (a Python script, a file), not commands of this shell.
 fn without_heredocs(command: &str) -> String {
+    without_heredocs_if(command, &|_| true)
+}
+
+/// The command line without the here-documents that become a text or data
+/// file (`cat > notes.md <<'E'`): prose that names a command starts nothing.
+/// Scripts stay, whoever reads them next runs them.
+pub(crate) fn without_written_text(command: &str) -> String {
+    without_heredocs_if(command, &|line| {
+        line.split('>').skip(1).any(|target| {
+            let target = target.split_whitespace().next().unwrap_or("");
+            let name = target.trim_matches(['"', '\'']);
+            [".md", ".txt", ".json", ".jsonl", ".xml", ".csv", ".tsv"]
+                .iter()
+                .any(|end| name.ends_with(end))
+        })
+    })
+}
+
+/// Without the here-documents whose opening line `skip` accepts.
+fn without_heredocs_if(command: &str, skip: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::new();
     let mut terminator: Option<String> = None;
     for line in command.lines() {
@@ -3242,7 +3494,7 @@ fn without_heredocs(command: &str) -> String {
         }
         out.push_str(line);
         out.push('\n');
-        if let Some(at) = line.find("<<") {
+        if let Some(at) = line.find("<<").filter(|_| skip(line)) {
             let rest = line[at + 2..].trim_start_matches('-').trim_start();
             let word: String = rest
                 .trim_start_matches(['\'', '"'])
@@ -3293,12 +3545,155 @@ fn unquote(command: &str) -> String {
 }
 
 fn heavy_with(command: &str, shimmed: &dyn Fn(&str) -> bool) -> Option<String> {
-    if command.contains("citrus lane run")
-        || command.contains("citrus-lane")
-        || command.contains("citrus device")
-    {
-        return None;
+    calls(command).iter().find_map(|call| {
+        let base = call.base();
+        let next = call.arg(1);
+        if base == "xcodebuild"
+            && !next.is_empty()
+            && !LIGHT_XCODEBUILD.contains(&next)
+            && !(call.through_shim && shimmed("xcodebuild"))
+        {
+            return Some("xcodebuild".into());
+        }
+        if base == "xcrun" {
+            let heavy = next == "xcodebuild" || (next == "simctl" && call.arg(2) == "boot");
+            if heavy && !(call.through_shim && shimmed("xcrun")) {
+                return Some(format!("xcrun {next}"));
+            }
+        }
+        if base == "simctl" && next == "boot" {
+            return Some("simctl boot".into());
+        }
+        HEAVY_SCRIPTS.contains(&base).then(|| base.to_owned())
+    })
+}
+
+/// A build that no shim sends to the lane `heavy`: Gradle and Ninja have none
+/// (`./gradlew` is called by its path), and `cargo`, `rustc` or `swift` called
+/// by a full path or with another PATH goes around theirs.
+fn build_outside(command: &str) -> Option<String> {
+    calls(command).iter().find_map(|call| {
+        let base = call.base();
+        let rest: Vec<&str> = call.words.iter().skip(1).map(String::as_str).collect();
+        let gradle = matches!(base, "gradlew" | "gradle");
+        let verb = if gradle {
+            gradle_work(&rest)
+        } else {
+            rest.iter()
+                .find(|word| !word.starts_with(['-', '+']))
+                .copied()
+        }
+        .unwrap_or("");
+        let heavy = match base {
+            "gradlew" | "gradle" => !verb.is_empty(),
+            "ninja" => {
+                let asks = |word: &&str| matches!(*word, "--version" | "-h" | "--help" | "-t");
+                !rest.iter().any(asks)
+            }
+            "cmake" => rest.contains(&"--build"),
+            _ if call.through_shim => false,
+            "cargo" => matches!(
+                verb,
+                "build"
+                    | "b"
+                    | "check"
+                    | "c"
+                    | "clippy"
+                    | "test"
+                    | "t"
+                    | "nextest"
+                    | "run"
+                    | "r"
+                    | "bench"
+                    | "doc"
+                    | "rustc"
+                    | "install"
+            ),
+            "rustc" | "swiftc" => !verb.is_empty() && !rest.contains(&"--print"),
+            "swift" => matches!(verb, "build" | "test" | "run") || verb.ends_with(".swift"),
+            _ => false,
+        };
+        heavy.then(|| format!("{base} {verb}").trim_end().to_owned())
+    })
+}
+
+/// The first task of a Gradle call that does work: not a value of an option,
+/// not a report about the project.
+fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match *word {
+            "-p" | "--project-dir" | "-b" | "--build-file" | "-c" | "--settings-file" | "-g"
+            | "--gradle-user-home" | "-I" | "--init-script" | "-x" | "--exclude-task"
+            | "--console" | "--warning-mode" | "--max-workers" | "--priority" | "--task"
+            | "--group" | "--configuration" | "--dependency" => {
+                // The rest of `-p $(pwd)/app build` is cut off: taken for a build.
+                if let Some(value) = words.next().filter(|value| value.contains('$')) {
+                    return Some(value);
+                }
+            }
+            "-v" | "--version" | "-h" | "-?" | "--help" | "--stop" | "--status" => return None,
+            // A redirection, with its file apart or not.
+            word if word.contains(['<', '>']) => {
+                if word.ends_with(['<', '>']) {
+                    words.next();
+                }
+            }
+            word if word.starts_with('-') => {}
+            word => {
+                let task = word.rsplit(':').next().unwrap_or(word);
+                if !matches!(
+                    task,
+                    "help"
+                        | "tasks"
+                        | "projects"
+                        | "properties"
+                        | "dependencies"
+                        | "dependencyInsight"
+                        | "buildEnvironment"
+                        | "javaToolchains"
+                ) {
+                    return Some(word);
+                }
+            }
+        }
     }
+    None
+}
+
+/// A command in command position of a shell line.
+struct Call {
+    /// The command and its arguments, without assignments and wrappers.
+    words: Vec<String>,
+    /// Found through PATH as the session has it, so a shim sees it.
+    through_shim: bool,
+}
+
+impl Call {
+    fn base(&self) -> &str {
+        let word = self.arg(0);
+        word.rsplit('/').next().unwrap_or(word)
+    }
+
+    fn arg(&self, index: usize) -> &str {
+        self.words.get(index).map_or("", String::as_str)
+    }
+}
+
+/// The commands of a shell line; none when it already goes through Citrus.
+fn calls(command: &str) -> Vec<Call> {
+    if [
+        "citrus lane run",
+        "citrus-lane",
+        "citrus device",
+        "citrus batch",
+    ]
+    .iter()
+    .any(|own| command.contains(own))
+    {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
     let command = unquote(&without_heredocs(command));
     let segments = command.split([';', '|', '&', '(', ')', '`', '\n', '{', '}']);
     for segment in segments {
@@ -3318,6 +3713,14 @@ fn heavy_with(command: &str, shimmed: &dyn Fn(&str) -> bool) -> Option<String> {
                 continue;
             }
             match base {
+                // `command -v ninja` asks where it is.
+                "command"
+                    if words
+                        .get(index + 1)
+                        .is_some_and(|word| matches!(word.as_str(), "-v" | "-V")) =>
+                {
+                    index = words.len();
+                }
                 "env" | "exec" | "time" | "nice" | "nohup" | "caffeinate" | "command" | "sudo" => {
                     index += 1;
                     while words.get(index).is_some_and(|word| word.starts_with('-')) {
@@ -3353,31 +3756,12 @@ fn heavy_with(command: &str, shimmed: &dyn Fn(&str) -> bool) -> Option<String> {
         let Some(word) = words.get(index) else {
             continue;
         };
-        let base = word.rsplit('/').next().unwrap_or(word);
-        let next = words.get(index + 1).map_or("", String::as_str);
-        let through_shim = !word.contains('/') && !path_changed;
-        if base == "xcodebuild"
-            && !next.is_empty()
-            && !LIGHT_XCODEBUILD.contains(&next)
-            && !(through_shim && shimmed("xcodebuild"))
-        {
-            return Some("xcodebuild".into());
-        }
-        if base == "xcrun" {
-            let after = words.get(index + 2).map_or("", String::as_str);
-            let heavy = next == "xcodebuild" || (next == "simctl" && after == "boot");
-            if heavy && !(through_shim && shimmed("xcrun")) {
-                return Some(format!("xcrun {next}"));
-            }
-        }
-        if base == "simctl" && next == "boot" {
-            return Some("simctl boot".into());
-        }
-        if HEAVY_SCRIPTS.contains(&base) {
-            return Some(base.to_owned());
-        }
+        found.push(Call {
+            through_shim: !word.contains('/') && !path_changed,
+            words: words[index..].to_vec(),
+        });
     }
-    None
+    found
 }
 
 fn shell_quote(text: &str) -> String {
@@ -3403,14 +3787,22 @@ pub fn hook(input: &str) -> (i32, String) {
         });
         return (0, output.to_string());
     }
-    let Some(what) = heavy(command) else {
+    let (what, reason) = if let Some(what) = heavy(command) {
+        let reason = format!(
+            "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
+            shell_quote(command)
+        );
+        (what, reason)
+    } else if let Some(what) = build_outside(command) {
+        let reason = format!(
+            "{what} is a build: it runs only in the Citrus lane heavy, which counts its memory and cores. Run instead:\n  citrus lane run heavy -- sh -c {}\n(who runs and waits: citrus lane status)",
+            shell_quote(command)
+        );
+        (what, reason)
+    } else {
         return (0, String::new());
     };
     record_violation(&what, command);
-    let reason = format!(
-        "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
-        shell_quote(command)
-    );
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -3644,6 +4036,19 @@ fn heavy_process(command: &str, cpu: f64) -> Option<&'static str> {
             Some("bazel")
         }
         name if name.starts_with("bazel(") && cpu >= 25.0 => Some("bazel"),
+        // The client lives as long as its build; the daemon outlives it.
+        "java"
+            if [
+                "org.gradle.wrapper.GradleWrapperMain",
+                "org.gradle.launcher.GradleMain",
+                "gradle-wrapper.jar",
+            ]
+            .iter()
+            .any(|main| command.contains(main)) =>
+        {
+            Some("gradle")
+        }
+        "ninja" => Some("ninja"),
         _ => None,
     }
 }
@@ -3847,7 +4252,13 @@ if [ "$1" = simctl ]; then
   case ",$CITRUS_LANE," in *,mac-sim,*) exec /usr/bin/xcrun "$@" ;; esac
   # A device leased by `citrus device hold` is driven directly: its lease holds the lane.
   case "$2" in install|uninstall|launch|terminate|io|spawn|openurl|addmedia|privacy|status_bar|ui|push|location|keychain|get_app_container|listapps|pbcopy|pbpaste|sendpostnotification)
-    if CITRUS_NO_PIN=1 "$HOME/.local/lib/citrus/lane/citrus" device leased "$3" >/dev/null 2>&1; then exec /usr/bin/xcrun "$@"; fi ;;
+    # The device may follow options: `simctl launch --console-pty <udid> <app>`.
+    for arg do
+      case "$arg" in booted|????????-????-????-????-????????????)
+        if CITRUS_NO_PIN=1 "$HOME/.local/lib/citrus/lane/citrus" device leased "$arg" >/dev/null 2>&1; then exec /usr/bin/xcrun "$@"; fi
+        break ;;
+      esac
+    done ;;
   esac
   case "$2" in
     boot|install|launch|io|spawn)
@@ -4341,6 +4752,8 @@ mod tests {
             release: String::new(),
             short: false,
             short_place: false,
+            memory_mib: None,
+            cores: None,
         }
     }
 
@@ -4380,6 +4793,61 @@ mod tests {
         assert!(!yields_mac_lease(&xcode[0], &sim, at, None));
         xcode[0].note = "waiting for delivery".into();
         assert!(!yields_mac_lease(&sim[1], &xcode, at, None));
+    }
+
+    #[test]
+    fn a_booked_waiter_is_no_head_of_its_lane() {
+        // Both lanes are booked; an owner's build outside the booking waits in
+        // mac-xcode. The booking's own check in mac-sim must not yield to it.
+        let own = entry("calls", 0, 1000.0, false);
+        let ready = entry("release", RELEASE, 1500.0, false);
+        for note in [crate::booking::NOTE, crate::quiet::NOTE] {
+            let outsider = Entry {
+                note: format!("{note} until 23:50: calls"),
+                ..entry("outsider", OWNER_BUILD, 0.0, false)
+            };
+            assert!(!yields_mac_lease(&own, [&outsider], 2000.0, None));
+            // It does not hide the one behind it that is ready.
+            assert!(yields_mac_lease(&own, [&outsider, &ready], 2000.0, None));
+        }
+    }
+
+    #[test]
+    fn a_device_behind_a_build_keeps_its_turn_for_the_mac() {
+        // 24.12: with the wait of a device for every command of mac-sim, one
+        // Xcode build after another passed a simulator that waited longer.
+        let at = 100.0 + MAC_TURN_WAIT + 1.0;
+        let next_build = entry("next", 0, 0.0, false);
+        let sim = |release, build, load| Entry {
+            note: crate::sched::device_wait(release, build, load).unwrap(),
+            ..entry("shots", 0, 100.0, false)
+        };
+        let behind_build = sim(None, Some("app in mac-xcode"), None);
+        assert!(yields_mac_lease(
+            &next_build,
+            [&behind_build],
+            at,
+            Some(true)
+        ));
+        for elsewhere in [
+            sim(Some("garvis"), Some("app in mac-xcode"), None),
+            sim(None, None, Some(84.0)),
+        ] {
+            assert!(!yields_mac_lease(&next_build, &[elsewhere], at, Some(true)));
+        }
+        // The note of a process started before the reason named the kind of
+        // build: a Cargo command holds no lock, the lock would stand idle.
+        let old = Entry {
+            note: format!("{}cargo test in heavy", crate::sched::DEVICE_WAIT),
+            ..entry("shots", OWNER_BUILD, 100.0, false)
+        };
+        assert!(!yields_mac_lease(&next_build, [&old], at, Some(true)));
+        // The kernel's shadow reads the note the same way.
+        let peers = [("mac-xcode", next_build), ("mac-sim", behind_build)];
+        assert_eq!(
+            kernel_pair_turn("next", &peers, Some("mac-xcode"), at).as_deref(),
+            Some("shots")
+        );
     }
 
     #[test]
@@ -4464,6 +4932,19 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_contested_when_both_lanes_wait() {
+        let here = |id: &str, started: bool| Entry {
+            host: host(),
+            ..entry(id, 0, 1.0, started)
+        };
+        let sim = ("mac-sim", here("sim", false));
+        assert!(!contested(std::slice::from_ref(&sim)));
+        assert!(!contested(&[sim.clone(), ("heavy", here("h", false))]));
+        assert!(!contested(&[sim.clone(), ("mac-xcode", here("x", true))]));
+        assert!(contested(&[sim, ("mac-xcode", here("x", false))]));
+    }
+
+    #[test]
     fn the_kernels_own_rule_for_an_old_heavy_command_is_a_known_difference() {
         let known = |waited: f64, priority| {
             let peers = [
@@ -4518,6 +4999,7 @@ mod tests {
             short_place: false,
             memory_mib: None,
             cpu_seconds: None,
+            device_held: Default::default(),
         };
         let mut history = vec![run("types", "passed", 20.0), run("types", "passed", 5.0)];
         assert!(!known_short(&history, "heavy", "types"), "two are too few");
@@ -4577,6 +5059,32 @@ mod tests {
         };
         assert!(short_place_closed(&[perf(true)]));
         assert!(!short_place_closed(&[perf(false)]));
+    }
+
+    #[test]
+    fn a_device_waits_for_xcode_and_not_for_other_heavy_builds() {
+        let of = |class: &str| Entry {
+            class: class.into(),
+            ..entry("build", 0, 1.0, true)
+        };
+        assert!(xcode_build("mac-xcode", &of("")));
+        assert!(xcode_build("heavy", &of("swift")));
+        for class in ["heavy", "cargo", "docker", "browser"] {
+            assert!(!xcode_build("heavy", &of(class)), "{class}");
+        }
+        let why = |release, build, load| crate::sched::device_wait(release, build, load).unwrap();
+        for (note, held) in [
+            (why(Some("garvis"), None, None), "release"),
+            (why(None, Some("app in heavy"), None), "xcode"),
+            (why(None, None, Some(84.0)), "load"),
+        ] {
+            assert_eq!(device_hold(&note, None), Some(held));
+        }
+        let short = "not enough free memory for this class";
+        assert_eq!(device_hold(short, Some(short)), Some("memory"));
+        let first_look = "sampling paging activity";
+        assert_eq!(device_hold(first_look, Some(first_look)), None);
+        assert_eq!(device_hold("Mac build or simulator active", None), None);
     }
 
     #[test]
@@ -4898,6 +5406,165 @@ mod tests {
             heavy_with("PATH=/usr/bin:/bin xcodebuild build", &all).as_deref(),
             Some("xcodebuild")
         );
+    }
+
+    #[test]
+    fn a_build_around_the_shims_is_found() {
+        let found = |command: &str| build_outside(command);
+        for (command, what) in [
+            ("./gradlew assembleDebug", "gradlew assembleDebug"),
+            (
+                "cd app && ./gradlew --offline :app:test",
+                "gradlew :app:test",
+            ),
+            ("gradle build", "gradle build"),
+            (
+                "./gradlew -p android assembleRelease",
+                "gradlew assembleRelease",
+            ),
+            ("./gradlew tasks assembleDebug", "gradlew assembleDebug"),
+            ("command ninja -C out", "ninja out"),
+            (
+                "./gradlew > build.log assembleDebug",
+                "gradlew assembleDebug",
+            ),
+            ("./gradlew -p $(pwd)/android assembleRelease", "gradlew $"),
+            ("~/.cargo/bin/cargo +1.98 test -p x", "cargo test"),
+            (
+                "PATH=/usr/bin:$HOME/.cargo/bin cargo clippy",
+                "cargo clippy",
+            ),
+            ("/usr/bin/swift build", "swift build"),
+            ("bash -c './gradlew bundleRelease'", "gradlew bundleRelease"),
+            ("ninja -C out", "ninja out"),
+            ("cmake --build out", "cmake out"),
+        ] {
+            assert_eq!(found(command).as_deref(), Some(what), "{command}");
+        }
+        for command in [
+            // The shim takes the lane.
+            "cargo test -p x",
+            "swift build",
+            "./gradlew --version",
+            "./gradlew --stop",
+            "./gradlew tasks",
+            "./gradlew -p android tasks",
+            "./gradlew -q :app:dependencies --configuration releaseRuntimeClasspath",
+            "./gradlew tasks --group build > tasks.txt 2>&1 | head",
+            "command -v ninja",
+            "command -v gradle ninja",
+            "~/.cargo/bin/cargo fmt --all --check",
+            "ninja --version",
+            "cmake -S . -B out",
+            "citrus lane run heavy -- ./gradlew assembleDebug",
+            "bin/citrus batch run android-apk",
+            "grep -rn gradlew scripts",
+            "git commit -m './gradlew build'",
+            "cat > run.sh <<'E'\n./gradlew build\nE",
+        ] {
+            assert_eq!(found(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_gradle_client_outside_the_lanes_is_named() {
+        let wrapper = "/usr/bin/java -Xmx64m -classpath /p/gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain assembleDebug";
+        assert_eq!(heavy_process(wrapper, 0.0), Some("gradle"));
+        let daemon = "/usr/bin/java org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.2";
+        assert_eq!(heavy_process(daemon, 90.0), None);
+        assert_eq!(heavy_process("/usr/bin/java -jar server.jar", 90.0), None);
+    }
+
+    #[test]
+    fn text_written_to_a_file_is_not_a_command() {
+        let kept = |command: &str| without_written_text(command).contains("simctl boot");
+        assert!(!kept("cat > notes.md <<'E'\nxcrun simctl boot X\nE\nls"));
+        assert!(!kept("cat <<E > \"a.json\"\nsimctl boot X\nE"));
+        // A script is run later, and a shell runs it now.
+        assert!(kept("cat > run.sh <<'E'\nxcrun simctl boot X\nE"));
+        assert!(kept("bash <<'E'\nxcrun simctl boot X\nE"));
+        assert!(kept("cat > notes.md <<'E'\ntext\nE\nxcrun simctl boot X"));
+    }
+
+    #[test]
+    fn a_holder_without_its_process_frees_the_lane_in_seconds() {
+        isolate();
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60"]);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().unwrap();
+        let mut queue = Queue {
+            lane: "x".into(),
+            ttl: 0,
+            path: dir.path().join("x.json"),
+            _lock: File::create(dir.path().join("x.lock")).unwrap(),
+            entries: vec![entry("orphan", 0, 1.0, true)],
+        };
+        queue.entries[0].pid = 999_999;
+        queue.entries[0].child = i64::from(child.id());
+        // It beat a moment ago: maybe it is only being replaced.
+        queue.entries[0].beat = now();
+        queue.prune();
+        assert_eq!(queue.entries.len(), 1);
+        assert!(child.try_wait().unwrap().is_none());
+        queue.entries[0].beat = now() - ORPHAN - 1.0;
+        queue.prune();
+        assert!(queue.entries.is_empty());
+        // Its command ended with it.
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_running_entry_shows_what_it_uses() {
+        let mut entry = entry("build", 0, now(), true);
+        assert!(!describe_entry(&entry).contains("GiB"));
+        entry.memory_mib = Some(3277);
+        entry.cores = Some(4.06);
+        assert!(describe_entry(&entry).contains(" · 3.2 GiB, 4.1 cores"));
+        // One process went on, one ended, one started.
+        let before = BTreeMap::from([(1, 10.0), (2, 50.0)]);
+        let after = BTreeMap::from([(1, 15.0), (3, 5.0)]);
+        assert_eq!(cores_between(&before, &after, 5.0), 2.0);
+    }
+
+    /// Releases and launchd jobs run `citrus lane run` in a session of its own,
+    /// with no terminal and no parent left: only its own process counts.
+    #[test]
+    fn a_detached_holder_keeps_its_lane() {
+        isolate();
+        let dir = tempfile::tempdir().unwrap();
+        // The shell that started it ends at once; the holder goes on without it.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]);
+        // SAFETY: setsid is async-signal-safe and touches no parent state.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let pid: i64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        let mut queue = Queue {
+            lane: "x".into(),
+            ttl: 0,
+            path: dir.path().join("x.json"),
+            _lock: File::create(dir.path().join("x.lock")).unwrap(),
+            entries: vec![entry("detached", 0, 1.0, true)],
+        };
+        queue.entries[0].pid = pid;
+        queue.entries[0].child = pid;
+        // Late beats of a busy Mac are no reason either.
+        queue.entries[0].beat = now() - ORPHAN * 3.0;
+        queue.prune();
+        let kept = queue.entries.len() == 1 && alive(pid);
+        // SAFETY: the process this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert!(kept);
     }
 
     #[test]
