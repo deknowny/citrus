@@ -414,6 +414,16 @@ pub fn policies() -> BTreeMap<String, Policy> {
             ttl: crate::browser::MAX_MINUTES * 60,
             ..Policy::default()
         });
+    known
+        .entry(crate::browser::CHROME_LANE.into())
+        .or_insert_with(|| Policy {
+            name: crate::browser::CHROME_LANE.into(),
+            capacity: crate::browser::CHROME_CAPACITY,
+            about: "The signed-in Chrome on the Mac: one tab per lease (citrus browser hold --app chrome)"
+                .into(),
+            ttl: crate::browser::MAX_MINUTES * 60,
+            ..Policy::default()
+        });
     known.insert(
         "heavy".into(),
         Policy {
@@ -2831,8 +2841,9 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         let mut gate = crate::sched::lane_gate(&view);
         // The browser lane is no Mac lane (no lease), but a window is memory:
         // it waits like a build when the Mac is short (owner 20.12, hub 24836).
-        if first && request.lane == crate::browser::LANE && gate == crate::sched::Gate::Go {
-            view.memory_blocked = crate::admission::blocked_for(priority, "browser");
+        if first && crate::browser::is_lane(request.lane) && gate == crate::sched::Gate::Go {
+            let class = crate::admission::class(request.lane, "");
+            view.memory_blocked = crate::admission::blocked_for(priority, class);
             gate = crate::sched::lane_gate(&view);
         }
         // Neither is the lane of emulators, and one takes as much as a build.
@@ -3797,26 +3808,28 @@ fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
 }
 
 /// A command in command position of a shell line.
-struct Call {
+pub(crate) struct Call {
     /// The command and its arguments, without assignments and wrappers.
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
+    /// Under `bash -n`: read, not run.
+    pub(crate) syntax_only: bool,
     /// Found through PATH as the session has it, so a shim sees it.
     through_shim: bool,
 }
 
 impl Call {
-    fn base(&self) -> &str {
+    pub(crate) fn base(&self) -> &str {
         let word = self.arg(0);
         word.rsplit('/').next().unwrap_or(word)
     }
 
-    fn arg(&self, index: usize) -> &str {
+    pub(crate) fn arg(&self, index: usize) -> &str {
         self.words.get(index).map_or("", String::as_str)
     }
 }
 
 /// The commands of a shell line; none when it already goes through Citrus.
-fn calls(command: &str) -> Vec<Call> {
+pub(crate) fn calls(command: &str) -> Vec<Call> {
     if [
         "citrus lane run",
         "citrus-lane",
@@ -3839,6 +3852,7 @@ fn calls(command: &str) -> Vec<Call> {
             .collect();
         let mut index = 0;
         let mut path_changed = false;
+        let mut syntax_only = false;
         // Assignments and wrappers before the command.
         while let Some(word) = words.get(index) {
             let base = word.rsplit('/').next().unwrap_or(word);
@@ -3881,7 +3895,8 @@ fn calls(command: &str) -> Vec<Call> {
                 }
                 "bash" | "sh" | "zsh" => {
                     index += 1;
-                    while words.get(index).is_some_and(|word| word.starts_with('-')) {
+                    while let Some(word) = words.get(index).filter(|word| word.starts_with('-')) {
+                        syntax_only |= word == "-n";
                         index += 1;
                     }
                 }
@@ -3892,6 +3907,7 @@ fn calls(command: &str) -> Vec<Call> {
             continue;
         };
         found.push(Call {
+            syntax_only,
             through_shim: !word.contains('/') && !path_changed,
             words: words[index..].to_vec(),
         });
@@ -3922,7 +3938,15 @@ pub fn hook(input: &str) -> (i32, String) {
         });
         return (0, output.to_string());
     }
-    let (what, reason) = if let Some(what) = heavy(command) {
+    let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
+    let window = crate::browser::unmanaged(command, &cwd);
+    if let Some(what) = window {
+        record_violation(what, command);
+    }
+    let window = window.filter(|_| crate::browser::enforced());
+    let (what, reason) = if let Some(what) = window {
+        (what.to_owned(), crate::browser::refusal(what))
+    } else if let Some(what) = heavy(command) {
         let reason = format!(
             "{what} on the Mac runs only in the Citrus lane mac-xcode (one at a time, queue and release builds first). Run instead:\n  citrus-lane mac-xcode -- {}\n(owner build: citrus-lane mac-xcode --priority owner-build -- …; queue: citrus-lane status)",
             shell_quote(command)
@@ -3937,7 +3961,9 @@ pub fn hook(input: &str) -> (i32, String) {
     } else {
         return (0, String::new());
     };
-    record_violation(&what, command);
+    if window.is_none() {
+        record_violation(&what, command);
+    }
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -4458,6 +4484,7 @@ pub fn install_agent_shims() -> Result<PathBuf> {
         "docker",
         "playwright",
         "next",
+        "osascript",
     ] {
         let temporary = bin.join(format!(".{name}.{}", std::process::id()));
         std::fs::write(&temporary, include_str!("../scripts/agent-shim.sh"))?;
@@ -4493,7 +4520,7 @@ pub fn install(bin: &Path) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::process::CommandExt as _;
 
@@ -4867,7 +4894,7 @@ mod tests {
     }
 
     /// Every test's lane files in one temporary directory, never the user's.
-    fn isolate() -> &'static Path {
+    pub(crate) fn isolate() -> &'static Path {
         static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
         // SAFETY: every test sets the same value before reading it.
