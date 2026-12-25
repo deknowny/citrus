@@ -3808,26 +3808,26 @@ fn gradle_work<'a>(words: &[&'a str]) -> Option<&'a str> {
 }
 
 /// A command in command position of a shell line.
-struct Call {
+pub(crate) struct Call {
     /// The command and its arguments, without assignments and wrappers.
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
     /// Found through PATH as the session has it, so a shim sees it.
     through_shim: bool,
 }
 
 impl Call {
-    fn base(&self) -> &str {
+    pub(crate) fn base(&self) -> &str {
         let word = self.arg(0);
         word.rsplit('/').next().unwrap_or(word)
     }
 
-    fn arg(&self, index: usize) -> &str {
+    pub(crate) fn arg(&self, index: usize) -> &str {
         self.words.get(index).map_or("", String::as_str)
     }
 }
 
 /// The commands of a shell line; none when it already goes through Citrus.
-fn calls(command: &str) -> Vec<Call> {
+pub(crate) fn calls(command: &str) -> Vec<Call> {
     if [
         "citrus lane run",
         "citrus-lane",

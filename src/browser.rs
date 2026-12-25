@@ -14,8 +14,10 @@
 //! What a sweep may close: windows Citrus opened itself (a lease or a line of
 //! `browser/journal.jsonl` from the same launch of the browser), and headless
 //! Chromes whose agent session is gone. Any other window is only counted and
-//! shown. A page with an unsaved form is never closed on its own: the lease
-//! stays, marked, until the form is sent or cancelled.
+//! shown. A page that objects to closing (an unsaved form that asks "leave?")
+//! is never closed on its own, nor is a window that got another tab, maybe
+//! the owner's: the lease stays, marked, until somebody releases it. A form
+//! whose page does not ask cannot be told from a finished one.
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -176,9 +178,16 @@ pub struct Ended {
     pub url: String,
 }
 
+fn extend_path(window: &Id) -> PathBuf {
+    root().join(format!("{window}.extend"))
+}
+
+/// Only "no such process" is dead: one that may not be signalled lives.
 fn alive(pid: i64) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
-    pid > 1 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+    pid > 1
+        && (unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
 }
 
 fn parent_and_name(pid: i64) -> Option<(i64, String)> {
@@ -249,26 +258,34 @@ enum Page {
     Gone,
     Clean,
     Unsaved,
+    /// Clean, but with more tabs than the lease opened or a large frame of
+    /// another site that cannot be asked: only a release closes it.
+    Shared,
     /// The browser did not answer: nothing is closed on a guess.
     Unknown,
 }
 
 /// The browser behind a lease; tests put a fake one here.
 trait Surface {
-    /// The running launch (none: the browser is not running).
-    fn launch(&self) -> Option<String>;
+    /// The running launch (none: the browser is not running; an error: it did
+    /// not say, which is no proof that it is gone).
+    fn launch(&self) -> Result<Option<String>>;
     fn open(&self, url: &str) -> Result<Id>;
     fn page(&self, id: &Id) -> Page;
-    fn close(&self, id: &Id, discard: bool);
+    /// Take away the objection of the page to closing.
+    fn discard(&self, id: &Id);
+    fn close(&self, id: &Id);
     fn windows(&self) -> Result<Vec<Open>>;
 }
 
-/// Asks the page the question the browser asks before it leaves: true when the
-/// page would object. Its own handlers run as they do for a real close.
-const UNSAVED_JS: &str = "(function(){var e=document.createEvent('BeforeUnloadEvent');e.initEvent('beforeunload',false,true);window.dispatchEvent(e);return (e.defaultPrevented||!!e.returnValue&&e.returnValue!==true)?'unsaved':'clean'})()";
-/// Takes the page's objection away, so that closing it opens no dialog (a
-/// dialog in Safari hangs every window, 22.12).
-const DISCARD_JS: &str = "(function(){window.onbeforeunload=null;window.addEventListener('beforeunload',function(e){e.stopImmediatePropagation()},true);return 'free'})()";
+/// Asks the page and its frames the question the browser asks before it leaves:
+/// `unsaved` when one of them would object, `frame` when a large frame of
+/// another site cannot be asked. Its own handlers run as for a real close.
+const UNSAVED_JS: &str = "(function(){var far=false;function ask(w){var e=w.document.createEvent('BeforeUnloadEvent');e.initEvent('beforeunload',false,true);w.dispatchEvent(e);if(e.defaultPrevented||!!e.returnValue&&e.returnValue!==true)return true;var f=w.document.querySelectorAll('iframe,frame');for(var i=0;i<f.length;i++){var d=null;try{d=f[i].contentWindow&&f[i].contentWindow.document}catch(x){}if(d){if(ask(f[i].contentWindow))return true}else{var r=f[i].getBoundingClientRect();if(r.width>=200&&r.height>=200)far=true}}return false}return ask(window)?'unsaved':far?'frame':'clean'})()";
+/// Takes the objections away, so that closing opens no dialog (a dialog in
+/// Safari hangs every window, 22.12). A handler that still runs first is found
+/// by asking again.
+const DISCARD_JS: &str = "(function(){function free(w){w.onbeforeunload=null;w.addEventListener('beforeunload',function(e){e.stopImmediatePropagation()},true);var f=w.document.querySelectorAll('iframe,frame');for(var i=0;i<f.length;i++){try{if(f[i].contentWindow.document)free(f[i].contentWindow)}catch(x){}}}free(window);return 'free'})()";
 
 /// A page that has nothing to lose whatever it answers.
 fn blank(url: &str) -> bool {
@@ -277,9 +294,9 @@ fn blank(url: &str) -> bool {
 
 /// Close and look: a close that did nothing left a window open for two days
 /// while the journal called it closed (window 3945, 23.12).
-fn close_window(surface: &dyn Surface, id: &Id, discard: bool) -> bool {
+fn close_window(surface: &dyn Surface, id: &Id) -> bool {
     for _ in 0..3 {
-        surface.close(id, discard);
+        surface.close(id);
         for _ in 0..6 {
             if surface.page(id) == Page::Gone {
                 return true;
@@ -295,7 +312,7 @@ struct Safari;
 impl Safari {
     fn script(&self, lines: &[&str]) -> Result<String> {
         // `tell application "Safari"` would start it.
-        if self.launch().is_none() {
+        if self.launch()?.is_none() {
             bail!("Safari is not running");
         }
         // Inside the tell block `tab` is Safari's class, not the character.
@@ -338,64 +355,86 @@ impl Safari {
 /// said nothing leaves the window alone unless it is a blank page.
 fn window_page(answers: &str) -> Page {
     let mut page = Page::Clean;
+    let mut tabs = 0;
     for line in answers.lines().filter(|line| !line.is_empty()) {
+        tabs += 1;
         let (url, answer) = line.rsplit_once('\t').unwrap_or((line, "?"));
         let url = if url == "missing value" { "" } else { url };
         match answer.trim() {
             "unsaved" => return Page::Unsaved,
             "clean" => {}
+            "frame" if page == Page::Clean => page = Page::Shared,
+            "frame" => {}
             _ if blank(url) => {}
             _ => page = Page::Unknown,
         }
     }
-    page
+    match (tabs, page) {
+        // A closed window may stay in Safari's list, without tabs.
+        (0, _) => Page::Gone,
+        (2.., Page::Clean) => Page::Shared,
+        (_, page) => page,
+    }
 }
 
 impl Surface for Safari {
-    fn launch(&self) -> Option<String> {
+    fn launch(&self) -> Result<Option<String>> {
         let output = Command::new("/bin/ps")
             .args(["-Axo", "pid=,lstart=,comm="])
             .env("LC_ALL", "C")
+            // The start is printed in the caller's zone, and sessions differ.
+            .env("TZ", "UTC")
             .output()
-            .ok()?;
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .find_map(|line| {
-                line.trim()
-                    .strip_suffix("/Safari.app/Contents/MacOS/Safari")
-                    .and_then(|line| line.rsplit_once(" /").or(Some((line, ""))))
-                    .map(|(start, _)| start.split_whitespace().collect::<Vec<_>>().join(" "))
-            })
+            .context("run ps")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || text.trim().is_empty() {
+            bail!("ps did not answer");
+        }
+        Ok(safari_launch(&text))
     }
 
-    /// The one window id that was not there before. `id of front window` is not
-    /// it: Safari reports a hidden window of the owner's as front (20.12 smoke
-    /// test closed the owner's Threads tab).
+    /// The window that shows this open's own mark, then sent to the page.
+    /// Neither `id of front window` (Safari reports a hidden window of the
+    /// owner's as front: the 20.12 smoke test closed the owner's Threads tab)
+    /// nor "the one window more" (another session or the owner opens one at the
+    /// same moment) is surely ours.
     fn open(&self, url: &str) -> Result<Id> {
-        let make = format!("make new document with properties {{URL:\"{url}\"}}");
-        let ids = osascript(&[
-            "tell application \"Safari\"",
-            "set oldIds to id of every window",
-            &make,
-            "delay 0.5",
-            "set newIds to id of every window",
-            "end tell",
-            "set found to {}",
-            "repeat with i from 1 to count of newIds",
-            "set x to item i of newIds",
-            "if oldIds does not contain x then set end of found to x",
-            "end repeat",
-            "return found",
-        ])?;
-        new_window(&ids).map(Id::Window)
+        let mark = format!(
+            "about:blank#citrus-{}-{:.0}",
+            std::process::id(),
+            crate::lanes::now() * 1000.0
+        );
+        osascript(&[&format!(
+            "tell application \"Safari\" to make new document with properties {{URL:\"{mark}\"}}"
+        )])?;
+        let end = Instant::now() + Duration::from_secs(15);
+        let id = loop {
+            if let Some(open) = self.windows()?.into_iter().find(|open| open.url == mark) {
+                break open.id;
+            }
+            if Instant::now() >= end {
+                bail!("the new Safari window did not appear: not holding any");
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        if url != "about:blank" {
+            let go = format!("set URL of current tab of window id {id} to \"{url}\"");
+            if let Err(error) = self.script(&[&go]) {
+                self.close(&id);
+                return Err(error);
+            }
+        }
+        Ok(id)
     }
 
     fn page(&self, id: &Id) -> Page {
         let Id::Window(id) = id else {
             return Page::Unknown;
         };
-        if self.launch().is_none() {
-            return Page::Gone;
+        match self.launch() {
+            Ok(Some(_)) => {}
+            Ok(None) => return Page::Gone,
+            Err(_) => return Page::Unknown,
         }
         let there = self.script(&[&format!(
             "return (count of (every window whose id is {id}))"
@@ -411,13 +450,16 @@ impl Surface for Safari {
         }
     }
 
-    fn close(&self, id: &Id, discard: bool) {
+    fn discard(&self, id: &Id) {
+        if let Id::Window(id) = id {
+            let _ = self.ask(*id, DISCARD_JS);
+        }
+    }
+
+    fn close(&self, id: &Id) {
         let Id::Window(id) = id else {
             return;
         };
-        if discard {
-            let _ = self.ask(*id, DISCARD_JS);
-        }
         let _ = self.script(&[&format!("close (every window whose id is {id})")]);
     }
 
@@ -440,6 +482,17 @@ impl Surface for Safari {
         ])?;
         Ok(safari_windows(&text))
     }
+}
+
+/// Pid and start of the Safari in `ps -Axo pid=,lstart=,comm=`.
+fn safari_launch(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (start, _) = line
+            .trim()
+            .strip_suffix("/Safari.app/Contents/MacOS/Safari")?
+            .split_once(" /")?;
+        Some(start.split_whitespace().collect::<Vec<_>>().join(" "))
+    })
 }
 
 /// One row per window: its first tab with a page speaks for it.
@@ -477,6 +530,15 @@ impl Chrome {
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         Ok(stream)
+    }
+
+    /// Nothing listens on the port: Chrome is not running. A timeout is no proof.
+    fn refused(&self) -> bool {
+        self.connect().is_err_and(|error| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
     }
 
     fn http(&self, method: &str, path: &str) -> Result<String> {
@@ -634,15 +696,16 @@ fn frame(data: &[u8]) -> Option<(Vec<u8>, usize)> {
 }
 
 impl Surface for Chrome {
-    fn launch(&self) -> Option<String> {
-        let version: serde_json::Value =
-            serde_json::from_str(&self.http("GET", "/json/version").ok()?).ok()?;
+    fn launch(&self) -> Result<Option<String>> {
+        if self.refused() {
+            return Ok(None);
+        }
+        let version: serde_json::Value = serde_json::from_str(&self.http("GET", "/json/version")?)?;
         // …/devtools/browser/<uuid>: a new one with every launch.
-        version["webSocketDebuggerUrl"]
-            .as_str()?
-            .rsplit('/')
-            .next()
-            .map(str::to_owned)
+        let address = version["webSocketDebuggerUrl"]
+            .as_str()
+            .context("Chrome did not name its launch")?;
+        Ok(address.rsplit('/').next().map(str::to_owned))
     }
 
     fn open(&self, url: &str) -> Result<Id> {
@@ -667,8 +730,7 @@ impl Surface for Chrome {
         };
         let pages = match self.pages() {
             Ok(pages) => pages,
-            // Not running is told from not answering by the port.
-            Err(_) if self.connect().is_err() => return Page::Gone,
+            Err(_) if self.refused() => return Page::Gone,
             Err(_) => return Page::Unknown,
         };
         let Some(page) = pages.iter().find(|page| page["id"] == id.as_str()) else {
@@ -679,18 +741,22 @@ impl Surface for Chrome {
         }
         match self.evaluate(id, UNSAVED_JS).as_deref() {
             Ok("clean") => Page::Clean,
+            Ok("frame") => Page::Shared,
             Ok(_) => Page::Unsaved,
             Err(_) => Page::Unknown,
         }
     }
 
-    fn close(&self, id: &Id, discard: bool) {
+    fn discard(&self, id: &Id) {
+        if let Id::Tab(id) = id {
+            let _ = self.evaluate(id, DISCARD_JS);
+        }
+    }
+
+    fn close(&self, id: &Id) {
         let Id::Tab(id) = id else {
             return;
         };
-        if discard {
-            let _ = self.evaluate(id, DISCARD_JS);
-        }
         let _ = self.http("GET", &format!("/json/close/{id}"));
     }
 
@@ -712,18 +778,6 @@ fn surface(app: App) -> Box<dyn Surface> {
     match app {
         App::Safari => Box::new(Safari),
         App::Chrome => Box::new(Chrome { port: CHROME_PORT }),
-    }
-}
-
-/// The id osascript printed for the windows that appeared: exactly one.
-fn new_window(ids: &str) -> Result<i64> {
-    let found: Vec<i64> = ids
-        .split(',')
-        .filter_map(|id| id.trim().parse().ok())
-        .collect();
-    match found.as_slice() {
-        [id] => Ok(*id),
-        _ => bail!("expected one new Safari window, found {ids:?}: not holding any"),
     }
 }
 
@@ -766,7 +820,8 @@ pub fn leases() -> Vec<Lease> {
     out
 }
 
-/// Written whole: the holder and `extend` both read the file at any moment.
+/// Written whole: others read the file at any moment. Only the holder writes it
+/// while it lives (`extend` and `release` leave it a request), a sweep after.
 fn save(lease: &Lease) -> Result<()> {
     let path = lease_path(&lease.window);
     let temporary = path.with_extension(format!("tmp{}", std::process::id()));
@@ -778,6 +833,7 @@ fn save(lease: &Lease) -> Result<()> {
 fn forget(window: &Id) {
     let _ = std::fs::remove_file(lease_path(window));
     let _ = std::fs::remove_file(release_path(window));
+    let _ = std::fs::remove_file(extend_path(window));
 }
 
 /// End a lease: close its window unless that would lose a form, and write why
@@ -788,20 +844,29 @@ fn finish(
     reason: &str,
     discard: bool,
 ) -> std::result::Result<(), &'static str> {
-    let launch = surface.launch();
-    let reason = match &launch {
+    let reason = match surface.launch() {
+        // Overloaded is not closed.
+        Err(_) => return Err("the browser does not answer"),
+        Ok(None) => "browser closed",
+        // The number may name a window of the owner's by now.
+        Ok(Some(_)) if lease.launch.is_empty() => "launch unknown",
         // The ids of another launch name other windows now.
-        Some(launch) if !lease.launch.is_empty() && *launch != lease.launch => "browser restarted",
-        // Overloaded is not closed: only a page that is gone ends the lease.
-        None if surface.page(&lease.window) == Page::Gone => "browser closed",
-        None => return Err("the browser does not answer"),
-        Some(_) => {
-            match surface.page(&lease.window) {
-                Page::Unsaved if !discard => return Err("unsaved form"),
+        Ok(Some(launch)) if launch != lease.launch => "browser restarted",
+        Ok(Some(_)) => {
+            if discard {
+                surface.discard(&lease.window);
+            }
+            let close = match surface.page(&lease.window) {
+                Page::Unsaved => return Err("unsaved form"),
                 Page::Unknown if !discard => return Err("the page does not answer"),
-                Page::Gone => {}
-                _ if close_window(surface, &lease.window, discard) => {}
-                _ => return Err("the window did not close"),
+                Page::Shared if !discard && reason != RELEASED => {
+                    return Err("it has another tab or a frame that cannot be asked");
+                }
+                Page::Gone => false,
+                _ => true,
+            };
+            if close && !close_window(surface, &lease.window) {
+                return Err("the window did not close");
             }
             reason
         }
@@ -810,6 +875,9 @@ fn finish(
     forget(&lease.window);
     Ok(())
 }
+
+/// The end somebody asked for, not one that came by itself.
+const RELEASED: &str = "released";
 
 /// The journal of ended leases, oldest first.
 fn ended() -> Vec<Ended> {
@@ -841,7 +909,7 @@ fn sweep_app(app: App, surface: &dyn Surface) -> usize {
             Err(_) => {}
         }
     }
-    let Some(launch) = surface.launch() else {
+    let Ok(Some(launch)) = surface.launch() else {
         return swept;
     };
     let past: Vec<Id> = ended()
@@ -857,7 +925,7 @@ fn sweep_app(app: App, surface: &dyn Surface) -> usize {
         if past.contains(&open.id)
             && !leased.contains(&open.id)
             && surface.page(&open.id) == Page::Clean
-            && close_window(surface, &open.id, false)
+            && close_window(surface, &open.id)
         {
             swept += 1;
         }
@@ -878,7 +946,7 @@ pub fn hold(
     }
     let minutes = minutes.clamp(1, MAX_MINUTES);
     let url = checked_url(url.unwrap_or("about:blank"))?;
-    if app == App::Chrome && surface(app).launch().is_none() {
+    if app == App::Chrome && surface(app).launch()?.is_none() {
         bail!("the signed-in Chrome does not answer on port {CHROME_PORT}");
     }
     sweep();
@@ -923,7 +991,7 @@ fn reason_to_end(
     if signal {
         Some("signal")
     } else if released {
-        Some("released")
+        Some(RELEASED)
     } else if !owner_alive {
         Some("owner gone")
     } else if now >= until {
@@ -954,10 +1022,18 @@ fn hold_window(
     std::fs::create_dir_all(root())?;
     let window = surface.open(url)?;
     let since = crate::lanes::now();
+    // Without its launch the lease could never tell its window again.
+    let launch = match surface.launch() {
+        Ok(Some(launch)) => launch,
+        _ => {
+            surface.close(&window);
+            bail!("the browser did not say which launch it is: not holding any window");
+        }
+    };
     let mut lease = Lease {
         window: window.clone(),
         app,
-        launch: surface.launch().unwrap_or_default(),
+        launch,
         label: label.to_owned(),
         pid: i64::from(std::process::id()),
         owner,
@@ -976,12 +1052,13 @@ fn hold_window(
     let _ = std::io::stdout().flush();
     let mut again = 0.0;
     loop {
-        // `extend` moves the end while this waits.
-        if let Some(now) = std::fs::read(lease_path(&window))
-            .ok()
-            .and_then(|text| serde_json::from_slice::<Lease>(&text).ok())
-        {
-            lease = now;
+        if let Ok(until) = std::fs::read_to_string(extend_path(&window)) {
+            if let Ok(until) = until.parse::<f64>() {
+                lease.until = until.min(since + MAX_MINUTES as f64 * 60.0);
+                save(&lease)?;
+            }
+            // Gone means heard: `extend` waits for it.
+            let _ = std::fs::remove_file(extend_path(&window));
         }
         let asked = std::fs::read_to_string(release_path(&window)).ok();
         let signal = SIGNAL.load(Ordering::SeqCst) != 0;
@@ -1070,7 +1147,7 @@ pub fn release(windows: &[Id], all: bool, discard: bool) -> Result<i32> {
                 }
             }
         } else {
-            finish(&*surface(lease.app), &lease, "released", discard)
+            finish(&*surface(lease.app), &lease, RELEASED, discard)
                 .err()
                 .map(str::to_owned)
         };
@@ -1090,7 +1167,8 @@ pub fn release(windows: &[Id], all: bool, discard: bool) -> Result<i32> {
     Ok(code)
 }
 
-/// `citrus browser extend [WINDOW…] --minutes N`: N minutes from now.
+/// `citrus browser extend [WINDOW…] --minutes N`: N minutes from now, at most
+/// [`MAX_MINUTES`] from the start (the lane ends a longer lease).
 pub fn extend(windows: &[Id], minutes: u64) -> Result<i32> {
     let minutes = minutes.clamp(1, MAX_MINUTES);
     let chosen: Vec<Lease> = chosen(windows, false)
@@ -1101,12 +1179,40 @@ pub fn extend(windows: &[Id], minutes: u64) -> Result<i32> {
         println!("no browser lease to extend");
         return Ok(1);
     }
-    for mut lease in chosen {
-        lease.until = crate::lanes::now() + minutes as f64 * 60.0;
-        save(&lease)?;
-        println!("browser window {} ends in {minutes} min", lease.window);
+    let mut code = 0;
+    for lease in chosen {
+        let window = &lease.window;
+        let asked = crate::lanes::now() + minutes as f64 * 60.0;
+        let temporary = root().join(format!("{window}.extend{}", std::process::id()));
+        std::fs::write(&temporary, asked.to_string())?;
+        std::fs::rename(&temporary, extend_path(window))?;
+        // The holder may be closing the window right now: only its answer counts.
+        let end = Instant::now() + Duration::from_secs(90);
+        while extend_path(window).exists()
+            && lease_path(window).exists()
+            && alive(lease.pid)
+            && Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let heard = !extend_path(window).exists();
+        let now = leases().into_iter().find(|now| now.window == *window);
+        if let Some(now) = now.filter(|_| heard) {
+            let left = ((now.until - crate::lanes::now()) / 60.0).round();
+            println!("browser window {window} ends in {left:.0} min");
+            if left + 1.0 < minutes as f64 {
+                println!(
+                    "that is the most: a lease lasts {} hours, then take a new one",
+                    MAX_MINUTES / 60
+                );
+            }
+        } else {
+            let _ = std::fs::remove_file(extend_path(window));
+            println!("browser window {window} was not extended: its lease is over");
+            code = 1;
+        }
     }
-    Ok(0)
+    Ok(code)
 }
 
 // ---------------------------------------------------------- hidden Chromes
@@ -1116,9 +1222,10 @@ pub fn extend(windows: &[Id], minutes: u64) -> Result<i32> {
 pub struct Hidden {
     pub pid: i64,
     pub start: String,
-    /// The agent session that started it (none: nobody saw).
-    pub owner: Option<i64>,
-    pub owner_alive: bool,
+    /// The agent sessions above it, the nearest first (none: nobody saw).
+    pub owners: Vec<i64>,
+    /// One of them still runs.
+    pub owned: bool,
 }
 
 struct Proc {
@@ -1169,11 +1276,13 @@ fn agent(command: &str) -> bool {
     base == "claude" || base.starts_with("codex")
 }
 
-/// Every headless Chrome with the session above it, or the one an earlier look
-/// saw there (`known`, by pid and start): an orphan's parent is launchd.
+/// Every headless Chrome with the sessions above it, and those an earlier look
+/// saw there (`known`, by pid and start): an orphan's parent is launchd. A
+/// session may start another (`claude -p`): the browser is left alone while any
+/// of them runs.
 fn hidden_in(
     table: &[Proc],
-    known: &[(i64, String, i64)],
+    known: &[(i64, String, Vec<i64>)],
     alive: &dyn Fn(i64) -> bool,
 ) -> Vec<Hidden> {
     table
@@ -1181,28 +1290,30 @@ fn hidden_in(
         .filter(|proc| headless_chrome(&proc.command))
         .map(|proc| {
             let mut above = proc.parent;
-            let mut owner = None;
+            let mut owners = Vec::new();
             for _ in 0..32 {
                 let Some(next) = table.iter().find(|other| other.pid == above) else {
                     break;
                 };
                 if agent(&next.command) {
-                    owner = Some(next.pid);
-                    break;
+                    owners.push(next.pid);
                 }
                 above = next.parent;
             }
-            let owner = owner.or_else(|| {
-                known
-                    .iter()
-                    .find(|(pid, start, _)| *pid == proc.pid && *start == proc.start)
-                    .map(|(_, _, owner)| *owner)
-            });
+            let before = known
+                .iter()
+                .filter(|(pid, start, _)| *pid == proc.pid && *start == proc.start)
+                .flat_map(|(_, _, owners)| owners);
+            for owner in before {
+                if !owners.contains(owner) {
+                    owners.push(*owner);
+                }
+            }
             Hidden {
                 pid: proc.pid,
                 start: proc.start.clone(),
-                owner,
-                owner_alive: owner.is_some_and(alive),
+                owned: owners.iter().any(|owner| alive(*owner)),
+                owners,
             }
         })
         .collect()
@@ -1214,20 +1325,22 @@ fn sweep_hidden() -> (Vec<Hidden>, usize) {
     let Ok(output) = Command::new("/bin/ps")
         .args(["-Axo", "pid=,ppid=,lstart=,command="])
         .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
     else {
         return (Vec::new(), 0);
     };
     let table = processes(&String::from_utf8_lossy(&output.stdout));
     let path = root().join("hidden.json");
-    let known: Vec<(i64, String, i64)> = std::fs::read(&path)
+    let known: Vec<(i64, String, Vec<i64>)> = std::fs::read(&path)
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
         .unwrap_or_default();
     let found = hidden_in(&table, &known, &alive);
-    let seen: Vec<(i64, &str, i64)> = found
+    let seen: Vec<(i64, &str, &[i64])> = found
         .iter()
-        .filter_map(|one| Some((one.pid, one.start.as_str(), one.owner?)))
+        .filter(|one| !one.owners.is_empty())
+        .map(|one| (one.pid, one.start.as_str(), one.owners.as_slice()))
         .collect();
     let _ = std::fs::create_dir_all(root());
     if let Ok(text) = serde_json::to_vec(&seen) {
@@ -1235,7 +1348,7 @@ fn sweep_hidden() -> (Vec<Hidden>, usize) {
     }
     let (gone, left): (Vec<Hidden>, Vec<Hidden>) = found
         .into_iter()
-        .partition(|one| one.owner.is_some() && !one.owner_alive);
+        .partition(|one| !one.owners.is_empty() && !one.owned);
     for one in &gone {
         // SAFETY: a signal to the headless browser of a session that is gone.
         unsafe { libc::kill(one.pid as libc::pid_t, libc::SIGTERM) };
@@ -1257,11 +1370,19 @@ fn place(url: &str) -> String {
 
 /// The open windows of one browser: leased, left by an ended lease, or outside.
 fn windows_of(app: App, surface: &dyn Surface, leases: &[Lease]) -> serde_json::Value {
-    let Some(launch) = surface.launch() else {
-        return serde_json::json!({"running": false, "windows": [], "outside": 0});
-    };
-    let open = match surface.windows() {
-        Ok(open) => open,
+    let (launch, open) = match surface
+        .launch()
+        .and_then(|launch| Ok((launch, surface.windows())))
+    {
+        Ok((None, _)) => {
+            return serde_json::json!({"running": false, "windows": [], "outside": 0});
+        }
+        Ok((Some(launch), Ok(open))) => (launch, open),
+        Ok((_, Err(error))) => {
+            return serde_json::json!({
+                "running": true, "error": error.to_string(), "windows": [], "outside": 0,
+            });
+        }
         Err(error) => {
             return serde_json::json!({
                 "running": true, "error": error.to_string(), "windows": [], "outside": 0,
@@ -1393,53 +1514,36 @@ fn opens(text: &str) -> Option<&'static str> {
 /// A command of an agent that opens a browser window past the lease, itself or
 /// in the script it runs.
 pub fn unmanaged(command: &str, cwd: &std::path::Path) -> Option<&'static str> {
-    let command = crate::lanes::without_written_text(command);
-    if command.contains("citrus browser") {
+    let text = crate::lanes::without_written_text(command);
+    if text.contains("citrus browser hold") {
         return None;
     }
-    let runs = |names: &[&str]| {
-        command.split_whitespace().any(|word| {
-            let base = word.rsplit('/').next().unwrap_or(word);
-            names.contains(&base)
-        })
-    };
-    // `grep "make new document"` reads; these run what they are given.
-    if runs(&["osascript", "python3", "python", "node", "curl"])
-        && let Some(what) = opens(&command)
-    {
-        return Some(what);
-    }
     let mut dir = cwd.to_owned();
-    for segment in command.split([';', '|', '&', '\n']) {
-        let words: Vec<&str> = segment
-            .split_whitespace()
-            .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
-            .collect();
-        let Some(first) = words.first() else { continue };
-        let base = first.rsplit('/').next().unwrap_or(first);
-        if base == "cd"
-            && let Some(to) = words.get(1)
+    // Quoted text (a commit message, a pattern of grep) starts nothing here.
+    for call in crate::lanes::calls(&text) {
+        let base = call.base();
+        // What these get, in quotes or a here-document, is a program.
+        if matches!(base, "osascript" | "python3" | "python" | "node" | "curl")
+            && let Some(what) = opens(&text)
         {
-            dir.push(expand(to));
+            return Some(what);
         }
-        if base == "open" {
-            let rest = &words[1..];
-            let browser = segment.contains("Safari") || segment.contains("Google Chrome");
-            let web = rest
-                .iter()
-                .any(|word| word.starts_with("http://") || word.starts_with("https://"));
-            if browser || web {
-                return Some("a browser window");
-            }
+        if base == "cd" && !call.arg(1).is_empty() {
+            dir.push(expand(call.arg(1)));
         }
-        if matches!(
-            base,
-            "python3" | "python" | "node" | "osascript" | "sh" | "bash" | "zsh"
-        ) && let Some(script) = words[1..].iter().find(|word| {
+        if base == "open" && opens_page(&call.words[1..], &text) {
+            return Some("a browser window");
+        }
+        let checks_only = call.arg(1) == "-m" || text.contains("sh -n ");
+        if checks_only || matches!(base, "grep" | "rg" | "cat" | "git" | "sed" | "ls") {
+            continue;
+        }
+        let script = call.words.iter().take(4).find(|word| {
             [".py", ".js", ".mjs", ".sh", ".scpt", ".applescript"]
                 .iter()
                 .any(|end| word.ends_with(end))
-        }) {
+        });
+        if let Some(script) = script {
             let path = dir.join(expand(script));
             if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 256 * 1024)
                 && let Ok(text) = std::fs::read_to_string(&path)
@@ -1451,6 +1555,21 @@ pub fn unmanaged(command: &str, cwd: &std::path::Path) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Whether `open` with these words shows a page: an address, a local page or
+/// the browser itself (its name is in quotes, so only `text` has it).
+fn opens_page(words: &[String], text: &str) -> bool {
+    let page = words.iter().any(|word| {
+        word.starts_with("http://")
+            || word.starts_with("https://")
+            || word.ends_with(".html")
+            || word.ends_with(".htm")
+    });
+    let app = words
+        .iter()
+        .any(|word| word.starts_with('-') && !word.starts_with("--") && word.ends_with('a'));
+    page || app && (words.iter().any(|word| word == "Safari") || text.contains("Google Chrome"))
 }
 
 fn expand(path: &str) -> PathBuf {
@@ -1477,6 +1596,7 @@ mod tests {
         launch: RefCell<String>,
         pages: RefCell<Vec<(i64, Page)>>,
         stuck: bool,
+        stubborn: bool,
         closed: RefCell<Vec<i64>>,
     }
 
@@ -1498,8 +1618,12 @@ mod tests {
     }
 
     impl Surface for Fake {
-        fn launch(&self) -> Option<String> {
-            Some(self.launch.borrow().clone()).filter(|launch| !launch.is_empty())
+        fn launch(&self) -> Result<Option<String>> {
+            match self.launch.borrow().as_str() {
+                "busy" => bail!("no answer"),
+                "" => Ok(None),
+                launch => Ok(Some(launch.to_owned())),
+            }
         }
         fn open(&self, _url: &str) -> Result<Id> {
             self.pages
@@ -1509,16 +1633,18 @@ mod tests {
                 .context("no window")
         }
         fn page(&self, id: &Id) -> Page {
-            if self.launch().is_none() {
-                return Page::Gone;
-            }
             self.pages
                 .borrow()
                 .iter()
                 .find(|(open, _)| *open == number(id))
                 .map_or(Page::Gone, |(_, page)| *page)
         }
-        fn close(&self, id: &Id, _discard: bool) {
+        fn discard(&self, _id: &Id) {
+            if !self.stubborn {
+                self.pages.borrow_mut()[0].1 = Page::Clean;
+            }
+        }
+        fn close(&self, id: &Id) {
             if !self.stuck {
                 self.pages
                     .borrow_mut()
@@ -1624,7 +1750,7 @@ mod tests {
 
     #[test]
     fn an_unsaved_form_outlives_its_lease() {
-        for page in [Page::Unsaved, Page::Unknown] {
+        for page in [Page::Unsaved, Page::Unknown, Page::Shared] {
             let _alone = alone();
             let browser = Fake::with(&[(8, page)]);
             save(&lease(8, dead())).unwrap();
@@ -1638,14 +1764,90 @@ mod tests {
             assert!(leases().is_empty());
         }
         let _alone = alone();
-        let browser = Fake::with(&[(8, Page::Unsaved)]);
+        let mut browser = Fake::with(&[(8, Page::Unsaved)]);
+        browser.stubborn = true;
         let held = lease(8, me());
         save(&held).unwrap();
         assert_eq!(
             finish(&browser, &held, "released", false),
             Err("unsaved form")
         );
-        assert_eq!(finish(&browser, &held, "released", true), Ok(()));
+        assert_eq!(
+            finish(&browser, &held, RELEASED, true),
+            Err("unsaved form"),
+            "a page that still objects after a discard would open a dialog"
+        );
+        browser.stubborn = false;
+        assert_eq!(finish(&browser, &held, RELEASED, true), Ok(()));
+    }
+
+    #[test]
+    fn a_window_with_a_tab_of_somebody_else_closes_only_on_release() {
+        let _alone = alone();
+        let browser = Fake::with(&[(8, Page::Shared)]);
+        let held = lease(8, me());
+        for reason in ["time", "owner gone", "signal", "holder died"] {
+            assert!(finish(&browser, &held, reason, false).is_err(), "{reason}");
+        }
+        assert_eq!(finish(&browser, &held, RELEASED, false), Ok(()));
+        assert_eq!(*browser.closed.borrow(), [8]);
+    }
+
+    #[test]
+    fn a_browser_that_does_not_answer_ends_no_lease() {
+        let _alone = alone();
+        let browser = Fake::with(&[(8, Page::Clean)]);
+        save(&lease(8, dead())).unwrap();
+        *browser.launch.borrow_mut() = "busy".into();
+        assert_eq!(sweep_app(App::Safari, &browser), 0);
+        assert_eq!(leases().len(), 1);
+        assert!(hold_window(&browser, App::Safari, 1, me(), "about:blank", "t").is_err());
+        *browser.launch.borrow_mut() = String::new();
+        assert_eq!(sweep_app(App::Safari, &browser), 1);
+        assert_eq!(reasons(), ["browser closed"]);
+    }
+
+    #[test]
+    fn a_lease_without_a_launch_closes_nothing() {
+        let _alone = alone();
+        let browser = Fake::with(&[(8, Page::Clean)]);
+        let old = Lease {
+            launch: String::new(),
+            ..lease(8, dead())
+        };
+        save(&old).unwrap();
+        assert_eq!(sweep_app(App::Safari, &browser), 1);
+        assert!(browser.closed.borrow().is_empty());
+        assert_eq!(reasons(), ["launch unknown"]);
+    }
+
+    #[test]
+    fn an_extension_is_heard_by_the_holder_and_never_revives_a_lease() {
+        let _alone = alone();
+        let browser = Fake::with(&[(8, Page::Unsaved)]);
+        let id = Id::Window(8);
+        // At its end already; the form keeps the window, the request moves the end.
+        std::thread::scope(|scope| {
+            let asks = scope.spawn(|| {
+                while leases().first().is_none_or(|lease| lease.kept.is_none()) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(extend(&[Id::Window(8)], 5).unwrap(), 0);
+                let held = leases().remove(0);
+                SIGNAL.store(libc::SIGTERM, Ordering::SeqCst);
+                held
+            });
+            assert_eq!(
+                hold_window(&browser, App::Safari, 0, me(), "about:blank", "t").unwrap(),
+                1
+            );
+            let held = asks.join().unwrap();
+            assert!(held.until > held.since + 240.0);
+        });
+        SIGNAL.store(0, Ordering::SeqCst);
+        forget(&id);
+        assert_eq!(extend(&[id], 5).unwrap(), 1);
+        assert!(leases().is_empty());
     }
 
     #[test]
@@ -1704,7 +1906,7 @@ mod tests {
     fn one_tab_that_objects_keeps_the_whole_window() {
         assert_eq!(
             window_page("https://a\tclean\nhttps://b\tclean\n"),
-            Page::Clean
+            Page::Shared
         );
         assert_eq!(
             window_page("https://a\t?\nhttps://b\tunsaved\n"),
@@ -1716,8 +1918,11 @@ mod tests {
         );
         assert_eq!(
             window_page("favorites://\t?\nmissing value\t?\n"),
-            Page::Clean
+            Page::Shared
         );
+        assert_eq!(window_page("favorites://\t?\n"), Page::Clean);
+        assert_eq!(window_page("https://a\tframe\n"), Page::Shared);
+        assert_eq!(window_page(""), Page::Gone, "closed, but still in the list");
     }
 
     #[test]
@@ -1807,11 +2012,11 @@ mod tests {
     #[test]
     fn a_chrome_tab_is_opened_asked_and_closed() {
         let browser = chrome("clean");
-        assert_eq!(browser.launch().as_deref(), Some("launch-1"));
+        assert_eq!(browser.launch().unwrap().as_deref(), Some("launch-1"));
         let id = browser.open("https://a/%20ы").unwrap();
         assert_eq!(browser.windows().unwrap().len(), 1, "a worker is no tab");
         assert_eq!(browser.page(&id), Page::Clean);
-        assert!(close_window(&browser, &id, false));
+        assert!(close_window(&browser, &id));
         assert_eq!(browser.page(&id), Page::Gone);
         let browser = chrome("unsaved");
         assert_eq!(browser.page(&id), Page::Unsaved);
@@ -1822,7 +2027,7 @@ mod tests {
             .unwrap()
             .port();
         assert_eq!(Chrome { port }.page(&id), Page::Gone);
-        assert_eq!(Chrome { port }.launch(), None);
+        assert_eq!(Chrome { port }.launch().unwrap(), None);
     }
 
     #[test]
@@ -1840,21 +2045,21 @@ mod tests {
         );
         let table = processes(&rows);
         let known = [
-            (14, start.to_owned(), 99),
+            (14, start.to_owned(), vec![99, 98]),
             // The pid is reused: another process than the one seen.
-            (15, "Thu Dec 24 01:00:00 2026".to_owned(), 99),
+            (15, "Thu Dec 24 01:00:00 2026".to_owned(), vec![99]),
         ];
         let found = hidden_in(&table, &known, &|pid| pid == 10);
         let short: Vec<_> = found
             .iter()
-            .map(|one| (one.pid, one.owner, one.owner_alive))
+            .map(|one| (one.pid, one.owners.clone(), one.owned))
             .collect();
         assert_eq!(
             short,
             [
-                (12, Some(10), true),
-                (14, Some(99), false),
-                (15, None, false)
+                (12, vec![10], true),
+                (14, vec![99, 98], false),
+                (15, vec![], false)
             ]
         );
     }
@@ -1880,6 +2085,9 @@ mod tests {
             "sleep 1; open https://x.com",
             "python3 -I neww.py",
             "cd . && python3 ./neww.py",
+            "bash -c 'open https://x.com'",
+            "open page.html",
+            "citrus browser status; osascript -e 'tell application \"Safari\" to make new tab'",
         ] {
             assert!(find(command).is_some(), "{command}");
         }
@@ -1889,6 +2097,10 @@ mod tests {
             "curl http://127.0.0.1:9333/json/list",
             "curl -X PUT http://127.0.0.1:9371/json/new",
             "open ~/Downloads/report.pdf",
+            "git commit -m \"see; open https://x.com\"",
+            "python3 -m py_compile neww.py",
+            "grep -n Safari neww.py",
+            "cat neww.py",
             "python3 -I lease.py",
             "python3 -I missing.py",
             "citrus browser hold --url https://x.com",
@@ -1907,12 +2119,17 @@ mod tests {
     }
 
     #[test]
-    fn only_one_new_window_is_ours() {
-        assert_eq!(new_window("1831").unwrap(), 1831);
-        assert!(new_window("").is_err(), "no new window: nothing to hold");
-        assert!(
-            new_window("1831, 1832").is_err(),
-            "two appeared at once: neither is surely ours"
+    fn a_launch_of_safari_is_its_pid_and_start() {
+        let rows = "\
+  744 Tue Dec 22 19:43:00 2026 /System/Cryptexes/App/usr/libexec/com.apple.Safari.History\n\
+22186 Tue Dec 22  9:57:00 2026 /System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari\n";
+        assert_eq!(
+            safari_launch(rows).as_deref(),
+            Some("22186 Tue Dec 22 9:57:00 2026")
+        );
+        assert_eq!(
+            safari_launch("1 Tue Dec 22 19:43:00 2026 /sbin/launchd\n"),
+            None
         );
     }
 

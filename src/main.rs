@@ -794,7 +794,8 @@ enum BrowserAction {
     /// Wait for the browser's lane, open one Safari window (or a tab of the
     /// signed-in Chrome) and hold it (run it in the background); prints
     /// `ready browser window <id>`; ends at --minutes, `citrus browser release`,
-    /// or when the agent session is gone. An unsaved form is never closed.
+    /// or when the agent session is gone. A page that asks "leave?" (an unsaved
+    /// form) stays open.
     Hold {
         /// safari, or chrome: the one signed in to Google and Yandex.
         #[arg(long, default_value = "safari")]
@@ -817,7 +818,7 @@ enum BrowserAction {
         #[arg(long)]
         all: bool,
         /// Close even with an unsaved form: what is typed there is lost.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         discard: bool,
     },
     /// Give this session's windows (or the named ones) N more minutes from now.
