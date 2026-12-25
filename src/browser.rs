@@ -425,7 +425,8 @@ impl Surface for Safari {
         osascript(&[&format!(
             "tell application \"Safari\" to make new document with properties {{URL:\"{mark}\"}}"
         )])?;
-        let end = Instant::now() + Duration::from_secs(15);
+        // 25.12, load 77 to 158: the window showed its mark 17 s after the call.
+        let end = Instant::now() + Duration::from_secs(60);
         let id = loop {
             if let Some(open) = self.windows()?.into_iter().find(|open| open.url == mark) {
                 break open.id;
