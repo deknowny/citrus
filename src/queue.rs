@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1501,7 +1501,7 @@ fn land(
         )?;
         log(&format!("{batch}: run {} {}", outcome.run, outcome.state));
         if outcome.state == "passed" {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 git_in(&tree, &["rev-parse", "HEAD"])? == *head,
                 "batch checkout moved after checks"
             );
@@ -1686,13 +1686,13 @@ fn start_check_at(
     let expected = git_in(tree, &["rev-parse", &format!("{}^{{tree}}", batch.head)])?;
     let key = batch.run_key();
     if let Some(run) = context.store.run_by_key(&key)? {
-        anyhow::ensure!(
+        crate::error::ensure!(
             run.snapshot == expected,
             "saved check covered a different tree"
         );
         return Ok(run.id);
     }
-    anyhow::ensure!(
+    crate::error::ensure!(
         crate::repo::Repo::discover_at(tree)?.snapshot()? == expected,
         "batch checkout changed before its check"
     );
@@ -1714,7 +1714,7 @@ fn start_check_at(
             )
         })?
         .to_owned();
-    anyhow::ensure!(
+    crate::error::ensure!(
         value["run"]["snapshot"] == expected,
         "batch check started on a different tree"
     );
@@ -1816,7 +1816,7 @@ fn check(
     let code = child.wait()?.code().unwrap_or(-1);
     let text = reader
         .join()
-        .map_err(|_| anyhow::anyhow!("batch result reader stopped"))??;
+        .map_err(|_| crate::error::anyhow!("batch result reader stopped"))??;
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if timed_out {
         return Ok(Outcome {

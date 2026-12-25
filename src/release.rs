@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::{Context, agent, read_log, segment};
@@ -951,7 +951,7 @@ pub fn work(context: &Context, id: &str) -> Result<()> {
     let executable = std::env::current_exe()?
         .into_os_string()
         .into_string()
-        .map_err(|path| anyhow::anyhow!("Citrus executable path is not UTF-8: {path:?}"))?;
+        .map_err(|path| crate::error::anyhow!("Citrus executable path is not UTF-8: {path:?}"))?;
     let steps: Vec<Step> = if release.kind == "rollback" {
         vec![Step {
             name: "rollback".into(),

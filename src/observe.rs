@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use crate::error::Result;
 
 /// Installed as `sitecustomize`: Python imports it at start-up from
 /// `PYTHONPATH`, in every Python process the check starts.

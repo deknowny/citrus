@@ -1,7 +1,7 @@
 //! PRs landed through GitHub, with statuses on the queued head. Waiting PRs of
 //! one base are merged together, checked once and merged one after another.
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use crate::error::{Context as _, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ impl std::fmt::Display for Away {
 
 impl std::error::Error for Away {}
 
-fn is_away(error: &anyhow::Error) -> bool {
+fn is_away(error: &crate::error::Error) -> bool {
     error.downcast_ref::<Away>().is_some()
 }
 
@@ -500,7 +500,7 @@ pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) -> Result<()> 
 }
 
 /// The next try follows the check these entries already have (`saved_check`).
-fn put_back(context: &Context, entries: &[QueueEntry], error: &anyhow::Error) {
+fn put_back(context: &Context, entries: &[QueueEntry], error: &crate::error::Error) {
     // `citrus queue` shows it: a rejected token waits for a person.
     let note = format!("GitHub is away; tried again when it answers: {error:#}");
     for entry in entries {

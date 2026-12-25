@@ -1,5 +1,12 @@
 //! Behaviour of the real binary on throwaway Git repositories.
 
+#[allow(dead_code)]
+#[path = "../src/hex.rs"]
+mod hex;
+#[allow(dead_code)]
+#[path = "../src/tempfile.rs"]
+mod tempfile;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

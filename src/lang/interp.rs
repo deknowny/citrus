@@ -138,7 +138,7 @@ pub enum Flow {
 type Eval<T> = Result<T, Flow>;
 
 /// Plans a change: `std::plan` asks it.
-pub type Planner<'a> = dyn Fn(&crate::plan::Change) -> anyhow::Result<crate::plan::Plan> + 'a;
+pub type Planner<'a> = dyn Fn(&crate::plan::Change) -> crate::error::Result<crate::plan::Plan> + 'a;
 
 pub struct Interp<'a> {
     pub fns: BTreeMap<String, &'a FnDecl>,

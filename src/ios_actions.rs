@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use crate::error::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -489,7 +489,7 @@ impl Build<'_> {
                     .with_context(|| format!("reading {}", path.display()))?;
             }
         }
-        Ok(hex::encode(key.finalize()))
+        Ok(crate::hex::encode(key.finalize()))
     }
 
     fn output_path(&self, output: &Path) -> Result<PathBuf> {
@@ -757,7 +757,7 @@ pub fn compile(
     };
     let result = waves.iter().try_fold(Vec::new(), |mut reports, wave| {
         reports.extend(build.run_wave(wave, jobs.max(1))?);
-        Ok::<_, anyhow::Error>(reports)
+        Ok::<_, crate::error::Error>(reports)
     });
     cache.clear_scratch()?;
     if build.stored_outputs.load(Ordering::Relaxed) {
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn builds_a_compile_chain_and_reuses_the_declared_outputs() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -911,7 +911,7 @@ mod tests {
 
     #[test]
     fn refreshed_release_stage_rebuilds_only_changed_actions_and_consumers() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let cache = temp.path().join("artifacts");
         let root = temp.path().join("build");
         let plan = temp.path().join("plan.json");
@@ -948,7 +948,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generates_executable_scripts_and_reuses_directory_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -982,7 +982,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relinks_consumers_against_the_current_stage_instead_of_the_bazel_execroot() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -1023,7 +1023,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_changed_bundle_symlink_invalidates_a_cached_consumer() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -1058,7 +1058,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_repointed_input_parent_invalidates_a_file_receipt() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path();
         let cache = root.join("cache");
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();
@@ -1094,7 +1094,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_staged_source_symlink_cannot_host_an_output() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tempfile::tempdir().unwrap();
         let root = temp.path().join("stage");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join(".citrus-ios-stage"), "").unwrap();

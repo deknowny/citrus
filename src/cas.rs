@@ -7,10 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
+use crate::tempfile::{NamedTempFile, tempdir_in};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, tempdir_in};
 
 use crate::worktree_cache;
 
@@ -50,7 +50,7 @@ pub(crate) fn trim(dir: &Path, excess: u64) -> Result<u64> {
 }
 
 fn hash(path: &Path) -> Result<String> {
-    Ok(hex::encode(crate::manifest::content_digest(path)?))
+    Ok(crate::hex::encode(crate::manifest::content_digest(path)?))
 }
 
 fn clone_file(from: &Path, to: &Path) -> Result<()> {
@@ -72,7 +72,7 @@ pub(crate) struct Cas {
 impl Cas {
     pub(crate) fn open() -> Result<Self> {
         let root = worktree_cache::root()?;
-        let dir = root.join(hex::encode(Sha256::digest(b"citrus-cas-v1")));
+        let dir = root.join(crate::hex::encode(Sha256::digest(b"citrus-cas-v1")));
         let lease = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -122,7 +122,7 @@ impl Cas {
                 return Ok(());
             }
             if known.is_some() && hash(path)? != digest {
-                anyhow::bail!("output changed while caching");
+                crate::error::bail!("output changed while caching");
             }
             let tmp = tempdir_in(path.parent().unwrap())?;
             let copy = tmp.path().join("clone");
@@ -185,7 +185,7 @@ fn inside(path: &Path, target: &Path) -> Result<()> {
             Component::CurDir => (),
             Component::Normal(_) => depth += 1,
             Component::ParentDir if depth > 0 => depth -= 1,
-            _ => anyhow::bail!("link escapes output directory"),
+            _ => crate::error::bail!("link escapes output directory"),
         }
     }
     Ok(())
@@ -420,16 +420,16 @@ impl Step {
             &self.output,
             &self.command,
         ))?;
-        Ok(crate::manifest::artifact_key(&hex::encode(Sha256::digest(
-            data,
-        ))))
+        Ok(crate::manifest::artifact_key(&crate::hex::encode(
+            Sha256::digest(data),
+        )))
     }
 
     fn lookup(&self, dir: &Path, key: &str, pin: Option<&str>) -> Result<ResultTree> {
         let bytes = fs::read(dir.join("results").join(key))?;
         if let Some(pin) = pin {
             ensure!(
-                hex::encode(Sha256::digest(&bytes)) == pin,
+                crate::hex::encode(Sha256::digest(&bytes)) == pin,
                 "untrusted result"
             );
         }

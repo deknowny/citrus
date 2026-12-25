@@ -11,7 +11,7 @@ use std::fs;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::deploy::{self, COMMIT_ANNOTATION, Environment, KEY_ANNOTATION};
@@ -731,7 +731,7 @@ pub fn prepare(context: &mut Context, name: &str, checks: bool) -> Result<Option
     for child in children {
         let outcomes = child
             .join()
-            .map_err(|_| anyhow::anyhow!("a build worker panicked"))?;
+            .map_err(|_| crate::error::anyhow!("a build worker panicked"))?;
         for (artifact, ok) in outcomes {
             if ok {
                 prepared.built.push(artifact);

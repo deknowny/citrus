@@ -4,7 +4,7 @@
 //! repository's own remote, queues one row per check, and follows the lines
 //! the agents' executors print (the runner protocol).
 
-use anyhow::{Context as _, Result, bail};
+use crate::error::{Context as _, Result, bail};
 use postgres::Client;
 use postgres::fallible_iterator::FallibleIterator;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1670,7 +1670,7 @@ fn batch_schema(batch: &str) -> String {
 
 fn short_hash(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(text.as_bytes())[..8])
+    crate::hex::encode(&Sha256::digest(text.as_bytes())[..8])
 }
 
 /// Join the pool and take checks until stopped (or idle for `idle_exit`).
@@ -2106,7 +2106,7 @@ fn serve(
             Ordering::SeqCst,
         );
         if let Some(error) = fatal.lock().unwrap().take() {
-            break Err(anyhow::anyhow!(error));
+            break Err(crate::error::anyhow!(error));
         }
         if !workers.is_empty() {
             idle_since = Instant::now();
@@ -4142,7 +4142,7 @@ fn executor(
 fn store_binary(client: &mut Client, commit: &str, platform: &str, file: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let data = std::fs::read(file)?;
-    let sha = hex::encode(Sha256::digest(&data));
+    let sha = crate::hex::encode(Sha256::digest(&data));
     client.execute(
         "insert into citrus.binaries (commit_sha, platform, sha256, data) values ($1, $2, $3, $4)
          on conflict (commit_sha, platform) do nothing",
@@ -4163,7 +4163,7 @@ fn fetch_binary(client: &mut Client, commit: &str, platform: &str, to: &Path) ->
         return Ok(false);
     };
     let (expected, data): (String, Vec<u8>) = (row.get(0), row.get(1));
-    if hex::encode(Sha256::digest(&data)) != expected {
+    if crate::hex::encode(Sha256::digest(&data)) != expected {
         bail!("the pool's Citrus {commit} for {platform} fails its checksum");
     }
     // Stored under the wrong key (a build that reported another commit):
@@ -4248,7 +4248,7 @@ fn check_binary(bytes: &[u8], commit: &str, platform: &str) -> Result<()> {
     // A build holds its version text more than once (clap's and its own):
     // every one names the same commit.
     let versions = embedded_versions(bytes);
-    anyhow::ensure!(!versions.is_empty(), "the file carries no Citrus version");
+    crate::error::ensure!(!versions.is_empty(), "the file carries no Citrus version");
     if let Some(other) = versions
         .iter()
         .find(|version| !version.ends_with(&format!("({commit})")))
@@ -4256,7 +4256,7 @@ fn check_binary(bytes: &[u8], commit: &str, platform: &str) -> Result<()> {
         bail!("the build is {other}, not {commit}");
     }
     if let Some(found) = binary_platform(bytes) {
-        anyhow::ensure!(
+        crate::error::ensure!(
             found == platform,
             "the build is for {found}, not {platform}"
         );
@@ -5595,7 +5595,7 @@ mod tests {
 
     #[test]
     fn idle_citrus_versions_go_except_the_last_two_and_the_needed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let bin = dir.path();
         let day = Duration::from_secs(24 * 3600);
         for (name, days) in [("aa", 9), ("bb", 10), ("cc", 11), ("dd", 12), ("ee", 13)] {
@@ -5643,7 +5643,7 @@ mod tests {
                  values ('fixture', 'cargo.check', array['native'], 'light', 11),
                         ('fixture', 'docs.links', array['native'], 'tiny', null);"
         ).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let host = crate::resource_budget::Host::for_test(
             dir.path(),
             crate::resource_budget::Budget {
@@ -5689,7 +5689,7 @@ mod tests {
 
     #[test]
     fn harness_drain_refuses_a_late_lock_handoff() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = crate::tempfile::NamedTempFile::new().unwrap();
         let (sender, receiver) = mpsc::channel();
         let mut handoff = LockHandoff {
             pending: Some((file.path().to_owned(), receiver)),
@@ -5901,7 +5901,7 @@ Pages purgeable:                                 848.
     #[test]
     fn a_build_reports_its_own_version_not_the_one_it_hands_over_to() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let file = dir.path().join("citrus");
         // Put together at run time: a version-shaped literal would sit in
         // this test binary's bytes, which `this_build_carries_its_own_key` reads.
@@ -5925,7 +5925,7 @@ Pages purgeable:                                 848.
 
     #[test]
     fn damaged_slot_checkout_is_recreated_under_its_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         std::fs::create_dir(&source).unwrap();
         git_at(&source, &["init", "-q"]).unwrap();
@@ -5997,7 +5997,7 @@ Pages purgeable:                                 848.
     /// Files the pool overlays are not untracked inputs of the run; a tracked one stays listed.
     #[test]
     fn overlaid_machine_files_are_excluded_from_the_tree_files() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::tempfile::tempdir().unwrap();
         let tree = root.path().join("tree");
         let files = root.path().join("files");
         std::fs::create_dir_all(&tree).unwrap();
@@ -6036,7 +6036,7 @@ Pages purgeable:                                 848.
     #[test]
     fn a_held_lock_is_seen_and_a_free_one_is_not() {
         use std::os::fd::AsRawFd;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let path = dir.path().join("release.lock");
         assert!(!held(&path), "a missing file is free");
         let holder = std::fs::File::create(&path).unwrap();
@@ -6077,7 +6077,7 @@ Pages purgeable:                                 848.
     #[test]
     fn the_pool_password_is_in_a_private_file_not_in_argv() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let tmp = dir.path().join("tmp");
         let url = "postgres://citrus:s3cret@pool.example:5432/citrus?sslmode=require";
         let env = vec![
@@ -6130,7 +6130,7 @@ Pages purgeable:                                 848.
     /// cache trim cannot take the slot under the container.
     #[test]
     fn the_docker_client_keeps_the_slot_claimed_after_the_agent_let_go() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let slot = crate::slots::claim(dir.path(), 1, "a").unwrap();
         let mut client = Command::new("sleep");
         client.arg("30");
@@ -6164,7 +6164,7 @@ Pages purgeable:                                 848.
     /// back: the executor goes first now.
     #[test]
     fn a_dropped_executor_is_stopped_before_its_slot_is_free() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let slot = crate::slots::claim(dir.path(), 1, "a").unwrap();
         let child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
@@ -6187,7 +6187,7 @@ Pages purgeable:                                 848.
     /// build (and the lane it held) going.
     #[test]
     fn a_killed_native_executor_cancels_its_local_run() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let exe = dir.path().join("citrus");
         let said = dir.path().join("said");
         std::fs::write(

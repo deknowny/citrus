@@ -4,7 +4,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 
 fn inventory(home: &Path) -> Vec<(PathBuf, PathBuf)> {
     let roots = home.join("Library/Caches/bazel");

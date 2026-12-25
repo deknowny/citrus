@@ -548,8 +548,8 @@ pub(super) fn register_args(engine: &mut Engine, args: Vec<(String, String)>) {
 mod tests {
     use super::*;
 
-    fn checkout() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    fn checkout() -> crate::tempfile::TempDir {
+        let dir = crate::tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("checks")).unwrap();
         std::fs::write(dir.path().join("README.md"), "# demo\n[a](docs/a.md)\n").unwrap();
         std::fs::create_dir_all(dir.path().join("docs")).unwrap();
@@ -563,7 +563,7 @@ mod tests {
         dir
     }
 
-    fn script(dir: &tempfile::TempDir, text: &str) -> Result<(), String> {
+    fn script(dir: &crate::tempfile::TempDir, text: &str) -> Result<(), String> {
         std::fs::write(dir.path().join("checks/x.hrs"), text).unwrap();
         run(
             dir.path(),

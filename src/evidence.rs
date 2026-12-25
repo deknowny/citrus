@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use crate::error::{Context as _, Result, bail, ensure};
 use postgres::{Client, IsolationLevel};
 use sha2::{Digest as _, Sha256};
 
@@ -99,7 +99,7 @@ impl Sum {
     }
 
     fn close(self) -> (String, u64) {
-        (hex::encode(self.digest.finalize()), self.rows)
+        (crate::hex::encode(self.digest.finalize()), self.rows)
     }
 }
 
@@ -595,7 +595,7 @@ mod tests {
         };
         let all = left(&mut client);
         assert_eq!(all.len(), 6);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tempfile::tempdir().unwrap();
         let files = || fs::read_dir(dir.path()).unwrap().count();
         let never: Halted = &|| false;
 

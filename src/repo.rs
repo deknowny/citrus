@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 
 use crate::config::Config;
 use crate::manifest::Receipts;
@@ -183,7 +183,7 @@ pub fn private_dir(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)
-        .map_err(|error| anyhow::anyhow!("create {}: {error}", path.display()))
+        .map_err(|error| crate::error::anyhow!("create {}: {error}", path.display()))
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
@@ -201,7 +201,7 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
 /// A short stable name for a path (temporary files of different trees).
 pub fn short_path_hash(path: &Path) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(path.to_string_lossy().as_bytes())[..4])
+    crate::hex::encode(&Sha256::digest(path.to_string_lossy().as_bytes())[..4])
 }
 
 /// The GitHub CLI: `CITRUS_GH`, or the first in `PATH` and where installers put it. The queue
@@ -210,7 +210,7 @@ pub fn short_path_hash(path: &Path) -> String {
 pub fn gh() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("CITRUS_GH").filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);
-        anyhow::ensure!(
+        crate::error::ensure!(
             path.is_file(),
             "no GitHub CLI at CITRUS_GH={}",
             path.display()
