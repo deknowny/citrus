@@ -2026,7 +2026,7 @@ fn serve(
     let mut workers: Vec<(std::thread::JoinHandle<()>, String, bool)> = Vec::new();
     // The checks of each batch that runs.
     let mut running_checks: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut held_for_space: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut held_for_space = SpaceQueue::default();
     let mut idle_since = Instant::now();
     let mut maintained = Instant::now() - Duration::from_secs(3600);
     let mut handoff = LockHandoff::default();
@@ -5534,9 +5534,68 @@ fn keeps_one_tree(free_gib: u64, one: bool) -> bool {
 
 /// A check held for space this long goes alone, as before there were estimates: the caps
 /// and other cleaners had their time, and the disk may never get the room it asks for.
-/// For as long again nothing but releases starts before it. If it did not go by then,
-/// space was not what held it, and the clock begins anew.
 const HELD_FOR_SPACE: Duration = Duration::from_secs(20 * 60);
+/// With nothing beside it the check starts at once, unless something other than space holds
+/// it (a busy Xcode lock): then the others go on, and its clock begins anew.
+const ALONE_WAITS: Duration = Duration::from_secs(90);
+
+/// Who waits for space and whose turn it is.
+#[derive(Default)]
+struct SpaceQueue {
+    /// Since when each queued check is short of space without a break.
+    held: BTreeMap<String, Instant>,
+    /// The check that goes alone, and since when nothing runs beside it.
+    next: Option<(String, Option<Instant>)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum SpaceTurn {
+    None,
+    /// Only releases start until nothing runs.
+    Drain(String),
+    /// Of the ordinary checks only this one starts.
+    Alone(String),
+}
+
+impl SpaceQueue {
+    /// `short`: the checks in the queue that do not fit now; `queued`: is it in the queue.
+    fn turn(
+        &mut self,
+        short: &[String],
+        queued: impl Fn(&str) -> bool,
+        idle: bool,
+        now: Instant,
+    ) -> SpaceTurn {
+        self.held.retain(|check, _| short.contains(check));
+        for check in short {
+            self.held.entry(check.clone()).or_insert(now);
+        }
+        if self.next.as_ref().is_some_and(|(check, _)| !queued(check)) {
+            self.next = None;
+        }
+        if self.next.is_none() {
+            self.next = self
+                .held
+                .iter()
+                .min_by_key(|(_, since)| **since)
+                .filter(|(_, since)| now.duration_since(**since) >= HELD_FOR_SPACE)
+                .map(|(check, _)| (check.clone(), None));
+        }
+        let Some((check, alone)) = &mut self.next else {
+            return SpaceTurn::None;
+        };
+        if !idle {
+            *alone = None;
+            return SpaceTurn::Drain(check.clone());
+        }
+        if now.duration_since(*alone.get_or_insert(now)) < ALONE_WAITS {
+            return SpaceTurn::Alone(check.clone());
+        }
+        self.held.remove(check);
+        self.next = None;
+        SpaceTurn::None
+    }
+}
 
 /// What the free space leaves for new checks, by what they usually write (`growth`).
 #[derive(Default)]
@@ -5574,12 +5633,11 @@ impl Room {
         }
     }
 
-    /// `held`: since when each queued check waits for space.
     fn look(
         client: &mut Client,
         machine: &Machine,
         running: &[String],
-        held: &mut BTreeMap<String, Instant>,
+        space: &mut SpaceQueue,
     ) -> Result<Room> {
         let Some(free) = crate::disk::free_bytes(&machine.cache) else {
             return Ok(Room::default());
@@ -5587,43 +5645,45 @@ impl Room {
         let free = free as f64 / (1u64 << 30) as f64;
         let growth = crate::growth::load(&machine.cache);
         let mut room = Room::of(&growth, free, growth_floor_gib(), running);
-        // Also those that fit by now: a check leaves the clock when it leaves the queue.
         let mut checks: Vec<String> = room.waiting.keys().cloned().collect();
-        checks.extend(held.keys().cloned());
-        if checks.is_empty() {
-            return Ok(room);
-        }
-        let queued = queued_here(client, machine, &checks)?;
-        held.retain(|check, since| queued.contains(check) && since.elapsed() < HELD_FOR_SPACE * 2);
-        for check in queued.iter().filter(|c| room.waiting.contains_key(*c)) {
-            held.entry(check.clone()).or_insert_with(Instant::now);
-        }
-        if let Some(check) = next_alone(held, HELD_FOR_SPACE) {
-            let minutes = HELD_FOR_SPACE.as_secs() / 60;
-            if running.is_empty() {
-                // Everything but this check and the releases is held for the moment.
-                room.waiting = others_queued(client, machine, &check)?
+        checks.extend(space.next.iter().map(|(check, _)| check.clone()));
+        let queued = if checks.is_empty() {
+            Vec::new()
+        } else {
+            queued_here(client, machine, &checks)?
+        };
+        let short: Vec<String> = queued
+            .iter()
+            .filter(|check| room.waiting.contains_key(*check))
+            .cloned()
+            .collect();
+        let is_queued = |check: &str| queued.iter().any(|one| one == check);
+        let turn = space.turn(&short, is_queued, running.is_empty(), Instant::now());
+        match &turn {
+            SpaceTurn::None => {}
+            SpaceTurn::Drain(_) => room.drain = true,
+            SpaceTurn::Alone(check) => {
+                room.waiting = others_queued(client, machine, check)?
                     .into_iter()
                     .map(|other| (other, 0.0))
                     .collect();
                 room.one_at_a_time = true;
-            } else {
-                room.drain = true;
             }
+        }
+        if let SpaceTurn::Drain(check) | SpaceTurn::Alone(check) = turn {
             room.status = Some(format!(
-                "{check} waited {minutes} min for space and goes alone next ({free:.0} GiB free)"
+                "{check} waited {} min for space and goes alone next ({free:.0} GiB free)",
+                HELD_FOR_SPACE.as_secs() / 60
             ));
-        } else {
-            let told: Vec<String> = queued
+        } else if !short.is_empty() {
+            let told: Vec<String> = short
                 .iter()
-                .filter_map(|check| Some(format!("{check} needs {:.1}", room.waiting.get(check)?)))
+                .map(|check| format!("{check} needs {:.1}", room.waiting[check]))
                 .collect();
-            if !told.is_empty() {
-                room.status = Some(format!(
-                    "{free:.0} GiB free, not enough for what these checks write: {}",
-                    told.join(", ")
-                ));
-            }
+            room.status = Some(format!(
+                "{free:.0} GiB free, not enough for what these checks write: {}",
+                told.join(", ")
+            ));
         }
         Ok(room)
     }
@@ -5658,13 +5718,14 @@ fn queued_here(client: &mut Client, machine: &Machine, checks: &[String]) -> Res
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
-/// Every other check in the queue but those of releases.
+/// Every other check in the queue, but no name a release waits for as well.
 fn others_queued(client: &mut Client, machine: &Machine, check: &str) -> Result<Vec<String>> {
     let rows = client.query(
         &format!(
-            "select distinct j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
+            "select j.check_name from citrus.jobs j join citrus.runs r on r.id = j.run
              where j.state = 'queued' and r.state = 'open' and {CLAIM_FITS}
-               and j.check_name <> $5 and r.priority < $6"
+               and j.check_name <> $5
+             group by 1 having max(r.priority) < $6"
         ),
         &[
             &machine.labels,
@@ -5676,12 +5737,6 @@ fn others_queued(client: &mut Client, machine: &Machine, check: &str) -> Result<
         ],
     )?;
     Ok(rows.iter().map(|row| row.get(0)).collect())
-}
-
-/// The check held longest, once it waited `limit`.
-fn next_alone(held: &BTreeMap<String, Instant>, limit: Duration) -> Option<String> {
-    let (check, since) = held.iter().min_by_key(|(_, since)| **since)?;
-    (since.elapsed() >= limit).then(|| check.clone())
 }
 
 #[test]
@@ -5713,14 +5768,41 @@ fn two_builds_share_the_free_space() {
 
 #[test]
 fn a_check_held_for_space_is_not_held_for_ever() {
-    let now = Instant::now();
-    let held = BTreeMap::from([
-        ("backend.db".to_owned(), now),
-        ("a.db".to_owned(), now + Duration::from_millis(1)),
-    ]);
-    assert_eq!(next_alone(&held, HELD_FOR_SPACE), None);
-    let due = next_alone(&held, Duration::ZERO);
-    assert_eq!(due.as_deref(), Some("backend.db"));
+    let start = Instant::now();
+    let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+    let db = || "backend.db".to_owned();
+    let short = [db()];
+    let yes = |_: &str| true;
+    let mut space = SpaceQueue::default();
+    assert_eq!(space.turn(&short, yes, false, at(0)), SpaceTurn::None);
+    // It fitted for a moment: the clock begins anew, nobody is held back for it.
+    assert_eq!(space.turn(&[], yes, false, at(10)), SpaceTurn::None);
+    assert_eq!(space.turn(&short, yes, false, at(11)), SpaceTurn::None);
+    assert_eq!(space.turn(&short, yes, true, at(30)), SpaceTurn::None);
+    // However long the running one takes, the turn stays, and then it is this check's.
+    assert_eq!(
+        space.turn(&short, yes, false, at(31)),
+        SpaceTurn::Drain(db())
+    );
+    assert_eq!(space.turn(&[], yes, false, at(80)), SpaceTurn::Drain(db()));
+    assert_eq!(space.turn(&[], yes, true, at(81)), SpaceTurn::Alone(db()));
+    // Taken: the others go on.
+    assert_eq!(space.turn(&[], |_| false, false, at(82)), SpaceTurn::None);
+}
+
+#[test]
+fn a_check_something_else_holds_gives_its_turn_back() {
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let short = ["build-ios".to_owned()];
+    let mut space = SpaceQueue::default();
+    let mut turn = |seconds| space.turn(&short, |_| true, true, at(seconds));
+    assert_eq!(turn(0), SpaceTurn::None);
+    assert_eq!(turn(1200), SpaceTurn::Alone("build-ios".into()));
+    assert_eq!(turn(1290), SpaceTurn::None);
+    assert_eq!(turn(1300), SpaceTurn::None);
+    assert_eq!(turn(2400), SpaceTurn::None);
+    assert_eq!(turn(2500), SpaceTurn::Alone("build-ios".into()));
 }
 
 #[test]

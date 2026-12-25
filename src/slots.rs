@@ -405,7 +405,7 @@ pub fn claim(root: &Path, count: usize, work: &str) -> Result<Slot> {
 /// [`claim`] for an agent's batch: of the batches of this process that wait for a
 /// slot of `root`, the highest priority gets the next one, then the longest wait.
 ///
-/// `lowest`: the lowest free slot, whatever it built last.
+/// `lowest`: the first slot, whatever it built last; another one after [`FIRST_WAIT`].
 pub fn claim_by_priority(
     root: &Path,
     count: usize,
@@ -415,6 +415,9 @@ pub fn claim_by_priority(
 ) -> Result<Slot> {
     claim_within(root, count, work, (priority, lowest), WAIT)
 }
+
+/// A trim holds the first slot for seconds, a local iOS build for much longer.
+const FIRST_WAIT: Duration = Duration::from_secs(60);
 
 /// Who of this process waits for a slot: its root, priority and turn of arrival.
 static WAITING: Mutex<Vec<(PathBuf, i32, u64)>> = Mutex::new(Vec::new());
@@ -470,6 +473,9 @@ fn claim_within(
             let shared = if lowest { 0 } else { overlap(&last, work) };
             (std::cmp::Reverse(shared), *index)
         });
+        if lowest && started.elapsed() < FIRST_WAIT.min(wait) {
+            order.truncate(1);
+        }
         for index in order {
             let dir = root.join(index.to_string());
             if let Some(lock) = try_lock(&root.join(format!("{index}.lock")))? {
@@ -970,7 +976,7 @@ mod tests {
             for (turn, priority) in [56, 60, 58, 60].into_iter().enumerate() {
                 let (send, root) = (send.clone(), dir.path());
                 scope.spawn(move || {
-                    let slot = claim_by_priority(root, 1, "check", priority).unwrap();
+                    let slot = claim_by_priority(root, 1, "check", priority, false).unwrap();
                     send.send((priority, turn)).unwrap();
                     drop(slot);
                 });
@@ -980,6 +986,22 @@ mod tests {
         });
         let order: Vec<(i32, usize)> = order.try_iter().collect();
         assert_eq!(order, [(60, 1), (60, 3), (58, 2), (56, 0)]);
+    }
+
+    #[test]
+    fn short_of_space_the_first_slot_is_preferred_and_never_waited_for_alone() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let zero = claim(dir.path(), 2, "a").unwrap();
+        drop(claim(dir.path(), 2, "b").unwrap());
+        drop(zero);
+        let lowest =
+            |wait| claim_within(dir.path(), 2, "b", (0, true), Duration::from_millis(wait));
+        // The second built "b" last; the first is taken all the same.
+        let zero = lowest(300).unwrap();
+        assert_eq!(zero.index, 0);
+        assert_eq!(lowest(0).unwrap().index, 1);
+        drop(zero);
     }
 
     #[test]
