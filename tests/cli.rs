@@ -9929,6 +9929,73 @@ fn main() -> Result<(), String> {
     assert!(told.contains("break main: check."), "{told}");
 }
 
+/// 25.12: a check only a signal selects failed on main itself, as on any tree, and the queue
+/// stopped there instead of naming the PR; before that it waited for the rest of the batch.
+#[test]
+fn a_red_check_of_changes_blames_its_pr_at_once() {
+    let project = Project::hrs(
+        r#"
+fn main() -> Result<(), String> {
+    ci::signals("sh signals.sh")?;
+    let order = ci::check("order")?;
+    ci::when(order, "{\"signal\":\"out-of-order\"}")?;
+    ci::command(order, "sh -c 'exit 1'")?;
+    let slow = ci::check("slow")?;
+    ci::paths(slow, vec!["slow/**".to_string()])?;
+    ci::command(slow, "sleep 600")?;
+    let quick = ci::check("quick")?;
+    ci::paths(quick, vec!["quick/**".to_string()])?;
+    ci::command(quick, "sh -c 'exit 0'")?;
+    Ok(())
+}
+"#,
+    );
+    fs::write(
+        project.root().join("signals.sh"),
+        "test ! -e slow/bad || echo 'SIGNAL out-of-order'\n",
+    )
+    .unwrap();
+    project.git(&["add", "signals.sh"]);
+    project.git(&["commit", "-q", "-m", "signals"]);
+    let origin = with_origin(&project);
+    let (github, env) = fake_github(&origin);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let queue_dir = tempfile::tempdir().unwrap();
+    for (number, path) in [(1, "slow/bad"), (2, "quick/fine")] {
+        let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+        let pushed = Command::new("git")
+            .args(["push", "-q", origin.to_str().unwrap()])
+            .arg(format!("HEAD:refs/pull/{number}/head"))
+            .current_dir(&tree)
+            .status()
+            .unwrap();
+        assert!(pushed.success());
+    }
+    project.git(&["remote", "set-url", "origin", &github_url(&github)]);
+    let at = |args: &[&str]| citrus_at_env(project.root(), queue_dir.path(), args, &env);
+    let started = Instant::now();
+    let (added, code) = at(&["queue", "add", "--pr", "1", "2"]);
+    assert_eq!(code, 0, "{added}");
+    let settled = |number: usize| loop {
+        let (list, _) = at(&["queue", "list"]);
+        let entry = list["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["branch"] == format!("pr-{number}"))
+            .unwrap_or_else(|| panic!("{list}"))
+            .clone();
+        if matches!(entry["state"].as_str(), Some("failed" | "merged")) {
+            break entry;
+        }
+        assert!(started.elapsed() < Duration::from_secs(240), "{list}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let (bad, fine) = (settled(1), settled(2));
+    assert_eq!(bad["state"], "failed", "{bad}");
+    assert_eq!(fine["state"], "merged", "{fine}");
+}
+
 /// 23.12: GitHub still named the main from before the previous merge as the PR's base, so the
 /// PR was checked without that merge and landed on it.
 #[test]

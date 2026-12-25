@@ -239,6 +239,16 @@ impl Cond {
             leaf => facts(leaf),
         }
     }
+
+    /// Without a signal it never holds: the check is about a change, not about a tree.
+    pub fn needs_signal(&self) -> bool {
+        match self {
+            Cond::Signal(_) => true,
+            Cond::And(left, right) => left.needs_signal() || right.needs_signal(),
+            Cond::Or(left, right) => left.needs_signal() && right.needs_signal(),
+            _ => false,
+        }
+    }
 }
 
 /// A set of paths and the checks that protect it.

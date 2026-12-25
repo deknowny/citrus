@@ -164,7 +164,9 @@ The queue takes an open, ready PR between branches of the same repository,
 and records its head and target branch. Waiting PRs of one target, eight at
 most, are merged together on its tip and checked once; then each lands with
 GitHub's merge-commit method, and the target ends at the checked tree. A red
-batch is halved until the PR that breaks it is found; the others land. `--solo`
+batch is halved until the PR that breaks it is found; the others land. The first red check
+is the verdict: the rest of that run is cancelled, so a PR may have more to mend than its
+status names. `--solo`
 checks an urgent PR by itself, next; give it again for a PR that already waits. Queue and check statuses appear separately
 on the PR head. Use one queue host for the pilot.
 To retry a failed entry, run `citrus queue add --pr 123 --retry`.

@@ -1730,7 +1730,9 @@ enum Meanwhile<'a> {
     Light(Box<side::Side<'a>>),
 }
 
-/// Check the current batch.
+/// Check the current batch. With entries to blame the first red check is the verdict: the
+/// others are cancelled, not waited for (25.12: a check of a second was red for 37 minutes
+/// while the rest of its batch waited for the pool, and the queue with them).
 fn check(
     context: &Context,
     mut meanwhile: Meanwhile,
@@ -1764,9 +1766,29 @@ fn check(
         .started;
     let mut timed_out = false;
     let mut next_started = false;
+    let mut red = false;
     loop {
         if child.try_wait()?.is_some() {
             break;
+        }
+        if !red
+            && !timed_out
+            && !entries.is_empty()
+            && let Some(first) = context
+                .store
+                .targets(&run)?
+                .into_iter()
+                .find(|target| target.result == "failed")
+        {
+            red = true;
+            let current = context.store.run(&run)?.context("batch run disappeared")?;
+            if !current.finished() {
+                log(&format!(
+                    "run {run}: {} is red; cancelling the rest",
+                    first.target
+                ));
+                context.cancel(&current)?;
+            }
         }
         if !timed_out && let Some(limit) = deadline {
             let current = context.store.run(&run)?.context("batch run disappeared")?;
@@ -1781,7 +1803,7 @@ fn check(
                 timed_out = true;
             }
         }
-        if !prebuild_started && !timed_out {
+        if !prebuild_started && !timed_out && !red {
             match prebuild_poll(context, tree, checking_since, &batch.head, units) {
                 Ok(started) => prebuild_started = started,
                 Err(error) => {
@@ -1793,6 +1815,7 @@ fn check(
         if let Meanwhile::Next(base) = meanwhile
             && !next_started
             && !timed_out
+            && !red
             && paused(context).is_none()
         {
             next_started = match check_next(context, base, &batch.head, tree) {
@@ -1827,6 +1850,7 @@ fn check(
         });
     }
     let state = match (value["run"]["state"].as_str(), code) {
+        _ if red => "failed".to_owned(),
         (Some(state), _) => state.to_owned(),
         (None, _) => "error".to_owned(),
     };
