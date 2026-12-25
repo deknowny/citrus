@@ -2392,7 +2392,14 @@ fn serve(
         // while something runs.
         let space = tree_space(&machine.cache);
         let own_turn = !lease.is_empty() || turn_file.is_some();
-        if !running_checks.is_empty() && !another_tree(space, 0) {
+        let one_tree = !another_tree(space, 0);
+        let no_tree = no_tree_lately(
+            *NO_TREE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Instant::now(),
+        );
+        if no_tree || one_tree && !running_checks.is_empty() {
             turn.queue_lock = false;
             turn.queue_mac_turn = false;
             if turn.limit > 0 && !own_turn {
@@ -2404,11 +2411,15 @@ fn serve(
                     turn.limit = 0;
                     "nothing beside it"
                 };
-                turn.status = format!(
-                    "little free space: one build at a time until {} GiB, {beside}; {}",
-                    crate::sched::TWO_TREES_GIB,
-                    turn.status
-                );
+                let why = if one_tree {
+                    format!(
+                        "little free space: one build at a time until {} GiB",
+                        crate::sched::TWO_TREES_GIB
+                    )
+                } else {
+                    "every build tree is in use".to_owned()
+                };
+                turn.status = format!("{why}, {beside}; {}", turn.status);
             }
         }
         if room.drain && !own_turn {
@@ -2755,6 +2766,11 @@ fn work(
             && (error.downcast_ref::<Stopped>().is_some()
                 || error.downcast_ref::<crate::slots::NoSlot>().is_some())
         {
+            if !run.quick && error.is::<crate::slots::NoSlot>() {
+                *NO_TREE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+            }
             // Another agent takes them; nothing ran to completion here.
             client.execute(
                 "update citrus.jobs set state = 'queued', agent = null, claimed = null
@@ -5537,6 +5553,16 @@ fn another_tree(free_gib: Option<u64>, priority: i32) -> bool {
     })
 }
 
+/// When a batch of this agent last gave up waiting for a tree: something else builds there.
+static NO_TREE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// For a minute after that only releases are taken: the next check would take a lock or
+/// memory from what builds in the tree, and wait like the last one.
+fn no_tree_lately(at: Option<Instant>, now: Instant) -> bool {
+    cfg!(target_os = "macos")
+        && at.is_some_and(|at| now.saturating_duration_since(at) < crate::slots::TREE_WAIT)
+}
+
 /// Free space where the number of trees depends on it.
 fn tree_space(cache: &Path) -> Option<u64> {
     if !cfg!(target_os = "macos") {
@@ -5828,6 +5854,15 @@ fn a_second_tree_needs_room_to_fill_it() {
     assert!(!another_tree(Some(19), RELEASE));
     assert!(another_tree(Some(28), 0));
     assert!(another_tree(None, 0));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_batch_without_a_tree_is_not_followed_by_the_next_at_once() {
+    let at = Instant::now();
+    assert!(!no_tree_lately(None, at));
+    assert!(no_tree_lately(Some(at), at + Duration::from_secs(59)));
+    assert!(!no_tree_lately(Some(at), at + Duration::from_secs(60)));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.
