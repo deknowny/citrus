@@ -159,7 +159,7 @@ done
 # broker (borrowed_toolchain.rs), named here as a "# citrus-toolchain VERSION SHA256" line.
 # Without it a Rust check goes back to Home: another compiler would prove nothing.
 if [ -f rust-toolchain.toml ]; then
-    rust_wanted=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*//p' rust-toolchain.toml | sed 's/[[:space:]]*#.*//' | tr -d "\"'" | head -1)
+    rust_wanted=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*//p' rust-toolchain.toml | sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//' | tr -d "\"'" | head -1)
     rust_dir="${CITRUS_RUST_TOOLCHAINS:-/nonexistent}/$rust_wanted"
     if [[ "$rust_wanted" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -x "$rust_dir/bin/rustc" ]; then
         echo "stage Rust $rust_wanted" >&2

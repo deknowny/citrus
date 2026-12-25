@@ -48,7 +48,10 @@ pub(super) fn prepare(url: &str) {
         let store = dir()?;
         fs::create_dir_all(&store)?;
         let mut wanted = named(&fs::read_to_string(release.join("native.sh"))?);
-        remove_others(&store, &wanted)?;
+        // What could not be removed only takes space: the download goes on.
+        if let Err(error) = remove_others(&store, &wanted) {
+            log(&format!("old toolchains stay: {error:#}"));
+        }
         wanted.retain(|(version, sha)| !installed(&store, version, sha));
         if !wanted.is_empty() {
             let url = url.to_owned();
@@ -95,6 +98,19 @@ fn download(url: &str, store: &Path, wanted: &[(String, String)], deadline: Inst
         log(&format!("installed Rust {version}"));
     }
     Ok(())
+}
+
+fn sync_tree(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    Ok(fs::File::open(dir)?.sync_all()?)
 }
 
 fn installed(store: &Path, version: &str, sha: &str) -> bool {
@@ -156,8 +172,8 @@ fn install(
         "toolchain without a compiler"
     );
     // The mark must not outlive a power cut that the files did not.
-    // SAFETY: sync takes no arguments and cannot fail.
-    unsafe { libc::sync() };
+    // `sync` on macOS may return before the data is written, so each file is asked for.
+    sync_tree(&to)?;
     let mut mark = fs::File::create_new(to.join(".sha256"))?;
     mark.write_all(sha.as_bytes())?;
     mark.sync_all()?;
