@@ -308,6 +308,7 @@ fn execute_native(
     ] {
         cmd.arg("-D").arg(format!("{name}={}", path.display()));
     }
+    cmd.env("CITRUS_RUST_TOOLCHAINS", toolchain::dir()?);
     let worker = release::path();
     cmd.arg("-D").arg(format!(
         "WORKER={}",

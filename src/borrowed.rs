@@ -26,6 +26,8 @@ pub(crate) mod release;
 mod render;
 #[path = "borrowed_runtime.rs"]
 mod runtime;
+#[path = "borrowed_toolchain.rs"]
+mod toolchain;
 
 fn safe(path: &str) -> bool {
     !path.is_empty()
@@ -486,6 +488,7 @@ pub fn serve(check: bool, share: i32, slots: i32) -> Result<i32> {
         ensure!(tools.is_dir(), "missing native broker tools");
         pool::borrowed_connection(&url)?.query_one("select borrowed.generation()", &[])?;
         release::broker_ready()?;
+        toolchain::prepare(&url);
     }
     if tools.is_dir() {
         return native::serve(&url, share, slots, &tools);

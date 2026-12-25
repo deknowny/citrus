@@ -105,12 +105,27 @@ What the channel cannot do, so what still needs an administrator on the laptop:
 | --- | --- |
 | `agent`, `update.sh`, the launchd plists | they verify the signature and hold the ceilings of slots, jobs and memory |
 | `release.pem`, the pool credentials, `register` | who is trusted |
-| the sandbox profiles `native.sb` and `condition.sb` | what a check may reach |
-| the bundled tools in `native/` | newer ones come beside a snapshot, as an overlay |
+| `condition.sb` and the installed copy of `native.sb` | the readiness check of a new generation runs inside them |
+| the bundled tools in `native/` | newer ones come beside a snapshot, as an overlay; Rust comes with the signed script |
 
-A signed broker runs as `citrus`: no administrator, no sudo, no access to the owner's home.
+The profile a check itself runs in is compiled into the broker, so a signed V2 generation can
+change what checks reach, within the rights of `citrus`. A signed broker runs as `citrus`: no administrator, no sudo, no access to the owner's home.
 Whoever holds the signing key can run code as that user, so the key stays on Home, readable
 by its owner alone.
+
+### A newer Rust
+
+`native.sh` runs the compiler that `rust-toolchain.toml` of the snapshot names. The bundled one
+serves its own version. Another one arrives without an administrator:
+
+1. `scripts/borrowed/make-toolchain.sh 1.101.0 rust.tar.xz` packs it from Home and prints a line.
+2. Insert the archive into `borrowed.toolchains` (toolchains.sql) under the printed digest.
+3. Put the line into `native.sh` and publish a signed V2 generation.
+
+The broker first removes versions the signed script no longer names. Then, beside the jobs, it
+downloads the archives, checks each digest and unpacks them into `toolchains/VERSION`, which
+jobs can only read. A failed or hanging download is tried again after five minutes. Until a
+version is there, the Rust checks that need it go back to Home.
 
 ### Android preflight on Home
 
