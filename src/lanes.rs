@@ -55,6 +55,10 @@ pub const PRIORITIES: &[(&str, i32)] = &[
 /// An entry that stopped beating this long is gone (its process hangs or
 /// lives on another machine that stopped).
 pub const STALE: f64 = 120.0;
+/// But a command that runs here, with its holder alive, has this long: on a
+/// Mac at load 300 a holder came to no beat in two minutes (25.12 19:44 and
+/// 20:00), and its neighbours ended a live build and started beside it.
+const SILENT: f64 = 900.0;
 /// A holder whose own process is gone while its command still runs has this
 /// long since its last beat (it beats every 5 s): then the command is stopped
 /// and the place is free. 24.12 06:07: a killed booking kept mac-xcode for a
@@ -579,11 +583,22 @@ impl Queue {
                 // The limit the holder itself keeps, not the lane's: a two-hour
                 // build must not be ended here at minute 62.
                 let ttl = effective_ttl(&self.lane, entry.priority, self.ttl, false);
-                let stale = at - entry.beat > STALE
+                let runs = entry.host == here
+                    && entry.started.is_some()
+                    && alive(entry.pid)
+                    && alive(entry.child);
+                // Its own holder ends it at the limit, and moves `started`
+                // along while it works: judged as of its last beat.
+                let (silence, seen) = if runs {
+                    (SILENT, entry.beat)
+                } else {
+                    (STALE, at)
+                };
+                let stale = at - entry.beat > silence
                     || (ttl > 0
                         && entry
                             .started
-                            .is_some_and(|started| at - started > ttl as f64 + STALE));
+                            .is_some_and(|started| seen - started > ttl as f64 + STALE));
                 let dead = entry.host == here
                     && !alive(entry.pid)
                     && (!alive(entry.child) || at - entry.beat > ORPHAN);
@@ -5959,13 +5974,31 @@ pub(crate) mod tests {
         };
         queue.entries[0].pid = pid;
         queue.entries[0].child = pid;
-        // Late beats of a busy Mac are no reason either.
-        queue.entries[0].beat = now() - ORPHAN * 3.0;
+        // Late beats of a busy Mac are no reason either, nor is a limit that
+        // passed meanwhile: the holder moves it on when it beats again.
+        queue.ttl = 3600;
+        let mut kept = true;
+        for silent in [ORPHAN * 3.0, STALE * 3.0] {
+            queue.entries[0].beat = now() - silent;
+            queue.entries[0].started = Some(now() - 3600.0 - STALE - 60.0);
+            queue.prune();
+            kept &= queue.entries.len() == 1 && alive(pid);
+        }
+        // One that only waits is not worth a wait of the others.
+        let mut waiter = entry("waiter", 0, 2.0, false);
+        waiter.beat = now() - STALE - 1.0;
+        queue.entries.push(waiter);
         queue.prune();
-        let kept = queue.entries.len() == 1 && alive(pid);
+        kept &= queue.entries.len() == 1;
+        // Silent for good: it hangs, and the lane goes on.
+        queue.entries[0].beat = now() - SILENT - 1.0;
+        queue.entries[0].child = 0;
+        queue.prune();
+        let freed = queue.entries.is_empty();
         // SAFETY: the process this test started.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         assert!(kept);
+        assert!(freed);
     }
 
     #[test]

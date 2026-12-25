@@ -262,8 +262,14 @@ fn start(bin: &Path, root: &Path, seed: &str, extra: &[(String, String)]) -> Res
                 }
                 bail!("PostgreSQL exited ({status}):\n{}", tail(&log));
             }
+            // By the socket in its own directory: at the port a server of
+            // another run may answer that took it first (MacBook 25.12: three
+            // checks in ten seconds, one found the database of another).
             let ready = Command::new(bin.join("pg_isready"))
-                .args(["-q", "-h", "127.0.0.1", "-p", &port.to_string()])
+                .arg("-q")
+                .arg("-h")
+                .arg(root)
+                .args(["-p", &port.to_string()])
                 .status()
                 .is_ok_and(|status| status.success());
             if ready {
