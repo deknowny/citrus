@@ -5516,20 +5516,11 @@ fn growth_floor_gib() -> f64 {
 
 /// A nearly full Mac builds in one tree: two do not both keep their build cache.
 fn one_tree(cache: &Path) -> bool {
-    static ONE: AtomicBool = AtomicBool::new(true);
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    let Some(free) = crate::disk::free_bytes(cache) else {
-        return false;
-    };
-    let one = keeps_one_tree(free >> 30, ONE.load(Ordering::SeqCst));
-    ONE.store(one, Ordering::SeqCst);
-    one
+    cfg!(target_os = "macos") && crate::disk::free_bytes(cache).is_some_and(keeps_one_tree)
 }
 
-fn keeps_one_tree(free_gib: u64, one: bool) -> bool {
-    free_gib < crate::sched::TRIM_BELOW_GIB || one && free_gib < crate::sched::TWO_TREES_GIB
+fn keeps_one_tree(free_bytes: u64) -> bool {
+    free_bytes >> 30 < crate::sched::TWO_TREES_GIB
 }
 
 /// A check held for space this long goes alone, as before there were estimates: the caps
@@ -5806,12 +5797,9 @@ fn a_check_something_else_holds_gives_its_turn_back() {
 }
 
 #[test]
-fn a_second_tree_comes_back_with_room_to_fill_it() {
-    assert!(keeps_one_tree(19, false));
-    assert!(!keeps_one_tree(20, false));
-    // 25.12: the trim of the second tree gave 4 GiB back.
-    assert!(keeps_one_tree(24, true));
-    assert!(!keeps_one_tree(28, true));
+fn a_second_tree_needs_room_to_fill_it() {
+    assert!(keeps_one_tree((28 << 30) - 1));
+    assert!(!keeps_one_tree(28 << 30));
 }
 
 /// Why the cache disk cannot take a batch now, if it cannot.
