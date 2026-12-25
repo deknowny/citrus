@@ -8,9 +8,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::error::{Context, Result, ensure};
+use crate::tempfile::{NamedTempFile, tempdir_in};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, tempdir_in};
 
 use crate::worktree_cache;
 

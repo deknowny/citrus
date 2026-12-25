@@ -57,7 +57,8 @@ impl Error {
         Error(Box::new(Message(message)))
     }
 
-    fn wrap<C: Display + Send + Sync + 'static>(self, context: C) -> Error {
+    /// `context` over this error.
+    pub fn context<C: Display + Send + Sync + 'static>(self, context: C) -> Error {
         Error(Box::new(Contextual {
             context,
             source: self.0,
@@ -153,10 +154,10 @@ pub trait Context<T> {
 
 impl<T, E: private::IntoChain> Context<T> for std::result::Result<T, E> {
     fn context<C: Display + Send + Sync + 'static>(self, context: C) -> Result<T> {
-        self.map_err(|error| error.into_chain().wrap(context))
+        self.map_err(|error| error.into_chain().context(context))
     }
     fn with_context<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(self, f: F) -> Result<T> {
-        self.map_err(|error| error.into_chain().wrap(f()))
+        self.map_err(|error| error.into_chain().context(f()))
     }
 }
 
@@ -270,7 +271,7 @@ mod tests {
             "top\n\nCaused by:\n    0: middle\n    1: low\n       second line"
         );
         assert!(error.downcast_ref::<Low>().is_some());
-        let one = Error::from(Low).wrap("only");
+        let one = Error::from(Low).context("only");
         assert_eq!(
             format!("{one:?}"),
             "only\n\nCaused by:\n    low\n    second line"

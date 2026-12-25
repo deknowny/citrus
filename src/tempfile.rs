@@ -137,6 +137,11 @@ impl NamedTempFile {
         &self.path
     }
 
+    /// The open file.
+    pub fn as_file(&self) -> &File {
+        self.file.as_ref().expect("an open temporary file")
+    }
+
     /// Another handle to the same file.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn reopen(&self) -> io::Result<File> {
