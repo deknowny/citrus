@@ -9622,6 +9622,33 @@ fn main() -> Result<(), String> {
     assert_eq!(same[1]["run"], "", "{}", same[1]);
 }
 
+/// 25.12: a processor started by a launchd job had no gh in its PATH and failed every PR.
+#[test]
+fn a_queue_processor_without_gh_leaves_the_pull_requests_queued() {
+    let queue = SideQueue::new();
+    queue.pull(1, &["wide"]);
+    let root = queue.project.root();
+    let lock = fs::File::create(root.join(".git/citrus/queue.lock")).unwrap();
+    lock.lock().unwrap();
+    let id = queue.add(1);
+    drop(lock);
+    let work = citrus_command()
+        .args(["queue", "work"])
+        .current_dir(root)
+        .envs(queue.env())
+        .env("CITRUS_QUEUE_DIR", queue.queue_dir.path())
+        .env("CITRUS_GH", "/nowhere/gh")
+        .output()
+        .unwrap();
+    assert!(!work.status.success());
+    let said = String::from_utf8_lossy(&work.stdout).into_owned();
+    assert!(said.contains("its PRs stay queued"), "{said}");
+    let (list, _) = queue.at(&["queue"]);
+    assert_eq!(list["queue"][0]["state"], "queued", "{list}");
+    // The next one has it.
+    queue.landed(&id);
+}
+
 /// 23.12: main itself was red, and every batch was halved down to branches that broke nothing.
 #[test]
 fn a_red_base_stops_the_queue_until_its_fix_lands_first() {

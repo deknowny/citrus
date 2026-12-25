@@ -203,3 +203,24 @@ pub fn short_path_hash(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(&Sha256::digest(path.to_string_lossy().as_bytes())[..4])
 }
+
+/// The GitHub CLI: `CITRUS_GH`, or the first in `PATH` and where installers put it. The queue
+/// processor inherits the environment of whoever started it, and a launchd job has only
+/// `/usr/bin:/bin` (25.12: such a processor failed every waiting PR, three times in a night).
+pub fn gh() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("CITRUS_GH").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        anyhow::ensure!(
+            path.is_file(),
+            "no GitHub CLI at CITRUS_GH={}",
+            path.display()
+        );
+        return Ok(path);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from))
+        .map(|dir| dir.join("gh"))
+        .find(|gh| gh.is_file())
+        .context("no GitHub CLI (gh) in PATH, /opt/homebrew/bin, /usr/local/bin or /usr/bin")
+}

@@ -88,6 +88,10 @@ one serves; proven checks are reused) and fast-forwards the base. A red batch
 is halved until the branch that breaks it is found; the others land. A branch
 that conflicts with the base is set aside as `conflict`.
 
+The processor calls GitHub through `gh`: from `CITRUS_GH`, `PATH`, or where installers
+put it (`/opt/homebrew/bin`, `/usr/local/bin`). Without one it leaves with an error in
+`queue.log`, and the PRs stay queued for the next processor.
+
 When a check of merged PRs is red, it first runs on the target branch alone. Red
 there too, the target itself is broken: the PRs wait again unblamed, no batch
 starts on it, and `~/.config/citrus/on-red-base` gets the checks and the commit on
