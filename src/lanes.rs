@@ -5211,9 +5211,10 @@ pub(crate) mod tests {
     /// The three differences of 25.12, as the lanes saw them.
     #[test]
     fn a_waiter_held_by_the_load_does_not_close_its_lane_to_the_kernel() {
-        let waits = |lane, id: &str, priority, waited: f64, note: &str| {
+        let waits = |lane, class: &str, id: &str, priority, waited: f64, note: &str| {
             let entry = Entry {
                 host: host(),
+                class: class.into(),
                 note: note.into(),
                 ..entry(id, priority, 10_000.0 - waited, false)
             };
@@ -5233,30 +5234,35 @@ pub(crate) mod tests {
         };
         // 13:51: the simulator ahead waits for the load, the one behind started.
         let mut peers = vec![
-            waits("mac-sim", "ahead", OWNER_BUILD, 245.0, &device(63)),
-            waits("mac-sim", "started", OWNER_BUILD, 235.0, ""),
+            waits("mac-sim", "sim", "ahead", OWNER_BUILD, 245.0, &device(63)),
+            waits("mac-sim", "sim", "started", OWNER_BUILD, 235.0, ""),
         ];
         assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
         let turn = kernel_pair_turn("started", &peers, Some("mac-sim"), 10_000.0);
         assert_eq!(turn.as_deref(), Some("started"));
         // 10:00: the same with a heavy command that waits for the load too.
-        peers.push(waits("heavy", "heavy", 0, 445.0, "load 61 > 60"));
+        peers.push(waits("heavy", "heavy", "heavy", 0, 445.0, "load 61 > 60"));
         assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
-        // 05:36: heavy has two places, and the second to come looked first after
-        // the load fell. The kernel names the one ahead: a race, not a rule.
+        // 05:36: heavy has two places. The one ahead needs no Mac lock and takes
+        // the first; the swiftc behind it looked before it once the load fell.
         let peers = [
-            waits("heavy", "ahead", 0, 198.0, "load 61 > 60"),
-            waits("heavy", "started", 0, 51.0, ""),
-            waits("mac-sim", "device", 0, 42.0, &device(61)),
+            waits("heavy", "heavy", "ahead", 0, 198.0, "load 61 > 60"),
+            waits("heavy", "swift", "started", 0, 51.0, ""),
+            waits("mac-sim", "sim", "device", 0, 42.0, &device(61)),
         ];
+        assert_eq!(kernel("started", &peers).as_deref(), Some("started"));
+        // Two that need the lock race for it; the kernel names the one ahead.
+        let mut peers = peers;
+        peers[0].1.class = "swift".into();
         let pick = kernel("started", &peers);
         assert_eq!(pick.as_deref(), Some("ahead"));
-        let known = |peers| known_difference("started", pick.as_deref(), peers, None, 10_000.0);
+        let known = |peers: &[(&'static str, Entry)]| {
+            known_difference("started", pick.as_deref(), peers, None, 10_000.0)
+        };
         assert_eq!(known(&peers), Some("first-to-poll"));
         // Past one that waits for nothing it would be a real difference.
-        let mut ready = peers.clone();
-        ready[0].1.note.clear();
-        assert_eq!(known(&ready), None);
+        peers[0].1.note.clear();
+        assert_eq!(known(&peers), None);
     }
 
     #[test]
