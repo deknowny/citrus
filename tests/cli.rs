@@ -4,6 +4,9 @@
 #[path = "../src/hex.rs"]
 mod hex;
 #[allow(dead_code)]
+#[path = "../src/pg.rs"]
+mod pg;
+#[allow(dead_code)]
 #[path = "../src/tempfile.rs"]
 mod tempfile;
 
@@ -9358,7 +9361,7 @@ fn large_hrust_project_stays_under_200_mb_peak_rss() {
             // The first command created a private schema. Seed 256 MiB of
             // compressible historical detail on the server, including proofs
             // for the selected target. Neither CLI should fetch the file lists.
-            postgres::Client::connect(&test_state(), postgres::NoTls)
+            pg::Client::connect(&test_state(), None)
                 .unwrap()
                 .batch_execute(&format!(
                     "INSERT INTO {schema}.evidence (target, kind, key, result, run, created, detail)

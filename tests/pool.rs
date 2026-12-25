@@ -2,6 +2,9 @@
 //! native server and sets CITRUS_TEST_POOL to its database URL.
 
 #[allow(dead_code)]
+#[path = "../src/pg.rs"]
+mod pg;
+#[allow(dead_code)]
 #[path = "../src/tempfile.rs"]
 mod tempfile;
 
@@ -1055,7 +1058,7 @@ check peer {{
             .status
             .success()
     );
-    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let mut client = pg::Client::connect(&pool, None).unwrap();
     client
         .execute(
             "insert into citrus.agents (name, state, labels)
@@ -1440,7 +1443,7 @@ check needs_build_lock {{ run!("true")?; }}
             .split_whitespace()
             .find(|word| word.starts_with("r-"))
             .unwrap();
-        let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+        let mut client = pg::Client::connect(&pool, None).unwrap();
         assert_eq!(client.execute(
             "update citrus.runs set created = now() - interval '61 seconds' where id in ($1, $2)",
             &[&run_id, &lane_id],
@@ -1981,7 +1984,7 @@ check kept {
         .unwrap(),
     );
     let id = run["run"]["id"].as_str().unwrap().to_owned();
-    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let mut client = pg::Client::connect(&pool, None).unwrap();
     // How long the checks usually take: one cheap, two heavy.
     while client
         .execute(
@@ -2076,7 +2079,7 @@ fn held_checks_wait_until_the_hold_ends() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
-    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let mut client = pg::Client::connect(&pool, None).unwrap();
     let mut states = || -> Vec<(String, String)> {
         client
             .query(
@@ -2126,7 +2129,7 @@ fn held_checks_wait_until_the_hold_ends() {
     assert_eq!(most, 1, "the held checks ran one at a time");
     let output = run.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", json(&output));
-    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let mut client = pg::Client::connect(&pool, None).unwrap();
     client
         .batch_execute(
             "update citrus.holds set until = now();

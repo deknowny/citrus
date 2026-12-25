@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::error::{Context as _, Result, bail, ensure};
-use postgres::{Client, IsolationLevel};
+use crate::pg::Client;
 use sha2::{Digest as _, Sha256};
 
 use crate::manifest::now;
@@ -359,10 +359,7 @@ impl Job<'_> {
         let (schema, cut) = (self.schema, self.cut);
         client.batch_execute("drop table if exists pg_temp.evidence_old")?;
         // One snapshot for the keys and the copy.
-        let mut tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .start()?;
+        let mut tx = client.repeatable_read()?;
         tx.batch_execute(&format!(
             "create temp table evidence_old as
          select target, kind, key, created from {schema}.evidence e
