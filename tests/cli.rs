@@ -10053,7 +10053,7 @@ fn a_late_migration_blames_its_pr_and_not_main() {
 /// for the agent, and nobody had checked it.
 #[test]
 fn a_red_batch_is_not_cancelled_under_a_run_that_joined_it() {
-    let queued = LateMigration::queued("sh -c 'sleep 10; exit 1'", "sleep 8", true);
+    let queued = LateMigration::queued("sh -c 'sleep 10; exit 1'", "sleep 14", true);
     queued.until(1, |entry| {
         entry["run"].as_str().is_some_and(|run| !run.is_empty())
     });
