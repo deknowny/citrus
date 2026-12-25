@@ -166,7 +166,7 @@ launch_broker() {
         verify_release "$CITRUS_BORROWED_RELEASE" "$gen" || return 1
         record broker-pending "$gen"
         export CITRUS_BORROWED_ROOT="$r"
-        exec "$CITRUS_BORROWED_RELEASE/citrus" pool borrowed --share 13 --slots 3
+        exec "$CITRUS_BORROWED_RELEASE/citrus" pool borrowed --share 13 --slots 4
     fi
-    exec "$r/citrus" pool borrowed --share 13 --slots 3
+    exec "$r/citrus" pool borrowed --share 13 --slots 4
 }

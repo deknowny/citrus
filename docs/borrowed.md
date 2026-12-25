@@ -99,6 +99,19 @@ the public key, controls and tools. A broker that exits before recording
 readiness leaves a pending generation. On the next launch, KeepAlive starts
 the previous verified release and records the failed generation as rejected.
 
+What the channel cannot do, so what still needs an administrator on the laptop:
+
+| Installed by root, out of the channel's reach | Why |
+| --- | --- |
+| `agent`, `update.sh`, the launchd plists | they verify the signature and hold the ceilings of slots, jobs and memory |
+| `release.pem`, the pool credentials, `register` | who is trusted |
+| the sandbox profiles `native.sb` and `condition.sb` | what a check may reach |
+| the bundled tools in `native/` | newer ones come beside a snapshot, as an overlay |
+
+A signed broker runs as `citrus`: no administrator, no sudo, no access to the owner's home.
+Whoever holds the signing key can run code as that user, so the key stays on Home, readable
+by its owner alone.
+
 ### Android preflight on Home
 
 Run the local arm64 build from the clean candidate worktree in the `heavy`
