@@ -327,9 +327,9 @@ pub fn observe(context: &Context, base: &str, entries: &[QueueEntry]) -> Result<
     if alerts.is_empty() {
         return Ok(());
     }
-    let sent = crate::budget::run_command(
+    let sent = crate::budget::tell(
         &notify,
-        Some(&format!("{}\n", alerts.join("\n"))),
+        &format!("{}\n", alerts.join("\n")),
         Duration::from_secs(10),
     );
     for (key, mut history) in records {
@@ -340,7 +340,7 @@ pub fn observe(context: &Context, base: &str, entries: &[QueueEntry]) -> Result<
             .store
             .set_fact(&key, &serde_json::to_string(&history)?)?;
     }
-    sent.map(|_| ())
+    sent
 }
 
 #[cfg(test)]

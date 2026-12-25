@@ -234,7 +234,16 @@ pub fn release_views(repo: &Repo) -> Result<std::collections::BTreeMap<String, R
 impl Context {
     pub fn open_board(profile: Option<String>) -> Result<Self> {
         let mut repo = Repo::discover()?;
-        let project = BoardConfig::load(&repo)?
+        let config = match BoardConfig::load(&repo) {
+            Ok(config) => config,
+            Err(error) => {
+                // Does not return when another build is pinned.
+                crate::pin::to_the_pinned()
+                    .map_err(|other| anyhow::anyhow!("{error:#}; the pinned build: {other:#}"))?;
+                return Err(error);
+            }
+        };
+        let project = config
             .map(|config| {
                 if let Some(base) = config.base {
                     repo.config.plan.base = base;
@@ -1935,6 +1944,7 @@ pub fn exec_steps(file: &std::path::Path) -> Result<i32> {
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             &workload,
         );

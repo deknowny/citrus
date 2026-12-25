@@ -1936,6 +1936,21 @@ pub fn agent(options: &AgentOptions) -> Result<i32> {
             }
         })
     };
+    // Nobody waits for this thread: a `ps` that hangs must not hold the agent's
+    // end, and it has nothing to lose.
+    {
+        let (stop, name) = (stop.clone(), machine.name.clone());
+        std::thread::spawn(move || {
+            let mut watch = crate::compile_cache::Watch::default();
+            while !stop.load(Ordering::SeqCst) {
+                watch.check(&name);
+                let deadline = Instant::now() + crate::compile_cache::LOOK_EVERY;
+                while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+    }
     let heartbeat = {
         let (url, name) = (url.clone(), machine.name.clone());
         let (stop, draining, running) = (stop.clone(), draining.clone(), running.clone());
@@ -2312,6 +2327,7 @@ fn serve(
             allowed: allowed.load(Ordering::SeqCst),
             disk_short: short.clone(),
             heavy_disk_waiting: mac && crate::lanes::heavy_disk_waiting(),
+            own_disk_waiting: mac && crate::lanes::own_disk_waiting(),
             disk_free_gib: crate::disk::free_bytes(&machine.cache).map(|bytes| bytes >> 30),
             release_waiting,
             memory: memory.as_ref().map(crate::sched::Memory::of),
@@ -2617,9 +2633,9 @@ pub(crate) fn tell_keeper(name: &str, text: &str) {
     };
     let program = Path::new(&home).join(".config/citrus").join(name);
     if program.is_file()
-        && let Err(error) = crate::budget::run_command(
+        && let Err(error) = crate::budget::tell(
             &[program.to_string_lossy().into_owned()],
-            Some(text),
+            text,
             Duration::from_secs(60),
         )
     {

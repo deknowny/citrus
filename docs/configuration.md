@@ -99,6 +99,13 @@ stdin, once. Queue the fix with `--solo`: it is checked at once, and when it lan
 the queue goes on. A target that moved, or that passes when checked again every 15
 minutes, also lets it go on.
 
+A pool agent also watches the machine's sccache server. When a client has waited
+for it for over a minute, and in four looks in a row (20 seconds apart) the server
+ran none, the agent ends it: compiles it had accepted go on without the cache (one
+it had not yet looked at fails instead of waiting forever), and
+`~/.config/citrus/on-stuck-cache` gets one line on stdin. With several servers of one
+user it does nothing: it cannot tell whose the waiting clients are.
+
 `citrus queue pause <reason>` starts no more batches in this clone until
 `citrus queue resume`, whoever looks or adds. A running processor ends its batch,
 follows the releases of what it merged and leaves. If it is stopped before that,
@@ -110,6 +117,10 @@ pause.
 
 Entries whose checks all usually pass within three minutes form batches of
 their own and take turns with the heavy ones; the merge checks are the same.
+
+`citrus queue add --pr 12 14 15` queues several PRs at once: none of them when one
+is closed or a draft. An idle queue starts when all of them wait; a working one may
+take some of them first. Its JSON has `entries`.
 
 `citrus queue add --solo` reserves the next batch for an urgent entry alone.
 It lets the active batch finish and runs the same merge checks. Multiple
@@ -266,6 +277,34 @@ started by the `sccache` server is no child of the command, so its memory is not
 
 `src/kernel/replay.rs` replays that hour and four other recorded episodes through the kernel;
 `scripts/replay-export.py` records a new one without labels, names or paths.
+
+## Disk limits of a lane command
+
+`heavy` starts nothing on a Mac with less than 16 GiB free. A command that needs more says so:
+
+```
+citrus lane run mac-xcode --disk-free 22 --disk-stop 15 -- <command>
+```
+
+- `--disk-free <GiB>`: it does not start while the volume of its working directory or of home
+  has less. `citrus lane status` shows `waiting for disk: 18.3 GiB free, needs 22 GiB …`. While
+  it waits it holds no lock and no place: those behind it go past, and it is back in its place
+  when the space is.
+- `--disk-stop <GiB>`: five looks in a row with less, 2 seconds apart, stop the running command
+  with its process group: exit 137 and outcome `disk` in `history.jsonl`. A shorter dip stops
+  nothing. Over `--disk-free` it is a usage error; alone it is the floor for the start too.
+
+The floor of `heavy` stays, so the larger of the two decides. The limits are about this
+machine: such a command is not handed to the pool. Inside a lane already held or a pool job
+they are refused, because the wait would hold it; give them to the outer `citrus lane run`.
+`citrus lane book … --disk-free 22 --disk-stop 15` gives them to every command of the booking
+that names none itself, `citrus device run` too, but to no release. A booking whose first
+command still waits for disk after 10 minutes lapses like an unused one. A command that got
+its limits this way keeps them when the booking ends, waiting or running.
+After a mistake in the numbers, stop a waiting command and start it again:
+`citrus lane unbook` does not take them off it.
+While a command of a Mac lane waits this way, the pool agent there trims its idle caches, as
+it does under 20 GiB. If that is not enough, somebody has to free the space.
 
 ## Mac resource admission
 

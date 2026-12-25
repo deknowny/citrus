@@ -259,6 +259,7 @@ pub fn hold(label: Option<&str>, minutes: u64, url: Option<&str>, priority: i32)
         perf: false,
         exclusive: false,
         device: false,
+        disk: Default::default(),
     })
 }
 

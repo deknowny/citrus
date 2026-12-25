@@ -14,6 +14,7 @@ mod browser;
 mod budget;
 mod cas;
 mod combine;
+mod compile_cache;
 mod config;
 mod depinfo;
 mod deploy;
@@ -67,7 +68,7 @@ mod worktrees;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -1010,6 +1011,15 @@ enum LaneAction {
         /// Hold the Mac lease and pause new pool checks until the command exits.
         #[arg(long, conflicts_with = "perf")]
         exclusive: bool,
+        /// Start only with this many GiB free on the volumes of the working
+        /// directory and home. Until then it waits and lets others pass.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_free: Option<u64>,
+        /// Stop the running command (exit 137) once less than this many GiB
+        /// stay free for about 10 seconds. At most --disk-free; alone it is
+        /// the floor for the start too.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_stop: Option<u64>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -1037,6 +1047,13 @@ enum LaneAction {
         /// The task's directory.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+        /// Its commands start only with this many GiB free (`lane run
+        /// --disk-free`), unless they name their own limits.
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_free: Option<u64>,
+        /// Its commands stop under this many GiB free (`lane run --disk-stop`).
+        #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
+        disk_stop: Option<u64>,
     },
     /// Move a booking and every later one by MINUTES (may be negative).
     Shift {
@@ -1096,8 +1113,9 @@ enum QueueAction {
     Add {
         /// PR number on the GitHub origin; land through GitHub's PR merge API. It
         /// moves `--task`, else the open tasks linked to the issues its body closes.
-        #[arg(long, conflicts_with_all = ["base"])]
-        pr: Option<u64>,
+        /// Several (`--pr 12 14 15`) are queued together, all or none.
+        #[arg(long, num_args = 1.., conflicts_with_all = ["base"])]
+        pr: Vec<u64>,
         /// Release this unit after landing (`unit[:minor|major]`), repeatable.
         #[arg(long = "release", value_name = "UNIT")]
         release: Vec<String>,
@@ -1471,6 +1489,7 @@ fn swift_command(action: &SwiftAction, json: bool) -> Result<i32> {
                     perf: false,
                     exclusive: false,
                     device: false,
+                    disk: Default::default(),
                 });
             }
             let jobs = jobs.unwrap_or_else(|| {
@@ -1730,14 +1749,25 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             local,
             perf,
             exclusive,
+            disk_free,
+            disk_stop,
             command,
         } => {
             let priority = lanes::priority_value(priority)?;
+            let disk =
+                sched::DiskLimits::new(*disk_free, *disk_stop).map_err(anyhow::Error::msg)?;
             if lane == "heavy"
                 && priority == 0
                 && !local
                 && !perf
                 && !exclusive
+                // The limits are about this machine's disk.
+                && !disk.any()
+                && booking::disk_limits(
+                    lane,
+                    &std::env::current_dir().unwrap_or_default().to_string_lossy(),
+                )
+                .is_none()
                 && let Some(code) = lane_pool_check(command, json)?
             {
                 return Ok(code);
@@ -1751,6 +1781,7 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 perf: *perf,
                 exclusive: *exclusive,
                 device: false,
+                disk,
             })
         }
         LaneAction::Book {
@@ -1760,6 +1791,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
             minutes,
             label,
             dir,
+            disk_free,
+            disk_stop,
         } => {
             let known = lanes::lanes();
             if let Some(name) = names.iter().find(|name| !known.contains(name)) {
@@ -1772,6 +1805,8 @@ fn lane_command(action: &LaneAction, json: bool) -> Result<i32> {
                 minutes: *minutes,
                 label,
                 dir: dir.as_deref(),
+                disk_free: *disk_free,
+                disk_stop: *disk_stop,
             })?;
             println!("{}", booking::describe(&shown, lanes::now()));
             println!(
@@ -2546,6 +2581,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     perf: false,
                     exclusive: false,
                     device: false,
+                    disk: Default::default(),
                 });
             }
             let jobs = jobs
@@ -2609,10 +2645,10 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
     // releases this lock while its detached preflight waits for resources.
     // A PR has no such setup: it only asks GitHub, and must not wait for others.
     let submission = if matches!(
-        command,
+        &command,
         Some(Command::Queue {
-            action: Some(QueueAction::Add { pr: None, .. })
-        })
+            action: Some(QueueAction::Add { pr, .. })
+        }) if pr.is_empty()
     ) {
         Some(queue::lock_submission(
             &repo::Repo::discover()?.state_dir(),
@@ -3363,9 +3399,27 @@ fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> 
                 "{refused} heavy Mac commands were refused outside the lane in the last hour: run them as `citrus-lane mac-xcode -- '<command>'`"
             ));
         }
-        for (pid, command) in lanes::outside() {
+        let strays = lanes::strays();
+        for process in strays.iter().take(5) {
+            let place = process
+                .workspace
+                .as_deref()
+                .or(process.cwd.as_deref())
+                .unwrap_or("unknown directory");
+            let lane = if matches!(process.tool, "xcodebuild" | "bazel") {
+                "mac-xcode"
+            } else {
+                "heavy"
+            };
             warnings.push(format!(
-                "xcodebuild outside the lane mac-xcode (pid {pid}): {command} — Mac builds run only as `citrus-lane mac-xcode -- …`"
+                "{} outside the lanes (pid {}, {place}): run it as `citrus lane run {lane} -- <command>`",
+                process.tool, process.pid
+            ));
+        }
+        if strays.len() > 5 {
+            warnings.push(format!(
+                "{} more heavy processes outside the lanes: `citrus lane outside`",
+                strays.len() - 5
             ));
         }
     }
@@ -4416,7 +4470,16 @@ fn queue_command(
             solo,
             task,
         } => {
-            if let Some(pr) = pr {
+            if !pr.is_empty() {
+                let mut seen = std::collections::BTreeSet::new();
+                let pr: Vec<u64> = pr
+                    .into_iter()
+                    .filter(|number| seen.insert(*number))
+                    .collect();
+                ensure!(
+                    pr.len() == 1 || task.is_none(),
+                    "--task goes with one PR: each of several moves the tasks of the issues it closes"
+                );
                 let releases = queue::parse_releases(context, &release)?;
                 let tracked = task
                     .map(|task| context.board()?.work_resolve(&task))
@@ -4424,24 +4487,55 @@ fn queue_command(
                 if let Some(tracked) = &tracked {
                     ensure_open(tracked)?;
                 }
-                let (entry, _, closes) = queue::add_pr(context, pr, &releases, retry, solo)?;
-                // The task named, else the open tasks of the issues the PR closes.
-                let mut linked = Vec::new();
-                match tracked {
-                    Some(tracked) => linked.push(tracked),
-                    None => {
-                        for issue in &closes {
-                            linked.extend(context.board()?.work_linked("issue", issue)?);
+                let added = queue::add_prs(context, &pr, &releases, retry, solo)?;
+                let mut entries = Vec::new();
+                for (entry, closes) in added {
+                    // The task named, else the open tasks of the issues the PR closes.
+                    let mut linked = Vec::new();
+                    match &tracked {
+                        Some(tracked) => linked.push(tracked.clone()),
+                        None => {
+                            for issue in &closes {
+                                linked.extend(context.board()?.work_linked("issue", issue)?);
+                            }
                         }
                     }
+                    for tracked in &linked {
+                        link_queue_entry(context, &tracked.id, &entry)?;
+                    }
+                    if !json && !linked.is_empty() {
+                        let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
+                        println!("tasks: {}", ids.join(", "));
+                    }
+                    entries.push(entry);
                 }
-                for tracked in &linked {
-                    link_queue_entry(context, &tracked.id, &entry)?;
+                if entries.len() > 1 {
+                    if wait || wait_release {
+                        for entry in &mut entries {
+                            *entry = queue::wait(context, &entry.id, wait_release)?;
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &json!({"schema": SCHEMA, "entries": entries, "next": ["citrus queue"]})
+                            )?
+                        );
+                    } else {
+                        for entry in &entries {
+                            println!("{}", queue::describe(entry));
+                        }
+                        print_next(&["citrus queue".to_owned()]);
+                    }
+                    let codes: Vec<i32> = entries.iter().map(queue_exit_code).collect();
+                    return Ok(if codes.contains(&1) {
+                        1
+                    } else {
+                        codes.into_iter().max().unwrap_or(0)
+                    });
                 }
-                if !json && !linked.is_empty() {
-                    let ids: Vec<&str> = linked.iter().map(|task| task.id.as_str()).collect();
-                    println!("tasks: {}", ids.join(", "));
-                }
+                let entry = entries.remove(0);
                 if wait || wait_release {
                     let kind = if wait_release {
                         WaitKind::QueueRelease
@@ -4856,9 +4950,7 @@ fn wake_held(context: &Context, config: Option<&std::path::Path>, always: bool) 
         return;
     }
     let text = format!("{}\n", lines.join("\n"));
-    if let Err(error) =
-        budget::run_command(&notify, Some(&text), std::time::Duration::from_secs(60))
-    {
+    if let Err(error) = budget::tell(&notify, &text, std::time::Duration::from_secs(60)) {
         eprintln!(
             "citrus: the lead was not told ({}): {error:#}",
             lines.join("; ")
@@ -6720,6 +6812,7 @@ fn do_command(context: &Context, task: Option<String>, json: bool) -> Result<i32
                 perf: false,
                 exclusive: false,
                 device: false,
+                disk: Default::default(),
             },
             &workload,
         );

@@ -577,36 +577,72 @@ pub fn add(
         base,
     } = source;
     let worktree = context.worktree();
-    enqueue(
+    let (stored, inserted) = place(
         context, worktree, branch, commit, base, releases, retry, solo,
-    )
+    )?;
+    start(context, &[&stored])?;
+    Ok((stored, inserted))
 }
 
-/// Queue an open PR of the GitHub origin: the entry, whether it is new, and
-/// the issues its body closes (`owner/repo#N`).
-pub fn add_pr(
+/// Queue open PRs of the GitHub origin: each entry and the issues its body
+/// closes (`owner/repo#N`). One that is not open queues none of them. The
+/// processor is started when all of them wait; one that already works may take
+/// some of them first.
+pub fn add_prs(
     context: &Context,
-    number: u64,
+    numbers: &[u64],
     releases: &str,
     retry: bool,
     solo: bool,
-) -> Result<(QueueEntry, bool, Vec<String>)> {
-    let admitted = github::admission(context, number)?;
-    let (entry, inserted) = enqueue(
-        context,
-        admitted.url,
-        admitted.branch,
-        admitted.commit,
-        admitted.base,
-        releases,
-        retry,
-        solo,
-    )?;
-    Ok((entry, inserted, admitted.closes))
+) -> Result<Vec<(QueueEntry, Vec<String>)>> {
+    let admitted = numbers
+        .iter()
+        .map(|number| {
+            github::admission(context, *number)
+                .map(|pr| (*number, pr))
+                .with_context(|| format!("PR {number}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut placed = Vec::new();
+    let mut failed = None;
+    for (number, pr) in admitted {
+        match place(
+            context, pr.url, pr.branch, pr.commit, pr.base, releases, retry, solo,
+        ) {
+            Ok((entry, _)) => placed.push((entry, pr.closes)),
+            Err(error) => {
+                let queued: Vec<&str> = placed
+                    .iter()
+                    .map(|(entry, _): &(QueueEntry, _)| entry.id.as_str())
+                    .collect();
+                failed = Some(error.context(if queued.is_empty() {
+                    format!("PR {number}")
+                } else {
+                    format!("PR {number}; already queued: {}", queued.join(", "))
+                }));
+                break;
+            }
+        }
+    }
+    // Those already placed are checked even when a later one could not be.
+    let entries: Vec<&QueueEntry> = placed.iter().map(|(entry, _)| entry).collect();
+    start(context, &entries)?;
+    failed.map_or(Ok(placed), Err)
+}
+
+/// Tell GitHub about the entries and see to it that somebody checks them.
+fn start(context: &Context, entries: &[&QueueEntry]) -> Result<()> {
+    for entry in entries {
+        publish_pr_status(context, entry);
+    }
+    if entries.iter().any(|entry| !entry.settled()) {
+        ensure_processor(context)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enqueue(
+fn place(
     context: &Context,
     worktree: String,
     branch: String,
@@ -664,10 +700,6 @@ fn enqueue(
             stored.id,
             stored.state
         );
-    }
-    publish_pr_status(context, &stored);
-    if !stored.settled() {
-        ensure_processor(context)?;
     }
     Ok((stored, inserted))
 }
