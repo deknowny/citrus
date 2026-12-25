@@ -308,6 +308,11 @@ fn execute_native(
     ] {
         cmd.arg("-D").arg(format!("{name}={}", path.display()));
     }
+    // Always defined: the profile names it, and a missing directory only means no newer Rust.
+    let rust = toolchain::dir()?;
+    cmd.env("CITRUS_RUST_TOOLCHAINS", &rust)
+        .arg("-D")
+        .arg(format!("RUST={}", rust.display()));
     let worker = release::path();
     cmd.arg("-D").arg(format!(
         "WORKER={}",

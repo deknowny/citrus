@@ -112,6 +112,19 @@ A signed broker runs as `citrus`: no administrator, no sudo, no access to the ow
 Whoever holds the signing key can run code as that user, so the key stays on Home, readable
 by its owner alone.
 
+### A newer Rust
+
+`native.sh` runs the compiler that `rust-toolchain.toml` of the snapshot names. The bundled one
+serves its own version. Another one arrives without an administrator:
+
+1. `scripts/borrowed/make-toolchain.sh 1.101.0 rust.tar.xz` packs it from Home and prints a line.
+2. Insert the archive into `borrowed.toolchains` (toolchains.sql) under the printed digest.
+3. Put the line into `native.sh` and publish a signed V2 generation.
+
+Before taking jobs the broker downloads the archives named in the signed script, checks each
+digest and unpacks them into `toolchains/VERSION`, which jobs can only read. It removes
+versions the script no longer names. When a version is missing, its checks go back to Home.
+
 ### Android preflight on Home
 
 Run the local arm64 build from the clean candidate worktree in the `heavy`
