@@ -618,7 +618,7 @@ fn text_frame(payload: &[u8]) -> Vec<u8> {
 /// The first whole frame a server sent: its payload and its length on the wire.
 fn frame(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     let short = usize::from(*data.get(1)? & 0x7f);
-    let (length, start) = match short {
+    let (length, start): (usize, usize) = match short {
         126 => (
             usize::from(u16::from_be_bytes(data.get(2..4)?.try_into().ok()?)),
             4,
