@@ -13,7 +13,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#define CONTROL "/Library/CitrusBorrowed/control/"
+#define INSTALLATION "/Library/CitrusBorrowed"
 
 static id property(const char *service, CFStringRef name) {
     io_service_t device = IOServiceGetMatchingService(kIOMainPortDefault,
@@ -156,10 +156,16 @@ static enum OwnerLoad ownerLoad(void) {
 }
 
 static bool registered(void) {
+    const char *root = getenv("CITRUS_BORROWED_ROOT");
+    if (!root) root = INSTALLATION;
+    if (*root != '/' || strlen(root) > 950) return blocked("registration-root");
+    char path[1024];
     struct stat flag;
-    if (lstat(CONTROL "paused", &flag) == 0) return blocked("paused");
+    snprintf(path, sizeof(path), "%s/control/paused", root);
+    if (lstat(path, &flag) == 0) return blocked("paused");
     if (errno != ENOENT) return blocked("control-unreadable");
-    if (lstat("/Library/CitrusBorrowed/session/registered", &flag) || !S_ISREG(flag.st_mode))
+    snprintf(path, sizeof(path), "%s/session/registered", root);
+    if (lstat(path, &flag) || !S_ISREG(flag.st_mode))
         return blocked("registration-missing");
     time_t now = time(NULL);
     if (now < flag.st_mtime || now - flag.st_mtime > 25) return blocked("registration-expired");
@@ -265,7 +271,7 @@ static int ready(int group) {
     if (battery < 0) return 0;
     NSProcessInfo *info = NSProcessInfo.processInfo;
     if (info.thermalState >= NSProcessInfoThermalStateSerious) return blocked("thermal");
-    if (info.activeProcessorCount < 14) return blocked("active-cpus-below-14");
+    if (info.activeProcessorCount < info.processorCount) return blocked("active-cpus-below-capacity");
     NSNumber *closed = property("IOPMrootDomain", CFSTR("AppleClamshellState"));
     if (![closed isKindOfClass:NSNumber.class]) return blocked("lid-unavailable");
     if (closed.boolValue) return blocked("lid-closed");

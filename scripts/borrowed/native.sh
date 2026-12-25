@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 tools=$1 input=$2 work=$3 head=$4 pin=$5 target=$6 profile=$7
-export PATH="$input:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$input:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:$work/xc:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOME="$work" TMPDIR="$work/tmp" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
 export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CARGO_NET_OFFLINE=true CI=true
 export XCRUN_NOCACHE=1
@@ -13,6 +13,37 @@ export CITRUS_POOL_SHARE="$CARGO_BUILD_JOBS" RUST_TEST_THREADS="$CARGO_BUILD_JOB
 export GOMAXPROCS="$CARGO_BUILD_JOBS" UV_THREADPOOL_SIZE="$CARGO_BUILD_JOBS"
 echo "stage workspace for $target" >&2
 mkdir -p "$TMPDIR" "$CITRUS_POOL_CACHE" "$work/tree"
+# git, cc, python3 and the rest of /usr/bin are xcrun shims. This sandbox denies their cache file, so each call
+# searched Xcode again: 4 s instead of 20 ms (measured 23.12). The same tools of the selected Xcode are called directly.
+mkdir -p "$work/xc"
+if xcode=$(/usr/bin/xcode-select -p 2>/dev/null) && [ -d "$xcode" ]; then
+    chain="$xcode/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+    [ -d "$chain" ] || chain="$xcode/usr/bin"
+    for tool in git python3 make cc c++ clang clang++ ld ar as ranlib strip nm otool libtool lipo size \
+        install_name_tool dsymutil codesign_allocate m4 bison flex; do
+        for real in "$chain/$tool" "$xcode/usr/bin/$tool"; do
+            if [ -x "$real" ]; then ln -sf "$real" "$work/xc/$tool"; break; fi
+        done
+    done
+    # A shim also names the SDK; rustc asks xcrun for it unless it is set.
+    for sdk in "$xcode/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" "$xcode/SDKs/MacOSX.sdk"; do
+        if [ -d "$sdk" ]; then export SDKROOT="$sdk"; break; fi
+    done
+fi
+# `mktemp -t` ignores TMPDIR on macOS and asks for the account's own temporary folder, which this sandbox denies.
+cat >"$work/xc/mktemp" <<'MKTEMP'
+#!/bin/bash
+args=()
+while (($#)); do
+    case "$1" in
+        -t) name=${2:?}; shift 2; [[ $name == *XXX ]] || name=$name.XXXXXXXX; args+=("${TMPDIR:?}/$name") ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+((${#args[@]})) && [[ ${args[*]} != -d ]] || args+=("${TMPDIR:?}/tmp.XXXXXXXXXX")
+exec /usr/bin/mktemp "${args[@]}"
+MKTEMP
+chmod 700 "$work/xc/mktemp"
 case "$target" in
     docs.*|ci.*|citrus.plan-tests|game.godot-headless|build-android|android-apk) ;;
     *) echo "stage offline Rust dependencies" >&2; tar -xf "$tools/cargo.tar" -C "$work" ;;
@@ -27,6 +58,103 @@ echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
+# Offline Cargo inputs Home stages beside a Garvis snapshot (stage-native.py, 16.12):
+# the hRust Git dependency of Cargo.lock and two registry crates newer than the
+# toolchain's cargo.tar. Each blob is bound to its checksum here; without them every
+# Garvis Rust check failed with "can't checkout hrust.git: offline mode".
+if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
+    hrust=$(sed -n 's|^source = "git+https://github.com/deknowny/hrust.git?rev=\([0-9a-f]\{40\}\)#\1"$|\1|p' Cargo.lock | head -1)
+    case "$hrust" in
+        1b2d0fed8f29961e336babfa302d887c35560f77)
+            seed=355ab56434319b033a29509f833a5f7279c04cff
+            sum=4baac7c952933c7d450dc575ae485616b2c11ef0a610c770091890da68c03045 ;;
+        8392dc311776ea435f080b1a0e1cc0aa48d99952)
+            seed=055f60c6d0b926953f0fbb9167f8d0d73b77e55d
+            sum=419e7c6b72da7b913102542a3d0cd7b45872304dfaeb24317025f430d230d48d ;;
+        *) seed= ;;
+    esac
+    if [ -n "$seed" ] && git cat-file -e "$seed" 2>/dev/null; then
+        echo "stage offline hRust $hrust" >&2
+        db="$CARGO_HOME/git/db/hrust-99ec3f89f559a0b5"
+        [ -d "$db" ] || git init -q --bare "$db"
+        if ! git -C "$db" cat-file -e "$hrust^{commit}" 2>/dev/null; then
+            git cat-file blob "$seed" >"$work/hrust.pack"
+            (cd "$work"; echo "$sum  hrust.pack" | shasum -a 256 -c - >/dev/null)
+            git -C "$db" index-pack --stdin <"$work/hrust.pack" >/dev/null
+            echo "$hrust" >>"$db/shallow"
+            git -C "$db" update-ref refs/heads/citrus-offline "$hrust"
+        fi
+    fi
+    overlay=60bce7c152bad911fa399a36556a86cef975374a
+    if git cat-file -e "$overlay" 2>/dev/null; then
+        echo "stage offline registry overlay" >&2
+        git cat-file blob "$overlay" >"$work/overlay.tgz"
+        (cd "$work"; echo 'ba183455cdee8b9422d8663a5e3646ea420a7f3998f415cedd4ac38fbb828bf2  overlay.tgz' | shasum -a 256 -c - >/dev/null)
+        mkdir -p "$CARGO_HOME/registry"
+        tar -xzf "$work/overlay.tgz" -C "$CARGO_HOME/registry"
+    fi
+    # The registry crates of this Cargo.lock that cargo.tar lacks (stage-native.py,
+    # 16.12 day): an annotated tag citrus-cargo-overlay names the .tar.gz blob. Each
+    # crate's sha256 equals its Cargo.lock checksum on Home; only crates.io cache and
+    # index-cache paths are accepted.
+    git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' >"$work/objects.txt"
+    for tag in $(sed -n 's/^tag //p' "$work/objects.txt"); do
+        git cat-file tag "$tag" >"$work/tag.txt"
+        grep -qx 'type blob' "$work/tag.txt" || continue
+        blob=$(sed -n 's/^object \([0-9a-f]\{40\}\)$/\1/p' "$work/tag.txt" | head -1)
+        [ -n "$blob" ] || continue
+        # Git sources of Cargo.lock beyond hRust (16.12 evening: zray/rock branches):
+        # tag citrus-git-overlay carries "db <name>-<16 hex> <rev>" and a Git pack of
+        # the rev's history from Home's own Cargo git database. Accepted only when the
+        # pack really holds that commit and Cargo.lock pins it.
+        if grep -qx 'tag citrus-git-overlay' "$work/tag.txt"; then
+            line=$(grep -E '^db [a-z0-9_-]+-[0-9a-f]{16} [0-9a-f]{40}$' "$work/tag.txt" | head -1)
+            [ -n "$line" ] || { echo "git overlay tag malformed" >&2; exit 78; }
+            gdb=$(echo "$line" | cut -d' ' -f2)
+            grev=$(echo "$line" | cut -d' ' -f3)
+            grep -q "#$grev\"\$" Cargo.lock || { echo "git overlay $grev not in Cargo.lock" >&2; exit 78; }
+            echo "stage offline Git dependency $gdb $grev" >&2
+            db="$CARGO_HOME/git/db/$gdb"
+            [ -d "$db" ] || git init -q --bare "$db"
+            if ! git -C "$db" cat-file -e "$grev^{commit}" 2>/dev/null; then
+                git cat-file blob "$blob" >"$work/git-overlay.pack"
+                git -C "$db" index-pack --stdin <"$work/git-overlay.pack" >/dev/null
+                git -C "$db" update-ref "refs/heads/citrus-offline-$grev" "$grev"
+                git -C "$db" cat-file -e "$grev^{commit}" || exit 78
+            fi
+            continue
+        fi
+        grep -qx 'tag citrus-cargo-overlay' "$work/tag.txt" || continue
+        echo "stage Cargo.lock registry overlay" >&2
+        git cat-file blob "$blob" >"$work/lock-overlay.tgz"
+        tar -tzf "$work/lock-overlay.tgz" >"$work/lock-overlay.txt"
+        if grep -q '\.\.' "$work/lock-overlay.txt" \
+            || grep -Evq '^(cache/index\.crates\.io-1949cf8c6b5b557f/[A-Za-z0-9_.+-]+\.crate|index/index\.crates\.io-1949cf8c6b5b557f/\.cache/[a-z0-9_/-]+)$' "$work/lock-overlay.txt"; then
+            echo "Cargo.lock overlay has unexpected paths" >&2
+            exit 78
+        fi
+        mkdir -p "$CARGO_HOME/registry"
+        tar -xzf "$work/lock-overlay.tgz" -C "$CARGO_HOME/registry"
+    done
+fi
+# Host tools the system lacks (18.12: Garvis checks failed on /usr/bin/python3 3.9 without
+# tomllib and backslash f-strings, and on a missing rg). Home stages one blob named by an
+# annotated tag citrus-tools-overlay; only this exact archive is accepted.
+tools_overlay=4c1ca0d08cb9e57261108b501c5688a362c1a235a795b0a2202b0aed0ae6c7ca
+for tag in $(git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' | sed -n 's/^tag //p'); do
+    git cat-file tag "$tag" >"$work/tools-tag.txt"
+    grep -qx 'tag citrus-tools-overlay' "$work/tools-tag.txt" || continue
+    grep -qx 'type blob' "$work/tools-tag.txt" || continue
+    blob=$(sed -n 's/^object \([0-9a-f]\{40\}\)$/\1/p' "$work/tools-tag.txt" | head -1)
+    [ -n "$blob" ] || continue
+    git cat-file blob "$blob" >"$work/tools.tgz"
+    (cd "$work"; echo "$tools_overlay  tools.tgz" | shasum -a 256 -c - >/dev/null) || { echo "tools overlay checksum" >&2; exit 78; }
+    echo "stage host tools (Python 3.14, ripgrep)" >&2
+    tar -xzf "$work/tools.tgz" -C "$work"
+    rm -f "$work/tools.tgz"
+    export PATH="$input:$work/tools/bin:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:$work/xc:/usr/bin:/bin:/usr/sbin:/sbin"
+    break
+done
 # Exact, read-only host-tool probes. No build flags, credentials, signing
 # or device access are inherited from the project or the invoking account.
 if [[ "$target" == docs.macbook-xcode-* ]]; then
@@ -208,11 +336,40 @@ if (result.status !== 0 || result.stdout.trim() !== "12.8.1") {
 JS
         (
             cd web
-            shasum -a 256 -c "$tools/web.sha256"
+            lock=$(shasum -a 256 pnpm-lock.yaml | cut -d' ' -f1)
+            web_overlay=
+            if [ "$lock" != "$(cut -d' ' -f1 "$tools/web.sha256")" ]; then
+                # A newer lockfile (23.12): Home stages the difference from the installed archive, one
+                # blob named by an annotated tag citrus-web-overlay that carries this lock's sha256.
+                for tag in $(git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' | sed -n 's/^tag //p'); do
+                    git cat-file tag "$tag" >"$work/web-tag.txt"
+                    grep -qx 'tag citrus-web-overlay' "$work/web-tag.txt" && grep -qx "lock $lock" "$work/web-tag.txt" || continue
+                    web_overlay=$(sed -n 's/^object \([0-9a-f]\{40\}\)$/\1/p' "$work/web-tag.txt" | head -1)
+                    break
+                done
+                [ -n "$web_overlay" ] || { echo "no web dependencies for lock $lock" >&2; exit 1; }
+            fi
             test "$(node -p "require('./package.json').packageManager")" = pnpm@12.8.1
             # A node_modules archive alone does not satisfy a frozen offline
             # install. Surface that failure before reporting a test verdict.
             tar -xf "$tools/web.tar.gz"
+            if [ -n "$web_overlay" ]; then
+                echo "stage web dependency overlay" >&2
+                git cat-file blob "$web_overlay" >"$work/web-overlay.tgz"
+                tar -tzf "$work/web-overlay.tgz" >"$work/web-overlay.txt"
+                tar -xzOf "$work/web-overlay.tgz" node_modules/.citrus-remove >"$work/web-remove.txt"
+                if cat "$work/web-overlay.txt" "$work/web-remove.txt" | grep -Ev '^((apps|packages)/[a-z0-9-]+/)?node_modules/.' | grep -q . ||
+                    cat "$work/web-overlay.txt" "$work/web-remove.txt" | grep -Eq '(^|/)\.\.(/|$)'; then
+                    echo "web overlay has unexpected paths" >&2
+                    exit 1
+                fi
+                tr '\n' '\0' <"$work/web-remove.txt" | xargs -0 rm -f --
+                tar -xzf "$work/web-overlay.tgz"
+                # pnpm's record that this very lockfile passed its supply-chain policy on Home.
+                mkdir -p "$work/pnpm-cache"
+                mv node_modules/.citrus-verified "$work/pnpm-cache/lockfile-verified.jsonl"
+                rm -f node_modules/.citrus-remove
+            fi
             sed -i '' "s|^[[:space:]]*\"storeDir\":.*|  \"storeDir\": \"$work/store/v11\",|" node_modules/.modules.yaml
             pnpm install --frozen-lockfile --offline
         )
@@ -220,6 +377,15 @@ JS
 esac
 export PGHOST="$work/db" PGUSER=postgres PGDATABASE=postgres LC_ALL=C
 echo "stage native PostgreSQL" >&2
+# 17.12: a lease stop kills the job's PostgreSQL without shutdown, and each one left its
+# System V segment behind (macOS kern.sysv.shmmni=32). Once the table filled, every
+# MacBook job failed at initdb with "could not create shared memory segment: No space
+# left on device" and went back to Home. A segment of this user that no process has
+# attached is such a leftover; a live postmaster of another lane keeps its own attached.
+me=$(id -un)
+for id in $(ipcs -m -o 2>/dev/null | awk -v me="$me" '$1=="m" && $5==me && $7=="0" {print $2}'); do
+    ipcrm -m "$id" 2>/dev/null || true
+done
 mkdir "$PGHOST"
 initdb -D "$work/pg" -A trust --no-sync --no-locale -E UTF8 -U postgres >"$work/init.log"
 postgres -D "$work/pg" -h '' -k "$PGHOST" -F >"$work/pg.log" 2>&1 &

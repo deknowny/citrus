@@ -1,5 +1,5 @@
 # Sourced only from the fixed launchd wrapper, as the non-admin service user.
-# No variable in a downloaded file ever chooses a path or a shell command.
+# The signed manifest declares its role. The launcher owns all executable paths.
 event() { printf '%s update %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 record() {
     printf '%s\n' "$2" >"$store/.$1.$$" && mv -f "$store/.$1.$$" "$store/$1"
@@ -37,8 +37,9 @@ verify_release() (
     done
     /usr/bin/openssl dgst -sha256 -verify "$r/release.pem" -signature signature manifest >/dev/null 2>&1 || exit 1
     read -r tag n sha <manifest || exit 1
-    [[ "$tag" = CITRUS_MACBOOK_V1 && "$gen" = "$n" && "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
-    { printf 'CITRUS_MACBOOK_V1 %s %s\n' "$gen" "$sha"; shasum -a 256 citrus probe limits native.sh; } |
+    [[ "$tag" = CITRUS_MACBOOK_V1 || "$tag" = CITRUS_MACBOOK_BROKER_V2 ]] || exit 1
+    [[ "$gen" = "$n" && "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+    { printf '%s %s %s\n' "$tag" "$gen" "$sha"; shasum -a 256 citrus probe limits native.sh; } |
         cmp -s - manifest || exit 1
     settings "$d" || exit 1
     codesign --verify citrus && codesign --verify probe
@@ -66,9 +67,16 @@ health() (
     ' ready "$r" "$HOME" "$d" "$work" 2>/dev/null
 )
 activate() {
-    local d=$1 gen=$2 work old result=0
+    local d=$1 gen=$2 work old tag head sha result=0
     if ! verify_release "$d" "$gen"; then
         event "rejected generation=$gen signature, digest or settings invalid"
+        return 1
+    fi
+    old=$(number current)
+    read -r tag head sha <"$d/manifest"
+    if [ "$tag" = CITRUS_MACBOOK_V1 ] && [ "$old" != 0 ] &&
+        grep -q '^CITRUS_MACBOOK_BROKER_V2 ' "$store/$old/manifest"; then
+        event "rejected generation=$gen worker-only release after broker activation"
         return 1
     fi
     chmod 500 "$d/citrus" "$d/probe" || return 1
@@ -80,7 +88,6 @@ activate() {
         event "rollback generation=$gen readiness failed status=$result keeping $(number current)"
         return 1
     fi
-    old=$(number current)
     [ "$gen" -gt "$old" ] || return 1
     [ ! -e "$store/$gen" ] || rm -rf "$store/$gen"
     mv "$d" "$store/$gen" || return 1
@@ -88,13 +95,21 @@ activate() {
     event "activated generation=$gen previous=$old"
 }
 select_worker() {
-    local gen prev next tmp fetched sha seed f candidate
+    local gen prev next tmp fetched sha seed f candidate failed
     store=$HOME/releases
     mkdir -p "$store"
     gen=$(number current)
-    if [ "$gen" != 0 ] && ! verify_release "$store/$gen" "$gen"; then
+    failed=
+    if [ "$gen" != 0 ]; then
+        if ! verify_release "$store/$gen" "$gen"; then
+            failed='local integrity failure'
+        elif [ "$(number broker-pending)" = "$gen" ] && [ "$(number broker-ready)" != "$gen" ]; then
+            failed='broker stopped before readiness'
+        fi
+    fi
+    if [ -n "$failed" ]; then
         prev=$(number previous)
-        event "rollback generation=$gen local integrity failure"
+        event "rollback generation=$gen $failed"
         record rejected "$gen"
         if [ "$prev" != 0 ] && verify_release "$store/$prev" "$prev"; then
             record current "$prev"
@@ -141,4 +156,17 @@ select_worker() {
     CITRUS_WORKER_VERSION=$(awk 'NR==1 {print $3}' "$CITRUS_BORROWED_RELEASE/manifest")
     export CITRUS_WORKER_VERSION
     event "running generation=$gen"
+}
+
+launch_broker() {
+    select_worker
+    local tag gen sha
+    read -r tag gen sha <"$CITRUS_BORROWED_RELEASE/manifest"
+    if [ "$tag" = CITRUS_MACBOOK_BROKER_V2 ]; then
+        verify_release "$CITRUS_BORROWED_RELEASE" "$gen" || return 1
+        record broker-pending "$gen"
+        export CITRUS_BORROWED_ROOT="$r"
+        exec "$CITRUS_BORROWED_RELEASE/citrus" pool borrowed --share 13 --slots 4
+    fi
+    exec "$r/citrus" pool borrowed --share 13 --slots 4
 }

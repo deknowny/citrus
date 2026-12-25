@@ -67,7 +67,7 @@ uses `--from-pool` after a local miss and verifies the result before reuse.
 Toolchain, command, input paths and Citrus build must match. A stale dependency
 bundle or cache miss cannot turn a failed check into a successful one.
 
-## Signed worker updates
+## Signed broker and worker updates
 
 Apply releases.sql on Home. A trusted publisher runs `citrus pool publish`
 for a clean macos-aarch64 build and signs a versioned manifest covering the
@@ -76,9 +76,9 @@ key off the pool. Publish the channel row atomically. The borrowed role can
 read the current head through three functions and has no access to the
 binaries table or any signing key.
 
-The launchd service always runs as the non-admin user. Its fixed broker owns
-TLS, registration checks, resource ceilings and two sandbox profiles. When a
-new generation appears the broker drains leases. On restart the fixed launcher
+The launchd service always runs as the non-admin user. The broker owns TLS,
+registration checks, resource ceilings and the task sandbox profiles. When it
+authenticates a new generation the broker drains leases. On restart the fixed launcher
 uses `citrus pool fetch latest DIR --borrowed` for untrusted bytes, verifies the
 signature with its installed public key and checks each digest. The new worker
 and probe must start in their sandboxes within a shared 60 seconds. Only then
@@ -88,8 +88,53 @@ the active version. A fresh generation is required to retry a rejected build.
 Run the mutable worker in the task sandbox with no access to the pool,
 the owner's home or remote networking. It receives a ticket-scoped snapshot,
 a pinned executor and an isolated PostgreSQL instance. The condition sandbox
-has no external network or file writes. An update may lower the installed
-resource ceilings. It cannot grant an extra slot or bypass the fixed probe.
+has no external network or file writes. A `CITRUS_MACBOOK_V1` manifest authorizes
+a sandboxed worker and condition only.
+
+Install the root-owned launcher with `launch_broker` support once. A
+`CITRUS_MACBOOK_BROKER_V2` manifest authorizes the broker binary and its matching
+probe in addition to the worker. After verification the launcher execs that
+broker under the same service UID. It keeps the installation directory for
+the public key, controls and tools. A broker that exits before recording
+readiness leaves a pending generation. On the next launch, KeepAlive starts
+the previous verified release and records the failed generation as rejected.
+
+What the channel cannot do, so what still needs an administrator on the laptop:
+
+| Installed by root, out of the channel's reach | Why |
+| --- | --- |
+| `agent`, `update.sh`, the launchd plists | they verify the signature and hold the ceilings of slots, jobs and memory |
+| `release.pem`, the pool credentials, `register` | who is trusted |
+| the sandbox profiles `native.sb` and `condition.sb` | what a check may reach |
+| the bundled tools in `native/` | newer ones come beside a snapshot, as an overlay |
+
+A signed broker runs as `citrus`: no administrator, no sudo, no access to the owner's home.
+Whoever holds the signing key can run code as that user, so the key stays on Home, readable
+by its owner alone.
+
+### Android preflight on Home
+
+Run the local arm64 build from the clean candidate worktree in the `heavy`
+lane. Keep GitHub CI running in parallel.
+
+```sh
+citrus lane run heavy --local -- /bin/bash scripts/borrowed/build-broker-local.sh /absolute/candidate /absolute/cargo-target
+```
+
+Run `scripts/borrowed/replay-android.py` through the same lane using the source
+run ID, its staged pack, pinned executor and the MacBook tool `VERSIONS` file.
+Provide a schema-only dump of the Home `citrus` schema, prepared native tools,
+and the local candidate binary and probe. The replay starts an isolated
+TLS pool with a private socket, offers the exact snapshot and runs the actual
+broker for the `apk` profile. The service UID must differ from the console UID.
+Home's power, lid and resource checks also apply. The test refreshes the
+registration file against its local fixture.
+
+Publish the V2 generation with Home's `publish.py --broker`, supplying the
+tested binary, probe and `passed.json` from the replay. The publisher checks the
+hashes of both binaries before signing. Keep the candidate build time, the
+replay time, the published generation and its first successful MacBook run to
+measure the update cycle.
 
 ## Availability and measurements
 
