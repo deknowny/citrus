@@ -4686,9 +4686,7 @@ fn execute(
         } else {
             trees
         }),
-        if run.quick {
-            1
-        } else if !another_tree(tree_space(&machine.cache), run.priority) {
+        if run.quick || !another_tree(tree_space(&machine.cache), run.priority) {
             1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
             machine.slots.min(2)
