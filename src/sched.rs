@@ -927,9 +927,63 @@ pub fn transient_store_error(text: &str) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+/// `gh` or git said that GitHub, or the way to it, is gone for a while, and nothing about the PR.
+pub fn github_is_away(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "http 5",
+        "returned error: 5",
+        "http 429",
+        "rate limit",
+        "bad credentials",
+        "error connecting to",
+        "failed to connect",
+        "could not resolve host",
+        "no such host",
+        "network is unreachable",
+        "no route to host",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connection timed out",
+        "operation timed out",
+        "i/o timeout",
+        "handshake timeout",
+        "deadline exceeded",
+        "unexpected eof",
+        "early eof",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outage_of_github_is_told_from_its_answer_about_the_pull_request() {
+        for away in [
+            "gh: Server Error (HTTP 502)",
+            "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+            "error connecting to api.github.com\ncheck your internet connection",
+            "Get \"https://api.github.com/x\": dial tcp: lookup api.github.com: no such host",
+            "net/http: TLS handshake timeout",
+            "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 503",
+            "ssh: Could not resolve hostname github.com: nodename nor servname provided",
+        ] {
+            assert!(github_is_away(away), "{away}");
+        }
+        for answer in [
+            "gh: Not Found (HTTP 404)",
+            "gh: Pull Request is not mergeable (HTTP 405)",
+            "gh: Head branch was modified. Review and try the merge again. (HTTP 409)",
+            "gh: Validation Failed (HTTP 422)",
+            "git merge failed: CONFLICT (content): Merge conflict in src/a.rs",
+        ] {
+            assert!(!github_is_away(answer), "{answer}");
+        }
+    }
 
     #[test]
     fn light_entries_go_first_and_then_heavy_ones_have_their_turn() {

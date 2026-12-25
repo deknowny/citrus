@@ -1,10 +1,11 @@
 //! PRs landed through GitHub, with statuses on the queued head. Waiting PRs of
 //! one base are merged together, checked once and merged one after another.
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::{SavedBatch, check, finish_landed, git_in, log, side::Side, tree_at};
 use crate::{exec::Context, state::QueueEntry};
@@ -55,6 +56,90 @@ struct GitObject {
 struct GitCommit {
     tree: GitObject,
     parents: Vec<GitObject>,
+}
+
+/// GitHub did not answer (`sched::github_is_away`): no verdict on a PR follows from it.
+#[derive(Debug)]
+struct Away(String);
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Away {}
+
+fn is_away(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Away>().is_some()
+}
+
+/// `git_in` for a command that talks to origin.
+fn git_remote(context: &Context, args: &[&str]) -> Result<String> {
+    git_in(&context.repo.root, args).map_err(|error| {
+        let text = error.to_string();
+        if crate::sched::github_is_away(&text) {
+            Away(text).into()
+        } else {
+            error
+        }
+    })
+}
+
+/// While GitHub is away the PRs wait in the queue; releases go on.
+#[derive(Default)]
+pub(super) struct Hold {
+    tries: u32,
+    until: Option<Instant>,
+}
+
+impl Hold {
+    /// After about an hour of tries an answering GitHub refuses this very batch: it fails
+    /// then, or it would keep every other PR waiting.
+    const TRIES: u32 = 12;
+
+    pub(super) fn may_go(&self, mut queued: Vec<QueueEntry>) -> Vec<QueueEntry> {
+        if self.until.is_some_and(|until| Instant::now() < until) {
+            queued.retain(|entry| !entry.base.starts_with(BASE_PREFIX));
+        }
+        queued
+    }
+
+    /// `land_all` is over.
+    pub(super) fn after(
+        &mut self,
+        context: &Context,
+        batch: &[QueueEntry],
+        landed: Result<()>,
+    ) -> Result<()> {
+        let Err(error) = landed else {
+            *self = Self::default();
+            return Ok(());
+        };
+        self.tries += 1;
+        if self.tries >= Self::TRIES && api::<serde_json::Value>("rate_limit", &[]).is_ok() {
+            *self = Self::default();
+            for entry in batch {
+                let note = format!("GitHub answers, but not for this batch: {error:#}");
+                if context
+                    .store
+                    .queue_move(&entry.id, &["queued"], "failed", &note)?
+                {
+                    super::publish_pr_status(context, entry);
+                }
+            }
+            return Ok(());
+        }
+        let wait = match self.tries {
+            1 => 15,
+            tries => 60 * u64::from(tries.min(Self::TRIES) - 1),
+        };
+        log(&format!(
+            "GitHub is away ({error:#}); the PRs stay queued, again in {wait} s"
+        ));
+        self.until = Some(Instant::now() + Duration::from_secs(wait));
+        Ok(())
+    }
 }
 
 struct GitHub {
@@ -144,11 +229,14 @@ fn api<T: serde::de::DeserializeOwned>(endpoint: &str, args: &[&str]) -> Result<
         .env("GH_PROMPT_DISABLED", "1")
         .output()
         .context("run the GitHub CLI (gh)")?;
-    ensure!(
-        output.status.success(),
-        "GitHub API {endpoint}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let text = format!("GitHub API {endpoint}: {}", said.trim());
+        if crate::sched::github_is_away(&said) {
+            return Err(Away(text).into());
+        }
+        bail!(text);
+    }
     serde_json::from_slice(&output.stdout).context("decode GitHub response")
 }
 
@@ -195,8 +283,8 @@ fn fetch_base(context: &Context, base: &str) {
 /// base nobody had checked it with, and a conflict showed only after the check.
 pub(super) fn base_tip(context: &Context, base: &str) -> Result<String> {
     let base_ref = format!("refs/heads/{base}");
-    let listed = git_in(
-        &context.repo.root,
+    let listed = git_remote(
+        context,
         &["ls-remote", "--exit-code", "--", "origin", &base_ref],
     )?;
     let sha = listed.split_whitespace().next().unwrap_or_default();
@@ -284,12 +372,17 @@ fn still_matches(pull: &Pull, entry: &QueueEntry, base: &str) -> Result<()> {
     Ok(())
 }
 
-/// Land PRs of one base: together, or by halves when their check is red.
-pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) {
+/// Land PRs of one base: together, or by halves when their check is red. An error means that
+/// GitHub is away: what did not land is queued again.
+pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) -> Result<()> {
     if entries.len() > 1 {
         match land_together(context, entries) {
-            Ok(Together::Done) => return,
+            Ok(Together::Done) => return Ok(()),
             Ok(Together::Split) => {}
+            Err(error) if is_away(&error) => {
+                put_back(context, entries);
+                return Err(error);
+            }
             Err(error) => log(&format!("PR batch: {error:#}; taking it apart")),
         }
         // What the batch did not land goes back to the queue's order.
@@ -313,25 +406,44 @@ pub(super) fn land_all(context: &Context, entries: &[QueueEntry]) {
         };
         let (left, right) = entries.split_at(entries.len().div_ceil(2));
         for half in [left, right] {
-            land_all(context, &still(half));
+            land_all(context, &still(half))?;
         }
-        return;
+        return Ok(());
     }
     let Some(entry) = entries.first() else {
-        return;
+        return Ok(());
     };
     if let Err(error) = land(context, entry) {
+        if is_away(&error) {
+            put_back(context, entries);
+            return Err(error);
+        }
         log(&format!("{} PR queue: {error:#}", entry.id));
         if let Err(error) = context.store.queue_move(
             &entry.id,
             &["queued", "checking"],
             "failed",
-            &error.to_string(),
+            &format!("{error:#}"),
         ) {
             log(&format!("{}: {error:#}", entry.id));
         }
     }
     super::publish_pr_status(context, entry);
+    Ok(())
+}
+
+/// The next try follows the check these entries already have (`saved_check`).
+fn put_back(context: &Context, entries: &[QueueEntry]) {
+    for entry in entries {
+        if let Err(error) = context.store.queue_move(
+            &entry.id,
+            &["queued", "checking"],
+            "queued",
+            "GitHub is away; tried again when it answers",
+        ) {
+            log(&format!("{}: {error:#}", entry.id));
+        }
+    }
 }
 
 enum Together {
@@ -354,7 +466,7 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
         let pull = github.pull()?;
         if pull.merged || still_matches(&pull, entry, base).is_err() {
             // Alone it gets its own verdict: landed already, or refused.
-            land_all(context, std::slice::from_ref(entry));
+            land_all(context, std::slice::from_ref(entry))?;
         } else if context.store.queue_move(
             &entry.id,
             &["queued"],
@@ -374,7 +486,6 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
                 Together::Split
             });
         }
-        let root = &context.repo.root;
         let tip = base_tip(context, base)?;
         let mut refs = vec![format!("refs/heads/{base}")];
         refs.extend(
@@ -384,7 +495,7 @@ fn land_together(context: &Context, entries: &[QueueEntry]) -> Result<Together> 
         );
         let mut fetch = vec!["fetch", "--quiet", "--", "origin"];
         fetch.extend(refs.iter().map(String::as_str));
-        git_in(root, &fetch)?;
+        git_remote(context, &fetch)?;
 
         let own: Vec<QueueEntry> = batch.iter().map(|(_, entry)| (*entry).clone()).collect();
         let saved = saved_check(context, &tip, &own)?;
@@ -576,7 +687,7 @@ pub(super) fn fetch_heads(context: &Context, base: &str, entries: &[QueueEntry])
     }
     let mut fetch = vec!["fetch", "--quiet", "--", "origin"];
     fetch.extend(refs.iter().map(String::as_str));
-    git_in(&context.repo.root, &fetch).map(|_| ())
+    git_remote(context, &fetch).map(|_| ())
 }
 
 /// The check a stopped processor left for exactly these entries on this base: followed, not
@@ -659,10 +770,9 @@ fn merge_pull(github: &GitHub, entry: &QueueEntry, base: &str) -> Result<String>
         }
         still_matches(&latest, entry, base)?;
     }
-    bail!(
-        "GitHub merge failed: {}",
-        last.map_or_else(|| "PR still open".into(), |error| error.to_string())
-    )
+    Err(last
+        .unwrap_or_else(|| anyhow!("PR still open"))
+        .context("GitHub merge failed"))
 }
 
 fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
@@ -692,11 +802,10 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
         let pull = github.pull()?;
         still_matches(&pull, entry, base)?;
         let tip = &base_tip(context, base)?;
-        let root = &context.repo.root;
         let base_ref = format!("refs/heads/{base}");
         let pr_ref = format!("refs/pull/{}/head", github.number);
-        git_in(
-            root,
+        git_remote(
+            context,
             &["fetch", "--quiet", "--", "origin", &base_ref, &pr_ref],
         )?;
 
@@ -754,12 +863,15 @@ fn land(context: &Context, entry: &QueueEntry) -> Result<()> {
             if super::red::stops(context, base, tip, entries, &outcome.failed)? {
                 return Ok(());
             }
-            github.status(
+            // The verdict stands also when GitHub cannot be told.
+            if let Err(error) = github.status(
                 &entry.commit,
                 CHECK_CONTEXT,
                 "failure",
                 "Проверки Citrus не прошли",
-            )?;
+            ) {
+                log(&format!("GitHub status: {error:#}"));
+            }
             bail!("Citrus run {} {}", outcome.run, outcome.state);
         }
         let latest = github.pull()?;
