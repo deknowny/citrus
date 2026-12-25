@@ -9641,7 +9641,7 @@ fn a_queue_processor_without_gh_leaves_the_pull_requests_queued() {
         .output()
         .unwrap();
     assert!(!work.status.success());
-    let said = String::from_utf8_lossy(&work.stderr).into_owned();
+    let said = String::from_utf8_lossy(&work.stdout).into_owned();
     assert!(said.contains("its PRs stay queued"), "{said}");
     let (list, _) = queue.at(&["queue"]);
     assert_eq!(list["queue"][0]["state"], "queued", "{list}");
