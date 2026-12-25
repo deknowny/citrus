@@ -1,10 +1,13 @@
 //! Temporary files and directories removed on drop, and files published by
 //! rename: the part of the `tempfile` crate Citrus uses, on std alone.
 //!
-//! Names are `.tmp<pid>-<nanos>-<counter>` created exclusively (`create_new`,
-//! `create_dir`), so a collision is retried, never shared.
+//! Names are `.tmp` and six letters, as short as the crate's: the path of a Unix
+//! socket inside may have at most 103 bytes. They are created exclusively
+//! (`create_new`, `create_dir`), so a collision is retried, never shared.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -19,7 +22,17 @@ fn names<'a>(dir: &'a Path, prefix: &'a str) -> impl Iterator<Item = PathBuf> + 
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        dir.join(format!("{prefix}{}-{nanos:x}-{n}", std::process::id()))
+        let mut seed = DefaultHasher::new();
+        (std::process::id(), nanos, n).hash(&mut seed);
+        let mut seed = seed.finish();
+        let letters: String = std::iter::repeat_with(|| {
+            let letter = b"abcdefghijklmnopqrstuvwxyz0123456789"[(seed % 36) as usize];
+            seed /= 36;
+            letter as char
+        })
+        .take(6)
+        .collect();
+        dir.join(format!("{prefix}{letters}"))
     })
 }
 
@@ -208,6 +221,8 @@ mod tests {
         fs::write(path.join("a"), "x").unwrap();
         let other = tempdir_in(&path).unwrap();
         assert_ne!(other.path(), path);
+        // `.tmp` and six letters: a socket below must fit into 103 bytes.
+        assert_eq!(other.path().file_name().unwrap().len(), 10);
         assert!(path.is_dir());
         drop(other);
         let named = Builder::new()
