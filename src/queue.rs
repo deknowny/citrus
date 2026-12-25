@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::exec::Context;
 use crate::manifest::now;
-use crate::state::QueueEntry;
+use crate::state::{QueueEntry, RunTarget};
 
 mod github;
 pub mod pause;
@@ -1203,6 +1203,8 @@ struct SavedBatch {
     entries: Vec<String>,
 }
 
+const RUN_KEY: &str = "queue-batch:";
+
 impl SavedBatch {
     fn new(tip: &str, head: String, entries: &[QueueEntry]) -> Self {
         Self {
@@ -1218,7 +1220,7 @@ impl SavedBatch {
     }
 
     fn run_key(&self) -> String {
-        format!("queue-batch:{}", self.id)
+        format!("{RUN_KEY}{}", self.id)
     }
 }
 
@@ -1730,7 +1732,97 @@ enum Meanwhile<'a> {
     Light(Box<side::Side<'a>>),
 }
 
-/// Check the current batch.
+#[derive(Clone, Copy, PartialEq)]
+enum Red {
+    No,
+    /// A check failed, and somebody's own run still waits for another one.
+    Held,
+    Stopped,
+}
+
+/// Whether a run with the targets `theirs` waits for a check of `run` that is not over. One
+/// that is over keeps its result when the rest is cancelled.
+fn waits_for(run: &str, own: &[RunTarget], theirs: &[RunTarget]) -> bool {
+    theirs.iter().any(|row| {
+        row.result == "joined"
+            && row.evidence_run.as_deref() == Some(run)
+            && own.iter().any(|mine| {
+                mine.target == row.target
+                    && matches!(mine.result.as_str(), "pending" | "running" | "joined")
+            })
+    })
+}
+
+#[test]
+fn only_a_check_that_is_not_over_is_waited_for() {
+    let row = |target: &str, result: &str, leader: Option<&str>| RunTarget {
+        target: target.into(),
+        result: result.into(),
+        reason: String::new(),
+        fingerprint: None,
+        evidence_run: leader.map(str::to_owned),
+        seconds: None,
+        exit: None,
+        first_error: None,
+    };
+    let own = [
+        row("order", "failed", None),
+        row("done", "passed", None),
+        row("slow", "pending", None),
+    ];
+    let joined = |target| {
+        [
+            row("theirs", "running", None),
+            row(target, "joined", Some("r-1")),
+        ]
+    };
+    assert!(waits_for("r-1", &own, &joined("slow")));
+    // It has its result, however long the agent's own checks still go on.
+    assert!(!waits_for("r-1", &own, &joined("done")));
+    assert!(!waits_for("r-2", &own, &joined("slow")));
+    assert!(!waits_for("r-1", &own, &[row("slow", "running", None)]));
+}
+
+/// Cancel the rest of `run` once a check of it failed. Not while somebody's own run waits
+/// for one of its checks: a cancelled one would be red there without having been checked.
+fn stop_at_red(context: &Context, run: &str) -> Result<Red> {
+    let own = context.store.targets(run)?;
+    let Some(first) = own.iter().find(|target| target.result == "failed") else {
+        return Ok(Red::No);
+    };
+    let current = context.store.run(run)?.context("batch run disappeared")?;
+    // Cancelled here already: the last look may have failed before the pool knew.
+    if current.state != "cancelled" {
+        if current.finished() {
+            return Ok(Red::Stopped);
+        }
+        for other in context.store.active()? {
+            // A red run beside this batch blames nobody: its entries wait for their turn.
+            let beside = other
+                .key
+                .as_deref()
+                .and_then(|key| key.strip_prefix(RUN_KEY))
+                .is_some_and(|batch| batch.starts_with(side::BATCH_PREFIX));
+            if !beside
+                && waits_for(run, &own, &context.store.targets(&other.id)?)
+                && !context.reconcile(other)?.finished()
+            {
+                return Ok(Red::Held);
+            }
+        }
+        log(&format!(
+            "run {run}: {} is red; cancelling the rest",
+            first.target
+        ));
+    }
+    context.cancel(&current)?;
+    Ok(Red::Stopped)
+}
+
+/// Check the current batch. Several entries are halved at the first red check: the others
+/// are cancelled, not waited for (25.12: a check of a second was red for 37 minutes while
+/// the rest of its batch waited for the pool, and the queue with them). A single entry is
+/// checked to the end: its author sees everything there is to mend.
 fn check(
     context: &Context,
     mut meanwhile: Meanwhile,
@@ -1764,9 +1856,17 @@ fn check(
         .started;
     let mut timed_out = false;
     let mut next_started = false;
+    let mut red = Red::No;
     loop {
         if child.try_wait()?.is_some() {
             break;
+        }
+        if red != Red::Stopped && !timed_out && entries.len() > 1 {
+            red = stop_at_red(context, &run).unwrap_or_else(|error| {
+                // Asked again at the next look.
+                log(&format!("run {run}: {error:#}"));
+                red
+            });
         }
         if !timed_out && let Some(limit) = deadline {
             let current = context.store.run(&run)?.context("batch run disappeared")?;
@@ -1781,7 +1881,7 @@ fn check(
                 timed_out = true;
             }
         }
-        if !prebuild_started && !timed_out {
+        if !prebuild_started && !timed_out && red == Red::No {
             match prebuild_poll(context, tree, checking_since, &batch.head, units) {
                 Ok(started) => prebuild_started = started,
                 Err(error) => {
@@ -1793,6 +1893,7 @@ fn check(
         if let Meanwhile::Next(base) = meanwhile
             && !next_started
             && !timed_out
+            && red == Red::No
             && paused(context).is_none()
         {
             next_started = match check_next(context, base, &batch.head, tree) {
@@ -1827,6 +1928,7 @@ fn check(
         });
     }
     let state = match (value["run"]["state"].as_str(), code) {
+        _ if red != Red::No => "failed".to_owned(),
         (Some(state), _) => state.to_owned(),
         (None, _) => "error".to_owned(),
     };

@@ -9929,6 +9929,143 @@ fn main() -> Result<(), String> {
     assert!(told.contains("break main: check."), "{told}");
 }
 
+/// Two PRs queued together: the first has a migration numbered below main's last, which the
+/// planner sees and selects `order` for; `slow` is of the migrations, `quick` of the second.
+struct LateMigration {
+    project: Project,
+    env: Vec<(&'static str, String)>,
+    queue_dir: tempfile::TempDir,
+    late: PathBuf,
+    _github: tempfile::TempDir,
+}
+
+impl LateMigration {
+    fn queued(order: &str, slow: &str, cached: bool) -> Self {
+        let project = Project::hrs(
+            &r#"
+fn main() -> Result<(), String> {
+    ci::signals("sh signals.sh")?;
+    let order = ci::check("order")?;
+    ci::when(order, "{\"signal\":\"migrations-out-of-order\"}")?;
+    ci::command(order, "ORDER")?;
+    let slow = ci::check("slow")?;
+    ci::paths(slow, vec!["migrations/**".to_string()])?;
+    ci::cache(slow, CACHED)?;
+    ci::command(slow, "SLOW")?;
+    let quick = ci::check("quick")?;
+    ci::paths(quick, vec!["quick/**".to_string()])?;
+    ci::command(quick, "sh -c 'exit 0'")?;
+    Ok(())
+}
+"#
+            .replace("ORDER", order)
+            .replace("SLOW", slow)
+            .replace("CACHED", &cached.to_string()),
+        );
+        fs::write(
+            project.root().join("signals.sh"),
+            "test ! -e migrations/0001-late.sql || echo 'SIGNAL migrations-out-of-order'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(project.root().join("migrations")).unwrap();
+        fs::write(project.root().join("migrations/0002-last.sql"), "x\n").unwrap();
+        project.git(&["add", "signals.sh", "migrations"]);
+        project.git(&["commit", "-q", "-m", "signals"]);
+        let origin = with_origin(&project);
+        let (github, env) = fake_github(&origin);
+        let mut trees = Vec::new();
+        for (number, path) in [(1, "migrations/0001-late.sql"), (2, "quick/fine")] {
+            let tree = branch_with(&project, &format!("pr-{number}"), path, "x\n");
+            let pushed = Command::new("git")
+                .args(["push", "-q", origin.to_str().unwrap()])
+                .arg(format!("HEAD:refs/pull/{number}/head"))
+                .current_dir(&tree)
+                .status()
+                .unwrap();
+            assert!(pushed.success());
+            trees.push(tree);
+        }
+        project.git(&["remote", "set-url", "origin", &github_url(&github)]);
+        let queued = Self {
+            project,
+            env,
+            queue_dir: tempfile::tempdir().unwrap(),
+            late: trees.remove(0),
+            _github: github,
+        };
+        let (added, code) = queued.at(queued.project.root(), &["queue", "add", "--pr", "1", "2"]);
+        assert_eq!(code, 0, "{added}");
+        queued
+    }
+
+    fn at(&self, dir: &Path, args: &[&str]) -> (Value, i32) {
+        let env: Vec<(&str, &str)> = self.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        citrus_at_env(dir, self.queue_dir.path(), args, &env)
+    }
+
+    /// The entry of a PR once `ready`.
+    fn until(&self, number: usize, ready: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let (list, _) = self.at(self.project.root(), &["queue", "list"]);
+            let entry = list["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["branch"] == format!("pr-{number}"))
+                .unwrap_or_else(|| panic!("{list}"))
+                .clone();
+            if ready(&entry) {
+                return entry;
+            }
+            assert!(started.elapsed() < Duration::from_secs(240), "{list}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    fn settled(&self, number: usize) -> Value {
+        self.until(number, |entry| {
+            matches!(entry["state"].as_str(), Some("failed" | "merged"))
+        })
+    }
+}
+
+/// 25.12: the order check fails wherever the pool has no base to compare with: the queue ran
+/// it on main too, called main red and named nobody. Before that it waited for the rest of
+/// the batch.
+#[test]
+fn a_late_migration_blames_its_pr_and_not_main() {
+    let marks = tempfile::tempdir().unwrap();
+    let ended = marks.path().join("slow-ended");
+    let queued = LateMigration::queued(
+        "sh -c 'git rev-parse -q --verify no-base-here'",
+        &format!("sh -c 'sleep 15; echo x >> {}'", ended.display()),
+        false,
+    );
+    let (bad, fine) = (queued.settled(1), queued.settled(2));
+    assert_eq!(bad["state"], "failed", "{bad}");
+    assert_eq!(fine["state"], "merged", "{fine}");
+    // The batch did not wait for it; the PR alone was checked to the end.
+    assert_eq!(fs::read_to_string(&ended).unwrap(), "x\n");
+}
+
+/// An agent's run joined a check of the batch: cancelling it with the batch would make it red
+/// for the agent, and nobody had checked it.
+#[test]
+fn a_red_batch_is_not_cancelled_under_a_run_that_joined_it() {
+    let queued = LateMigration::queued("sh -c 'sleep 10; exit 1'", "sleep 14", true);
+    queued.until(1, |entry| {
+        entry["run"].as_str().is_some_and(|run| !run.is_empty())
+    });
+    let (ran, code) = queued.at(&queued.late, &["run", "slow", "--local"]);
+    assert_eq!(code, 0, "{ran}");
+    let row = target(&ran, "slow");
+    assert_eq!(row["reason"], "joined", "{ran}");
+    assert_eq!(row["result"], "passed", "{ran}");
+    assert_eq!(queued.settled(1)["state"], "failed");
+    assert_eq!(queued.settled(2)["state"], "merged");
+}
+
 /// 23.12: GitHub still named the main from before the previous merge as the PR's base, so the
 /// PR was checked without that merge and landed on it.
 #[test]
