@@ -4659,7 +4659,9 @@ fn execute(
             1
         } else if cfg!(target_os = "macos") && run.image.is_none() {
             // Short of space only the first tree keeps a whole build cache (`cache-caps.py`).
-            machine.slots.min(if one_tree(&machine.cache) { 1 } else { 2 })
+            machine
+                .slots
+                .min(if one_tree(&machine.cache) { 1 } else { 2 })
         } else {
             machine.slots
         },
