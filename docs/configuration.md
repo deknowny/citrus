@@ -88,6 +88,10 @@ one serves; proven checks are reused) and fast-forwards the base. A red batch
 is halved until the branch that breaks it is found; the others land. A branch
 that conflicts with the base is set aside as `conflict`.
 
+The processor calls GitHub through `gh`: from `CITRUS_GH`, `PATH`, or where installers
+put it (`/opt/homebrew/bin`, `/usr/local/bin`). Without one it leaves with an error in
+`queue.log`, and the PRs stay queued for the next processor.
+
 When a check of merged PRs is red, it first runs on the target branch alone. Red
 there too, the target itself is broken: the PRs wait again unblamed, no batch
 starts on it, and `~/.config/citrus/on-red-base` gets the checks and the commit on
@@ -105,8 +109,11 @@ user it does nothing: it cannot tell whose the waiting clients are.
 `citrus queue pause <reason>` starts no more batches in this clone until
 `citrus queue resume`, whoever looks or adds. A running processor ends its batch,
 follows the releases of what it merged and leaves. If it is stopped before that,
-those releases wait for `resume` too. `citrus queue` and `citrus status` show the
-reason. An older Citrus does not know the pause.
+those releases wait for `resume` too. A batch it was checking stays `checking` until
+`resume` goes on with it. Before that `citrus queue cancel <entry>`, in the clone whose
+queue it is, takes one entry out and stops the run of its batch.
+`citrus queue` and `citrus status` show the reason. An older Citrus does not know the
+pause.
 
 Entries whose checks all usually pass within three minutes form batches of
 their own and take turns with the heavy ones; the merge checks are the same.
@@ -227,6 +234,32 @@ is tied to both implementation digests and the hrust time budget. Comparison
 still checks the step's position, environment and arguments. Any unused entry
 fails the comparison. The evidence file has no effect on ordinary plans,
 execution or receipt reuse.
+
+## Old evidence
+
+Every passed check leaves a proof with the list of its inputs in the state database, and
+nothing removes them unless a machine is told to: `~/.config/citrus/evidence-days` with the
+days to keep (`14`) and, after a space, the directory of the archives (default
+`~/.local/share/citrus/evidence`). `off`, or no file, keeps everything.
+
+Once a day the machine's pool agent takes the older proofs of every `citrus_…` schema in its state
+database, writes them to `<schema>-<UTC>.copy.gz`, reads the file back, and removes them only
+when the row count and the SHA-256 match (`.copy.sha`: checksum of the text, rows, cutoff,
+schema). It waits while the disk has no room for the whole table, and a failed pass is
+repeated a day later.
+They go 500 rows at a time, so the queue goes on. The newest proof of each check and kind
+stays whatever its age: a check whose inputs do not change has no other. Without a proof a
+check only runs again.
+
+`citrus evidence archive [--days N]` does it now. `citrus evidence restore <file>` puts an
+archive back and leaves the rows that are there; for a file with another name pass
+`--into <schema>` (`.copy.xz` is read too). It refuses a schema other than the one in
+`.copy.sha`; when the repository's origin has changed, drop that word from the file. Do it with the queue empty and the setting off:
+the next pass archives those rows again. The files are only on the machine that made them;
+machines sharing a state database share the shortest of their settings.
+
+New proofs take the freed pages, the table's file hardly shrinks. To return a backlog to
+the disk run `vacuum full <schema>.evidence` once, with the queue empty: it locks the table.
 
 ## Memory ceiling of a lane command
 
