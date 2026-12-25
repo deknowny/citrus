@@ -462,22 +462,27 @@ impl Socket {
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let late = || io::Error::new(io::ErrorKind::TimedOut, "no answer to the handshake");
-        if let Some(until) = self.until {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(late());
+        loop {
+            if let Some(until) = self.until {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(late());
+                }
+                self.set_read_timeout(Some(left))?;
             }
-            self.set_read_timeout(Some(left))?;
-        }
-        let read = match &mut self.raw {
-            Raw::Tcp(socket) => socket.read(buf),
-            Raw::Unix(socket) => socket.read(buf),
-        };
-        match read {
-            Err(error) if self.until.is_some() && error.kind() == io::ErrorKind::WouldBlock => {
-                Err(late())
+            let read = match &mut self.raw {
+                Raw::Tcp(socket) => socket.read(buf),
+                Raw::Unix(socket) => socket.read(buf),
+            };
+            match read {
+                // A signal ends a read with a timeout, and rustls does not repeat it.
+                Err(error)
+                    if self.until.is_some() && error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if self.until.is_some() && error.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(late());
+                }
+                read => return read,
             }
-            read => read,
         }
     }
 }
