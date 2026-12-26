@@ -767,7 +767,7 @@ pub fn run(
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| {
             if std::env::var_os("CITRUS_RELEASE_ID").is_some() {
-                crate::lanes::RELEASE
+                crate::lanes::RELEASE_GATE
             } else {
                 0
             }

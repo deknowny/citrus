@@ -96,3 +96,10 @@ MacBook was ready at load 0.1. Causes and fixes:
 Not covered: a check Home has already claimed stays there, however starved. `settle` in
 `src/pool.rs` writes a result without checking who holds the claim, so a takeover needs that
 guard and a kill of the old executor first.
+
+26.12: the checks a release waited for stood at the end of the MacBook's queue from 19:23 to
+19:50. Their run had priority 50, runs raised by hand had up to 99, and `borrowed_hold_new`
+knew a release only by the old mark 20. A release's pool run now has priority 1000
+(`lanes::RELEASE_GATE`), and `idle.sql` reserves none of its checks for the MacBook, neither at
+insert nor in `prefer_native`; a free MacBook still takes them. It passes over 50 as well, which
+releases of an older Citrus use.

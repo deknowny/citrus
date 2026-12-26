@@ -40,6 +40,10 @@ pub const MERGE_QUEUE: i32 = 40;
 /// A light batch beside a heavy one: before the checks the heavy one still waits with.
 pub const MERGE_QUEUE_SIDE: i32 = 45;
 pub const RELEASE: i32 = 50;
+/// The pool run that proves a release's checks: before everything, also what somebody raised
+/// by hand (26.12: a gate at 50 waited 27 minutes behind runs raised to 99). Above
+/// [`RELEASE`] only in the pool: in a lane its checks are a release's like any other.
+pub const RELEASE_GATE: i32 = 1000;
 /// The note of a holder that waits for the legacy lock.
 const LEGACY_WAIT: &str = "waits for the legacy lock";
 
@@ -106,7 +110,7 @@ pub fn inherited_priority() -> i32 {
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or_default()
     {
-        20 => RELEASE, // release gates from older requesters
+        20 | RELEASE_GATE => RELEASE, // 20: release gates from older requesters
         value => value,
     }
 }
@@ -5762,6 +5766,8 @@ pub(crate) mod tests {
         assert_eq!(priority_value("owner-build").unwrap(), 30);
         assert!(priority_value("urgent").is_err());
         assert_eq!(priority_name(20), "release");
+        assert_eq!(priority_name(RELEASE_GATE), "release");
+        assert!(is_release(RELEASE_GATE));
         assert_eq!(priority_name(10), "integrate");
         assert_eq!(priority_name(0), "agent-check");
         assert_eq!(priority_name(-5), "agent-check");

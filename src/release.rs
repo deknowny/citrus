@@ -737,7 +737,10 @@ fn start_profile_run(
     let output = run
         .args(["--detach", "--json", "--base", &gate.base, "--paths-file"])
         .arg(list)
-        .env("CITRUS_RUN_PRIORITY", crate::lanes::RELEASE.to_string())
+        .env(
+            "CITRUS_RUN_PRIORITY",
+            crate::lanes::RELEASE_GATE.to_string(),
+        )
         .env(GATE_ENVIRONMENT, environment)
         .stderr(std::process::Stdio::inherit())
         .output()?;
