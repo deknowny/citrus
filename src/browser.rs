@@ -324,6 +324,7 @@ fn close_window(surface: &dyn Surface, id: &Id) -> bool {
 
 /// The address a new window of ours shows first, before the pid and the time.
 const MARK: &str = "about:blank#citrus-";
+const NOT_RUNNING: &str = "Safari is not running";
 
 struct Safari;
 
@@ -331,7 +332,7 @@ impl Safari {
     fn script(&self, lines: &[&str]) -> Result<String> {
         // `tell application "Safari"` would start it.
         if self.launch()?.is_none() {
-            bail!("Safari is not running");
+            bail!(NOT_RUNNING);
         }
         // Inside the tell block `tab` is Safari's class, not the character.
         let mut all = vec![
@@ -395,6 +396,52 @@ fn window_page(answers: &str) -> Page {
     }
 }
 
+/// How long an asked-for Safari window may take. 26.12, load 89 and Safari
+/// swapped out: 16 s for a count of its windows, and no window in a minute.
+const PATIENCE: Duration = Duration::from_secs(600);
+/// What a caller is told only once.
+const SLOW: Duration = Duration::from_secs(30);
+
+/// The window that shows `mark`. It is asked for already, so giving up early
+/// would only leave it behind; a look that fails is no answer either. One that
+/// comes after all is closed by the next sweep.
+fn appeared(
+    mark: &str,
+    mut windows: impl FnMut() -> Result<Vec<Open>>,
+    patience: Duration,
+    pause: Duration,
+) -> Result<Id> {
+    let start = Instant::now();
+    let mut told = false;
+    loop {
+        let failed = match windows() {
+            Ok(open) => match open.into_iter().find(|open| open.url == mark) {
+                Some(open) => return Ok(open.id),
+                None => String::new(),
+            },
+            Err(error) if error.to_string().contains(NOT_RUNNING) => return Err(error),
+            Err(error) => format!(" ({error})"),
+        };
+        if SIGNAL.load(Ordering::SeqCst) != 0 {
+            bail!("stopped before the Safari window appeared: not holding any");
+        }
+        if start.elapsed() >= patience {
+            bail!(
+                "the new Safari window did not appear in {} min{failed}: not holding any",
+                patience.as_secs() / 60
+            );
+        }
+        if !told && start.elapsed() >= SLOW {
+            told = true;
+            eprintln!(
+                "citrus browser: Safari is slow, the Mac is busy; its window is asked for, waiting up to {} min",
+                patience.as_secs() / 60
+            );
+        }
+        std::thread::sleep(pause);
+    }
+}
+
 impl Surface for Safari {
     fn launch(&self) -> Result<Option<String>> {
         let output = Command::new("/bin/ps")
@@ -422,20 +469,25 @@ impl Surface for Safari {
             std::process::id(),
             crate::lanes::now() * 1000.0
         );
-        osascript(&[&format!(
-            "tell application \"Safari\" to make new document with properties {{URL:\"{mark}\"}}"
-        )])?;
-        // 25.12, load 77 to 158: the window showed its mark 17 s after the call.
-        let end = Instant::now() + Duration::from_secs(60);
-        let id = loop {
-            if let Some(open) = self.windows()?.into_iter().find(|open| open.url == mark) {
-                break open.id;
-            }
-            if Instant::now() >= end {
-                bail!("the new Safari window did not appear: not holding any");
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        };
+        let asked = osascript(&[
+            "with timeout of 120 seconds",
+            &format!(
+                "tell application \"Safari\" to make new document with properties {{URL:\"{mark}\"}}"
+            ),
+            "end timeout",
+        ]);
+        // -1712: no answer in time, but the window is on its way.
+        if let Err(error) = asked
+            && !error.to_string().contains("-1712")
+        {
+            return Err(error);
+        }
+        let id = appeared(
+            &mark,
+            || self.windows(),
+            PATIENCE,
+            Duration::from_millis(500),
+        )?;
         if url != "about:blank" {
             let go = format!("set URL of current tab of window id {id} to \"{url}\"");
             if let Err(error) = self.script(&[&go]) {
@@ -1721,6 +1773,38 @@ pub fn refusal(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_safari_is_waited_for_and_a_failed_look_is_no_answer() {
+        let mark = format!("{MARK}1-2");
+        let open = |url: &str| Open {
+            id: Id::Window(7),
+            url: url.into(),
+        };
+        let wait = |looks: Vec<Result<Vec<Open>>>, patience| {
+            let mut looks = looks.into_iter();
+            let seen = appeared(
+                &mark,
+                || looks.next().unwrap_or_else(|| Ok(Vec::new())),
+                patience,
+                Duration::from_millis(1),
+            );
+            (seen.map_err(|error| error.to_string()), looks.len())
+        };
+        let long = Duration::from_secs(60);
+        let late = vec![
+            Err(anyhow::anyhow!("ps did not answer")),
+            Ok(vec![open("https://www.threads.com/")]),
+            Err(anyhow::anyhow!("osascript: AppleEvent timed out. (-1712)")),
+            Ok(vec![open("https://www.threads.com/"), open(&mark)]),
+        ];
+        assert_eq!(wait(late, long).0.unwrap(), Id::Window(7));
+        // Nobody waits for a Safari that has quit.
+        let quit = vec![Err(anyhow::anyhow!(NOT_RUNNING)), Ok(vec![open(&mark)])];
+        assert_eq!(wait(quit, long), (Err(NOT_RUNNING.into()), 1));
+        let (never, _) = wait(Vec::new(), Duration::from_millis(5));
+        assert!(never.unwrap_err().contains("did not appear"));
+    }
     use std::cell::RefCell;
 
     /// A browser in memory: what each window would lose, and whether closing works.

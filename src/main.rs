@@ -469,7 +469,7 @@ enum Command {
         #[command(subcommand)]
         action: DeviceAction,
     },
-    /// Safari on the Mac as a shared resource: a window per lease, at most two at once.
+    /// Safari on the Mac as a shared resource: a window per lease, at most three at once.
     Browser {
         #[command(subcommand)]
         action: BrowserAction,
