@@ -663,6 +663,7 @@ mod tests {
     }
     #[test]
     fn pause_and_budget_drop_preempt_even_during_a_network_stall() {
+        let _serial = crate::slots::tests::serial();
         for (cpus, sample) in [(13, None), (13, Some(8)), (8, Some(4)), (4, None)] {
             let (_tx, rx) = std::sync::mpsc::channel();
             let child = Command::new("sleep")
@@ -675,6 +676,7 @@ mod tests {
     }
     #[test]
     fn a_stopped_job_carries_the_probes_reason_once() {
+        let _serial = crate::slots::tests::serial();
         let run = |script: &str, sample: Option<i32>, beating: bool| {
             let (tx, rx) = std::sync::mpsc::channel();
             let _beat = beating.then_some(tx);

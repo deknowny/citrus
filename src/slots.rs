@@ -580,14 +580,15 @@ pub fn target_dirs(environment: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// One at a time: a process another test spawns holds a copy of every
     /// open lock until it execs, and a slot dropped meanwhile stays locked.
+    /// Tests elsewhere that spawn take it too.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
