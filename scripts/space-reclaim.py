@@ -1,6 +1,7 @@
 """Mac host maintenance. Run from a stable install under the space-reclaim lane."""
 import argparse
 import contextlib
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -8,13 +9,22 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
+import sys
 import time
+
+# Paths no guard may delete: ~/.config/citrus/protected-paths. Without this host file nothing is removed.
+sys.path.insert(0, os.path.expanduser("~/.local/lib/citrus/protected"))
+try:
+    import disk_protected
+    disk_protected.install()
+    GUARDED = True
+except ModuleNotFoundError:
+    GUARDED = False
 
 HOME = Path.home()
 CODE = HOME / "Code"
-REPOS = ("garvis", "telenok", "telenok-fork", "citrus")
+REPOS = ("garvis", "telenok", "telenok-fork", "telenok-android", "citrus")
 ROOTS = {CODE / (repo + "-wt") for repo in REPOS}
 PROTECTED = {"docs-main", "claude-rel-kycok", "rel-main", "mthell-ref"}
 BAZEL = HOME / "Library/Caches/bazel" / ("_bazel_" + HOME.name)
@@ -256,22 +266,13 @@ def outputs(tree):
                 yield path
 
 
-def sweep_tree(repo, tree, state, ref, apply):
+def sweep_outputs(repo, tree, state, apply):
     def stable():
         return (in_scope(tree) and dict(inventory(repo)).get(tree) == state
                 and git(tree, "rev-parse", "HEAD").strip().decode() == state[0])
 
     if referenced(tree) or not (tree / ".git").is_file() or (tree / ".git").is_symlink():
         return
-    removable = merged(repo, state, ref)
-    if removable and idle(tree, 2) and clean(tree):
-        total = size(tree)
-        if (stable() and not busy(tree) and not referenced(tree) and idle(tree, 2) and clean(tree)
-                and merged(repo, state, ref) and stable()):
-            if apply:
-                git(repo, "worktree", "remove", "--", tree)
-            log("removed" if apply else "candidate", kind="worktree", path=tree, bytes=total, head=state[0])
-            return
     paths = list(outputs(tree))
     if not paths or not idle(tree, 6):
         return
@@ -296,20 +297,179 @@ def sweep(apply):
               CODE / "telenok-fork/.git/modules/submodules/TgVoipWebrtc/tgcalls"]
     for repo in repos + [p for p in others if p.is_dir() and p.resolve() == p]:
         try:
-            ref = default_ref(repo, apply) if repo in repos else None
-        except (OSError, StopIteration, subprocess.SubprocessError):
-            log("skip-merges", repo=repo)
-            ref = None
-        try:
             trees = list(inventory(repo))
         except (OSError, subprocess.SubprocessError) as error:
             log("skip", path=repo, reason=str(error))
             continue
         for tree, state in trees:
             try:
-                sweep_tree(repo, tree, state, ref, apply)
+                sweep_outputs(repo, tree, state, apply)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 log("skip", path=tree, reason=str(error))
+
+
+
+DAY = 86400
+LANDED = {"merged", "releasing", "released", "release_failed"}
+SETTLED = {"failed", "conflict", "cancelled", *LANDED}
+
+
+def queue_entries(repo):
+    return json.loads(run("citrus", "queue", "--json", "list", "--all", cwd=repo).stdout)["queue"]
+
+
+def github_repo(repo):
+    url = git(repo, "remote", "get-url", "origin").decode().strip()
+    match = re.fullmatch(r"(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)"
+                         r"([\w.-]+/[\w.-]+?)(?:\.git)?", url)
+    return match[1] if match else None
+
+
+def pull_requests(project, daily):
+    if not project:
+        return []
+    args = ["--paginate", "--slurp"] if daily else []
+    response = json.loads(run("gh", "api", *args,
+                              f"repos/{project}/pulls?state=all&sort=updated&direction=desc&per_page=100").stdout)
+    pages = response if daily else [response]
+    return [dict(branch=pull["head"]["ref"], sha=pull["head"]["sha"],
+                 repo=(pull["head"]["repo"] or {}).get("full_name"), closed=pull["closed_at"])
+            for page in pages for pull in page]
+
+
+
+def eligible(tree, state, entries, pulls, old_ref, since, daily):
+    head, ref = state
+    branch = ref.removeprefix("refs/heads/")
+    if not branch or branch in {"main", "master"}:
+        return None
+    recent = [row for row in entries if row["branch"] == branch or row["worktree"] == str(tree)]
+    latest = next(iter(recent), None)
+    if (latest and latest["commit"] == head and latest["branch"] == branch
+            and (latest["worktree"] == str(tree) or latest["worktree"].startswith("https://github.com/"))
+            and (latest["state"] in LANDED or
+                 # A cancelled entry usually means a new commit is coming: only the daily pass, after 3 days.
+                 (daily and latest["state"] == "cancelled" and latest["note"] == "cancelled by its owner"))):
+        ended = latest["ended"] or latest["updated"]
+        if (latest["state"] != "cancelled" and ended >= since) or (daily and ended <= time.time() - 3 * DAY):
+            return f'Citrus {latest["id"]} {latest["state"]}'
+    if not any(not pull["closed"] for pull in pulls):
+        for pull in pulls:
+            if pull["sha"] == head:
+                closed = datetime.fromisoformat(pull["closed"].replace("Z", "+00:00")).timestamp()
+                if closed >= since or (daily and closed <= time.time() - 3 * DAY):
+                    return "closed GitHub PR"
+    if daily and old_ref:
+        return "in origin default branch for 3 days"
+    return None
+
+
+def queued(tree, branch, entries):
+    return any((row["branch"] == branch or row["worktree"] == str(tree))
+               and (row["state"] not in SETTLED or row["state"] == "releasing"
+                    or (row["state"] == "merged" and row["releases"])) for row in entries)
+
+
+def bazel_busy(tree):
+    # The server may hold only its output base open, with no files in the tree.
+    bases = {BAZEL / hashlib.md5(os.fsencode(tree)).hexdigest()}
+    for link in tree.glob("bazel-*"):
+        if link.is_symlink():
+            target = link.resolve()
+            bases.update(p for p in (target, *target.parents) if (p / "server").is_dir())
+    for base in bases:
+        pid_file = base / "server/server.pid.txt"
+        if pid_file.exists():
+            pid = int(pid_file.read_text().strip())
+            if pid <= 0:
+                raise ValueError("invalid Bazel PID")
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                return True
+        if base.is_dir() and referenced(base):
+            return True
+    return False
+
+
+def remove_worktree(repo, tree, state, reason, apply, daily):
+    common = Path(os.fsdecode(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).strip())
+    lock = common / "citrus/queue-add.lock"
+    lock.parent.mkdir(exist_ok=True)
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        head, ref = state
+        if dict(inventory(repo)).get(tree) != state or git(repo, "rev-parse", "--verify", ref).decode().strip() != head:
+            return "checkout or branch changed", 0
+        if queued(tree, ref.removeprefix("refs/heads/"), queue_entries(repo)):
+            return "branch has an active Citrus entry", 0
+        if daily and not idle(tree, 72):
+            return "worktree active in the last 72 hours", 0
+        if not clean(tree):
+            return "local changes or ignored local files", 0
+        if bazel_busy(tree) or referenced(tree) or busy(tree):
+            return "live process, open file or Bazel server", 0
+        total = size(tree)
+        if apply:
+            git(repo, "worktree", "remove", "--", tree)
+        log("removed" if apply else "candidate", kind="worktree", path=tree, bytes=total, evidence=reason)
+        return None, total
+
+
+def sweep_worktrees(apply, daily, since, runtime):
+    total = removed = skipped = 0
+    for name in REPOS:
+        repo = CODE / name
+        if not (repo / ".git").is_dir() or repo.resolve() != repo:
+            continue
+        try:
+            entries = queue_entries(repo)
+            project = github_repo(repo)
+            try:
+                pulls = pull_requests(project, daily)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                log("skip-prs", path=repo, reason=type(error).__name__)
+                pulls = []
+                skipped += 1
+            pr_branches = {}
+            for pull in pulls:
+                if pull["repo"] == project:
+                    pr_branches.setdefault(pull["branch"], []).append(pull)
+            old = ""
+            if daily:
+                try:
+                    ref = default_ref(repo, True)
+                    old = git(repo, "rev-list", "--first-parent", "-1", "--before=3 days ago", ref).decode().strip()
+                except (OSError, StopIteration, subprocess.SubprocessError) as error:
+                    log("skip-default-branch", path=repo, reason=type(error).__name__)
+                    skipped += 1
+            for tree, state in inventory(repo):
+                branch = state[1].removeprefix("refs/heads/")
+                old_ref = old and merged(repo, state, old)
+                reason = eligible(tree, state, entries, pr_branches.get(branch, []), old_ref, since, daily)
+                if not reason:
+                    continue
+                try:
+                    skip, count = remove_worktree(repo, tree, state, reason, apply, daily)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    skip, count = type(error).__name__, 0
+                if skip:
+                    log("skip-worktree", path=tree, reason=skip, evidence=reason)
+                    skipped += 1
+                else:
+                    removed += 1
+                    total += count
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            log("skip-worktrees", path=repo, reason=type(error).__name__)
+            skipped += 1
+    summary = (f"Citrus worktree {'daily' if daily else 'events'}: "
+               f"{removed} {'removed' if apply else 'eligible'}, {total / GIB:.2f} GiB, {skipped} skipped")
+    if daily or removed or skipped:
+        print(summary, flush=True)
+    if daily and apply:
+        (runtime / "worktree-report.txt").write_text(summary + "\n")
 
 
 def check_space(threshold, notify):
@@ -327,10 +487,25 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--reclaim-bazel-orphans", action="store_true")
+    worktrees = parser.add_mutually_exclusive_group()
+    worktrees.add_argument("--worktree-events", action="store_true")
+    worktrees.add_argument("--worktree-daily", action="store_true")
     parser.add_argument("--warn-gib", type=int, default=100)
     args = parser.parse_args()
+    if args.apply and not GUARDED:
+        parser.error("~/.local/lib/citrus/protected/disk_protected.py is missing: nothing may be removed without it")
     if os.environ.get("CITRUS_LANE") != "space-reclaim" or os.getpriority(os.PRIO_PROCESS, 0) < 10:
         parser.error("use citrus lane run space-reclaim --priority owner-build -- nice -n 15 python3 -I ...")
+    if args.worktree_events or args.worktree_daily:
+        runtime = HOME / ".local/lib/citrus/space-reclaim"
+        if args.apply:
+            runtime.mkdir(parents=True, exist_ok=True)
+        epoch = runtime / "worktree-events-start"
+        since = epoch.stat().st_mtime if epoch.exists() else time.time()
+        if args.apply and not epoch.exists():
+            epoch.touch()
+        sweep_worktrees(args.apply, args.worktree_daily, since, runtime)
+        return
     try:
         if args.reclaim_bazel_orphans:
             sweep_bazel(args.apply)

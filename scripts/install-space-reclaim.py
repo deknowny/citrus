@@ -38,17 +38,25 @@ for name in (".zshenv", ".zprofile"):
         with rc.open("a") as out:
             print("\n" + entry, file=out)
 
-job = dict(Label=label, StartInterval=3600, WorkingDirectory=str(home / "Code"),
-           EnvironmentVariables=dict(PATH=f"{home}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                                     CITRUS_NO_PIN="1"),
-           ProgramArguments=[str(citrus), "lane", "run", "space-reclaim", "--priority", "owner-build",
-                             "--", "/usr/bin/nice", "-n", "15", python, "-I", str(dest / "space-reclaim.py"),
-                             "--apply", "--warn-gib", "100"],
-           StandardOutPath=str(log), StandardErrorPath=str(log))
-write(plist, plistlib.dumps(job))
-subprocess.run(["plutil", "-lint", plist], check=True)
-subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
-subprocess.run(["launchctl", "bootstrap", domain, plist], check=True)
+def install(suffix, schedule, *args):
+    name = label + suffix
+    path = plist.with_name(name + ".plist")
+    job = dict(Label=name, WorkingDirectory=str(home / "Code"),
+               EnvironmentVariables=dict(PATH=f"{home}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                                         CITRUS_NO_PIN="1"),
+               ProgramArguments=[str(citrus), "lane", "run", "space-reclaim", "--priority", "owner-build",
+                                 "--", "/usr/bin/nice", "-n", "15", python, "-I", str(dest / "space-reclaim.py"),
+                                 "--apply", *args],
+               StandardOutPath=str(log), StandardErrorPath=str(log), **schedule)
+    write(path, plistlib.dumps(job))
+    subprocess.run(["plutil", "-lint", path], check=True)
+    subprocess.run(["launchctl", "bootout", f"{domain}/{name}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", domain, path], check=True)
+
+
+install("", {"StartInterval": 3600}, "--warn-gib", "100")
+install("-events", {"StartInterval": 300, "RunAtLoad": True}, "--worktree-events")
+install("-daily", {"StartCalendarInterval": {"Hour": 4, "Minute": 30}}, "--worktree-daily")
 # These two earlier sweepers omitted either the age guard or the merge requirement.
 for old in ("merged-worktree-cleanup", "worktree-gc"):
     service = f"{domain}/local.machome.{old}"
