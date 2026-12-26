@@ -1771,7 +1771,7 @@ pub fn unmanaged(command: &str) -> Option<String> {
     if command.contains("citrus device") || command.contains(ADMIN_ENV) {
         return None;
     }
-    let command = crate::lanes::without_written_text(command);
+    let command = without_patterns(&crate::lanes::without_written_text(command));
     for segment in command.split([';', '|', '&', '(', ')', '`', '\n', '{', '}']) {
         let words: Vec<&str> = segment
             .split_whitespace()
@@ -1801,6 +1801,51 @@ pub fn unmanaged(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The command line without the quoted arguments of `grep` and `pgrep`: a
+/// pattern starts nothing (24-25.12: three searches for a boot were refused).
+/// One the shell expands first (`"$(…)"`) stays, and so does one of several
+/// lines: an apostrophe in a comment may only look like the start of a quote.
+fn without_patterns(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    // Where the current simple command begins in `out`.
+    let mut start = 0;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        match c {
+            ';' | '|' | '&' | '(' | ')' | '`' | '\n' | '{' | '}' => start = out.len(),
+            '\\' => out.extend(chars.next()),
+            '"' | '\'' => {
+                let mut text = String::new();
+                let mut closed = false;
+                while let Some(next) = chars.next() {
+                    if next == c {
+                        closed = true;
+                        break;
+                    }
+                    text.push(next);
+                    if c == '"' && next == '\\' {
+                        text.extend(chars.next());
+                    }
+                }
+                let search = matches!(
+                    out[start..].split_whitespace().next(),
+                    Some("grep" | "egrep" | "fgrep" | "pgrep")
+                );
+                let expands = c == '"' && (text.contains("$(") || text.contains('`'));
+                if !search || !closed || expands || text.contains('\n') {
+                    out.push_str(&text);
+                }
+                if closed {
+                    out.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn refusal(what: &str) -> String {
@@ -1840,6 +1885,35 @@ mod tests {
         let mut unique = ports.clone();
         unique.dedup();
         assert_eq!(unique.len(), ports.len());
+    }
+
+    #[test]
+    fn a_search_for_a_device_command_is_not_one() {
+        for search in [
+            r#"ps -axo args | grep -E "cargo|emulator -avd|qemu" | grep -v grep"#,
+            r#"uptime; pgrep -fl "isess.py|simctl boot|launchd_sim" | head"#,
+            "grep -n 'xcrun simctl boot' notes.sh",
+            r#"grep "a \" b|simctl boot" x"#,
+        ] {
+            assert_eq!(unmanaged(search), None, "{search}");
+        }
+        for command in [
+            r#"grep -q "x" y && xcrun simctl boot 1"#,
+            r#"grep "x|y" z; "xcrun" simctl boot 1"#,
+            r#"grep "$(xcrun simctl boot 1)" z"#,
+            r#"bash -c "xcrun simctl boot 1""#,
+            r#"echo "xcrun simctl boot 1" | sh"#,
+            "grep x y\nxcrun simctl boot 1",
+            "grep x y # don't\nls 'a'\nxcrun simctl boot 1\nls 'b'",
+            r#"grep \" x; xcrun simctl boot 1; echo \""#,
+            r#"grep "never closed; simctl boot 1"#,
+        ] {
+            assert_eq!(
+                unmanaged(command).as_deref(),
+                Some("simctl boot"),
+                "{command}"
+            );
+        }
     }
 
     #[test]

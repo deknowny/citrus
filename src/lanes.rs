@@ -1080,7 +1080,9 @@ fn known_difference(
     let (lane, entry) = find(id)?;
     let (pick_lane, pick) = find(pick?)?;
     if lane == pick_lane {
-        return None;
+        // A device that waits for a build does not hold back its own lane. Once the build
+        // ends both may go, and the one behind may look first (26.12 14:53).
+        return crate::sched::waits_for_build(&pick.note).then_some("first-to-poll");
     }
     let lock_wait = crate::kernel::rules::HEAVY_LOCK_WAIT as f64 / 1000.0;
     if *pick_lane == "heavy"
@@ -5286,6 +5288,31 @@ pub(crate) mod tests {
         assert_eq!(known("heavy", "mac-xcode", OWNER_BUILD), None);
         assert_eq!(known("heavy", "mac-sim", MERGE_QUEUE), None);
         assert_eq!(known("mac-xcode", "heavy", RELEASE), None);
+    }
+
+    #[test]
+    fn a_device_passed_when_its_build_ends_is_a_known_difference() {
+        let known = |note: &str| {
+            let xcode = |id: &str, waited: f64, note: &str| {
+                let entry = Entry {
+                    host: host(),
+                    class: "swift".into(),
+                    note: note.into(),
+                    ..entry(id, 0, 10_000.0 - waited, false)
+                };
+                ("mac-xcode", entry)
+            };
+            let peers = [xcode("ahead", 181.0, note), xcode("started", 108.0, "")];
+            let turn = kernel_pair_turn("started", &peers, Some("mac-xcode"), 10_000.0);
+            assert_eq!(turn.as_deref(), Some("ahead"));
+            known_difference("started", Some("ahead"), &peers, None, 10_000.0)
+        };
+        // 26.12 14:53:49: the swiftc in heavy ended in that second.
+        let build = crate::sched::device_wait(None, Some("xcrun swift in heavy"), None).unwrap();
+        assert_eq!(known(&build), Some("first-to-poll"));
+        // A plain overtaking in one lane stays without a name.
+        assert_eq!(known(""), None);
+        assert_eq!(known("Mac build or simulator active"), None);
     }
 
     /// The three differences of 25.12, as the lanes saw them.
