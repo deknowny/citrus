@@ -16,6 +16,9 @@ use crate::{model::Work, pool};
 mod android;
 #[path = "borrowed_diagnostics.rs"]
 mod diagnostics;
+#[cfg(target_os = "macos")]
+#[path = "borrowed_leftovers.rs"]
+mod leftovers;
 #[path = "borrowed_native.rs"]
 mod native;
 #[path = "borrowed_relay.rs"]
@@ -221,9 +224,11 @@ fn probe_state(result: Option<i32>, reason: &str) -> Option<String> {
     .then(|| format!("hold {reason}"))
 }
 
+/// What the last probe said, and its memory sample.
+static LAST: std::sync::Mutex<(String, String)> =
+    std::sync::Mutex::new((String::new(), String::new()));
+
 fn probe(group: u32) -> Option<i32> {
-    static LAST: std::sync::Mutex<(String, String)> =
-        std::sync::Mutex::new((String::new(), String::new()));
     if STOP.load(Ordering::SeqCst) {
         return None;
     }

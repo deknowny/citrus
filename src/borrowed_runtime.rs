@@ -869,6 +869,8 @@ fn execute_desktop(
         .create_new(true)
         .open(input.path().join("executor.log"))?;
     let data = std::env::var("HOME")?;
+    #[cfg(target_os = "macos")]
+    let _left = leftovers::Job::new(work.path(), Path::new(&data))?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command
         .current_dir(work.path())
