@@ -43,17 +43,50 @@ class Reclaim(unittest.TestCase):
     def test_merge_and_dry_run(self):
         self.assertEqual(gc.default_ref(self.repo, False), self.ref)
         self.assertFalse(gc.idle(self.tree, 2))
-        self.age(3)
-        self.assertTrue(gc.idle(self.tree, 2))
-        self.assertFalse(gc.idle(self.tree, 6))
-        gc.sweep_tree(self.repo, self.tree, self.state, self.ref, False)
-        self.assertTrue(self.tree.exists())
-        with patch.object(gc, "busy", return_value=True):
-            gc.sweep_tree(self.repo, self.tree, self.state, self.ref, True)
+        self.age(73)
+        self.assertTrue(gc.idle(self.tree, 72))
+        def remove(apply):
+            return gc.remove_worktree(self.repo, self.tree, self.state, "test", apply, True)
+
+        with patch.object(gc, "queue_entries", return_value=[]):
+            self.assertGreater(remove(False)[1], 0)
             self.assertTrue(self.tree.exists())
-        gc.sweep_tree(self.repo, self.tree, self.state, self.ref, True)
+            with patch.object(gc, "busy", return_value=True):
+                self.assertEqual(remove(True)[1], 0)
+                self.assertTrue(self.tree.exists())
+            with patch.object(gc, "bazel_busy", return_value=True):
+                self.assertEqual(remove(True)[1], 0)
+                self.assertTrue(self.tree.exists())
+            self.assertGreater(remove(True)[1], 0)
         self.assertFalse(self.tree.exists())
-        self.assertTrue(gc.git(self.repo, "rev-parse", "topic"))
+        self.assertEqual(gc.git(self.repo, "rev-parse", "topic").decode().strip(), self.state[0])
+
+    def test_queue_lifecycle_and_exact_head(self):
+        row = dict(id="q", branch="topic", commit=self.state[0], worktree=str(self.tree),
+                   state="cancelled", note="cancelled by its owner", ended=100, updated=100, releases="")
+        def eligible(entry, daily=False):
+            return gc.eligible(self.tree, self.state, [entry], [], False, 50, daily)
+
+        # A cancelled entry waits for the next commit: never by event, by the daily pass after 3 days.
+        fresh = dict(row, ended=time.time() - 2 * gc.DAY)
+        self.assertIsNone(eligible(row))
+        self.assertIsNone(eligible(fresh))
+        self.assertIsNone(eligible(fresh, daily=True))
+        self.assertEqual(eligible(row, daily=True), "Citrus q cancelled")
+        self.assertIsNone(eligible(dict(row, note="replaced by newer head"), daily=True))
+        self.assertIsNone(eligible(dict(row, commit="newer"), daily=True))
+        self.assertEqual(eligible(dict(row, state="merged")), "Citrus q merged")
+        self.assertTrue(gc.queued(self.tree, "topic", [dict(row, state="checking", commit="newer")]))
+        self.assertTrue(gc.queued(self.tree, "topic", [dict(row, state="merged", releases="app")]))
+        with patch.object(gc, "queue_entries", return_value=[dict(row, state="queued")]):
+            self.assertEqual(gc.remove_worktree(self.repo, self.tree, self.state, "test", True, False)[1], 0)
+            self.assertTrue(self.tree.exists())
+
+    def test_closed_pr(self):
+        pull = dict(sha=self.state[0], closed="2026-12-10T00:00:00Z")
+        self.assertEqual(gc.eligible(self.tree, self.state, [], [pull], False, 1, False), "closed GitHub PR")
+        self.assertIsNone(gc.eligible(self.tree, self.state, [], [pull, dict(pull, closed=None)], False, 1, False))
+        self.assertIsNone(gc.eligible(self.tree, self.state, [], [dict(pull, sha="other")], False, 1, False))
 
     def test_locked_protected_and_dirty(self):
         for name in ("docs-main", "claude-rel-kycok"):
@@ -81,10 +114,10 @@ class Reclaim(unittest.TestCase):
         (target / "CACHEDIR.TAG").touch()
         (self.tree / "source").touch()
         self.age(4)
-        gc.sweep_tree(self.repo, self.tree, self.state, None, True)
+        gc.sweep_outputs(self.repo, self.tree, self.state, True)
         self.assertTrue(target.exists())
         self.age()
-        gc.sweep_tree(self.repo, self.tree, self.state, None, True)
+        gc.sweep_outputs(self.repo, self.tree, self.state, True)
         self.assertFalse(target.exists())
         self.assertTrue((self.tree / "source").is_file())
 
@@ -100,7 +133,7 @@ class Reclaim(unittest.TestCase):
 
     def test_default_cleanup_keeps_bazel_output_bases(self):
         with patch.dict(os.environ, {"CITRUS_LANE": "space-reclaim"}):
-            with patch.object(gc.os, "getpriority", return_value=15):
+            with patch.object(gc.os, "getpriority", return_value=15), patch.object(gc, "GUARDED", True):
                 with patch.object(gc, "sweep"), patch.object(gc, "check_space"):
                     with patch.object(gc, "sweep_bazel") as bazel:
                         with patch("sys.argv", ["space-reclaim", "--apply"]):
