@@ -4760,6 +4760,16 @@ pub(crate) mod tests {
         assert_eq!(shorter_limit(0, 0), 0);
     }
 
+    /// Ends a test's process group also when the test fails before its end.
+    struct Group(std::process::Child);
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            stop_group(i64::from(self.0.id()));
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn the_cpu_of_a_command_includes_its_children() {
         // The MacBook's check sandbox does not let `ps` (setuid) start; the
@@ -4767,19 +4777,23 @@ pub(crate) mod tests {
         if Command::new("/bin/ps").arg("-A").output().is_err() {
             return;
         }
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "(while :; do :; done) & wait"])
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let leader = i64::from(child.id());
+        // The loop ends by itself too: two of them ran on the MacBook for four
+        // days after this test had failed there (22.12).
+        let script = "(e=$((SECONDS+30)); while [ $SECONDS -lt $e ]; do :; done) & wait";
+        let group = Group(
+            Command::new("/bin/bash")
+                .args(["-c", script])
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let leader = i64::from(group.0.id());
         let total =
             |cpu: BTreeMap<i64, crate::progress::Cpu>| cpu.values().map(|cpu| cpu.own).sum::<f64>();
         let first = command_cpu(leader).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
         let second = command_cpu(leader).unwrap();
-        stop_group(leader);
-        let _ = child.wait();
+        drop(group);
         assert!(second.len() >= 2, "{second:?}");
         assert!(total(second) > total(first) + 0.5);
     }
