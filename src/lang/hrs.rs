@@ -12,7 +12,7 @@
 //! | `ci::var(name: &str) -> Result<String, String>` | a variable of the check (its `env`, the profile's), not the machine's environment |
 //! | `ci::status(level: &str, message: &str) -> Result<(), String>` | report: `ok`, `warn` or `fail`; any `fail` fails the check |
 //!
-//! Permissions: `std::fs` inside the checkout only (`--allow-fs=ROOT`);
+//! Permissions: `std::fs` inside the checkout only (`--allow-read=ROOT --allow-write=ROOT`);
 //! no network, and no environment except `ci::var`. Native process use
 //! requires a leading `// citrus-allow-run: program,other-program` declaration;
 //! it gets the check's working directory and environment plus PATH. The
@@ -223,8 +223,9 @@ pub fn engine(
     let base = root
         .canonicalize()
         .map_err(|error| format!("{}: {error}", root.display()))?;
-    let mut perms = hrust::perms::Permissions::default();
-    perms.parse_flag(&format!("--allow-fs={}", base.display()))?;
+    let perms = hrust::perms::Permissions::new()
+        .allow_read(&base)
+        .allow_write(&base);
     let mut engine = Engine::new();
     engine
         .permissions(perms)
@@ -478,8 +479,9 @@ fn run_program(
             }
             let base = root.canonicalize().map_err(|error| error.to_string())?;
             if let Some(grant) = native_run_grant(&source) {
-                let mut perms = hrust::perms::Permissions::default();
-                perms.parse_flag(&format!("--allow-fs={}", base.display()))?;
+                let mut perms = hrust::perms::Permissions::new()
+                    .allow_read(&base)
+                    .allow_write(&base);
                 perms.parse_flag(&grant)?;
                 let mut child_env = env.clone();
                 if let Some(path) = std::env::var("PATH")
@@ -593,9 +595,8 @@ fn main() -> Result<(), std::io::Error> {
     let mut command = Command::new("sh");
     command.args(["-c", "test -f README.md && printf '%s' \"$STAGE\""])
         .stdout(Stdio::piped());
-    let mut child = command.spawn()?;
+    let child = command.spawn()?;
     let result = child.wait_with_output()?;
-    child.close()?;
     assert!(result.status.success());
     assert_eq!(String::from_utf8_lossy(&result.stdout), "test");
 
@@ -605,7 +606,7 @@ fn main() -> Result<(), std::io::Error> {
 }
 "#;
         let failure = script(&dir, body).unwrap_err();
-        assert!(failure.contains("requires --allow-run"), "{failure}");
+        assert!(failure.contains("--allow-run"), "{failure}");
         assert_eq!(
             script(&dir, &format!("// citrus-allow-run: sh\n{body}")),
             Ok(())
