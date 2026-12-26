@@ -869,6 +869,8 @@ fn execute_desktop(
         .create_new(true)
         .open(input.path().join("executor.log"))?;
     let data = std::env::var("HOME")?;
+    #[cfg(target_os = "macos")]
+    let left = leftovers::Job::new(work.path(), Path::new(&data))?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command
         .current_dir(work.path())
@@ -937,6 +939,9 @@ fn execute_desktop(
             slot.sample(group)
         }
     });
+    // Before the containers: a live process could start another.
+    #[cfg(target_os = "macos")]
+    drop(left);
     remove_leftovers(&work.path().join("home/.docker"), &lease.ticket);
     match status?.and_then(|status| status.code()) {
         Some(0) => Ok("pass"),

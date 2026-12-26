@@ -156,3 +156,18 @@ The CLI treats borrowed readings older than 40 seconds as unavailable.
 Older fixed registration clients send no metric. A signed task update cannot
 modify those clients. Slot occupancy comes from leases and measures a
 different quantity.
+
+Apply condition.sql to let the broker say once a minute why it takes no work
+(`hold battery 35%`) and which processes of its service account are busy: name,
+age and share of one core, at most eight. It never lists the owner's processes
+and sends no arguments, paths or PIDs. It is kept for two days in
+borrowed.conditions, the last one in the agent's `resources`. A pool without it
+is not told; the broker works as before.
+
+When a job ends, green, red or stopped, the broker ends whatever is left of it.
+It finds these processes by their sandbox, which they cannot leave: they may
+write to the job's own directory and not to the service's data. A detached
+process in a session of its own is found as well; other slots' jobs and
+processes outside a job's sandbox are not touched. A job in the Lima VM ends
+with its VM and is not looked for. At its start the broker ends
+what jobs of a killed one left.

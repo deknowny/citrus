@@ -16,6 +16,9 @@ use crate::{model::Work, pool};
 mod android;
 #[path = "borrowed_diagnostics.rs"]
 mod diagnostics;
+#[cfg(target_os = "macos")]
+#[path = "borrowed_leftovers.rs"]
+mod leftovers;
 #[path = "borrowed_native.rs"]
 mod native;
 #[path = "borrowed_relay.rs"]
@@ -221,10 +224,48 @@ fn probe_state(result: Option<i32>, reason: &str) -> Option<String> {
     .then(|| format!("hold {reason}"))
 }
 
+/// What the last probe said, and its memory sample.
+static LAST: std::sync::Mutex<(String, String)> =
+    std::sync::Mutex::new((String::new(), String::new()));
+
+thread_local! {
+    /// What this slot's last probe said, and why its last job was stopped.
+    /// Each slot probes and watches on its own thread; `LAST` is everyone's.
+    static HELD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static STOPPED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn held(state: &str, memory: Option<&str>) {
+    let mut text = state.to_owned();
+    if let Some(memory) = memory {
+        text.push_str(", ");
+        text.push_str(memory);
+    }
+    HELD.set(text);
+}
+
+/// The probe's own words for a refusal.
+fn refusal() -> String {
+    HELD.with_borrow(|held| match held.as_str() {
+        "" => "eligibility or budget changed".to_owned(),
+        held => format!("eligibility or budget changed ({held})"),
+    })
+}
+
+fn stopping(reason: &str) {
+    log(&format!("stopping executor: {reason}"));
+    STOPPED.set(reason.to_owned());
+}
+
+/// Why this slot's job was stopped, once; none for a job that ended by itself.
+fn stopped() -> Option<String> {
+    let reason = STOPPED.take();
+    (!reason.is_empty()).then_some(reason)
+}
+
 fn probe(group: u32) -> Option<i32> {
-    static LAST: std::sync::Mutex<(String, String)> =
-        std::sync::Mutex::new((String::new(), String::new()));
     if STOP.load(Ordering::SeqCst) {
+        held("broker stopping", None);
         return None;
     }
     let signed_broker = release::broker_root().is_some();
@@ -260,6 +301,7 @@ fn probe(group: u32) -> Option<i32> {
                 Ok(extra) => Ok(extra),
                 Err(_) => {
                     log("hold condition-launch-failed");
+                    held("hold condition-launch-failed", None);
                     return None;
                 }
             }
@@ -280,6 +322,7 @@ fn probe(group: u32) -> Option<i32> {
         }
         Err(e) => (None, format!("probe unavailable: {}", e.kind())),
     };
+    held(&state, memory.as_deref());
     let sample = memory
         .as_deref()
         .and_then(|detail| detail.split_once(" sample="))
@@ -333,7 +376,7 @@ fn watch(
         match beats.try_recv() {
             Ok(()) => live = Instant::now(),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                log("lease heartbeat disconnected");
+                stopping("lease heartbeat disconnected");
                 break;
             }
             Err(_) => {}
@@ -348,7 +391,7 @@ fn watch(
             ""
         };
         if !reason.is_empty() {
-            log(&format!("stopping executor: {reason}"));
+            stopping(reason);
             break;
         }
         last = SystemTime::now();
@@ -363,7 +406,7 @@ fn watch(
             if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));
             }
-            log("stopping executor: eligibility or budget changed");
+            stopping(&refusal());
             break;
         }
         std::thread::sleep(Duration::from_millis(750));
@@ -432,7 +475,13 @@ fn guarded(
     mut cmd: Command,
     sample: impl Fn(u32) -> Option<i32>,
 ) -> Result<Option<std::process::ExitStatus>> {
-    if sample(0).is_none_or(|n| n < cpus) || !report(c, job, "beat", start)? {
+    stopped();
+    if sample(0).is_none_or(|n| n < cpus) {
+        stopping(&refusal());
+        return Ok(None);
+    }
+    if !report(c, job, "beat", start)? {
+        stopping("lease lost before the start");
         return Ok(None);
     }
     // The slot lends its single TLS connection to the heartbeat thread.
@@ -614,6 +663,7 @@ mod tests {
     }
     #[test]
     fn pause_and_budget_drop_preempt_even_during_a_network_stall() {
+        let _serial = crate::slots::tests::serial();
         for (cpus, sample) in [(13, None), (13, Some(8)), (8, Some(4)), (4, None)] {
             let (_tx, rx) = std::sync::mpsc::channel();
             let child = Command::new("sleep")
@@ -623,5 +673,39 @@ mod tests {
                 .unwrap();
             assert!(watch(child, cpus, &rx, |_| sample).unwrap().is_none());
         }
+    }
+    #[test]
+    fn a_stopped_job_carries_the_probes_reason_once() {
+        let _serial = crate::slots::tests::serial();
+        let run = |script: &str, sample: Option<i32>, beating: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _beat = beating.then_some(tx);
+            let child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            watch(child, 4, &rx, |_| sample).unwrap()
+        };
+        held(
+            "hold memory-limit",
+            Some("memory rss_kib=25165825 limit_kib=25165824 sample=complete"),
+        );
+        assert!(run("sleep 60", None, true).is_none());
+        // Another slot's probe never speaks for this one.
+        std::thread::spawn(|| held("hold lid-closed", None))
+            .join()
+            .unwrap();
+        assert_eq!(
+            stopped().unwrap(),
+            "eligibility or budget changed (hold memory-limit, \
+             memory rss_kib=25165825 limit_kib=25165824 sample=complete)"
+        );
+        assert_eq!(stopped(), None);
+        assert!(run("sleep 60", Some(4), false).is_none());
+        assert_eq!(stopped().unwrap(), "lease heartbeat disconnected");
+        // A job that ended by itself has nobody to name.
+        assert!(run("exit 101", Some(4), true).is_some());
+        assert_eq!(stopped(), None);
     }
 }
