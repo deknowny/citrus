@@ -241,7 +241,8 @@ pub(super) fn blob(
     let mut beat = Instant::now();
     for n in 0..1024i32 {
         if beat.elapsed().as_millis() > 750 {
-            ensure!(eligible() && report(c, job, "beat", start)?, "lease lost");
+            ensure!(eligible(), "input not fetched: {}", refusal());
+            ensure!(report(c, job, "beat", start)?, "lease lost");
             beat = Instant::now();
         }
         let row = c.query_one(
@@ -412,6 +413,10 @@ fn execute_native(
         }
         if tail.is_empty() {
             tail = format!("broker: executor {action} before producing output\n");
+        }
+        // The transcript of a stopped job ends in the middle; say who cut it.
+        if let Some(reason) = stopped() {
+            tail.push_str(&format!("broker: stopped the job: {reason}\n"));
         }
     }
     Ok((action, tail))
