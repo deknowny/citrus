@@ -278,6 +278,14 @@ trait Surface {
     /// not say, which is no proof that it is gone).
     fn launch(&self) -> Result<Option<String>>;
     fn open(&self, url: &str) -> Result<Id>;
+    /// Send a window that `open` left at its mark to the page (again, too).
+    fn go(&self, _id: &Id, _url: &str) -> Result<()> {
+        Ok(())
+    }
+    /// How long a browser that does not answer is asked again.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(5)
+    }
     fn page(&self, id: &Id) -> Page {
         self.look(id).0
     }
@@ -320,6 +328,23 @@ fn close_window(surface: &dyn Surface, id: &Id) -> bool {
         }
     }
     false
+}
+
+/// Asks until the browser answers: a Mac that is busy is no answer.
+fn patiently<T>(patience: Duration, mut ask: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    loop {
+        match ask() {
+            Err(error)
+                if !error.to_string().contains(NOT_RUNNING)
+                    && SIGNAL.load(Ordering::SeqCst) == 0
+                    && start.elapsed() < patience =>
+            {
+                std::thread::sleep(Duration::from_millis(500).min(patience / 10));
+            }
+            answer => return answer,
+        }
+    }
 }
 
 /// The address a new window of ours shows first, before the pid and the time.
@@ -458,19 +483,34 @@ impl Surface for Safari {
         Ok(safari_launch(&text))
     }
 
-    /// The window that shows this open's own mark, then sent to the page.
+    fn patience(&self) -> Duration {
+        PATIENCE
+    }
+
+    fn go(&self, id: &Id, url: &str) -> Result<()> {
+        if url != "about:blank" {
+            self.script(&[&format!(
+                "set URL of current tab of window id {id} to \"{url}\""
+            )])?;
+        }
+        Ok(())
+    }
+
+    /// The window that shows this open's own mark. [`Surface::go`] sends it to
+    /// the page once its lease is written: without the mark and without a lease
+    /// no sweep would know it.
     /// Neither `id of front window` (Safari reports a hidden window of the
     /// owner's as front: the 20.12 smoke test closed the owner's Threads tab)
     /// nor "the one window more" (another session or the owner opens one at the
     /// same moment) is surely ours.
-    fn open(&self, url: &str) -> Result<Id> {
+    fn open(&self, _url: &str) -> Result<Id> {
         let mark = format!(
             "{MARK}{}-{:.0}",
             std::process::id(),
             crate::lanes::now() * 1000.0
         );
         let asked = osascript(&[
-            "with timeout of 120 seconds",
+            "with timeout of 30 seconds",
             &format!(
                 "tell application \"Safari\" to make new document with properties {{URL:\"{mark}\"}}"
             ),
@@ -478,24 +518,21 @@ impl Surface for Safari {
         ]);
         // -1712: no answer in time, but the window is on its way.
         if let Err(error) = asked
-            && !error.to_string().contains("-1712")
+            && !error.to_string().contains("(-1712)")
         {
             return Err(error);
         }
-        let id = appeared(
-            &mark,
-            || self.windows(),
-            PATIENCE,
-            Duration::from_millis(500),
-        )?;
-        if url != "about:blank" {
-            let go = format!("set URL of current tab of window id {id} to \"{url}\"");
-            if let Err(error) = self.script(&[&go]) {
-                self.close(&id);
-                return Err(error);
+        // A Safari started again has forgotten the window.
+        let first = self.launch().ok().flatten();
+        let windows = || {
+            if let (Some(first), Ok(Some(now))) = (&first, self.launch())
+                && now != *first
+            {
+                bail!("{NOT_RUNNING} any more: another one was started");
             }
-        }
-        Ok(id)
+            self.windows()
+        };
+        appeared(&mark, windows, PATIENCE, Duration::from_millis(500))
     }
 
     fn look(&self, id: &Id) -> (Page, usize) {
@@ -1135,11 +1172,14 @@ fn hold_window(
     let window = surface.open(url)?;
     let since = crate::lanes::now();
     // Without its launch the lease could never tell its window again.
-    let launch = match surface.launch() {
-        Ok(Some(launch)) => launch,
-        _ => {
-            surface.close(&window);
-            bail!("the browser did not say which launch it is: not holding any window");
+    let launch = patiently(surface.patience(), || {
+        surface.launch()?.context(NOT_RUNNING)
+    });
+    let launch = match launch {
+        Ok(launch) => launch,
+        Err(error) if close_window(surface, &window) => return Err(error),
+        Err(error) => {
+            bail!("{error}: not holding browser window {window}, which may still be open")
         }
     };
     let mut lease = Lease {
@@ -1158,6 +1198,19 @@ fn hold_window(
         kept: None,
         shared: false,
     };
+    save(&lease)?;
+    if let Err(error) = patiently(surface.patience(), || surface.go(&window, url)) {
+        // Closed now, or by the next sweep: the lease names it.
+        if let Err(why) = finish(surface, &mut lease, "not opened", false) {
+            keep(&mut lease, why)?;
+            bail!("{error}; browser window {window} is closed by the next sweep ({why})");
+        }
+        return Err(error);
+    }
+    // The time that was asked for begins with the page.
+    let since = crate::lanes::now();
+    lease.since = since;
+    lease.until = since + minutes as f64 * 60.0;
     save(&lease)?;
     println!(
         "ready browser window {window}; give back with `citrus browser release {window}` (ends in {minutes} min)"
@@ -1814,6 +1867,8 @@ mod tests {
         pages: RefCell<Vec<(i64, Page)>>,
         stuck: bool,
         stubborn: bool,
+        /// How many times it does not answer `go`.
+        silent: RefCell<usize>,
         /// Tabs in each window (less than one: one).
         tabs: RefCell<usize>,
         closed: RefCell<Vec<i64>>,
@@ -1850,6 +1905,17 @@ mod tests {
                 .last()
                 .map(|(id, _)| Id::Window(*id))
                 .context("no window")
+        }
+        fn go(&self, _id: &Id, _url: &str) -> Result<()> {
+            let left = *self.silent.borrow();
+            if left > 0 {
+                *self.silent.borrow_mut() = left - 1;
+                bail!("osascript: AppleEvent timed out. (-1712)");
+            }
+            Ok(())
+        }
+        fn patience(&self) -> Duration {
+            Duration::from_millis(50)
         }
         fn look(&self, id: &Id) -> (Page, usize) {
             let page = self
@@ -2071,6 +2137,41 @@ mod tests {
         );
         assert_eq!(marked_by("about:blank"), None);
         assert_eq!(marked_by("https://x.com/#citrus-4711-1"), None);
+    }
+
+    #[test]
+    fn a_window_that_was_not_sent_to_its_page_is_not_lost() {
+        let _alone = alone();
+        let hold =
+            |browser: &Fake| hold_window(browser, App::Safari, 0, me(), "https://x.com/", "t");
+        // One slow answer: asked again.
+        let slow = Fake {
+            silent: RefCell::new(1),
+            ..Fake::with(&[(8, Page::Clean)])
+        };
+        assert_eq!(hold(&slow).unwrap(), 0);
+        assert_eq!(*slow.silent.borrow(), 0);
+        // None at all: the window is closed with its lease.
+        let silent = Fake {
+            silent: RefCell::new(usize::MAX),
+            ..Fake::with(&[(9, Page::Clean)])
+        };
+        let error = hold(&silent).unwrap_err().to_string();
+        assert!(error.contains("-1712"), "{error}");
+        assert_eq!(*silent.closed.borrow(), [9]);
+        assert!(leases().is_empty());
+        // Nor closed: its lease stays and names it for the next sweep.
+        let stuck = Fake {
+            silent: RefCell::new(usize::MAX),
+            stuck: true,
+            ..Fake::with(&[(10, Page::Clean)])
+        };
+        let error = hold(&stuck).unwrap_err().to_string();
+        assert!(error.contains("next sweep"), "{error}");
+        let left = leases();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].window, Id::Window(10));
+        assert!(left[0].kept.is_some());
     }
 
     #[test]
