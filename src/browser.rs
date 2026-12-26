@@ -330,13 +330,19 @@ fn close_window(surface: &dyn Surface, id: &Id) -> bool {
     false
 }
 
-/// Asks until the browser answers: a Mac that is busy is no answer.
+/// No answer in time, from Safari or from `ps`: the Mac is busy.
+fn silence(error: &anyhow::Error) -> bool {
+    let text = error.to_string();
+    text.contains("(-1712)") || text.contains(PS_SILENT)
+}
+
+/// Asks until the browser answers, yes or no.
 fn patiently<T>(patience: Duration, mut ask: impl FnMut() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     loop {
         match ask() {
             Err(error)
-                if !error.to_string().contains(NOT_RUNNING)
+                if silence(&error)
                     && SIGNAL.load(Ordering::SeqCst) == 0
                     && start.elapsed() < patience =>
             {
@@ -350,6 +356,7 @@ fn patiently<T>(patience: Duration, mut ask: impl FnMut() -> Result<T>) -> Resul
 /// The address a new window of ours shows first, before the pid and the time.
 const MARK: &str = "about:blank#citrus-";
 const NOT_RUNNING: &str = "Safari is not running";
+const PS_SILENT: &str = "ps did not answer";
 
 struct Safari;
 
@@ -478,7 +485,7 @@ impl Surface for Safari {
             .context("run ps")?;
         let text = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() || text.trim().is_empty() {
-            bail!("ps did not answer");
+            bail!(PS_SILENT);
         }
         Ok(safari_launch(&text))
     }
@@ -518,7 +525,7 @@ impl Surface for Safari {
         ]);
         // -1712: no answer in time, but the window is on its way.
         if let Err(error) = asked
-            && !error.to_string().contains("(-1712)")
+            && !silence(&error)
         {
             return Err(error);
         }
@@ -1173,7 +1180,7 @@ fn hold_window(
     let since = crate::lanes::now();
     // Without its launch the lease could never tell its window again.
     let launch = patiently(surface.patience(), || {
-        surface.launch()?.context(NOT_RUNNING)
+        surface.launch()?.context("the browser is not running")
     });
     let launch = match launch {
         Ok(launch) => launch,
@@ -1199,11 +1206,20 @@ fn hold_window(
         shared: false,
     };
     save(&lease)?;
-    if let Err(error) = patiently(surface.patience(), || surface.go(&window, url)) {
-        // Closed now, or by the next sweep: the lease names it.
+    let sent = patiently(surface.patience(), || {
+        // In another launch the number names another window, the owner's maybe.
+        if surface.launch()?.as_ref() != Some(&lease.launch) {
+            bail!("the browser was closed or started again");
+        }
+        surface.go(&window, url)
+    });
+    if let Err(error) = sent {
+        // Closed now, or by a later sweep: the lease names it.
         if let Err(why) = finish(surface, &mut lease, "not opened", false) {
             keep(&mut lease, why)?;
-            bail!("{error}; browser window {window} is closed by the next sweep ({why})");
+            bail!(
+                "{error}; browser window {window} stays open ({why}), the next sweep tries again"
+            );
         }
         return Err(error);
     }
@@ -1869,6 +1885,8 @@ mod tests {
         stubborn: bool,
         /// How many times it does not answer `go`.
         silent: RefCell<usize>,
+        /// It is started again while it is silent.
+        restarts: bool,
         /// Tabs in each window (less than one: one).
         tabs: RefCell<usize>,
         closed: RefCell<Vec<i64>>,
@@ -1910,6 +1928,9 @@ mod tests {
             let left = *self.silent.borrow();
             if left > 0 {
                 *self.silent.borrow_mut() = left - 1;
+                if self.restarts {
+                    *self.launch.borrow_mut() = "two".into();
+                }
                 bail!("osascript: AppleEvent timed out. (-1712)");
             }
             Ok(())
@@ -2160,6 +2181,18 @@ mod tests {
         assert!(error.contains("-1712"), "{error}");
         assert_eq!(*silent.closed.borrow(), [9]);
         assert!(leases().is_empty());
+        // Another Safari by now: its window 9 is not ours.
+        let again = Fake {
+            silent: RefCell::new(5),
+            restarts: true,
+            ..Fake::with(&[(9, Page::Clean)])
+        };
+        let error = hold(&again).unwrap_err().to_string();
+        assert!(error.contains("started again"), "{error}");
+        assert_eq!(*again.silent.borrow(), 4, "asked once");
+        assert!(again.closed.borrow().is_empty());
+        assert!(leases().is_empty());
+        assert_eq!(reasons().last().unwrap(), "browser restarted");
         // Nor closed: its lease stays and names it for the next sweep.
         let stuck = Fake {
             silent: RefCell::new(usize::MAX),
