@@ -64,6 +64,15 @@ ended owner left, disk at or above the norm.
 result and wait per class, idle machines while work waited, fairness) and any
 broken invariant; `cargo test kernel::` runs 300 (CITRUS_FUZZ_CASES for more).
 
+## Memory by history
+
+A class weight is one number for a two-second lint and a build of an hour.
+`history_weight` weighs a command by the journal: the most of its last 20 runs
+and a quarter over it, from two runs on and never under 1.5 GiB. A new command
+keeps its class weight, or what 95 of 100 commands of its lane take when that is
+more. `citrus lane weights --hours N` holds both rules against what the commands
+took. Nothing starts or stops by it yet: the lanes and the kernel reserve by class.
+
 ## Migration
 
 1. Shadow (now): when a Mac-lane waiter takes the Mac lock, `lanes` asks

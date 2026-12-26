@@ -12,6 +12,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use super::rules::{self, RELEASE};
+use crate::history_weight::Weights;
+
 use super::{Config, Decision, Event, Id, Kernel, MINUTE, Machine, Ms, Phase, SECOND, Work};
 
 /// What the journal shows for a command that ended while it waited: it would
@@ -30,6 +32,10 @@ struct Row {
     run: Ms,
     outcome: String,
     needs: Vec<String>,
+    /// The runs of one command share a number (days recorded since 24.12).
+    command: Option<String>,
+    /// The most memory it held.
+    memory_mib: Option<u64>,
 }
 
 fn rows(text: &str) -> Vec<Row> {
@@ -37,6 +43,7 @@ fn rows(text: &str) -> Vec<Row> {
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .map(|line| {
             let field: Vec<&str> = line.split('\t').collect();
+            let known = |i: usize| field.get(i).filter(|value| **value != "-");
             let seconds = |i: usize| field[i].parse::<Ms>().unwrap() * SECOND;
             Row {
                 at: seconds(0),
@@ -52,6 +59,8 @@ fn rows(text: &str) -> Vec<Row> {
                     .filter(|label| *label != "-")
                     .map(str::to_owned)
                     .collect(),
+                command: known(10).map(|value| (*value).to_owned()),
+                memory_mib: known(11).map(|value| value.parse().unwrap()),
             }
         })
         .collect()
@@ -71,6 +80,34 @@ fn reserves(class: &str) -> (u32, u64) {
     }
 }
 
+/// What each row reserves by the runs that had ended before it came: the rule
+/// of `history_weight`, in whole GiB as the kernel counts.
+fn by_history(rows: &[Row]) -> Vec<u64> {
+    let ceiling = machine("machome").ram_gib * 1024 * rules::COMMAND_RAM_PERCENT / 100;
+    let key = |row: &Row| {
+        let command = row.command.as_deref()?;
+        Some(crate::resource_budget::key(
+            "replay", &row.lane, command, &row.class,
+        ))
+    };
+    let end = |row: &Row| row.at + row.wait + row.run;
+    rows.iter()
+        .map(|row| {
+            let (_, class) = reserves(&row.class);
+            let Some(own) = key(row) else { return class };
+            let mut before: Vec<&Row> = rows.iter().filter(|done| end(done) <= row.at).collect();
+            before.sort_by_key(|done| end(done));
+            let mut weights = Weights::default();
+            for done in before {
+                if let Some((key, took)) = key(done).zip(done.memory_mib) {
+                    weights.add(&key, took);
+                }
+            }
+            weights.of(&own, class * 1024, ceiling).mib.div_ceil(1024)
+        })
+        .collect()
+}
+
 fn machine(name: &str) -> Machine {
     let home = name == "machome";
     let labels: &[&str] = if home {
@@ -88,7 +125,8 @@ fn machine(name: &str) -> Machine {
         battery: None,
         devices: Vec::new(),
         ram_gib: 18,
-        memory_free_percent: Some(60),
+        // Not in the journals: a rule that needs it stays silent.
+        memory_free_percent: None,
         swapping: false,
         declines: Vec::new(),
     }
@@ -108,6 +146,10 @@ struct Outcome {
     unfinished: Vec<Id>,
     /// Turned away without running: row, reason.
     refused: Vec<(usize, String)>,
+    /// With [`Load::system_mib`]: how many times the commands of Mac Home and
+    /// the system together came to need more than its memory, and for how long.
+    over_memory: usize,
+    over_memory_time: Ms,
 }
 
 impl Outcome {
@@ -159,10 +201,36 @@ impl Agenda {
     }
 }
 
+/// What the commands do to the machine's memory.
+struct Load<'a> {
+    /// The memory (GiB) each row reserves.
+    ram_gib: &'a [u64],
+    /// What the system and everything outside the lanes holds on Mac Home
+    /// (MiB, by minute; the last one stays). Given, the kernel hears every look
+    /// how much is free beside the running commands; empty: it is not told.
+    system_mib: &'a [u64],
+}
+
 /// Feed `rows` and `faults` to the kernel; `usage` gives a command's memory
 /// (GiB) by row and time since its start.
 fn replay(
     rows: &[Row],
+    machines: &[&str],
+    faults: Vec<(Ms, Event)>,
+    usage: impl Fn(usize, Ms) -> Option<u64>,
+) -> Outcome {
+    let class: Vec<u64> = rows.iter().map(|row| reserves(&row.class).1).collect();
+    let load = Load {
+        ram_gib: &class,
+        system_mib: &[],
+    };
+    replay_loaded(rows, &load, machines, faults, usage)
+}
+
+/// [`replay`] with a [`Load`].
+fn replay_loaded(
+    rows: &[Row],
+    load: &Load,
     machines: &[&str],
     faults: Vec<(Ms, Event)>,
     usage: impl Fn(usize, Ms) -> Option<u64>,
@@ -178,7 +246,8 @@ fn replay(
         agenda.add(at, Next::Feed(Box::new(event)));
     }
     for (i, row) in rows.iter().enumerate() {
-        let (cores, ram_gib) = reserves(&row.class);
+        let (cores, _) = reserves(&row.class);
+        let ram_gib = load.ram_gib[i];
         let work = Work {
             id: format!("w{i}"),
             agent: format!("agent{i}"),
@@ -209,9 +278,15 @@ fn replay(
     let mut started: BTreeMap<usize, Ms> = BTreeMap::new();
     let mut idle_since: BTreeMap<String, Ms> = BTreeMap::new();
     let mut lock_idle_since: Option<Ms> = None;
+    let mut over_since: Option<Ms> = None;
     let last = rows.iter().map(|row| row.at).max().unwrap_or(0);
     let index = |id: &str| id.trim_start_matches('w').parse::<usize>().unwrap();
     while let Some((at, next)) = agenda.next() {
+        // A day is thousands of commands, and every step looks at all of them.
+        // Nothing here runs `after` another, so an ended one is of no more use.
+        kernel
+            .tasks
+            .retain(|_, task| !matches!(task.phase, Phase::Done { .. }));
         let live: Vec<usize> = kernel
             .tasks
             .values()
@@ -252,6 +327,34 @@ fn replay(
                         },
                     })
                     .collect();
+                if let Some(last) = load.system_mib.last() {
+                    let minute = usize::try_from(at / MINUTE).unwrap();
+                    let system = *load.system_mib.get(minute).unwrap_or(last);
+                    let on_home = |row: &&usize| {
+                        let task = &kernel.tasks[&format!("w{row}")];
+                        task.running_on() == Some("machome")
+                    };
+                    let commands: u64 = live
+                        .iter()
+                        .filter(on_home)
+                        .filter_map(|row| usage(*row, at - started[row]))
+                        .sum();
+                    let total = kernel.machines["machome"].ram_gib * 1024;
+                    let used = system + commands * 1024;
+                    if used <= total {
+                        over_since = None;
+                    } else if let Some(since) = over_since.replace(at) {
+                        outcome.over_memory_time += at - since;
+                    } else {
+                        outcome.over_memory += 1;
+                    }
+                    let free = total.saturating_sub(used) * 100 / total;
+                    feed.push(Event::Memory {
+                        machine: "machome".into(),
+                        free_percent: u8::try_from(free).unwrap(),
+                        swapping: false,
+                    });
+                }
                 feed.push(Event::Tick);
                 feed
             }
@@ -616,5 +719,61 @@ fn the_mac_lanes_wait_as_long_as_the_accepted_model() {
             let got = [50, 90].map(|percent| percentile(waits.iter().map(|w| w.1), percent));
             assert_eq!(got, expected, "{name} {lane}");
         }
+    }
+}
+
+/// 23.12, the first day with the memory of each lane command (`memory_mib`)
+/// and of the rest of Mac Home (`day-1223-system.tsv`, from its metrics; the
+/// pool's checks of that day are in it). It is harder than the day was: a
+/// command holds its peak from its first look on, and what the rest held then
+/// does not shrink, while macOS gives up caches and compresses. On that day the
+/// free memory hardly followed the commands (correlation -0.1), so the replay
+/// compares rules and does not tell how much memory there would have been.
+#[test]
+fn day_1223_the_history_keeps_what_commands_take() {
+    let rows = rows(include_str!("replay/day-1223.tsv"));
+    let system: Vec<u64> = include_str!("replay/day-1223-system.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(system.len(), 24 * 60);
+    let took = |row: usize, _: Ms| rows[row].memory_mib.map(|mib| mib.div_ceil(1024));
+    let class: Vec<u64> = rows.iter().map(|row| reserves(&row.class).1).collect();
+    let history = by_history(&rows);
+    let short = |kept: &[u64]| {
+        let over = |i: &usize| took(*i, 0).is_some_and(|took| took > kept[*i]);
+        (0..rows.len()).filter(over).count()
+    };
+    println!(
+        "day-1223 short: class {}, history {}",
+        short(&class),
+        short(&history)
+    );
+    assert!(short(&history) < short(&class));
+    for (told, system_mib) in [("memory unknown", &[][..]), ("memory told", &system)] {
+        let run = |name: &str, ram_gib: &[u64]| {
+            let load = Load {
+                ram_gib,
+                system_mib,
+            };
+            let outcome = replay_loaded(&rows, &load, &["machome", "macbook"], Vec::new(), took);
+            let name = format!("day-1223 {name}, {told}");
+            compare(&name, &rows, &outcome);
+            println!(
+                "{name}: over memory {} times, {} min",
+                outcome.over_memory,
+                outcome.over_memory_time / MINUTE
+            );
+            outcome
+        };
+        let by_class = run("class", &class);
+        let by_history = run("history", &history);
+        assert!(by_history.stops.len() <= by_class.stops.len());
+        assert!(
+            by_history.unfinished.is_empty(),
+            "{:?}",
+            by_history.unfinished
+        );
     }
 }
