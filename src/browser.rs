@@ -1845,6 +1845,7 @@ mod tests {
 
     #[test]
     fn a_slow_safari_is_waited_for_and_a_failed_look_is_no_answer() {
+        let _alone = alone();
         let mark = format!("{MARK}1-2");
         let open = |url: &str| Open {
             id: Id::Window(7),

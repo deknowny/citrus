@@ -1,0 +1,4 @@
+# Its 10 seconds of the clock for a compilation are too few on a loaded Mac.
+[[disallowed-methods]]
+path = "hrust::engine::Engine::new"
+reason = "use lang::hrust_config::patient_engine"

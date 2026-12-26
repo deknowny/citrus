@@ -156,13 +156,23 @@ fn register(
 /// `fuel` bounds the work of a configuration and of a plan test, the same on every machine.
 /// The clock only ends one that hangs: with 2 seconds a sound test that plans a dozen
 /// changes failed on a loaded Mac (25.12).
-const HANG: Duration = Duration::from_secs(60);
+pub(super) const HANG: Duration = Duration::from_secs(60);
+
+/// An engine that compiles with the patience of [`HANG`]: Hrust 1.0 stops a
+/// compilation after 10 seconds of the clock, and under a load of 278 a sound
+/// `citrus.hrs` took longer (H030, 26.12).
+#[allow(clippy::disallowed_methods)]
+pub(super) fn patient_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.compile_timeout(Some(HANG));
+    engine
+}
 
 fn evaluate(source: &str, read: &hrust::SourceReader) -> Result<Registry, String> {
     use HostType::{Bool, Int, Str, Strs, Unit};
 
     let registry = Arc::new(Mutex::new(Registry::default()));
-    let mut engine = Engine::new();
+    let mut engine = patient_engine();
     engine.fuel(1_000_000).memory(32 << 20).timeout(HANG);
     for name in [
         "ci::check",
@@ -1930,7 +1940,7 @@ pub fn run_tests(root: &Path, filter: Option<&str>) -> Result<Vec<super::TestOut
         let failure = std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(move || {
-                let mut engine = Engine::new();
+                let mut engine = patient_engine();
                 engine.memory(32 << 20).fuel(1_000_000).timeout(HANG);
                 register_plan_test_host(&mut engine, planner);
                 let source = read_source(&root, None, Path::new(&script))?;

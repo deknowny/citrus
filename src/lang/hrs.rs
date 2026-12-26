@@ -226,7 +226,7 @@ pub fn engine(
     let perms = hrust::perms::Permissions::new()
         .allow_read(&base)
         .allow_write(&base);
-    let mut engine = Engine::new();
+    let mut engine = super::hrust_config::patient_engine();
     engine
         .permissions(perms)
         .fuel(u64::MAX)
