@@ -131,6 +131,78 @@ fn drop_incremental(target: &Path) -> u64 {
     freed
 }
 
+/// Brings one target directory (its holder's or one nobody holds) under
+/// `cap`: idle data first, then all incremental data, then the least recently
+/// used build outputs until it fits. Size, not age, decides (17.12: two slots
+/// that batches never left grew to 13 and 5.7 GiB, the hourly trim skipped
+/// them as held). A unit whose output is gone is rebuilt by Cargo.
+/// Returns (bytes freed, bytes left).
+pub fn fit_target(target: &Path, cap: u64) -> (u64, u64) {
+    let mut freed = trim_target(target);
+    let mut bytes = size(target);
+    if bytes > cap {
+        freed += drop_incremental(target);
+        bytes = size(target);
+    }
+    if bytes > cap {
+        let gone = evict_lru(target, bytes - cap);
+        freed += gone;
+        bytes = bytes.saturating_sub(gone);
+    }
+    (freed, bytes)
+}
+
+/// Removes the least recently used files of the profiles' `deps`
+/// directories until `need` bytes are gone; returns the bytes removed.
+fn evict_lru(target: &Path, need: u64) -> u64 {
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    for root in profile_roots(target) {
+        for file in std::fs::read_dir(root.join("deps")).into_iter().flatten().flatten() {
+            let path = file.path();
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            use std::os::unix::fs::MetadataExt;
+            let used = [meta.modified().ok(), meta.accessed().ok()]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((used, meta.blocks() * 512, path));
+        }
+    }
+    files.sort();
+    let mut freed = 0;
+    for (_, bytes, path) in files {
+        if freed >= need {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            freed += bytes;
+        }
+    }
+    freed
+}
+
+/// `<target>/<profile>` and `<target>/<triple>/<profile>`.
+fn profile_roots(target: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for profile in std::fs::read_dir(target).into_iter().flatten().flatten() {
+        let path = profile.path();
+        if path.join("incremental").is_dir() || path.join("deps").is_dir() {
+            roots.push(path);
+        } else if path.is_dir()
+            && let Ok(inner) = std::fs::read_dir(&path)
+        {
+            roots.extend(inner.flatten().map(|entry| entry.path()));
+        }
+    }
+    roots
+}
+
 /// Every Cargo target directory under the agent's cache: slots first, then the
 /// directories earlier agents kept per repository.
 pub fn targets(cache: &Path) -> Vec<PathBuf> {
@@ -213,12 +285,8 @@ pub fn prune(cache: &Path, limits: Limits) -> u64 {
             total += size(&target);
             continue;
         };
-        freed += trim_target(&target);
-        let mut bytes = size(&target);
-        if bytes > limits.per_target {
-            freed += drop_incremental(&target);
-            bytes = size(&target);
-        }
+        let (gone, bytes) = fit_target(&target, limits.per_target);
+        freed += gone;
         total += bytes;
         sizes.push((target, bytes));
     }
@@ -333,6 +401,25 @@ mod tests {
         let path = CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: a NUL-terminated path and two timespecs.
         unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) };
+    }
+
+    #[test]
+    fn fit_target_evicts_least_recently_used_outputs_by_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let mib = vec![1u8; 1 << 20];
+        for (name, seconds) in [("old", 3000), ("mid", 2000), ("new", 1000)] {
+            let path = deps.join(name);
+            std::fs::write(&path, &mib).unwrap();
+            age(&path, seconds);
+        }
+        // Recent (not idle) files: only the size cap removes them, oldest first.
+        let (freed, left) = fit_target(dir.path(), 2 << 20);
+        assert!(freed >= 1 << 20);
+        assert!(left <= (2 << 20) + 65536);
+        assert!(!deps.join("old").exists());
+        assert!(deps.join("new").exists());
     }
 
     fn file(path: &Path, bytes: usize) {
