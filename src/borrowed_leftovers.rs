@@ -21,7 +21,8 @@ unsafe extern "C" {
 /// `SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT`.
 const PATH: i32 = 1 | 0x4000_0000;
 
-/// `path` must exist: about a missing one every process is told "no".
+/// `path` must exist: about a missing one, or a process that is gone, the
+/// answer is "no".
 fn allowed(pid: i32, operation: &std::ffi::CStr, path: &Path) -> Option<bool> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: both strings outlive the call, which only reads them.
@@ -49,6 +50,17 @@ fn account() -> Vec<i32> {
     let own = std::process::id() as i32;
     pids.retain(|&pid| pid > 1 && pid != own);
     pids
+}
+
+/// Whether "no" about `data` says anything: the broker, in no sandbox, may
+/// write there. Were it out of reach, everything here would look like a job's.
+fn trusted(data: &Path) -> bool {
+    let own = std::process::id() as i32;
+    let trusted = allowed(own, c"file-write-data", data) == Some(true);
+    if !trusted {
+        log("leftovers not looked for: the service's data is out of reach");
+    }
+    trusted
 }
 
 /// Kills until a look finds none: one may start another meanwhile.
@@ -97,10 +109,17 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
+        // The job may have removed its own directory.
+        let _ = fs::create_dir(&self.work);
+        if !trusted(&self.data) {
+            return;
+        }
         let write = c"file-write-data";
         let names = sweep(|pid| {
+            // Again at the end: a process that ended meanwhile is told "no".
             allowed(pid, write, &self.work) == Some(true)
                 && allowed(pid, write, &self.data) == Some(false)
+                && allowed(pid, write, &self.work) == Some(true)
         });
         tell("ended what a job left behind", &names);
     }
@@ -112,14 +131,19 @@ impl Drop for Job {
 pub(super) fn of_an_earlier_broker(data: &Path) -> Result<()> {
     let data = data.canonicalize()?;
     let (cache, beside) = (data.join("cache"), data.join(".config"));
-    let below = cache.join("cargo");
-    ensure!(below.is_dir() && beside.is_dir(), "service directories");
+    // No job is taken without this file.
+    let below = cache.join(".mounted");
+    ensure!(below.is_file() && beside.is_dir(), "service directories");
+    if !trusted(&data) {
+        return Ok(());
+    }
     let look = c"file-read-metadata";
     let names = sweep(|pid| {
         allowed(pid, look, &cache) == Some(true)
             && allowed(pid, look, &below) == Some(false)
             && allowed(pid, look, &beside) == Some(false)
             && allowed(pid, c"file-write-data", &data) == Some(false)
+            && allowed(pid, look, &cache) == Some(true)
     });
     tell("ended jobs of an earlier broker", &names);
     Ok(())
@@ -208,15 +232,10 @@ mod tests {
         fn new() -> Self {
             let base = tempfile::tempdir().unwrap();
             let data = base.path().canonicalize().unwrap().join("data");
-            for dir in [
-                "cache/one",
-                "cache/two",
-                "cache/input",
-                "cache/cargo",
-                ".config",
-            ] {
+            for dir in ["cache/one", "cache/two", "cache/input", ".config"] {
                 fs::create_dir_all(data.join(dir)).unwrap();
             }
+            fs::write(data.join("cache/.mounted"), "").unwrap();
             Self { _base: base, data }
         }
 
@@ -315,11 +334,22 @@ mod tests {
             let status = watch(child, 4, &beats, |_| code.map(|_| 4)).unwrap();
             assert_eq!(status.and_then(|status| status.code()), code);
             assert!(alive(left), "{end}: the case is not the one of 22.12");
+            if code == Some(0) {
+                // A job may write to its directory, and so remove it.
+                fs::remove_dir_all(place.work("one")).unwrap();
+            }
             drop(job);
             assert!(gone(left), "{end}: left behind");
             assert!(alive(other), "{end}: a neighbour's process was ended");
             assert!(outside.try_wait().unwrap().is_none(), "{end}: outside");
         }
+        // The service's data out of reach: nothing is ended by mistake.
+        let away = place.data.with_file_name("away");
+        let job = Job::new(&place.work("two"), &place.data).unwrap();
+        fs::rename(&place.data, &away).unwrap();
+        drop(job);
+        fs::rename(&away, &place.data).unwrap();
+        assert!(alive(other), "ended without the service's data");
         // The broker was killed, its directories swept: the next one ends it.
         fs::remove_dir_all(place.work("two")).unwrap();
         of_an_earlier_broker(&place.data).unwrap();

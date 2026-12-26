@@ -168,5 +168,6 @@ When a job ends, green, red or stopped, the broker ends whatever is left of it.
 It finds these processes by their sandbox, which they cannot leave: they may
 write to the job's own directory and not to the service's data. A detached
 process in a session of its own is found as well; other slots' jobs and
-processes outside a job's sandbox are not touched. At its start the broker ends
+processes outside a job's sandbox are not touched. A job in the Lima VM ends
+with its VM and is not looked for. At its start the broker ends
 what jobs of a killed one left.

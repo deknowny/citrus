@@ -89,20 +89,21 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
             "jobs of an earlier broker not looked for: {error:#}"
         ));
     }
-    std::thread::scope(|scope| {
-        #[cfg(target_os = "macos")]
-        scope.spawn(|| {
+    // Nobody waits for it: with the network gone it may hang in a read for
+    // hours, and a broker that drains for its update must still end.
+    #[cfg(target_os = "macos")]
+    {
+        let url = url.to_owned();
+        std::thread::spawn(move || {
             let mut busy = leftovers::Busy::default();
-            let mut next = Instant::now();
             while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
-                if Instant::now() >= next {
-                    next = Instant::now() + Duration::from_secs(60);
-                    // Without the pool there is nobody to tell; the slots log that.
-                    let _ = tell_condition(url, &busy.look());
-                }
-                std::thread::sleep(Duration::from_secs(1));
+                // Without the pool there is nobody to tell; the slots log that.
+                let _ = tell_condition(&url, &busy.look());
+                std::thread::sleep(Duration::from_secs(60));
             }
         });
+    }
+    std::thread::scope(|scope| {
         if runtime_enabled || desktop {
             scope.spawn(|| {
                 let mut next_stage = Instant::now();
@@ -286,7 +287,7 @@ fn execute_native(
     let input = tempfile::tempdir_in(&cache)?;
     let work = tempfile::tempdir_in(&cache)?;
     #[cfg(target_os = "macos")]
-    let _left = leftovers::Job::new(work.path(), &home)?;
+    let left = leftovers::Job::new(work.path(), &home)?;
     let android = android::target(&n.target);
     let lease_budget = |group: u32| {
         if android {
@@ -378,6 +379,8 @@ fn execute_native(
         .arg(work.path())
         .args([&n.head, &n.pin, &n.target, &n.profile]);
     let status = guarded(c, job, cpus, start, cmd, lease_budget)?;
+    #[cfg(target_os = "macos")]
+    drop(left);
     let action = match status.and_then(|status| status.code()) {
         Some(0) if render_files.is_some() => {
             render::finish(
