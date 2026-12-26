@@ -3,6 +3,9 @@
 -- Apply: psql -v ON_ERROR_STOP=1 -1 -f scripts/borrowed/idle.sql
 -- Causes and evidence: docs/borrowed-routing.md, "21.12".
 
+-- A release's own checks (priority 1000, 50 from older versions, 20 from the oldest) are never
+-- reserved for the MacBook: 26.12 six of them waited 27 minutes at the end of its queue.
+
 -- Home is hot when its 1-minute load is over 1.5 per CPU and it already has checks.
 CREATE OR REPLACE FUNCTION borrowed.home_hot()
  RETURNS boolean
@@ -142,7 +145,7 @@ begin
         join borrowed.admissions x on x.repo=r.repo and x.check_name=j.check_name
         where o.vm_assets is null and r.state='open' and j.state='queued'
           and (j.resource_class='cargo' or (j.resource_class='heavy' and a.budget>=8))
-          and r.priority<>20 and j.outputs='{}' and j.requires <@ a.labels
+          and r.priority not in (20,50,1000) and j.outputs='{}' and j.requires <@ a.labels
           and x.label=any(a.labels)
           and not exists(select from borrowed.unreliable u where u.run=j.run and u.check_name=j.check_name)
           and not ('borrowed'=any(j.requires))
@@ -181,7 +184,7 @@ begin
     if not exists(select from citrus.runs r
         join borrowed.admissions x on x.repo=r.repo and x.check_name=new.check_name
         join citrus.agents a on a.name='macbook' and x.label=any(a.labels)
-        where r.id=new.run and r.state='open' and r.priority<>20 and x.label<>'docker'
+        where r.id=new.run and r.state='open' and r.priority not in (20,50,1000) and x.label<>'docker'
           and (new.check_name not like '%.db' or (x.label='postgres-native' and r.image is null))
           and (r.image is null or new.check_name not in (
               'pipeline.syntax','backend.db','userbot.db','userbot.release-db','migrations.indexes-db',

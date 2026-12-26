@@ -87,6 +87,19 @@ begin
     select string_agg(run||'='||state||'/'||coalesce(result,'-')||'/'||array_to_string(requires,','),' ' order by run) into t
         from citrus.jobs where run in ('r-1','r-2');
     if t<>'r-1=done/failed/borrowed r-2=queued/-/' then raise exception 'declared label: %', t; end if;
+
+    -- 6. A release's own checks stay free for Home, at insert and on the later passes
+    -- (26.12 19:23: held at the end of the MacBook's queue for 27 minutes).
+    delete from citrus.jobs;
+    update citrus.agents set load=40 where name='machome';
+    update citrus.runs set priority=case id when 'r-1' then 1000 when 'r-2' then 50 when 'r-3' then 20 else 0 end;
+    insert into citrus.jobs(run,check_name,requires,resource_class)
+        select 'r-'||i,'mthell.unit','{}','cargo' from generate_series(1,4) i;
+    insert into borrowed.offers(run,check_name,pack,exe)
+        select 'r-'||i,'mthell.unit','p','e' from generate_series(1,4) i on conflict do nothing;
+    perform borrowed.prefer_native();
+    select string_agg(run,' ' order by run) into t from citrus.jobs where 'borrowed'=any(requires);
+    if t is distinct from 'r-4' then raise exception 'release gate: held %', t; end if;
 end $$;
 rollback;
 \echo idle.sql: all scenarios passed

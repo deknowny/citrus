@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The pool run that proves a release's checks goes before every other run, also before
+  one raised by hand, and its checks are never reserved for the MacBook.
 - The embedded hrust is 1.0.0. In a check body `child.close()` is gone (use
   `wait` or `wait_with_output`), and the checker is stricter where rustc is.
 - `citrus lane run --disk-free <GiB>` starts the command only with that much free
