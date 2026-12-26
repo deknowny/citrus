@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The embedded hrust is 1.0.0. In a check body `child.close()` is gone (use
+  `wait` or `wait_with_output`), and the checker is stricter where rustc is.
 - `citrus lane run --disk-free <GiB>` starts the command only with that much free
   space; until then it holds no lock and lets others pass. `--disk-stop <GiB>` stops
   it when less stays free for about 10 seconds: exit 137, outcome `disk`.
