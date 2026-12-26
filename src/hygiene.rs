@@ -418,26 +418,39 @@ mod tests {
         let root = dir.path().join("slots/repo");
         let used = root.join("0/cache/cargo-target");
         let idle = root.join("1/cache/cargo-target");
-        file(&used.join("debug/deps/liba.rlib"), 200_000);
-        file(&idle.join("debug/deps/libb.rlib"), 200_000);
-        file(&root.join("0.lock"), 0);
-        file(&root.join("1.lock"), 0);
-        age(&used, 5 * 3600);
-        age(&idle, 2 * 3600);
-        age(&root.join("0.lock"), 60);
-        age(&root.join("1.lock"), 2 * 3600);
-        let one = size(&used).max(size(&idle));
-        let limits = Limits {
-            per_target: one,
-            total: one,
-        };
-        prune_until_removed(dir.path(), limits, &idle.join("debug/deps/libb.rlib"));
+        let (kept, gone) = (
+            used.join("debug/deps/liba.rlib"),
+            idle.join("debug/deps/libb.rlib"),
+        );
+        // A child of another test can hold the idle slot's lock for a moment (see
+        // `prune_until_removed`). That pass rightly empties the other slot, so each pass
+        // starts from both build directories (26.12: the next pass emptied the idle one too).
+        for _ in 0..1000 {
+            file(&kept, 200_000);
+            file(&gone, 200_000);
+            file(&root.join("0.lock"), 0);
+            file(&root.join("1.lock"), 0);
+            age(&used, 5 * 3600);
+            age(&idle, 2 * 3600);
+            age(&root.join("0.lock"), 60);
+            age(&root.join("1.lock"), 2 * 3600);
+            let one = size(&used).max(size(&idle));
+            let limits = Limits {
+                per_target: one,
+                total: one,
+            };
+            prune(dir.path(), limits);
+            if !gone.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
-            !idle.join("debug/deps/libb.rlib").exists(),
+            !gone.exists(),
             "still there; the slot is free: {}",
             may_delete(dir.path(), &idle).is_some()
         );
-        assert!(used.join("debug/deps/liba.rlib").exists());
+        assert!(kept.exists());
     }
 
     /// The incident of 28.11: the hourly trim dropped the incremental data of
