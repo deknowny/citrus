@@ -83,6 +83,26 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
     // A VM has the parent's full admission budget and is never run with a
     // native check. The guard extends through claiming and returning a lease.
     let admission = std::sync::RwLock::new(());
+    #[cfg(target_os = "macos")]
+    if let Err(error) = leftovers::of_an_earlier_broker(Path::new(&std::env::var("HOME")?)) {
+        log(&format!(
+            "jobs of an earlier broker not looked for: {error:#}"
+        ));
+    }
+    // Nobody waits for it: with the network gone it may hang in a read for
+    // hours, and a broker that drains for its update must still end.
+    #[cfg(target_os = "macos")]
+    {
+        let url = url.to_owned();
+        std::thread::spawn(move || {
+            let mut busy = leftovers::Busy::default();
+            while !STOP.load(Ordering::SeqCst) && !DRAIN.load(Ordering::SeqCst) {
+                // Without the pool there is nobody to tell; the slots log that.
+                let _ = tell_condition(&url, &busy.look());
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+    }
     std::thread::scope(|scope| {
         if runtime_enabled || desktop {
             scope.spawn(|| {
@@ -153,6 +173,25 @@ pub(super) fn serve(url: &str, share: i32, limit: i32, tools: &Path) -> Result<i
     });
     log("stop requested");
     Ok(0)
+}
+
+/// Why the broker takes no work, and what the service account runs. A pool
+/// without `condition.sql` is not told.
+#[cfg(target_os = "macos")]
+fn tell_condition(url: &str, processes: &serde_json::Value) -> Result<()> {
+    let state = LAST.lock().map_or(String::new(), |last| last.0.clone());
+    if state.is_empty() {
+        return Ok(());
+    }
+    let mut c = pool::borrowed_connection(url)?;
+    let known = "select to_regprocedure('borrowed.report_condition(text,jsonb)') is not null";
+    if c.query_one(known, &[])?.get(0) {
+        c.execute(
+            "select borrowed.report_condition($1,$2)",
+            &[&state, processes],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn blob(
@@ -247,6 +286,8 @@ fn execute_native(
     ensure!(cache.join(".mounted").is_file(), "cache volume unavailable");
     let input = tempfile::tempdir_in(&cache)?;
     let work = tempfile::tempdir_in(&cache)?;
+    #[cfg(target_os = "macos")]
+    let left = leftovers::Job::new(work.path(), &home)?;
     let android = android::target(&n.target);
     let lease_budget = |group: u32| {
         if android {
@@ -338,6 +379,8 @@ fn execute_native(
         .arg(work.path())
         .args([&n.head, &n.pin, &n.target, &n.profile]);
     let status = guarded(c, job, cpus, start, cmd, lease_budget)?;
+    #[cfg(target_os = "macos")]
+    drop(left);
     let action = match status.and_then(|status| status.code()) {
         Some(0) if render_files.is_some() => {
             render::finish(
