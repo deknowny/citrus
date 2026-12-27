@@ -856,11 +856,16 @@ impl Store {
 
     /// The latest passed release (not rollback) of a unit.
     pub fn last_passed_release(&self, unit: &str) -> Result<Option<Release>> {
+        self.last_passed(unit, "release")
+    }
+
+    /// The latest passed record of `kind`: a unit's `release`, an environment's `apply`.
+    pub fn last_passed(&self, unit: &str, kind: &str) -> Result<Option<Release>> {
         self.conn.query_row(
-                &format!("{RELEASE_SELECT} WHERE unit = ?1 AND state = 'passed' AND kind = 'release' ORDER BY started DESC LIMIT 1"),
-                params![unit],
-                release_row,
-            )
+            &format!("{RELEASE_SELECT} WHERE unit = ?1 AND state = 'passed' AND kind = ?2 ORDER BY started DESC LIMIT 1"),
+            params![unit, kind],
+            release_row,
+        )
     }
 
     pub fn set_release(&self, id: &str, state: &str, note: &str) -> Result<()> {
@@ -887,7 +892,18 @@ impl Store {
         Ok(())
     }
 
+    /// Why its source was accepted (`--allow-source`) stays in the record, whatever the outcome.
     pub fn finish_release(&self, id: &str, state: &str, note: &str) -> Result<()> {
+        let mut note = note.to_owned();
+        if let Some(release) = self.release(id)?
+            && let Some(at) = release.note.find(crate::release::SOURCE_ALLOWED)
+            && !note.contains(crate::release::SOURCE_ALLOWED)
+        {
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str(&release.note[at..]);
+        }
         self.conn.execute(
             "UPDATE releases SET state = ?2, note = ?3, ended = ?4 WHERE id = ?1",
             params![id, state, note, now() as i64],

@@ -66,6 +66,37 @@ impl Repo {
             .unwrap_or_else(|_| "?".into())
     }
 
+    /// The clone's own checkout while it has others: nobody's task, so it is on
+    /// whatever commit it was last left at. A clone without worktrees has no other
+    /// place to work from and is not one.
+    pub fn is_main_checkout(&self) -> Result<bool> {
+        let own = PathBuf::from(self.git(&["rev-parse", "--absolute-git-dir"])?);
+        if own.canonicalize()? != self.common.canonicalize()? {
+            return Ok(false);
+        }
+        let list = self.git(&["worktree", "list", "--porcelain"])?;
+        let live = list
+            .split("\n\n")
+            .filter(|entry| !entry.lines().any(|line| line.starts_with("prunable")))
+            .count();
+        Ok(live > 1)
+    }
+
+    /// Whether `commit` is HEAD or in its history; None when this clone does not have it.
+    pub fn contains(&self, commit: &str) -> Result<Option<bool>> {
+        let status = git()
+            .arg("-C")
+            .arg(&self.root)
+            .args(["merge-base", "--is-ancestor", commit, "HEAD"])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        Ok(match status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        })
+    }
+
     pub fn head(&self) -> String {
         self.git(&["rev-parse", "--short", "HEAD"])
             .unwrap_or_else(|_| "?".into())

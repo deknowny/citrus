@@ -70,7 +70,7 @@ mod worktrees;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -331,6 +331,10 @@ enum Command {
         /// Apply even if checks are not proven for this commit (recorded).
         #[arg(long)]
         unchecked: bool,
+        /// Ship this source although it is the main checkout, or does not contain
+        /// what is released: say why (recorded).
+        #[arg(long, value_name = "WHY", value_parser = clap::builder::NonEmptyStringValueParser::new(), conflicts_with = "prepare")]
+        allow_source: Option<String>,
         #[arg(long)]
         detach: bool,
         /// Change nothing: prove the checks the shipped change needs and build
@@ -619,6 +623,10 @@ enum ReleaseAction {
         /// Release even if checks are not proven for this commit (recorded).
         #[arg(long)]
         unchecked: bool,
+        /// Ship this source although it is the main checkout, or does not contain
+        /// what is released: say why (recorded).
+        #[arg(long, value_name = "WHY", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        allow_source: Option<String>,
         #[arg(long)]
         detach: bool,
         /// Show the gates and exact commands without running anything.
@@ -2427,9 +2435,16 @@ fn batch_command(context: Option<&Context>, action: &BatchAction, json: bool) ->
 fn main() {
     // A continuation must use the same binary and leave the child's pin environment intact.
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(AWAIT_STATE))
-        && let Err(error) = pin::handover()
+        && let Err(error) = refuse_source().and_then(|()| pin::handover())
     {
-        eprintln!("citrus: {error:#}");
+        if json_wanted() {
+            println!(
+                "{}",
+                json!({"schema": SCHEMA, "error": format!("{error:#}")})
+            );
+        } else {
+            eprintln!("citrus: {error:#}");
+        }
         std::process::exit(2);
     }
     let cli = Cli::parse();
@@ -2447,6 +2462,47 @@ fn main() {
             }
             std::process::exit(2);
         }
+    }
+}
+
+/// The output asked for, before the arguments are parsed.
+fn json_wanted() -> bool {
+    let given = |flag: &str| std::env::args_os().any(|arg| arg == flag);
+    given("--json") || (!given("--text") && !std::io::stdout().is_terminal())
+}
+
+/// A checkout left at an old commit pins an old Citrus too, one that does not look at
+/// what it ships: the build that was called looks before it hands the command over.
+fn refuse_source() -> Result<()> {
+    if !std::env::args_os().any(|arg| arg == "release" || arg == "apply") {
+        return Ok(());
+    }
+    // Arguments only the pinned build knows are for it to read.
+    let Ok(cli) = Cli::try_parse() else {
+        return Ok(());
+    };
+    let (unit, environment) = match dashed(cli.command) {
+        Some(Command::Release {
+            action:
+                Some(ReleaseAction::Start {
+                    unit,
+                    allow_source: None,
+                    dry_run: false,
+                    ..
+                }),
+        }) => (unit, None),
+        Some(Command::Apply {
+            environment,
+            allow_source: None,
+            prepare: false,
+            ..
+        }) => (environment.clone(), Some(environment)),
+        _ => return Ok(()),
+    };
+    let context = Context::open_waiter(None)?;
+    match release::source_refusal(&context.repo, &context.store, &unit, environment.as_deref())? {
+        Some(refusal) => bail!("{refusal}"),
+        None => Ok(()),
     }
 }
 
@@ -3138,6 +3194,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
             approve,
             plan,
             unchecked,
+            allow_source,
             detach,
             prepare: false,
         } => {
@@ -3148,6 +3205,7 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
                     approve,
                     unchecked,
                     plan,
+                    allow_source,
                 },
             )?;
             let Some(started) = started else {
@@ -6267,6 +6325,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
             unit,
             approve,
             unchecked,
+            allow_source,
             detach,
             dry_run,
             version,
@@ -6293,6 +6352,9 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                         "has uncommitted changes — commit first"
                     }
                 );
+                if let Some(refusal) = plan["source_refused"].as_str() {
+                    println!("  refused: {refusal}");
+                }
                 if let Some(holder) = plan["environment_holder"].as_str() {
                     println!("  environment held by {holder}");
                 }
@@ -6348,6 +6410,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                     rollback: false,
                     version,
                     bump,
+                    allow_source,
                 },
             )?;
             if detach {
@@ -6405,6 +6468,7 @@ fn release_command(context: &mut Context, action: ReleaseAction, json: bool) -> 
                     rollback: true,
                     version: None,
                     bump: release::Level::Patch,
+                    allow_source: None,
                 },
             )?;
             let finished = wait_release(context, &started.id, json)?;

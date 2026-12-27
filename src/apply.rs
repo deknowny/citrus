@@ -61,6 +61,8 @@ pub struct Request {
     pub approve: bool,
     pub unchecked: bool,
     pub plan: Option<String>,
+    /// Why this source is meant although `release::source_refusal` objects to it.
+    pub allow_source: Option<String>,
 }
 
 /// The migrations artifact and its key at HEAD, when they differ from what
@@ -123,6 +125,16 @@ pub fn start(context: &mut Context, request: &Request) -> Result<Option<Release>
             "{} changes a protected environment: pass --approve",
             request.environment
         );
+    }
+    if request.allow_source.is_none()
+        && let Some(refusal) = crate::release::source_refusal(
+            &context.repo,
+            &context.store,
+            &request.environment,
+            Some(&request.environment),
+        )?
+    {
+        bail!("{refusal}");
     }
     let diff = deploy::diff(context, &request.environment)?;
     if let Some(expected) = &request.plan
@@ -278,11 +290,12 @@ pub fn start(context: &mut Context, request: &Request) -> Result<Option<Release>
         worktree: context.worktree(),
         agent: agent(),
         state: "queued".into(),
-        note: if request.unchecked {
-            "applied without the check gate (--unchecked)".into()
-        } else {
-            String::new()
-        },
+        note: crate::release::start_note(
+            request
+                .unchecked
+                .then_some("applied without the check gate (--unchecked)"),
+            request.allow_source.as_deref(),
+        ),
         pid: None,
         started: started as i64,
         ended: None,

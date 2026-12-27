@@ -89,6 +89,15 @@ It prints the version on its last line (a `NAME=` prefix is ignored).
   commit (`checks = proven`, or `--unchecked`, which is recorded); `--approve`
   when any step changes production; the environment not held by an unfinished
   or unknown release.
+- **The source is the one meant.** `release start` and `apply` refuse, before
+  a version is reserved, a commit that does not contain the last passed release
+  of the unit or the last passed apply of its environment, and the main checkout
+  of a clone that has worktrees (it stays on whatever commit it was left at).
+  The build that was called checks this before it hands over to the pinned one.
+  `--allow-source "<why>"` ships it anyway and keeps the reason in the record; a
+  checkout that pins a Citrus without this option needs `CITRUS_NO_PIN=1` too.
+  Resume, rollback and a release's own `citrus apply` step are not affected; the
+  queue releases from its own worktree.
 - **One release per environment.** A failed release frees it; a release whose
   worker vanished mid-step becomes `unknown` and keeps it — nobody can deploy
   over a state nobody has verified.

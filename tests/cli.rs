@@ -2225,6 +2225,175 @@ fn release_runs_steps_with_versions_and_gates() {
     );
 }
 
+/// A detached worktree of `project` at `commit`.
+fn worktree_at(project: &Project, name: &str, commit: &str) -> PathBuf {
+    let dir = project.root().with_extension(name);
+    let _ = fs::remove_dir_all(&dir);
+    project.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        dir.to_str().unwrap(),
+        commit,
+    ]);
+    dir
+}
+
+/// 27.12: `release start` in the main checkout of the clone took the old commit it was left
+/// at, reserved the next version and reached the apply.
+#[test]
+fn a_release_starts_only_from_a_worktree_that_contains_the_released_commit() {
+    let project = release_project();
+    let queue = tempfile::tempdir().unwrap();
+    let start = |dir: &Path, more: &[&str]| {
+        let args = [&["release", "start", "app", "--approve"], more].concat();
+        citrus_at(dir, queue.path(), &args)
+    };
+    let refused = |dir: &Path, words: &[&str]| {
+        let (value, code) = start(dir, &[]);
+        assert_eq!(code, 2, "{value}");
+        let error = value["error"].as_str().unwrap();
+        for word in words {
+            assert!(error.contains(word), "no {word:?} in {error}");
+        }
+    };
+    project.write("notes.txt", "two\n");
+    project.commit("two");
+    project.write("notes.txt", "three\n");
+    project.commit("three");
+    let old = worktree_at(&project, "old", "main~1");
+    let same = worktree_at(&project, "same", "main");
+
+    // Nothing released yet: the main checkout is refused, a worktree is not.
+    refused(project.root(), &["main checkout", "--allow-source"]);
+    let (first, code) = start(&same, &[]);
+    assert_eq!(code, 0, "{first}");
+    assert_eq!(first["release"]["version"], "1.0.0-app");
+    let released = first["release"]["commit"].as_str().unwrap();
+    let id = first["release"]["id"].as_str().unwrap();
+
+    // Older, and aside: a commit of its own on the older one.
+    refused(
+        &old,
+        &["does not contain", &released[..12], id, "1.0.0-app"],
+    );
+    let aside = worktree_at(&project, "aside", "main~1");
+    fs::write(aside.join("aside.txt"), "aside\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "aside",
+        ],
+    ] {
+        let status = Command::new("git").args(args).current_dir(&aside).status();
+        assert!(status.unwrap().success());
+    }
+    refused(&aside, &["does not contain", &released[..12]]);
+    refused(project.root(), &["main checkout"]);
+    let (plan, code) = citrus_at(
+        &old,
+        queue.path(),
+        &["release", "start", "app", "--dry-run"],
+    );
+    assert_eq!(code, 0, "{plan}");
+    let refusal = plan["dry_run"]["source_refused"].as_str().unwrap();
+    assert!(refusal.contains("does not contain"), "{refusal}");
+
+    // A refusal leaves no record and takes no version; the same commit and a newer one ship.
+    let (again, code) = start(&same, &[]);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again["release"]["version"], "1.0.1-app");
+    project.write("notes.txt", "four\n");
+    project.commit("four");
+    let newer = worktree_at(&project, "newer", "main");
+    let (next, code) = start(&newer, &[]);
+    assert_eq!(code, 0, "{next}");
+    assert_eq!(next["release"]["version"], "1.0.2-app");
+    let (history, _) = project.json(&["release", "history", "app"]);
+    assert_eq!(
+        history["releases"].as_array().unwrap().len(),
+        3,
+        "{history}"
+    );
+
+    // On purpose, with a reason that stays in the record; a rollback asks nothing.
+    let (meant, code) = start(&old, &["--allow-source", "the fix is on this line"]);
+    assert_eq!(code, 0, "{meant}");
+    assert_eq!(
+        meant["release"]["note"], "source allowed: the fix is on this line",
+        "{meant}"
+    );
+    let (back, code) = project.json(&["release", "rollback", "app", "--approve"]);
+    assert_eq!(code, 0, "{back}");
+}
+
+/// The build a checkout pins may be older than this check: it is made before the handover.
+#[test]
+fn a_pinned_build_is_not_handed_a_release_of_the_main_checkout() {
+    let project = release_project();
+    let tree = worktree_at(&project, "pinned", "main");
+    let bin = tempfile::tempdir().unwrap();
+    let pinned = bin.path().join("citrus");
+    fs::write(&pinned, "#!/bin/sh\necho pinned\n").unwrap();
+    fs::set_permissions(&pinned, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let output = citrus_command()
+            .args(args)
+            .current_dir(dir)
+            .env_remove("CITRUS_NO_PIN")
+            .env("CITRUS_BIN", &pinned)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    for args in [
+        &["release", "start", "app", "--approve"][..],
+        &["apply", "prod", "--approve"],
+    ] {
+        let refused = run(project.root(), args);
+        assert!(refused.contains("main checkout"), "{refused}");
+        assert_eq!(run(&tree, args), "pinned");
+    }
+    assert_eq!(
+        run(project.root(), &["release", "history", "app"]),
+        "pinned"
+    );
+}
+
+#[test]
+fn an_apply_takes_only_a_source_that_contains_what_was_applied() {
+    let project = apply_project();
+    let (first, code) = project.json(&["apply", "prod", "--approve", "--unchecked"]);
+    assert_eq!(code, 0, "{first}");
+    project.git(&["checkout", "-q", "-b", "aside", "HEAD~1"]);
+    project.git(&["checkout", "-q", "main", "--", "."]);
+    project.write("src/a.txt", "aside\n");
+    project.commit("aside");
+    let refused = project
+        .json(&["apply", "prod", "--approve", "--unchecked"])
+        .0;
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("does not contain"), "{error}");
+    let (meant, code) = project.json(&[
+        "apply",
+        "prod",
+        "--approve",
+        "--unchecked",
+        "--allow-source",
+        "a hotfix",
+    ]);
+    assert_eq!(code, 0, "{meant}");
+    let note = meant["release"]["note"].as_str().unwrap();
+    assert!(note.contains("source allowed: a hotfix"), "{meant}");
+}
+
 #[test]
 fn versions_belong_to_one_source_and_skip_taken_ones() {
     let project = release_project();

@@ -290,6 +290,86 @@ pub struct Start {
     pub version: Option<String>,
     /// What the reserved version raises (the `version` step).
     pub bump: Level,
+    /// Why this source is meant although `source_refusal` objects to it.
+    pub allow_source: Option<String>,
+}
+
+/// Opens the part of a release's note that says why its source was accepted.
+pub const SOURCE_ALLOWED: &str = "source allowed: ";
+
+/// The note a release starts with: the gates it was told to skip.
+pub fn start_note(unchecked: Option<&str>, allow_source: Option<&str>) -> String {
+    let source = allow_source.map(|reason| format!("{SOURCE_ALLOWED}{reason}"));
+    unchecked
+        .map(str::to_owned)
+        .into_iter()
+        .chain(source)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Why HEAD of this checkout must not be shipped as `unit` (a release unit or an
+/// environment), or None. 27.12: a release typed in the clone's main checkout took the
+/// commit left there, older than what ran, reserved the next version for it and got as
+/// far as the apply. A release's own `citrus apply` step is the release's business.
+pub fn source_refusal(
+    repo: &crate::repo::Repo,
+    store: &crate::state::Store,
+    unit: &str,
+    environment: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(parent) = std::env::var("CITRUS_RELEASE_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        && store
+            .release(&parent)?
+            .is_some_and(|release| !release.finished())
+    {
+        return Ok(None);
+    }
+    let released = store.last_passed(unit, "release")?;
+    let environment = environment
+        .or(released
+            .as_ref()
+            .map(|release| release.environment.as_str()))
+        .unwrap_or(unit);
+    let applied = store.last_passed(environment, "apply")?;
+    let mut problems = Vec::new();
+    if repo.is_main_checkout()? {
+        problems.push("this is the main checkout of the clone, not a worktree".to_owned());
+    }
+    let mut seen = Vec::new();
+    for shipped in released.iter().chain(applied.iter()) {
+        if seen.contains(&&shipped.commit) {
+            continue;
+        }
+        seen.push(&shipped.commit);
+        let what = format!(
+            "the released {} ({} {}, {})",
+            &shipped.commit[..12.min(shipped.commit.len())],
+            shipped.unit,
+            shipped.version,
+            shipped.id
+        );
+        match repo.contains(&shipped.commit)? {
+            Some(true) => {}
+            Some(false) => problems.push(format!("HEAD does not contain {what}")),
+            None => problems.push(format!(
+                "this clone does not have {what}: `git fetch` it first"
+            )),
+        }
+    }
+    if problems.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{unit} does not ship from here: {}. HEAD is {} in {}. Run it in a separate worktree \
+         that contains what is released, e.g. `git fetch origin` and `git worktree add --detach \
+         <dir> origin/main`; if this source is meant, --allow-source \"<why>\" (recorded)",
+        problems.join("; "),
+        repo.git(&["rev-parse", "--short=12", "HEAD"])?,
+        repo.root.display()
+    )))
 }
 
 /// What `start` would do, without doing it: gates, version and exact commands.
@@ -347,7 +427,9 @@ pub fn dry_run(
     let holder = context.store.environment_holder(&unit.environment)?;
     Ok(serde_json::json!({
         "unit": unit_name, "environment": unit.environment, "environment_holder": holder,
-        "clean": clean, "checks_gate": unit.checks, "checks_needed": needed,
+        "clean": clean,
+        "source_refused": source_refusal(repo, &context.store, unit_name, Some(&unit.environment))?,
+        "checks_gate": unit.checks, "checks_needed": needed,
         "previous": previous, "next_version": next, "steps": commands,
     }))
 }
@@ -440,6 +522,13 @@ pub fn start(context: &mut Context, request: &Start) -> Result<Release> {
             production.join(", ")
         );
     }
+    if !request.rollback
+        && request.allow_source.is_none()
+        && let Some(refusal) =
+            source_refusal(repo, &context.store, &request.unit, Some(&unit.environment))?
+    {
+        bail!("{refusal}");
+    }
     if kind == "release" && unit.checks == "proven" && !request.unchecked {
         let deployed = !unit.environment.is_empty()
             && crate::deploy::environments(context)?.contains_key(&unit.environment);
@@ -515,11 +604,12 @@ pub fn start(context: &mut Context, request: &Start) -> Result<Release> {
         worktree: context.worktree(),
         agent: agent(),
         state: "queued".into(),
-        note: if request.unchecked {
-            "released without the check gate (--unchecked)".into()
-        } else {
-            String::new()
-        },
+        note: start_note(
+            request
+                .unchecked
+                .then_some("released without the check gate (--unchecked)"),
+            request.allow_source.as_deref(),
+        ),
         pid: None,
         started: started as i64,
         ended: None,
