@@ -96,6 +96,63 @@ pub fn admission() -> Result<Admission> {
     Ok(admission)
 }
 
+/// Why nobody takes checks now: every agent that answers was drained on purpose. An
+/// unreachable pool, or one whose agents are only gone, is not closed: other rules
+/// decide there. Asked every few seconds by the queue, so the answer is kept a while.
+pub fn closed() -> Option<String> {
+    static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, answer)) = last.as_ref()
+        && at.elapsed() < Duration::from_secs(10)
+    {
+        return answer.clone();
+    }
+    let answer = url()
+        .and_then(|url| connect(&url).ok())
+        .and_then(|mut client| release_agents(&mut client).ok())
+        .and_then(|agents| closed_by(&agents));
+    *last = Some((Instant::now(), answer.clone()));
+    answer
+}
+
+fn closed_by(agents: &[ReleaseAgent]) -> Option<String> {
+    let drained: Vec<&str> = agents
+        .iter()
+        .filter(|agent| agent.state == "draining")
+        .map(|agent| agent.name.as_str())
+        .collect();
+    (!drained.is_empty() && !agents.iter().any(|agent| agent.state == "ready")).then(|| {
+        format!(
+            "the pool is closed, `citrus pool resume {}` opens it",
+            drained.join("` or `citrus pool resume ")
+        )
+    })
+}
+
+/// What `drain` leaves behind: the checks the agent still finishes and how many wait.
+pub fn left_by(name: &str) -> Result<(Vec<String>, i64)> {
+    let mut client = connect(&url().context("no pool configured")?)?;
+    let running = client
+        .query(
+            "select check_name || ' (' || run || ')' from citrus.jobs
+             where agent = $1 and state = 'claimed' order by claimed",
+            &[&name],
+        )?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let waiting = client
+        .query_one(
+            "select count(*) from citrus.jobs j join citrus.runs r on r.id = j.run
+             where j.state = 'queued' and r.state = 'open'",
+            &[],
+        )?
+        .get(0);
+    Ok((running, waiting))
+}
+
 #[derive(Debug)]
 pub(crate) struct ReleaseAgent {
     pub name: String,
@@ -274,7 +331,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 /// The pool's tables; any client creates them on first use.
 /// The schema version this build writes; bump with every change below.
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 16;
 
 /// The pool's tables. DDL takes exclusive table locks even when it changes
 /// nothing, so it runs only when the recorded version is behind; every other
@@ -345,6 +402,7 @@ fn migrate(client: &mut Client) -> Result<()> {
         -- transaction that commits later would otherwise be skipped.
         alter table citrus.runs add column if not exists prepare text[] not null default '{}';
         alter table citrus.runs add column if not exists build_locks text[] not null default '{}';
+        alter table citrus.runs add column if not exists expires timestamptz;
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
@@ -5966,24 +6024,43 @@ fn trim_caches(machine: &Machine) {
     }
 }
 
-fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
-    requeue_stale(client)?;
-    remove_leftovers(&BTreeSet::new());
-    // A run open for 12 hours closes; its checks still queued end as
-    // `expired` with a line in its log, not silently queued in a closed run.
+/// A run open for 12 hours closes; its checks still queued end as `expired` with a
+/// line in its log, not silently queued in a closed run. Hours in which no agent could
+/// take them do not count: the run keeps two hours from the last such moment, two days
+/// at most (27.12: 25 checks expired behind a drained pool, their owners were not told).
+fn expire_waiting(client: &mut Client) -> Result<()> {
+    client.execute(
+        "update citrus.runs r set expires = now() + interval '2 hours'
+         where r.state = 'open' and r.created < now() - interval '10 hours'
+           and exists (select 1 from citrus.jobs j where j.run = r.id and j.state = 'queued'
+             and not exists (select 1 from citrus.agents a
+               where a.state = 'ready' and a.seen > now() - interval '90 seconds'
+                 and (j.requires <@ a.labels
+                   or (a.container <> '{}' and j.requires <@ a.container))))",
+        &[],
+    )?;
     client.execute(
         "with closing as (
              update citrus.runs set state = 'closed', closed = now()
-             where state = 'open' and created < now() - interval '12 hours' returning id),
+             where state = 'open' and (created < now() - interval '2 days'
+               or (created < now() - interval '12 hours' and coalesce(expires < now(), true)))
+             returning id),
          expired as (
              update citrus.jobs j set state = 'done', result = 'expired', finished = now()
              from closing where j.run = closing.id and j.state = 'queued'
              returning j.run, j.check_name)
          insert into citrus.events (run, agent, line)
-         select run, '', 'CITRUS_STAGE ' || check_name || ' expired: no agent took it within 12 hours'
+         select run, '', 'CITRUS_STAGE ' || check_name || ' expired: no agent took it in time'
          from expired",
         &[],
     )?;
+    Ok(())
+}
+
+fn maintain(client: &mut Client, machine: &Machine) -> Result<()> {
+    requeue_stale(client)?;
+    remove_leftovers(&BTreeSet::new());
+    expire_waiting(client)?;
     // An agent that stopped answering an hour ago is gone, not ready (kept for history).
     client.execute(
         "update citrus.agents set state = 'gone', running = 0
@@ -6261,6 +6338,92 @@ Pages purgeable:                                 848.
         );
         assert_eq!(native_check_tool(&words(&["pnpm", "run", "deploy"])), None);
         assert_eq!(native_check_tool(&words(&["xcodebuild", "test"])), None);
+    }
+
+    #[test]
+    fn a_pool_is_closed_only_while_every_agent_that_answers_is_drained() {
+        let agents = |states: &[(&str, &str)]| -> Vec<ReleaseAgent> {
+            states
+                .iter()
+                .map(|(name, state)| ReleaseAgent {
+                    name: (*name).to_owned(),
+                    state: (*state).to_owned(),
+                    host: String::new(),
+                    labels: Vec::new(),
+                    container: Vec::new(),
+                    decline: Vec::new(),
+                })
+                .collect()
+        };
+        let closed = |states| closed_by(&agents(states));
+        assert!(closed(&[("home", "draining")]).unwrap().contains("home"));
+        assert!(closed(&[("home", "draining"), ("laptop", "gone")]).is_some());
+        assert_eq!(closed(&[("home", "draining"), ("laptop", "ready")]), None);
+        assert_eq!(closed(&[("home", "gone")]), None);
+        assert_eq!(closed(&[]), None);
+    }
+
+    /// The hours of a closed pool do not expire a run, those of an open one do.
+    #[test]
+    fn a_run_expires_only_when_an_agent_could_have_taken_it() {
+        let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+            eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+            return;
+        };
+        let mut client = connect(&pool).unwrap();
+        // One transaction, never committed: the other tests do not see it.
+        client.batch_execute("begin").unwrap();
+        client
+            .batch_execute(
+                "insert into citrus.agents (name, state, labels) values
+                   ('expiry-open', 'ready', '{expiry-open}'),
+                   ('expiry-shut', 'draining', '{expiry-shut}');
+                 insert into citrus.runs (id, repo, commit_sha, ref_name, version, created) values
+                   ('expiry-open', 'r', 'c', 'n', 'v', now() - interval '13 hours'),
+                   ('expiry-shut', 'r', 'c', 'n', 'v', now() - interval '13 hours'),
+                   ('expiry-old', 'r', 'c', 'n', 'v', now() - interval '3 days');
+                 insert into citrus.jobs (run, check_name, requires) values
+                   ('expiry-open', 'lint', '{expiry-open}'),
+                   ('expiry-shut', 'lint', '{expiry-shut}'),
+                   ('expiry-old', 'lint', '{expiry-shut}');",
+            )
+            .unwrap();
+        let states = |client: &mut Client| -> Vec<(String, String)> {
+            client
+                .query(
+                    "select id, state from citrus.runs where id like 'expiry-%' order by id",
+                    &[],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect()
+        };
+        let is = |old: &str, open: &str, shut: &str| {
+            [
+                ("expiry-old", old),
+                ("expiry-open", open),
+                ("expiry-shut", shut),
+            ]
+            .map(|(id, state)| (id.to_owned(), state.to_owned()))
+            .to_vec()
+        };
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(states(&mut client), is("closed", "closed", "open"));
+        // Opened again: two hours to be taken, then it ends like any other.
+        client
+            .batch_execute("update citrus.agents set state = 'ready' where name = 'expiry-shut'")
+            .unwrap();
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(states(&mut client), is("closed", "closed", "open"));
+        client
+            .batch_execute(
+                "update citrus.runs set expires = now() - interval '1 minute' where id = 'expiry-shut'",
+            )
+            .unwrap();
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(states(&mut client), is("closed", "closed", "closed"));
+        client.batch_execute("rollback").unwrap();
     }
 
     /// A check goes to the pool only when some live agent can take it, natively or in the run's

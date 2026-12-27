@@ -97,6 +97,7 @@ fn failing(context: &Context, tip: &str, checks: &[String], times: u32) -> Resul
             .args(&sorted)
             .args(["--base", tip, "--key", &key, "--detach", "--json"])
             .env("CITRUS_PREFER_POOL", "1")
+            .env("CITRUS_WAIT_DRAINED", "1")
             .env("CITRUS_RUN_PRIORITY", run_priority().to_string())
             .stderr(Stdio::inherit())
             .output()?;

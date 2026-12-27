@@ -485,6 +485,13 @@ impl Context {
         } else {
             format!("no agent in the pool can take {targets}")
         };
+        // The merge queue asks to wait: its checks on the drained machine undo the drain
+        // (27.12: 3.9 GiB of build in five minutes beside the measurement it was drained for).
+        let waits = std::env::var("CITRUS_WAIT_DRAINED").as_deref() == Ok("1");
+        if mode != Mode::Remote && waits && draining_can_take_all && !unavailable {
+            eprintln!("{reason}: the merge queue waits for them");
+            return "remote";
+        }
         if mode == Mode::Remote && draining_can_take_all {
             eprintln!("{reason}: waiting for the explicitly requested remote run");
             return "remote";

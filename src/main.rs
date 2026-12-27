@@ -2159,6 +2159,15 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
         Some(PoolAction::Drain { name }) => {
             pool::set_agent_state(name, "draining")?;
             println!("agent {name} drains: it finishes its checks and takes no more");
+            let (running, waiting) = pool::left_by(name)?;
+            if !running.is_empty() {
+                println!("it still runs: {}", running.join(", "));
+            }
+            if pool::closed().is_some() {
+                println!(
+                    "no agent takes checks now: {waiting} wait, and the merge queue starts no batch until `citrus pool resume {name}`"
+                );
+            }
             return Ok(0);
         }
         Some(PoolAction::Resume { name }) => {
