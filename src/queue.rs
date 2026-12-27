@@ -250,9 +250,19 @@ pub fn processing(context: &Context) -> bool {
     matches!(try_lock(&lock_path(context)), Ok(None))
 }
 
-/// Why the queue is paused (`citrus queue pause`).
+/// Why the queue starts no batch: paused by hand (`citrus queue pause`), or no agent of
+/// the pool takes checks (`citrus pool drain`). The second ends with the drain itself,
+/// so `pool resume` never lifts a pause somebody set.
 pub fn paused(context: &Context) -> Option<String> {
-    pause::reason(&context.repo.state_dir())
+    pause::reason(&context.repo.state_dir()).or_else(|| pool_closed(context))
+}
+
+fn pool_closed(context: &Context) -> Option<String> {
+    if context.uses_pool() {
+        crate::pool::closed()
+    } else {
+        None
+    }
 }
 
 /// Take an entry out of the queue. A processor lands what it checks, so an entry being
@@ -367,10 +377,10 @@ fn landed_unrecorded(context: &Context, entry: &QueueEntry) -> Result<bool> {
     }
 }
 
-/// Start a processor unless one runs or the queue is paused; it leaves when nothing is left
-/// to do.
+/// Start a processor unless one runs or the queue is paused by hand; it leaves when nothing
+/// is left to do. While the pool is closed it waits, so the queue goes on by itself.
 pub fn ensure_processor(context: &Context) -> Result<()> {
-    if paused(context).is_some() || processing(context) {
+    if pause::reason(&context.repo.state_dir()).is_some() || processing(context) {
         return Ok(());
     }
     let log = dir(context).join("queue.log");
@@ -856,6 +866,14 @@ pub fn work(context: &Context) -> Result<()> {
         };
         let queued = red::may_go(context, &hold.may_go(waiting.clone()))?;
         let Some((base, batch)) = pick_batch(context, &queued) else {
+            if waiting.is_empty()
+                && pause::reason(&context.repo.state_dir()).is_none()
+                && !context.store.queue_in(&["queued"])?.is_empty()
+            {
+                // The pool is closed, or was a moment ago.
+                std::thread::sleep(Duration::from_secs(15));
+                continue;
+            }
             if !waiting.is_empty() {
                 red::wait();
                 continue;
@@ -1704,6 +1722,7 @@ fn start_check_at(
             "run", "--base", &batch.tip, "--key", &key, "--detach", "--json",
         ])
         .env("CITRUS_PREFER_POOL", "1")
+        .env("CITRUS_WAIT_DRAINED", "1")
         .env("CITRUS_RUN_PRIORITY", priority.to_string());
     let started = command.stderr(Stdio::inherit()).output()?;
     let value: Value = serde_json::from_slice(&started.stdout).unwrap_or(Value::Null);

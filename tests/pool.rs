@@ -1089,6 +1089,60 @@ check peer {{
             .contains("admission-test")
     );
 
+    // The merge queue's own checks wait for the drained machine instead.
+    let queue = command(&["run", "--detach", "--force", "--json"])
+        .env("CITRUS_PREFER_POOL", "1")
+        .env("CITRUS_WAIT_DRAINED", "1")
+        .output()
+        .unwrap();
+    let run = json(&queue);
+    assert_eq!(run["run"]["mode"], "remote", "{run}");
+    assert!(
+        String::from_utf8_lossy(&queue.stderr)
+            .contains("are draining: the merge queue waits for them"),
+        "{queue:?}"
+    );
+    let queue_id = run["run"]["id"].as_str().unwrap();
+
+    // With no other agent the queue is paused by the drain, and a pause set by hand
+    // outlives it.
+    client
+        .execute(
+            "update citrus.agents set state = 'gone' where name <> 'admission-fixture'",
+            &[],
+        )
+        .unwrap();
+    let paused = |state: &str| {
+        client
+            .execute(
+                "update citrus.agents set state = $1, seen = now() where name = 'admission-fixture'",
+                &[&state],
+            )
+            .unwrap();
+        let said = command(&["queue", "--json"]).output().unwrap();
+        json(&said)["paused"].as_str().map(str::to_owned)
+    };
+    let mut paused = paused;
+    assert!(paused("draining").unwrap().contains("the pool is closed"));
+    assert_eq!(paused("ready"), None);
+    assert!(
+        command(&["queue", "pause", "by", "hand"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(paused("draining").as_deref(), Some("by hand"));
+    assert_eq!(paused("ready").as_deref(), Some("by hand"));
+    assert!(
+        command(&["queue", "resume"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(paused("draining").is_some());
+
     let explicit = delivery(&["run", "--remote", "--detach", "--force", "--json"]);
     let run = json(&explicit);
     assert_eq!(run["run"]["mode"], "remote", "{run}");
@@ -1123,7 +1177,7 @@ check peer {{
     assert!(!String::from_utf8_lossy(&busy.stderr).contains("running here"));
     let busy_id = run["run"]["id"].as_str().unwrap();
 
-    for id in [explicit_id, unavailable_id, busy_id] {
+    for id in [queue_id, explicit_id, unavailable_id, busy_id] {
         let cancelled = command(&["cancel", id, "--json"]).output().unwrap();
         assert!(
             matches!(cancelled.status.code(), Some(0 | 3)),
