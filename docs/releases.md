@@ -98,6 +98,9 @@ It prints the version on its last line (a `NAME=` prefix is ignored).
   checkout that pins a Citrus without this option needs `CITRUS_NO_PIN=1` too.
   Resume, rollback and a release's own `citrus apply` step are not affected; the
   queue releases from its own worktree.
+  A rollback does not change what counts as released: the commit rolled back
+  from still does, so a release from an older branch without it is refused too
+  and needs `--allow-source`.
 - **One release per environment.** A failed release frees it; a release whose
   worker vanished mid-step becomes `unknown` and keeps it — nobody can deploy
   over a state nobody has verified.
