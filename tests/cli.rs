@@ -2370,10 +2370,12 @@ fn a_pinned_build_is_not_handed_a_release_of_the_main_checkout() {
 #[test]
 fn an_apply_takes_only_a_source_that_contains_what_was_applied() {
     let project = apply_project();
+    project.write("src/a.txt", "released\n");
+    project.commit("released");
     let (first, code) = project.json(&["apply", "prod", "--approve", "--unchecked"]);
     assert_eq!(code, 0, "{first}");
+    assert_eq!(first["release"]["state"], "passed", "{first}");
     project.git(&["checkout", "-q", "-b", "aside", "HEAD~1"]);
-    project.git(&["checkout", "-q", "main", "--", "."]);
     project.write("src/a.txt", "aside\n");
     project.commit("aside");
     let refused = project
@@ -8783,7 +8785,11 @@ fn a_forks_queue_and_releases_move_the_boards_task() {
     let (shown, _) = board.json(&["work", "show", "t-fork-hand"]);
     assert_eq!(shown["task"]["step"], "merged", "{shown}");
     fork.git(&["pull", "-q", "origin", "main"]);
-    let (release, code) = fork.json(&["release", "start", "app", "--approve", "--unchecked"]);
+    let (release, code) = citrus_at(
+        &worktree_at(&fork, "by-hand", "main"),
+        queue_dir.path(),
+        &["release", "start", "app", "--approve", "--unchecked"],
+    );
     assert_eq!(code, 0, "{release}");
     let (shown, _) = board.json(&["work", "show", "t-fork-hand"]);
     assert_eq!(shown["task"]["step"], "released", "{shown}");
@@ -8830,7 +8836,12 @@ fn a_merged_task_whose_unit_is_not_released_is_stuck() {
     assert!(calm["stuck"].as_array().unwrap().is_empty(), "{calm}");
     // Released by hand from the base: the release that carries the merge counts.
     project.git(&["pull", "-q", "origin", "main"]);
-    let (release, code) = project.json(&["release", "start", "app", "--approve", "--unchecked"]);
+    let by_hand = worktree_at(&project, "by-hand", "main");
+    let (release, code) = citrus_at(
+        &by_hand,
+        queue_dir.path(),
+        &["release", "start", "app", "--approve", "--unchecked"],
+    );
     assert_eq!(code, 0, "{release}");
     let (shown, _) = at(&["work", "show", "t-needs-app"]);
     assert_eq!(shown["task"]["step"], "released", "{shown}");
