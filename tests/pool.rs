@@ -1980,6 +1980,93 @@ fn a_cancelled_run_gives_its_slot_back() {
     let _ = agent.wait();
 }
 
+/// 28.12: a cancel recorded here but not in the pool left the run open there, an agent built it,
+/// and a second cancel did nothing.
+#[test]
+fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let project = project_with(
+        work.path(),
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck waits {\n    run!(\"sleep 20\")?;\n}\n",
+    );
+    let cache = work.path().join("agents");
+    // A run stays here when no live agent fits it.
+    let taker = agent(&project, &pool, &cache.join("one"), "one", "plain");
+    let run = json(
+        &citrus(
+            &project,
+            &pool,
+            &cache,
+            &["run", "--remote", "--force", "--detach", "--json"],
+        )
+        .output()
+        .unwrap(),
+    );
+    let id = run["run"]["id"].as_str().unwrap().to_owned();
+    let mut client = postgres::Client::connect(&pool, postgres::NoTls).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while client
+        .query_opt("select 1 from citrus.jobs where run = $1", &[&id])
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never reached the pool"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Gone before the row is reopened: it must not take the check.
+    drop(taker);
+    let mut cancel = || {
+        let shown = json(
+            &citrus(&project, &pool, &cache, &["cancel", &id, "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(shown["run"]["state"], "cancelled", "{shown}");
+        let row = client
+            .query_one(
+                "select r.state, j.state, j.result from citrus.runs r
+                 join citrus.jobs j on j.run = r.id where r.id = $1",
+                &[&id],
+            )
+            .unwrap();
+        // What an interrupted cancel leaves behind.
+        client
+            .execute(
+                "update citrus.runs set state = 'open', closed = null where id = $1",
+                &[&id],
+            )
+            .unwrap();
+        client
+            .execute(
+                "update citrus.jobs set state = 'queued', result = null, finished = null
+                 where run = $1",
+                &[&id],
+            )
+            .unwrap();
+        let state: (String, String, Option<String>) = (row.get(0), row.get(1), row.get(2));
+        state
+    };
+    // The check the agent had already taken keeps its own state.
+    assert_eq!(cancel().0, "cancelled");
+    assert_eq!(
+        cancel(),
+        ("cancelled".into(), "done".into(), Some("cancelled".into()))
+    );
+    client
+        .execute("delete from citrus.runs where id = $1", &[&id])
+        .unwrap();
+}
+
 /// 21.12: a run red by `rust.fmt` held two of Home's four places for two hours
 /// with tests its own fix would start again. A heavy check stops once a cheap
 /// one of its run failed over a file both read; one whose pass survives the fix

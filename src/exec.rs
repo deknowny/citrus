@@ -903,15 +903,22 @@ impl Context {
         }
         // Stop the submitter before closing its pool run: it may have just
         // committed the jobs and not yet recorded the pool fact locally.
-        if run.mode == "remote" && self.uses_pool() {
-            crate::pool::cancel(&run.id)?;
-        }
+        self.close_pool_run(run)?;
         for mut target in self.store.targets(&run.id)? {
             if matches!(target.result.as_str(), "pending" | "running" | "joined") {
                 target.result = "cancelled".into();
                 target.reason = "cancelled".into();
                 self.store.update_target(&run.id, &target)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Close the run in the pool too, if it is still open there: agents take checks from open
+    /// runs whatever this checkout has recorded (28.12: a cancelled run was built for 4 minutes).
+    pub fn close_pool_run(&self, run: &Run) -> Result<()> {
+        if run.mode == "remote" && self.uses_pool() {
+            crate::pool::cancel(&run.id)?;
         }
         Ok(())
     }

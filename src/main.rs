@@ -2916,7 +2916,10 @@ fn execute(command: Option<Command>, json: bool, profile: Option<String>) -> Res
         Command::Why { target, base } => why(&mut context, &target, base.as_deref(), json),
         Command::Cancel { run } => {
             let run = context.reconcile(context.store.resolve(&run, &context.worktree())?)?;
-            if !run.finished() {
+            if run.finished() {
+                // Its pool run may still be open: an interrupted cancel, a lost worker.
+                context.close_pool_run(&run)?;
+            } else {
                 context.cancel(&run)?;
             }
             let run = context.store.run(&run.id)?.context("run disappeared")?;
