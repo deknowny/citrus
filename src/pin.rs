@@ -36,9 +36,10 @@ fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Lanes and devices belong to the machine: every project goes by the rules of the
+/// Lanes, devices and browser windows belong to the machine: every project goes by the rules of the
 /// installed build. 23.12: `device run` in a checkout with an older pin took the
 /// simulator lane by that build's rules: 26 of the day's 98 kernel shadow records.
+/// 28.12: `browser hold` there still closed a window at its end without asking its form.
 /// The board is one for all checkouts too, and asked all day: 24.12 the sessions in
 /// a checkout 1156 commits behind paid 2 s of CPU for a card, not 0.03. A release
 /// unit is a name in the project's configuration: that is for the pinned build.
@@ -48,7 +49,7 @@ fn of_the_machine(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
         return false;
     };
     match command.to_str() {
-        Some("lane" | "device" | "works" | "tasks") => true,
+        Some("lane" | "device" | "browser" | "works" | "tasks") => true,
         Some("work") => !args.any(|arg| arg.to_string_lossy().starts_with("--unit")),
         _ => false,
     }
