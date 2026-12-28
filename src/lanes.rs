@@ -1127,18 +1127,30 @@ fn contested(peers: &[(&'static str, Entry)]) -> bool {
     })
 }
 
+/// The start the shadow asks the kernel about.
+struct ShadowStart<'a> {
+    lane: &'a str,
+    id: &'a str,
+    /// The place for short commands let it go, not the lane's own order.
+    only_short_place: bool,
+}
+
 /// Shadow mode of the scheduling kernel (owner 18.12): when a Mac-lane waiter
 /// takes the free Mac lock, ask the kernel whom it would have given the lock
 /// and log both to `kernel-shadow.jsonl`. Nothing here changes who runs.
 fn shadow_mac_turn(
-    lane: &str,
-    id: &str,
+    start: &ShadowStart,
     peers: &[(&'static str, Entry)],
     last_turn: Option<&str>,
     heavy_builds: u32,
     load: Option<f64>,
     at: f64,
 ) {
+    let ShadowStart {
+        lane,
+        id,
+        only_short_place,
+    } = *start;
     // What runs beside the waiters takes places of its lane.
     let running: Vec<(&'static str, Entry)> = MAC_LANES
         .iter()
@@ -1203,6 +1215,7 @@ fn shadow_mac_turn(
             .any(|(old, (_, new))| cleared(old, new))
             .then_some("load-note")
     };
+    let short_note = || short_place_note(only_short_place, agree);
     // A difference keeps what the kernel saw: 22.12 its reasons had to be put
     // together from the lanes' history.
     let saw: Vec<serde_json::Value> = waiters
@@ -1228,7 +1241,9 @@ fn shadow_mac_turn(
         "kernel": kernel,
         "kernel_label": kernel.as_deref().map(label_of),
         "agree": agree,
-        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at).or_else(load_note),
+        "known": known_difference(id, kernel.as_deref(), peers, last_turn, at)
+            .or_else(short_note)
+            .or_else(load_note),
         "turn_agree": turn_agree,
         "turn_known": turn_known,
         "contested": contested(peers),
@@ -1245,6 +1260,14 @@ fn shadow_mac_turn(
     {
         let _ = file.write_all(format!("{line}\n").as_bytes());
     }
+}
+
+/// A command known to be short passes a waiting head by the lane's extra place
+/// ([`Queue::may_take_short_place`]); the shadow asks the kernel for the lane's
+/// order only. 28.12: a `swiftc` of one second beside a build that waited for
+/// CPU. A start the lane's own order allowed is not excused by this.
+fn short_place_note(only_short_place: bool, agree: bool) -> Option<&'static str> {
+    (only_short_place && !agree).then_some("short-place")
 }
 
 /// Shadow of the kernel's disk rule for a command that starts (`go`) or waits
@@ -2857,6 +2880,7 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         };
         let by_short_place =
             short && !short_closed && queue.may_take_short_place(&id, at, eligible);
+        let only_short_place = by_short_place && !first;
         let first = first || by_short_place;
         let yield_to = if first && needs_mac_lease && exclusive_lane {
             let other = if request.lane == "mac-sim" {
@@ -3130,8 +3154,11 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
         if go && needs_mac_lease {
             shadow_mac_turn(
-                request.lane,
-                &id,
+                &ShadowStart {
+                    lane: request.lane,
+                    id: &id,
+                    only_short_place,
+                },
                 &peers,
                 last_turn.as_deref(),
                 heavy_builds,
@@ -5454,6 +5481,44 @@ pub(crate) mod tests {
         };
         assert!(short_place_closed(&[perf(true)]));
         assert!(!short_place_closed(&[perf(false)]));
+    }
+
+    /// 28.12: a `swiftc` of one second passed a build that waited for CPU. The
+    /// shadow knows the reason; the same start without the extra place stays a
+    /// difference nobody explained.
+    #[test]
+    fn the_shadow_names_a_start_from_the_short_place() {
+        isolate();
+        let build = Entry {
+            class: "heavy".into(),
+            note: "CPU headroom (needs two idle cores on the Mac)".into(),
+            ..entry("shadow-build", 0, 100.0, false)
+        };
+        let types = Entry {
+            class: "swift".into(),
+            ..entry("shadow-types", 0, 111.0, false)
+        };
+        let peers = [("heavy", build), ("heavy", types)];
+        let known = |only_short_place, at: f64| {
+            let start = ShadowStart {
+                lane: "heavy",
+                id: "shadow-types",
+                only_short_place,
+            };
+            shadow_mac_turn(&start, &peers, None, 0, None, at);
+            let text = std::fs::read_to_string(root().join("kernel-shadow.jsonl")).unwrap();
+            let line = text
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|line| line["started"] == "shadow-types" && line["at"] == at)
+                .unwrap();
+            assert_eq!(line["agree"], false, "{line}");
+            line["known"].clone()
+        };
+        assert_eq!(known(true, 139.0), "short-place");
+        assert_eq!(known(false, 140.0), serde_json::Value::Null);
+        // Where the kernel agrees there is nothing to excuse.
+        assert_eq!(short_place_note(true, true), None);
     }
 
     #[test]

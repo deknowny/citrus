@@ -78,7 +78,8 @@ took. Nothing starts or stops by it yet: the lanes and the kernel reserve by cla
 1. Shadow (now): when a Mac-lane waiter takes the Mac lock, `lanes` asks
    `kernel::shadow::mac_turn` whom the kernel would give it and appends both to
    `~/.citrus/lanes/kernel-shadow.jsonl`; `citrus lane shadow` sums up. Nothing
-   changes who runs.
+   changes who runs. A start from the place for short commands (`short-place`)
+   is counted under `known`: the kernel is asked for the lane's order only.
 2. When a day passes without `unexplained` in `mac_turn` of `citrus lane shadow`,
    `citrus lane kernel-turn on` gives the turn between mac-sim and mac-xcode to
    the kernel; `citrus lane kernel-turn off` takes it back at once. After a
