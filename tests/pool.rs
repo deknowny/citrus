@@ -1994,9 +1994,11 @@ fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
     let work = tempfile::tempdir().unwrap();
     let project = project_with(
         work.path(),
-        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck waits {\n    run!(\"sleep 60\")?;\n}\n",
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck waits {\n    run!(\"sleep 20\")?;\n}\n",
     );
     let cache = work.path().join("agents");
+    // A run stays here when no live agent fits it.
+    let taker = agent(&project, &pool, &cache.join("one"), "one", "plain");
     let run = json(
         &citrus(
             &project,
@@ -2021,6 +2023,8 @@ fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    // Gone before the row is reopened: it must not take the check.
+    drop(taker);
     let mut cancel = || {
         let shown = json(
             &citrus(&project, &pool, &cache, &["cancel", &id, "--json"])
@@ -2035,11 +2039,6 @@ fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
                 &[&id],
             )
             .unwrap();
-        let state: (String, String, Option<String>) = (row.get(0), row.get(1), row.get(2));
-        assert_eq!(
-            state,
-            ("cancelled".into(), "done".into(), Some("cancelled".into()))
-        );
         // What an interrupted cancel leaves behind.
         client
             .execute(
@@ -2054,9 +2053,15 @@ fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
                 &[&id],
             )
             .unwrap();
+        let state: (String, String, Option<String>) = (row.get(0), row.get(1), row.get(2));
+        state
     };
-    cancel();
-    cancel();
+    // The check the agent had already taken keeps its own state.
+    assert_eq!(cancel().0, "cancelled");
+    assert_eq!(
+        cancel(),
+        ("cancelled".into(), "done".into(), Some("cancelled".into()))
+    );
     client
         .execute("delete from citrus.runs where id = $1", &[&id])
         .unwrap();
