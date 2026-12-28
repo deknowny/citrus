@@ -49,6 +49,13 @@ pub(crate) fn trim(dir: &Path, excess: u64) -> Result<u64> {
     Ok(freed)
 }
 
+/// Equal files of different steps are small ones. What a step links or packs has the bytes
+/// of that one step: on 28.12 the 71 files above 16 MiB held 11 of the store's 16 GiB, three
+/// copies of one application per build, and none had been met a second time, while they
+/// pushed out the objects that had (5 536 of 12 650).
+#[cfg(target_os = "macos")]
+const LARGEST_INTERNED: u64 = 16 << 20;
+
 fn hash(path: &Path) -> Result<String> {
     Ok(hex::encode(crate::manifest::content_digest(path)?))
 }
@@ -140,13 +147,15 @@ impl Cas {
         Ok(())
     }
 
+    /// The outputs of a finished build step, except those above `LARGEST_INTERNED`:
+    /// the step's own entry still keeps them.
     #[cfg(target_os = "macos")]
     pub(crate) fn intern_tree(&self, dir: &Path) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 self.intern_tree(&entry.path())?;
-            } else if entry.file_type()?.is_file() {
+            } else if entry.file_type()?.is_file() && entry.metadata()?.len() <= LARGEST_INTERNED {
                 self.intern(&entry.path(), None)?;
             }
         }
@@ -585,4 +594,38 @@ pub(crate) fn intern_build(dir: &Path) -> Result<()> {
     visit(&Cas::open()?, dir, since, false)?;
     NamedTempFile::new_in(dir)?.persist(marker)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_shares_its_objects_and_not_the_application_it_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas {
+            dir: dir.path().join("cas"),
+            _lease: File::create(dir.path().join("lease")).unwrap(),
+        };
+        let step = dir.path().join("step");
+        fs::create_dir_all(step.join("app")).unwrap();
+        fs::write(step.join("a.o"), "object").unwrap();
+        fs::write(step.join("app/same.o"), "object").unwrap();
+        for (name, size) in [
+            ("edge", LARGEST_INTERNED),
+            ("App.ipa", LARGEST_INTERNED + 1),
+        ] {
+            let file = File::create(step.join("app").join(name)).unwrap();
+            file.set_len(size).unwrap();
+        }
+        cas.intern_tree(&step).unwrap();
+        let mut kept: Vec<u64> = fs::read_dir(cas.dir.join("blobs"))
+            .unwrap()
+            .map(|blob| blob.unwrap().metadata().unwrap().len())
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [6, LARGEST_INTERNED]);
+        let app = step.join("app/App.ipa").metadata().unwrap();
+        assert_eq!(app.len(), LARGEST_INTERNED + 1);
+    }
 }
