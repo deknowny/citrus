@@ -7308,6 +7308,7 @@ fn lanes_devices_and_the_board_stay_with_the_installed_build() {
     assert!(!pinned(&["work", "show", "--help"]));
     assert!(!pinned(&["works", "--help"]));
     assert!(!pinned(&["tasks", "--help"]));
+    assert!(!pinned(&["browser", "hold", "--help"]));
     assert!(pinned(&["work", "new", "x", "--unit", "shop"]));
     // A configuration only the pinned build can read.
     fs::write(project.root().join("citrus.hrs"), "not a configuration {").unwrap();
