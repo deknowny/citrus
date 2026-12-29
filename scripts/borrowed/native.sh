@@ -2,6 +2,8 @@
 # Called with an empty environment under native.sb. No pool URL, overlays or SSH.
 set -euo pipefail
 umask 077
+# launchd gives 256 open files; suites with many connections failed on it (29.12).
+ulimit -n 10240 2>/dev/null || true
 tools=$1 input=$2 work=$3 head=$4 pin=$5 target=$6 profile=$7
 export PATH="$input:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:$work/xc:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOME="$work" TMPDIR="$work/tmp" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
@@ -53,7 +55,13 @@ cp -R "$tools/hrust" "$HOME/.cache/garvis/"
 cd "$work/tree"
 echo "stage source checkout" >&2
 git init -q
-git index-pack --stdin < "$input/tree.pack" >/dev/null
+if [ -f "$input/base.pack" ]; then
+    # Home sent the snapshot many jobs share once; tree.pack is the difference (citrus#247).
+    git index-pack --stdin < "$input/base.pack" >/dev/null
+    git index-pack --stdin --fix-thin < "$input/tree.pack" >/dev/null
+else
+    git index-pack --stdin < "$input/tree.pack" >/dev/null
+fi
 echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD

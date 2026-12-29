@@ -133,3 +133,13 @@ jobs:
           git config --global user.email ci@example.invalid
           git config --global init.defaultBranch main
           cargo test --locked --test pool -- --test-threads 1
+      # A database of its own: the SQL the MacBook's broker calls, and the packs it unpacks.
+      - name: Verify what the MacBook is offered
+        env:
+          BORROWED: postgres://postgres:citrus@localhost:5432/borrowed?sslmode=disable
+        run: |
+          psql "$CITRUS_TEST_POOL" -v ON_ERROR_STOP=1 -qc 'create database borrowed'
+          CITRUS_POOL="$BORROWED" CITRUS_NO_PIN=1 target/debug/citrus pool >/dev/null
+          cd scripts/borrowed
+          psql "$BORROWED" -v ON_ERROR_STOP=1 -q -f pool.sql -f trust.sql -f native.sql -f test-native.sql
+          python3 test_delta.py

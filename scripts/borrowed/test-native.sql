@@ -128,7 +128,36 @@ begin
     assert b is not null and a<>b;
     assert not borrowed.report_slot(a,'pass',1,8,2);
     assert borrowed.report_slot(b,'return',1,4,1);
+    for n in 3..5 loop  -- five lost lanes are forgiven, the sixth is not
+        b:=borrowed.take_slot(8,2,1,false,'v')->>'ticket';
+        assert b is not null, 'attempt '||n||' not given back';
+        assert borrowed.report_slot(b,'return',1,4,1);
+    end loop;
+    b:=borrowed.take_slot(8,2,1,false,'v')->>'ticket';
+    assert borrowed.report_slot(b,'return',1,4,1);
     assert borrowed.take_slot(4,1,0,false,'v') is null;
+end $$;
+reset role;
+rollback;
+
+begin;
+insert into citrus.runs(id,repo,commit_sha,ref_name,version) values
+ ('last-lane','test','abc','test','pin');
+insert into citrus.jobs(run,check_name,resource_class) values ('last-lane','misc.clippy','cargo');
+insert into borrowed.admissions values ('test','misc.clippy','rust');
+insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable'),('shared',0,'snapshot'),('foreign',0,'private');
+insert into borrowed.offers(run,check_name,pack,exe,base) values ('last-lane','misc.clippy','tree','pin','shared');
+set local role citrus_borrowed;
+do $$
+declare j jsonb; t text;
+begin
+    j:=borrowed.take_slot(13,4,3,false,'v'); t:=j->>'ticket';
+    assert j->>'base'='shared';
+    assert borrowed.part(t,'shared',0)='snapshot'::bytea;
+    assert borrowed.part(t,'foreign',0) is null;
+    assert borrowed.report_slot(t,'return',1,8,3);
+    assert borrowed.take_slot(13,4,3,false,'v') is null;  -- not in the last lane again
+    assert borrowed.take_slot(13,4,2,false,'v') is not null;
 end $$;
 reset role;
 rollback;

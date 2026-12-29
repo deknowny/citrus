@@ -9,6 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 struct Native {
     ticket: String,
     pack: String,
+    /// The snapshot `pack` is a difference from; none when `pack` is whole.
+    #[serde(default)]
+    base: Option<String>,
     exe: String,
     head: String,
     pin: String,
@@ -209,17 +212,23 @@ pub(super) fn blob(
     );
     // Keep only the last snapshot and executor. The sandbox cannot change
     // either. Verify each reuse before linking it into the new ticket.
-    let slot = dest.parent().and_then(Path::parent).context("cache")?.join(
-        match dest.file_name().and_then(std::ffi::OsStr::to_str) {
-            Some("citrus") => "last-pin",
-            Some("tree.pack") => "last-pack",
-            Some("assets.tar") => "last-assets",
-            _ => anyhow::bail!("unexpected borrowed input"),
-        },
-    );
+    let cache = dest.parent().and_then(Path::parent).context("cache")?;
+    let shared = dest.file_name().is_some_and(|name| name == "base.pack");
+    let slot = cache.join(match dest.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("citrus") => "last-pin",
+        Some("base.pack") => "base",
+        Some("tree.pack") => "last-pack",
+        Some("assets.tar") => "last-assets",
+        _ => anyhow::bail!("unexpected borrowed input"),
+    });
     // A different slot can be downloading another commit. Keep its verified
     // inode separate from ours until all hard links in that workspace are gone.
-    let slot = slot.with_extension(lane.index.to_string());
+    // The shared snapshot is named by its digest and serves every lane.
+    let slot = slot.with_extension(if shared {
+        digest.to_owned()
+    } else {
+        lane.index.to_string()
+    });
     if let Ok(mut old) = fs::File::open(&slot) {
         let mut hash = Sha256::new();
         let mut buf = [0u8; 65536];
@@ -232,6 +241,9 @@ pub(super) fn blob(
         }
         if hex::encode(hash.finalize()) == digest {
             fs::hard_link(&slot, dest)?;
+            if shared {
+                old.set_modified(std::time::SystemTime::now())?;
+            }
             return Ok(());
         }
         fs::remove_file(&slot)?;
@@ -255,7 +267,34 @@ pub(super) fn blob(
         f.write_all(&bytes)?;
     }
     ensure!(hex::encode(sha.finalize()) == digest, "partial pool input");
-    fs::hard_link(dest, slot)?;
+    match fs::hard_link(dest, slot) {
+        // Another lane fetched the same shared snapshot meanwhile.
+        Err(e) if shared && e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    if shared {
+        prune_bases(cache)?;
+    }
+    Ok(())
+}
+
+/// Keep the shared snapshots used last: Garvis, Citrus and the one just replaced.
+/// A running job holds its own link, so dropping the name takes nothing from it.
+fn prune_bases(cache: &Path) -> Result<()> {
+    let mut bases = Vec::new();
+    for entry in fs::read_dir(cache)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("base.") {
+            bases.push((entry.metadata()?.modified()?, entry.path()));
+        }
+    }
+    bases.sort();
+    for (_, old) in bases.iter().rev().skip(3) {
+        match fs::remove_file(old) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
     Ok(())
 }
 
@@ -301,6 +340,17 @@ fn execute_native(
     let eligible = || lease_budget(1).is_some_and(|p| p >= cpus);
     let exe = input.path().join("citrus");
     blob(c, job, &n.exe, &exe, eligible, start, lane)?;
+    if let Some(base) = &n.base {
+        blob(
+            c,
+            job,
+            base,
+            &input.path().join("base.pack"),
+            eligible,
+            start,
+            lane,
+        )?;
+    }
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o500))?;
     blob(
         c,

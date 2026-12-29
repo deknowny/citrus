@@ -69,6 +69,9 @@ create table if not exists borrowed.offers (
     foreign key(run,check_name) references citrus.jobs on delete cascade
 );
 alter table borrowed.offers add column if not exists capacity_retry boolean not null default false;
+-- A snapshot many jobs share, sent once: `pack` then holds only what differs from it (citrus#247).
+alter table borrowed.offers add column if not exists base text;
+alter table borrowed.offers add column if not exists capacity_returns int not null default 0;
 alter table borrowed.offers add column if not exists vm_assets text check (vm_assets ~ '^[0-9a-f]{64}$');
 -- Home periodically offers at most the free slots to the laptop first.
 -- Remember original requirements and relinquish the preference on claim,
@@ -148,15 +151,16 @@ begin
     if action='beat' and ok then
         update borrowed.inputs set last_beat=now() where ticket=token::uuid;
     end if;
-    -- A lost lane is not an executor failure. Allow one fresh ticket for
-    -- this snapshot after a contraction to fewer slots. Never re-offer
+    -- A lost lane is not an executor failure: the attempt is given back, up to five
+    -- times, and never again in the last lane, the first one a contraction takes
+    -- (29.12: a database suite lost it twice and waited for good). Never re-offer
     -- on a pause, expiry, ordinary failure or invalid capacity report.
     if ok and action='return' and (cpus_in,slots_in) in ((2,1),(4,1),(6,1),(8,1),(8,2),(8,3),(13,1),(13,2),(13,3)) then
         with retry as (
-            update borrowed.offers o set capacity_retry=true
+            update borrowed.offers o set capacity_retry=true,capacity_returns=o.capacity_returns+1
             from borrowed.inputs i join citrus.jobs j using(run,check_name)
             where i.ticket=token::uuid and i.worker_slot>=slots_in
-              and o.run=i.run and o.check_name=i.check_name and not o.capacity_retry
+              and o.run=i.run and o.check_name=i.check_name and o.capacity_returns<5
               and j.state='queued' and j.agent is null and j.resource_class='cargo'
             returning o.run,o.check_name
         )
@@ -222,6 +226,7 @@ begin
       where o.vm_assets is null and j.state='queued' and r.state='open' and j.requires <@ tags
         and x.label=any(tags)
         and r.priority<50 and r.priority<>20
+        and not (o.capacity_retry and lane>=3)
         and not exists(select from borrowed.unreliable u where u.run=j.run and u.check_name=j.check_name)
         and ((j.outputs='{}' and j.check_name<>'game.godot-render') or (render_outputs and lane>=0
             and r.repo='local:element-duel-demo' and j.check_name='game.godot-render'
@@ -247,7 +252,7 @@ begin
     update citrus.agents set running=busy+1 where name='macbook';
     insert into citrus.events(run,agent,line) values(job.run,'macbook','CITRUS_RUNNING'),
       (job.run,'macbook','CITRUS_STAGE macbook runs '||job.check_name);
-    return jsonb_build_object('ticket',lease,'pack',job.pack,'exe',job.exe,
+    return jsonb_build_object('ticket',lease,'pack',job.pack,'exe',job.exe,'base',job.base,
         'head',job.commit_sha,'pin',job.version,'profile',job.profile,'target',job.check_name);
 end $$;
 create or replace function borrowed.take_slot(cpus_in int, slots_in int, lane int, web boolean,
@@ -275,7 +280,7 @@ create or replace function borrowed.part(token text, digest_in text, n int)
 returns bytea language sql security definer set search_path=pg_catalog,pg_temp as $$
     select p.data from borrowed.inputs i join borrowed.offers o using(run,check_name)
       join citrus.jobs j using(run,check_name) join citrus.runs r on r.id=j.run
-      join borrowed.packs p on p.digest in(o.pack,o.exe)
+      join borrowed.packs p on p.digest in(o.pack,o.exe,o.base)
       where i.ticket=token::uuid and j.agent='macbook' and j.state='claimed'
         and r.state='open' and p.digest=digest_in and p.part=n
 $$;
