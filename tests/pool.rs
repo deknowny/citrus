@@ -2067,6 +2067,91 @@ fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
         .unwrap();
 }
 
+/// 29.12: a release run was cancelled to drop its last queued check, and the checks that had
+/// passed in it (37 minutes) were not proven: they ran again.
+#[test]
+fn a_cancel_keeps_the_proof_of_the_checks_that_passed() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let project = project_with(
+        work.path(),
+        "#![citrus(2)]\n\n#[paths(\"src/**\")]\ncheck quick {\n    run!(\"sleep 3\")?;\n}\n\n#[paths(\"src/**\")]\ncheck slow {\n    run!(\"sleep 60\")?;\n}\n",
+    );
+    let cache = work.path().join("agents");
+    let start = |args: &[&str]| {
+        let mut all = vec!["run", "--remote", "--detach", "--json"];
+        all.extend(args);
+        json(&citrus(&project, &pool, &cache, &all).output().unwrap())
+    };
+    let stop = |id: &str| {
+        let shown = json(
+            &citrus(&project, &pool, &cache, &["cancel", id, "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(shown["run"]["state"], "cancelled", "{shown}");
+        shown
+    };
+    // `edit`: the sources change while the checks run.
+    let round = |name: &str, edit: Option<&str>| {
+        let agent = agent(&project, &pool, &cache.join(name), name, "plain");
+        let run = start(&["--force"]);
+        let id = run["run"]["id"].as_str().unwrap().to_owned();
+        if let Some(text) = edit {
+            fs::write(project.join("src/a.txt"), text).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        loop {
+            let shown = json(
+                &citrus(&project, &pool, &cache, &["show", &id, "--json"])
+                    .output()
+                    .unwrap(),
+            );
+            if result(&shown, "quick")["result"] == "passed" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quick never passed: {shown}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let shown = stop(&id);
+        assert_eq!(result(&shown, "slow")["result"], "cancelled", "{shown}");
+        drop(agent);
+        id
+    };
+    let decision = |target: &str| {
+        // An agent that fits, or the run falls back to this machine.
+        let keeper = agent(&project, &pool, &cache.join("keeper"), "keeper", "plain");
+        let run = start(&[target]);
+        let row = result(&run, target).clone();
+        if run["run"]["state"] != "passed" {
+            stop(run["run"]["id"].as_str().unwrap());
+        }
+        drop(keeper);
+        row
+    };
+    let id = round("one", None);
+    let row = decision("quick");
+    assert_eq!(row["result"], "reused", "{row}");
+    assert_eq!(row["evidence_run"], id.as_str(), "{row}");
+    assert_ne!(decision("slow")["result"], "reused", "it never finished");
+    // What passed was the tree before the edit: the edited one is not proven,
+    // and the old one still is.
+    let before = fs::read_to_string(project.join("src/a.txt")).unwrap();
+    round("two", Some("three\n"));
+    assert_ne!(decision("quick")["result"], "reused");
+    fs::write(project.join("src/a.txt"), before).unwrap();
+    assert_eq!(decision("quick")["result"], "reused");
+}
+
 /// 29.12: three release checks passed in the pool on the whole commit, but were queued from a
 /// sparse worktree: a full worktree of the same tree did not count them, and they ran again.
 /// A pass inside the sparse worktree still proves nothing about the whole tree.

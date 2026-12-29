@@ -905,6 +905,7 @@ impl Context {
         Ok(run)
     }
 
+    /// Checks that have passed in a pool run stay proven (`keep_pass`).
     pub fn cancel(&self, run: &Run) -> Result<()> {
         // A concurrent waiter must see cancellation before the worker disappears.
         self.store.finish(&run.id, "cancelled", None)?;
@@ -1593,6 +1594,15 @@ impl Context {
             .into_iter()
             .find(|row| row.target == target)
             .and_then(|row| row.fingerprint);
+        // Proven when it passed: an edit made since then takes nothing back.
+        if let Some(key) = &expected
+            && self
+                .store
+                .evidence(target, "inputs", key)?
+                .is_some_and(|proof| proof.run == run.id && proof.result == "passed")
+        {
+            return Ok(());
+        }
         // The pool checks the whole commit, a local run what this worktree has.
         let sparse = if run.mode == "remote" && self.uses_pool() {
             self.repo.sparse()?
@@ -1862,7 +1872,27 @@ impl Context {
         }
         row.seconds = lane.seconds.or(row.seconds);
         row.exit = lane.exit.or(row.exit);
-        self.store.update_target(&run.id, &row)
+        self.store.update_target(&run.id, &row)?;
+        if row.result == "passed" && self.uses_pool() {
+            self.keep_pass(run, &row.target);
+        }
+        Ok(())
+    }
+
+    /// A check the pool reported passing is proven at once, not when its run ends: a cancel or a
+    /// lost worker must not take it back. 29.12: a release run was cancelled to drop its last
+    /// queued check, and its five passed ones ran again.
+    fn keep_pass(&self, run: &Run, target: &str) {
+        let kept = self.record_inputs(run, target).and_then(|()| {
+            // A pool run checks exactly its snapshot.
+            self.store
+                .put_evidence(target, "snapshot", &run.snapshot, "passed", &run.id, "")
+        });
+        if let Err(error) = kept {
+            println!(
+                "CITRUS_NOTE {target} passed; its proof waits for the end of the run: {error:#}"
+            );
+        }
     }
 }
 
