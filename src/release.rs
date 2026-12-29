@@ -393,10 +393,15 @@ pub fn dry_run(
     };
     let plan = crate::plan::compute(repo, &context.manifest, None)?;
     let files = repo.files()?;
+    let sparse = repo.sparse()?;
     let snapshot = repo.snapshot()?;
     let mut needed = Vec::new();
     for name in &plan.targets {
-        if context.decide(&files, &snapshot, name, false)?.result != "reused" {
+        if context
+            .decide(&files, &sparse, &snapshot, name, false)?
+            .result
+            != "reused"
+        {
             needed.push(name.clone());
         }
     }
@@ -674,11 +679,12 @@ pub fn prebuild(context: &mut Context, unit_name: &str) -> Result<Option<crate::
 /// The checks of a plan that are not proven for the working tree.
 fn unproven_in(context: &Context, plan: &crate::plan::Plan) -> Result<Vec<String>> {
     let files = context.repo.files()?;
+    let sparse = context.repo.sparse()?;
     let snapshot = context.repo.snapshot()?;
     Ok(plan
         .targets
         .iter()
-        .map(|name| context.decide(&files, &snapshot, name, false))
+        .map(|name| context.decide(&files, &sparse, &snapshot, name, false))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|decision| decision.result != "reused")
@@ -911,11 +917,12 @@ pub fn unproven_checks(context: &mut Context) -> Result<Vec<String>> {
     let repo = &context.repo;
     let plan = crate::plan::compute(repo, &context.manifest, None)?;
     let files = repo.files()?;
+    let sparse = repo.sparse()?;
     let snapshot = repo.snapshot()?;
     Ok(plan
         .targets
         .iter()
-        .map(|name| context.decide(&files, &snapshot, name, false))
+        .map(|name| context.decide(&files, &sparse, &snapshot, name, false))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|decision| decision.result != "reused")

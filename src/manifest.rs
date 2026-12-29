@@ -520,23 +520,47 @@ pub fn content_digest(path: &Path) -> Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
-/// `toolchain` lists files every receipt depends on in addition to declared inputs.
+/// `toolchain` lists files every receipt depends on in addition to declared inputs. `sparse`:
+/// the tracked files a sparse worktree lacks, read from Git, for a check that runs on the whole
+/// commit; empty for one that runs in this worktree and does not see them.
 pub fn fingerprint(
     root: &Path,
     files: &[String],
+    sparse: &crate::repo::Sparse,
     target: &Target,
     toolchain: &[String],
 ) -> Result<Fingerprint> {
     let mut digest = Sha256::new();
     digest.update(py_json(&target.declaration()).as_bytes());
     let mut covered = Vec::new();
-    let paths = files
+    let mut inputs: Vec<&str> = files
         .iter()
+        .chain(sparse.paths())
         .filter(|path| target.reads(path))
-        .chain(toolchain)
-        .map(String::as_str);
+        .map(String::as_str)
+        .collect();
+    if !sparse.is_empty() {
+        // The order of a full worktree.
+        inputs.sort_unstable();
+        inputs.dedup();
+    }
+    let paths: Vec<&str> = inputs
+        .into_iter()
+        .chain(toolchain.iter().map(String::as_str))
+        .collect();
+    sparse.load(paths.iter().copied())?;
     for path in paths {
         let file = root.join(path);
+        if let Some((executable, content)) = sparse.content(path) {
+            let executable = if executable { "x" } else { "-" };
+            digest.update(format!("{path}\0{executable}\0").as_bytes());
+            digest.update(content);
+            covered.push((
+                path.to_owned(),
+                format!("{executable}{}", hex::encode(content)),
+            ));
+            continue;
+        }
         if !file.is_file() {
             digest.update(format!("missing:{path}\0").as_bytes());
             covered.push((path.to_owned(), "missing".to_owned()));
@@ -553,10 +577,13 @@ pub fn fingerprint(
     }
     // Of the lock file only the packages this check's crates reach.
     if let Some(reach) = target.lock_reach() {
-        let slice = std::fs::read_to_string(root.join("Cargo.lock")).map_or_else(
-            |_| "missing".to_owned(),
-            |text| crate::lock::slice_digest(&text, &reach),
-        );
+        let slice = std::fs::read_to_string(root.join("Cargo.lock"))
+            .ok()
+            .or_else(|| sparse.text("Cargo.lock"))
+            .map_or_else(
+                || "missing".to_owned(),
+                |text| crate::lock::slice_digest(&text, &reach),
+            );
         digest.update(format!("Cargo.lock#reach\0{slice}\0").as_bytes());
         covered.push(("Cargo.lock#reach".to_owned(), slice));
     }

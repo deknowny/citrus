@@ -16,6 +16,107 @@ pub struct Repo {
     pub config: Config,
 }
 
+/// The tracked files a sparse worktree leaves out. They are part of the commit all the same: a
+/// pool run checks them, and a full worktree of the same tree reads them from the disk.
+#[derive(Debug, Default)]
+pub struct Sparse {
+    root: PathBuf,
+    /// Path → executable, blob.
+    files: std::collections::BTreeMap<String, (bool, String)>,
+    digests: std::cell::RefCell<std::collections::BTreeMap<String, [u8; 32]>>,
+}
+
+impl Sparse {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.files.keys()
+    }
+
+    /// Hash the blobs of `paths` in one `git cat-file`, once each.
+    pub fn load<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, Read, Write};
+        let mut known = self.digests.borrow_mut();
+        let wanted: std::collections::BTreeSet<&str> = paths
+            .filter_map(|path| self.files.get(path))
+            .map(|(_, blob)| blob.as_str())
+            .filter(|blob| !known.contains_key(*blob))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let mut child = git()
+            .arg("-C")
+            .arg(&self.root)
+            .args(["cat-file", "--batch"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .context("git cat-file")?;
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        let mut asked = String::new();
+        for blob in &wanted {
+            asked.push_str(blob);
+            asked.push('\n');
+        }
+        // Git answers while it still reads: a long list would block both sides.
+        let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+        let mut out = std::io::BufReader::new(child.stdout.take().context("no stdout")?);
+        for blob in &wanted {
+            let mut header = String::new();
+            out.read_line(&mut header)?;
+            let size: u64 = header
+                .trim_end()
+                .strip_prefix(&format!("{blob} blob "))
+                .and_then(|size| size.parse().ok())
+                .with_context(|| format!("git cat-file {blob}: {}", header.trim_end()))?;
+            let mut digest = Sha256::new();
+            let mut body = out.by_ref().take(size + 1);
+            let mut left = size;
+            let mut buf = [0; 65536];
+            loop {
+                let n = body.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let content = usize::try_from(left).unwrap_or(usize::MAX).min(n);
+                digest.update(&buf[..content]);
+                left -= content as u64;
+            }
+            if left > 0 {
+                bail!("git cat-file {blob}: cut short");
+            }
+            known.insert((*blob).to_owned(), digest.finalize().into());
+        }
+        let _ = writer.join();
+        child.wait()?;
+        Ok(())
+    }
+
+    /// Whether `path` is executable and the digest of its content; `load` comes first.
+    pub fn content(&self, path: &str) -> Option<(bool, [u8; 32])> {
+        let (executable, blob) = self.files.get(path)?;
+        Some((*executable, *self.digests.borrow().get(blob)?))
+    }
+
+    pub fn text(&self, path: &str) -> Option<String> {
+        let (_, blob) = self.files.get(path)?;
+        let output = git()
+            .arg("-C")
+            .arg(&self.root)
+            .args(["cat-file", "blob", blob])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
 impl Repo {
     pub fn discover() -> Result<Repo> {
         Self::discover_at(Path::new("."))
@@ -142,6 +243,59 @@ impl Repo {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    /// Tracked files a sparse worktree keeps off the disk; empty in a full one.
+    pub fn sparse(&self) -> Result<Sparse> {
+        let mut sparse = Sparse {
+            root: self.root.clone(),
+            ..Sparse::default()
+        };
+        let on = self
+            .git(&["config", "--type=bool", "--get", "core.sparseCheckout"])
+            .is_ok_and(|value| value.trim() == "true");
+        if !on {
+            return Ok(sparse);
+        }
+        let list = |flag: &str| -> Result<String> {
+            let output = git()
+                .arg("-C")
+                .arg(&self.root)
+                .args(["ls-files", flag, "-z"])
+                .output()?;
+            if !output.status.success() {
+                bail!(
+                    "git ls-files {flag} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let skipped: std::collections::BTreeSet<String> = list("-t")?
+            .split('\0')
+            .filter_map(|line| line.strip_prefix("S "))
+            .filter(|path| !self.root.join(path).exists())
+            .map(str::to_owned)
+            .collect();
+        if skipped.is_empty() {
+            return Ok(sparse);
+        }
+        for line in list("-s")?.split('\0') {
+            // <mode> <blob> <stage>\t<path>; symlinks and submodules stay unknown.
+            let Some((entry, path)) = line.split_once('\t') else {
+                continue;
+            };
+            let mut entry = entry.split(' ');
+            let (Some(mode), Some(blob)) = (entry.next(), entry.next()) else {
+                continue;
+            };
+            if mode.starts_with("100") && skipped.contains(path) {
+                sparse
+                    .files
+                    .insert(path.to_owned(), (mode == "100755", blob.to_owned()));
+            }
+        }
+        Ok(sparse)
     }
 
     /// Git tree id of the working tree as it is now: committed, modified and

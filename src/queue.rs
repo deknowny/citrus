@@ -446,10 +446,11 @@ fn gate(context: &mut Context, base: &str, submission: &mut Option<fs::File>) ->
     }
     let plan = crate::plan::compute(&context.repo, &context.manifest, Some(base))?;
     let files = context.repo.files()?;
+    let sparse = context.repo.sparse()?;
     let snapshot = context.repo.snapshot()?;
     let mut quick = Vec::new();
     for name in &plan.targets {
-        let decision = context.decide(&files, &snapshot, name, false)?;
+        let decision = context.decide(&files, &sparse, &snapshot, name, false)?;
         if decision.result != "pending" {
             continue;
         }

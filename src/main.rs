@@ -3469,11 +3469,12 @@ fn emit_run(context: &Context, run: &Run, json: bool) -> Result<i32> {
 fn status(context: &mut Context, base: Option<&str>, json: bool) -> Result<i32> {
     let plan = plan::compute(&context.repo, &context.manifest, base)?;
     let files = context.repo.files()?;
+    let sparse = context.repo.sparse()?;
     let snapshot = context.repo.snapshot()?;
     let decisions = plan
         .targets
         .iter()
-        .map(|name| context.decide(&files, &snapshot, name, false))
+        .map(|name| context.decide(&files, &sparse, &snapshot, name, false))
         .collect::<Result<Vec<_>>>()?;
     let active = context
         .store
@@ -3866,11 +3867,12 @@ fn plan_command(
         }
     };
     let files = context.repo.files()?;
+    let sparse = context.repo.sparse()?;
     let snapshot = context.repo.snapshot()?;
     let decisions = plan
         .targets
         .iter()
-        .map(|name| context.decide(&files, &snapshot, name, false))
+        .map(|name| context.decide(&files, &sparse, &snapshot, name, false))
         .collect::<Result<Vec<_>>>()?;
     if json {
         // What each planned check runs.
@@ -3974,7 +3976,8 @@ fn why(context: &mut Context, target: &str, base: Option<&str>, json: bool) -> R
     let plan = plan::compute(&context.repo, &context.manifest, base)?;
     let files = context.repo.files()?;
     let snapshot = context.repo.snapshot()?;
-    let decision = context.decide(&files, &snapshot, target, false)?;
+    let sparse = context.repo.sparse()?;
+    let decision = context.decide(&files, &sparse, &snapshot, target, false)?;
     let declared = context.manifest.targets.get(target);
     let mut changed: Vec<String> = Vec::new();
     if decision.reason == "input_changed" {
@@ -3985,6 +3988,7 @@ fn why(context: &mut Context, target: &str, base: Option<&str>, json: bool) -> R
                 let now = manifest::fingerprint(
                     &context.repo.root,
                     &files,
+                    &sparse,
                     entry,
                     &context.repo.config.toolchain_files,
                 )?
@@ -4144,10 +4148,11 @@ fn overview(context: &mut Context, json: bool) -> Result<i32> {
     let (mut needed, mut proven) = (0, 0);
     if let Some(plan) = &plan {
         let files = context.repo.files()?;
+        let sparse = context.repo.sparse()?;
         let snapshot = context.repo.snapshot()?;
         for name in &plan.targets {
             match context
-                .decide(&files, &snapshot, name, false)?
+                .decide(&files, &sparse, &snapshot, name, false)?
                 .result
                 .as_str()
             {
@@ -6203,6 +6208,11 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
     } else {
         None
     };
+    let sparse = if fingerprints {
+        context.repo.sparse()?
+    } else {
+        repo::Sparse::default()
+    };
     let passes = context.store.last_passes()?;
     let mut rows = Vec::new();
     for target in context.manifest.targets.values() {
@@ -6231,6 +6241,7 @@ fn targets_command(context: &Context, fingerprints: bool, json: bool) -> Result<
                     && let Ok(found) = manifest::fingerprint(
                         &context.repo.root,
                         files,
+                        &sparse,
                         target,
                         &context.repo.config.toolchain_files,
                     )
