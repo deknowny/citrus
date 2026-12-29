@@ -527,6 +527,7 @@ impl Context {
     pub fn decide(
         &self,
         files: &[String],
+        sparse: &crate::repo::Sparse,
         snapshot: &str,
         target: &str,
         force: bool,
@@ -554,12 +555,21 @@ impl Context {
             let current = fingerprint(
                 &self.repo.root,
                 files,
+                sparse,
                 entry,
                 &self.repo.config.toolchain_files,
             )?;
             decision.fingerprint = Some(current.value.clone());
             if force {
                 return Ok(decision);
+            }
+            if !sparse.is_empty() {
+                // Also proven: what passed in this sparse worktree itself.
+                let here = crate::repo::Sparse::default();
+                let own = self.decide(files, &here, snapshot, target, false)?;
+                if own.result == "reused" {
+                    return Ok(own);
+                }
             }
             // A PASS of these inputs proves them wherever it ran: this
             // checkout, another worktree, another machine sharing the state.
@@ -679,9 +689,10 @@ impl Context {
                 .set_fact("joined_runs", &(joined + 1).to_string())?;
             return Ok(running);
         }
-        let decisions = names
+        let sparse = self.repo.sparse()?;
+        let mut decisions = names
             .iter()
-            .map(|name| self.decide(&files, &snapshot, name, request.force))
+            .map(|name| self.decide(&files, &sparse, &snapshot, name, request.force))
             .collect::<Result<Vec<_>>>()?;
         let pending: Vec<&RunTarget> = decisions
             .iter()
@@ -705,6 +716,16 @@ impl Context {
         {
             mode = self.pool_run_mode(&pending, request.mode);
         }
+        let nothing_pending = pending.is_empty();
+        if !sparse.is_empty() && !(mode == "remote" && self.uses_pool()) {
+            // These checks run in this worktree and do not see the files it leaves out: a pass
+            // here says nothing about the whole tree, and no full worktree may join it.
+            let here = crate::repo::Sparse::default();
+            for decision in decisions.iter_mut().filter(|row| row.result == "pending") {
+                let own = self.decide(&files, &here, &snapshot, &decision.target, request.force)?;
+                decision.fingerprint = own.fingerprint;
+            }
+        }
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -718,7 +739,7 @@ impl Context {
             branch: self.repo.branch(),
             agent: agent(),
             mode: mode.into(),
-            state: if pending.is_empty() {
+            state: if nothing_pending {
                 "passed".into()
             } else {
                 "queued".into()
@@ -732,13 +753,13 @@ impl Context {
             base: request.base.clone(),
             pid: None,
             started: started as i64,
-            ended: pending.is_empty().then_some(started as i64),
-            exit: pending.is_empty().then_some(0),
+            ended: nothing_pending.then_some(started as i64),
+            exit: nothing_pending.then_some(0),
             log: log.display().to_string(),
             linked_log: None,
         };
         self.store.insert_run(&run, &decisions)?;
-        if pending.is_empty() {
+        if nothing_pending {
             return Ok(run);
         }
         if request.mode == Mode::Pool {
@@ -1572,9 +1593,16 @@ impl Context {
             .into_iter()
             .find(|row| row.target == target)
             .and_then(|row| row.fingerprint);
+        // The pool checks the whole commit, a local run what this worktree has.
+        let sparse = if run.mode == "remote" && self.uses_pool() {
+            self.repo.sparse()?
+        } else {
+            crate::repo::Sparse::default()
+        };
         let current = fingerprint(
             &self.repo.root,
             &self.repo.files()?,
+            &sparse,
             entry,
             &self.repo.config.toolchain_files,
         )?;

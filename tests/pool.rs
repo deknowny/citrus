@@ -2067,6 +2067,93 @@ fn a_second_cancel_closes_a_run_left_open_in_the_pool() {
         .unwrap();
 }
 
+/// 29.12: three release checks passed in the pool on the whole commit, but were queued from a
+/// sparse worktree: a full worktree of the same tree did not count them, and they ran again.
+/// A pass inside the sparse worktree still proves nothing about the whole tree.
+#[test]
+fn a_pool_pass_from_a_sparse_worktree_proves_the_whole_tree() {
+    let Ok(pool) = std::env::var("CITRUS_TEST_POOL") else {
+        eprintln!("CITRUS_TEST_POOL is not set: pool tests skipped");
+        return;
+    };
+    let _serial = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let project = project_with(
+        work.path(),
+        "#![citrus(2)]\n\n#[paths(\"src/**\", \"deep/**\")]\ncheck both {\n    run!(\"sh -c 'test -f src/a.txt'\")?;\n}\n",
+    );
+    let cache = work.path().join("agents");
+    fs::create_dir_all(project.join("deep/er")).unwrap();
+    fs::write(project.join("deep/b.txt"), "b\n").unwrap();
+    fs::write(project.join("deep/er/empty"), "").unwrap();
+    fs::write(project.join("deep/tool.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(
+        project.join("deep/tool.sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    git(&project, &["add", "-A"]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    git(
+        &project,
+        &[&who[..], &["commit", "-qm", "deep files"]].concat(),
+    );
+    git(&project, &["push", "-q", "origin", "main"]);
+    let thin = work.path().join("thin");
+    let thin_path = thin.to_str().unwrap();
+    git(
+        &project,
+        &["worktree", "add", "-q", "-b", "thin", thin_path],
+    );
+    git(
+        &thin,
+        &["sparse-checkout", "set", "--no-cone", "/*", "!/deep/"],
+    );
+    assert!(!thin.join("deep").exists() && thin.join("src/a.txt").exists());
+
+    let run = |dir: &Path, args: &[&str]| {
+        let agent = agent(&project, &pool, &cache.join("one"), "one", "plain");
+        let started = json(
+            &citrus(
+                dir,
+                &pool,
+                &cache,
+                &[&["run", "both", "--json"][..], args].concat(),
+            )
+            .output()
+            .unwrap(),
+        );
+        let id = started["run"]["id"].as_str().unwrap().to_owned();
+        let output = citrus(dir, &pool, &cache, &["wait", &id, "--json"])
+            .output()
+            .unwrap();
+        drop(agent);
+        let shown = json(&output);
+        let row = result(&shown, "both").clone();
+        (row, shown)
+    };
+    // Checked by the pool from the sparse worktree: proven in the full one too.
+    let (row, shown) = run(&thin, &["--remote"]);
+    assert_eq!(row["result"], "passed", "{shown}");
+    assert_eq!(shown["run"]["mode"], "remote", "{shown}");
+    let (row, shown) = run(&project, &["--remote"]);
+    assert_eq!(row["result"], "reused", "{shown}");
+
+    // The same edit in both. Checked inside the sparse worktree, which has no deep/: proven
+    // there, not in the full one.
+    for dir in [&project, &thin] {
+        fs::write(dir.join("src/a.txt"), "three\n").unwrap();
+    }
+    let (row, shown) = run(&thin, &["--local"]);
+    assert_eq!(row["result"], "passed", "{shown}");
+    let (row, shown) = run(&thin, &["--local"]);
+    assert_eq!(row["result"], "reused", "{shown}");
+    let (row, shown) = run(&project, &["--local"]);
+    assert_eq!(row["result"], "passed", "{shown}");
+}
+
 /// 21.12: a run red by `rust.fmt` held two of Home's four places for two hours
 /// with tests its own fix would start again. A heavy check stops once a cheap
 /// one of its run failed over a file both read; one whose pass survives the fix
