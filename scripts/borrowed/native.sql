@@ -76,6 +76,9 @@ alter table borrowed.offers add column if not exists base text;
 create table if not exists borrowed.base_versions (version text primary key);
 alter table borrowed.offers add column if not exists capacity_returns int not null default 0;
 alter table borrowed.offers add column if not exists vm_assets text check (vm_assets ~ '^[0-9a-f]{64}$');
+-- The virtual machine's job scripts do not join a base and a difference.
+alter table borrowed.offers drop constraint if exists offers_base_native;
+alter table borrowed.offers add constraint offers_base_native check (base is null or vm_assets is null);
 -- Home periodically offers at most the free slots to the laptop first.
 -- Remember original requirements and relinquish the preference on claim,
 -- expiry or loss of eligibility. Never reserve a release, a retry or a DB suite.

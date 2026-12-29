@@ -216,7 +216,7 @@ pub(super) fn blob(
     let shared = dest.file_name().is_some_and(|name| name == "base.pack");
     let slot = cache.join(match dest.file_name().and_then(std::ffi::OsStr::to_str) {
         Some("citrus") => "last-pin",
-        Some("base.pack") => "base",
+        Some("base.pack") => BASES_DIR,
         Some("tree.pack") => "last-pack",
         Some("assets.tar") => "last-assets",
         _ => anyhow::bail!("unexpected borrowed input"),
@@ -224,11 +224,12 @@ pub(super) fn blob(
     // A different slot can be downloading another commit. Keep its verified
     // inode separate from ours until all hard links in that workspace are gone.
     // The shared snapshot is named by its digest and serves every lane.
-    let slot = slot.with_extension(if shared {
-        digest.to_owned()
+    let slot = if shared {
+        fs::create_dir_all(&slot)?;
+        slot.join(digest)
     } else {
-        lane.index.to_string()
-    });
+        slot.with_extension(lane.index.to_string())
+    };
     if let Ok(mut old) = fs::File::open(&slot) {
         let mut hash = Sha256::new();
         let mut buf = [0u8; 65536];
@@ -280,35 +281,37 @@ pub(super) fn blob(
         other => other?,
     }
     if shared {
-        prune_bases(cache)?;
+        prune_bases(&cache.join(BASES_DIR))?;
     }
     Ok(())
 }
 
+/// Every start of the agent clears `cache/.tmp*`, so nothing is left behind by a rollback
+/// to a broker that knows no shared snapshots; the price is one more download.
+const BASES_DIR: &str = ".tmp-bases";
 /// The most the shared snapshots take on the laptop: this many, and this many bytes.
 const BASES: usize = 3;
 const BASE_BYTES: u64 = 600 << 20;
 
 /// Keep the shared snapshots used last: Garvis, Citrus and the one just replaced.
 /// A running job holds its own link, so dropping the name takes nothing from it.
-fn prune_bases(cache: &Path) -> Result<()> {
+/// One that is over the bytes alone serves its job and is not kept.
+fn prune_bases(dir: &Path) -> Result<()> {
     let mut bases = Vec::new();
-    for entry in fs::read_dir(cache)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("base.") {
-            // Another lane may have dropped it since the listing.
-            match entry.metadata() {
-                Ok(meta) => bases.push((meta.modified()?, meta.len(), entry.path())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+        // Another lane may have dropped it since the listing.
+        match entry.metadata() {
+            Ok(meta) => bases.push((meta.modified()?, meta.len(), entry.path())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     bases.sort();
     let mut bytes = 0;
     for (kept, (_, len, path)) in bases.iter().rev().enumerate() {
         bytes += len;
-        if kept > 0 && (kept >= BASES || bytes > BASE_BYTES) {
+        if kept >= BASES || bytes > BASE_BYTES {
             drop_shared(path)?;
         }
     }
@@ -621,19 +624,18 @@ mod tests {
             names.sort();
             names
         };
-        put("last-pack.0", 10, 9000);
-        for (age, name) in ["base.a", "base.b", "base.c", "base.d"].iter().enumerate() {
+        for (age, name) in ["a", "b", "c", "d"].iter().enumerate() {
             put(name, 10, age as u64);
         }
         prune_bases(dir.path()).unwrap();
-        assert_eq!(left(), ["base.a", "base.b", "base.c", "last-pack.0"]);
-        put("base.b", BASE_BYTES, 1);
+        assert_eq!(left(), ["a", "b", "c"]);
+        put("b", BASE_BYTES, 1);
         prune_bases(dir.path()).unwrap();
-        assert_eq!(left(), ["base.a", "last-pack.0"]);
-        // The one a job has just fetched stays, whatever its size.
-        put("base.a", BASE_BYTES + 1, 0);
+        assert_eq!(left(), ["a"]);
+        // The limit holds for a single one too: its job has a link of its own.
+        put("a", BASE_BYTES + 1, 0);
         prune_bases(dir.path()).unwrap();
-        assert_eq!(left(), ["base.a", "last-pack.0"]);
+        assert!(left().is_empty());
     }
     #[test]
     fn shares_fit_and_extra_slots_stop_on_a_drop() {

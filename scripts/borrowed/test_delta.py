@@ -14,7 +14,7 @@ import delta  # noqa: E402
 NATIVE = (Path(__file__).parent / "native.sh").read_text()
 UNPACK = re.search(r'^if \[ -f "\$input/base\.pack" \].*?^fi$', NATIVE, re.M | re.S)[0]
 CHECK = 'echo "$head" >.git/shallow\ngit update-ref --no-deref HEAD "$head"\ngit read-tree -mu HEAD\ntest "$(git rev-parse HEAD)" = "$head"\n'
-TREE = 'test "$(git write-tree)" = "$(git rev-parse "$head^{tree}")"\n'
+TREE = "git read-tree HEAD\ngit update-index --refresh >&2\n"
 
 
 class Delta(unittest.TestCase):
@@ -49,7 +49,7 @@ class Delta(unittest.TestCase):
         delta.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "x")
         return delta.git(self.repo, "rev-parse", "HEAD").decode().strip()
 
-    def unpack(self, tree, base=None):
+    def unpack(self, tree, base=None, between=""):
         with tempfile.TemporaryDirectory(dir=self.dir) as where:
             given, work = Path(where, "input"), Path(where, "tree")
             given.mkdir()
@@ -57,7 +57,7 @@ class Delta(unittest.TestCase):
             (given / "tree.pack").write_bytes(tree)
             if base is not None:
                 (given / "base.pack").write_bytes(base)
-            script = f"set -euo pipefail\ngit init -q\n{UNPACK}\n{CHECK}{TREE}git cat-file blob {self.tool} >../tool\n"
+            script = f"set -euo pipefail\ngit init -q\n{UNPACK}\n{CHECK}{between}\n{TREE}git cat-file blob {self.tool} >../tool\n"
             done = subprocess.run(["/bin/bash", "-c", script], cwd=work, capture_output=True, text=True,
                                   env={"PATH": os.environ["PATH"], "HOME": where, "input": str(given), "head": self.head})
             files = {str(p.relative_to(work)): p.read_bytes() for p in work.rglob("*") if p.is_file() and ".git" not in p.parts}
@@ -109,6 +109,22 @@ class Delta(unittest.TestCase):
         objects = delta.listed(self.repo, self.head)
         del objects[blob]
         self.assertNotEqual(self.unpack(delta.pack(self.repo, [f"{o} {p}" for o, p in objects.items()]))[0].returncode, 0)
+
+    def test_checkout_that_is_not_the_tree_is_refused(self):
+        whole = delta.whole(self.repo, self.head, [self.tool])
+        self.assertEqual(self.unpack(whole)[0].returncode, 0)
+        for harm in ("printf x | dd of=video.bin bs=1 seek=1000 conv=notrunc 2>/dev/null", "rm code.rs", "chmod +x code.rs"):
+            done, _ = self.unpack(whole, between=harm)
+            self.assertNotEqual(done.returncode, 0, harm)
+
+    def test_submodules_and_links_pass_the_check(self):
+        (self.repo / "link").symlink_to("code.rs")
+        (self.repo / "forks/ios").mkdir(parents=True)
+        delta.git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.base},forks/ios")
+        self.head = self.commit()
+        self.assertIn(b"160000 commit", delta.git(self.repo, "ls-tree", "-r", self.head))
+        done, _ = self.unpack(delta.difference(self.repo, self.head, self.base, [self.tool]), delta.whole(self.repo, self.base))
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_shared_snapshot_refuses_a_tag(self):
         delta.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-am", "x", "one-job")
