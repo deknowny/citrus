@@ -9,6 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 struct Native {
     ticket: String,
     pack: String,
+    /// The snapshot `pack` is a difference from; none when `pack` is whole.
+    #[serde(default)]
+    base: Option<String>,
     exe: String,
     head: String,
     pin: String,
@@ -209,17 +212,24 @@ pub(super) fn blob(
     );
     // Keep only the last snapshot and executor. The sandbox cannot change
     // either. Verify each reuse before linking it into the new ticket.
-    let slot = dest.parent().and_then(Path::parent).context("cache")?.join(
-        match dest.file_name().and_then(std::ffi::OsStr::to_str) {
-            Some("citrus") => "last-pin",
-            Some("tree.pack") => "last-pack",
-            Some("assets.tar") => "last-assets",
-            _ => anyhow::bail!("unexpected borrowed input"),
-        },
-    );
+    let cache = dest.parent().and_then(Path::parent).context("cache")?;
+    let shared = dest.file_name().is_some_and(|name| name == "base.pack");
+    let slot = cache.join(match dest.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("citrus") => "last-pin",
+        Some("base.pack") => BASES_DIR,
+        Some("tree.pack") => "last-pack",
+        Some("assets.tar") => "last-assets",
+        _ => anyhow::bail!("unexpected borrowed input"),
+    });
     // A different slot can be downloading another commit. Keep its verified
     // inode separate from ours until all hard links in that workspace are gone.
-    let slot = slot.with_extension(lane.index.to_string());
+    // The shared snapshot is named by its digest and serves every lane.
+    let slot = if shared {
+        fs::create_dir_all(&slot)?;
+        slot.join(digest)
+    } else {
+        slot.with_extension(lane.index.to_string())
+    };
     if let Ok(mut old) = fs::File::open(&slot) {
         let mut hash = Sha256::new();
         let mut buf = [0u8; 65536];
@@ -231,10 +241,20 @@ pub(super) fn blob(
             hash.update(&buf[..n]);
         }
         if hex::encode(hash.finalize()) == digest {
-            fs::hard_link(&slot, dest)?;
-            return Ok(());
+            match fs::hard_link(&slot, dest) {
+                Ok(()) => {
+                    if shared {
+                        old.set_modified(std::time::SystemTime::now())?;
+                    }
+                    return Ok(());
+                }
+                // Another lane dropped this shared snapshot meanwhile: fetch it again.
+                Err(e) if shared && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            drop_shared(&slot)?;
         }
-        fs::remove_file(&slot)?;
     }
     let mut sha = Sha256::new();
     let mut f = fs::File::create_new(dest)?;
@@ -255,8 +275,57 @@ pub(super) fn blob(
         f.write_all(&bytes)?;
     }
     ensure!(hex::encode(sha.finalize()) == digest, "partial pool input");
-    fs::hard_link(dest, slot)?;
+    match fs::hard_link(dest, slot) {
+        // Another lane fetched the same shared snapshot meanwhile.
+        Err(e) if shared && e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    if shared {
+        prune_bases(&cache.join(BASES_DIR))?;
+    }
     Ok(())
+}
+
+/// Every start of the agent clears `cache/.tmp*`, so nothing is left behind by a rollback
+/// to a broker that knows no shared snapshots; the price is one more download.
+const BASES_DIR: &str = ".tmp-bases";
+/// The most the shared snapshots take on the laptop: this many, and this many bytes.
+const BASES: usize = 3;
+const BASE_BYTES: u64 = 600 << 20;
+
+/// Keep the shared snapshots used last: Garvis, Citrus and the one just replaced.
+/// A running job holds its own link, so dropping the name takes nothing from it.
+/// One that is over the bytes alone serves its job and is not kept.
+fn prune_bases(dir: &Path) -> Result<()> {
+    let mut bases = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // Another lane may have dropped it since the listing.
+        match entry.metadata() {
+            Ok(meta) => bases.push((meta.modified()?, meta.len(), entry.path())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bases.sort();
+    let (mut kept, mut bytes) = (0, 0);
+    for (_, len, path) in bases.iter().rev() {
+        if kept == BASES || bytes + len > BASE_BYTES {
+            drop_shared(path)?;
+        } else {
+            kept += 1;
+            bytes += len;
+        }
+    }
+    Ok(())
+}
+
+/// Remove a cached input; another lane may have done it first.
+fn drop_shared(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => Ok(other?),
+    }
 }
 
 fn execute_native(
@@ -301,6 +370,17 @@ fn execute_native(
     let eligible = || lease_budget(1).is_some_and(|p| p >= cpus);
     let exe = input.path().join("citrus");
     blob(c, job, &n.exe, &exe, eligible, start, lane)?;
+    if let Some(base) = &n.base {
+        blob(
+            c,
+            job,
+            base,
+            &input.path().join("base.pack"),
+            eligible,
+            start,
+            lane,
+        )?;
+    }
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o500))?;
     blob(
         c,
@@ -528,6 +608,38 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_snapshots_stay_within_their_number_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+        let put = |name: &str, len: u64, age: u64| {
+            let file = fs::File::create(dir.path().join(name)).unwrap();
+            file.set_len(len).unwrap();
+            file.set_modified(old - std::time::Duration::from_secs(age))
+                .unwrap();
+        };
+        let left = || {
+            let mut names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|x| x.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for (age, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            put(name, 10, age as u64);
+        }
+        prune_bases(dir.path()).unwrap();
+        assert_eq!(left(), ["a", "b", "c"]);
+        // One that does not fit goes, though its job runs on (it has a link of its own),
+        // and takes no other with it.
+        put("b", BASE_BYTES, 1);
+        prune_bases(dir.path()).unwrap();
+        assert_eq!(left(), ["a", "c"]);
+        put("a", BASE_BYTES + 1, 0);
+        prune_bases(dir.path()).unwrap();
+        assert_eq!(left(), ["c"]);
+    }
     #[test]
     fn shares_fit_and_extra_slots_stop_on_a_drop() {
         let shares = |raw| {

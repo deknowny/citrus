@@ -53,11 +53,21 @@ cp -R "$tools/hrust" "$HOME/.cache/garvis/"
 cd "$work/tree"
 echo "stage source checkout" >&2
 git init -q
-git index-pack --stdin < "$input/tree.pack" >/dev/null
+if [ -f "$input/base.pack" ]; then
+    # Home sent the snapshot many jobs share once; tree.pack is the difference (citrus#247).
+    git index-pack --stdin < "$input/base.pack" >/dev/null
+    git index-pack --stdin --fix-thin < "$input/tree.pack" >/dev/null
+else
+    git index-pack --stdin < "$input/tree.pack" >/dev/null
+fi
 echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
+# The checkout must be the very tree of the commit. A fresh index knows no file, so the refresh hashes each one and
+# fails on a changed, missing or wrongly permitted one.
+git read-tree HEAD
+git update-index --refresh >&2
 # Offline Cargo inputs Home stages beside a Garvis snapshot (stage-native.py, 16.12):
 # the hRust Git dependency of Cargo.lock and two registry crates newer than the
 # toolchain's cargo.tar. Each blob is bound to its checksum here; without them every
@@ -71,6 +81,9 @@ if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
         8392dc311776ea435f080b1a0e1cc0aa48d99952)
             seed=055f60c6d0b926953f0fbb9167f8d0d73b77e55d
             sum=419e7c6b72da7b913102542a3d0cd7b45872304dfaeb24317025f430d230d48d ;;
+        d3c36d92fd1bde84e7652199b98dce219b3fea92)
+            seed=1d6267c5283175f0cf56c62b10e9b0d0e60bae6c
+            sum=9726f9837ef99e1e9439949cb979ef33646bc7222dbaaca72a83904c6ad8a40d ;;
         *) seed= ;;
     esac
     if [ -n "$seed" ] && git cat-file -e "$seed" 2>/dev/null; then
