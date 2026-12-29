@@ -308,11 +308,13 @@ fn prune_bases(dir: &Path) -> Result<()> {
         }
     }
     bases.sort();
-    let mut bytes = 0;
-    for (kept, (_, len, path)) in bases.iter().rev().enumerate() {
-        bytes += len;
-        if kept >= BASES || bytes > BASE_BYTES {
+    let (mut kept, mut bytes) = (0, 0);
+    for (_, len, path) in bases.iter().rev() {
+        if kept == BASES || bytes + len > BASE_BYTES {
             drop_shared(path)?;
+        } else {
+            kept += 1;
+            bytes += len;
         }
     }
     Ok(())
@@ -629,13 +631,14 @@ mod tests {
         }
         prune_bases(dir.path()).unwrap();
         assert_eq!(left(), ["a", "b", "c"]);
+        // One that does not fit goes, though its job runs on (it has a link of its own),
+        // and takes no other with it.
         put("b", BASE_BYTES, 1);
         prune_bases(dir.path()).unwrap();
-        assert_eq!(left(), ["a"]);
-        // The limit holds for a single one too: its job has a link of its own.
+        assert_eq!(left(), ["a", "c"]);
         put("a", BASE_BYTES + 1, 0);
         prune_bases(dir.path()).unwrap();
-        assert!(left().is_empty());
+        assert_eq!(left(), ["c"]);
     }
     #[test]
     fn shares_fit_and_extra_slots_stop_on_a_drop() {
