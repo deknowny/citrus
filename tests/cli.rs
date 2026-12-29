@@ -1167,6 +1167,21 @@ fn tracked_work_carries_the_turn_from_claim_to_close() {
     assert_eq!(all["works"].as_array().unwrap().len(), 1, "{all}");
 }
 
+/// A usage command whose pack resets in `days`: a wall-clock reset would leave no room
+/// for the work in the last hours before it, once a week.
+fn usage(left: u32, days: u64) -> [String; 3] {
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + days * 86_400;
+    [
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("echo '{{\"left\": {left}, \"reset\": {reset}}}'"),
+    ]
+}
+
 #[test]
 fn budget_proposes_approved_work_and_records_the_leads_answer() {
     let project = Project::new("");
@@ -1176,11 +1191,11 @@ fn budget_proposes_approved_work_and_records_the_leads_answer() {
         &config,
         serde_json::json!({
             "packs": [
-                {"name": "b", "usage": ["sh", "-c", "echo '{\"left\": 40}'"], "reserve": 3,
+                {"name": "b", "usage": usage(40, 3), "reserve": 3,
                  "background_per_hour": 0.01,
                  "reset": {"weekday": "sun", "time": "07:00", "zone": "UTC"},
                  "env": {"CITRUS_TEST_NO_SUCH_VARIABLE": "x"}},
-                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                {"name": "a", "usage": usage(60, 2), "reserve": 1,
                  "background_per_hour": 0.01,
                  "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
             ],
@@ -1359,7 +1374,7 @@ fn budget_leaves_held_done_and_closed_work_alone() {
         &config,
         serde_json::json!({
             "packs": [
-                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                {"name": "a", "usage": usage(60, 2), "reserve": 1,
                  "background_per_hour": 0.01,
                  "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
             ],
@@ -1509,7 +1524,7 @@ fn a_stopped_agent_holds_no_slot() {
         &config,
         serde_json::json!({
             "packs": [
-                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                {"name": "a", "usage": usage(60, 2), "reserve": 1,
                  "background_per_hour": 0.01,
                  "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
             ],
@@ -1649,7 +1664,7 @@ fn the_tick_closes_landed_work_its_agent_finished_and_wakes_what_waits_for_it() 
         &config,
         serde_json::json!({
             "packs": [
-                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                {"name": "a", "usage": usage(60, 2), "reserve": 1,
                  "background_per_hour": 0.01,
                  "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
             ],
@@ -1717,7 +1732,7 @@ fn held_work_leaves_the_open_work_and_comes_back() {
         &config,
         serde_json::json!({
             "packs": [
-                {"name": "a", "usage": ["sh", "-c", "echo '{\"left\": 60}'"], "reserve": 1,
+                {"name": "a", "usage": usage(60, 2), "reserve": 1,
                  "background_per_hour": 0.01,
                  "reset": {"weekday": "tue", "time": "17:00", "zone": "UTC"}}
             ],
