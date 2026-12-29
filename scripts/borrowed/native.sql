@@ -71,6 +71,9 @@ create table if not exists borrowed.offers (
 alter table borrowed.offers add column if not exists capacity_retry boolean not null default false;
 -- A snapshot many jobs share, sent once: `pack` then holds only what differs from it (citrus#247).
 alter table borrowed.offers add column if not exists base text;
+-- Only brokers named here put a base and a difference together. An older one, also after a
+-- rollback, is never offered a difference.
+create table if not exists borrowed.base_versions (version text primary key);
 alter table borrowed.offers add column if not exists capacity_returns int not null default 0;
 alter table borrowed.offers add column if not exists vm_assets text check (vm_assets ~ '^[0-9a-f]{64}$');
 -- Home periodically offers at most the free slots to the laptop first.
@@ -229,6 +232,7 @@ begin
         and x.label=any(tags)
         and r.priority<50 and r.priority<>20
         and not (o.capacity_retry and lane>=3)
+        and (o.base is null or exists(select from borrowed.base_versions b where b.version=ver))
         and not exists(select from borrowed.unreliable u where u.run=j.run and u.check_name=j.check_name)
         and ((j.outputs='{}' and j.check_name<>'game.godot-render') or (render_outputs and lane>=0
             and r.repo='local:element-duel-demo' and j.check_name='game.godot-render'

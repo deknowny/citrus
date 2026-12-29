@@ -14,11 +14,13 @@ import delta  # noqa: E402
 NATIVE = (Path(__file__).parent / "native.sh").read_text()
 UNPACK = re.search(r'^if \[ -f "\$input/base\.pack" \].*?^fi$', NATIVE, re.M | re.S)[0]
 CHECK = 'echo "$head" >.git/shallow\ngit update-ref --no-deref HEAD "$head"\ngit read-tree -mu HEAD\ntest "$(git rev-parse HEAD)" = "$head"\n'
+TREE = 'test "$(git write-tree)" = "$(git rev-parse "$head^{tree}")"\n'
 
 
 class Delta(unittest.TestCase):
     def setUp(self):
         self.assertIn(CHECK, NATIVE)
+        self.assertIn(TREE, NATIVE)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
@@ -55,7 +57,7 @@ class Delta(unittest.TestCase):
             (given / "tree.pack").write_bytes(tree)
             if base is not None:
                 (given / "base.pack").write_bytes(base)
-            script = f"set -euo pipefail\ngit init -q\n{UNPACK}\n{CHECK}git cat-file blob {self.tool} >../tool\n"
+            script = f"set -euo pipefail\ngit init -q\n{UNPACK}\n{CHECK}{TREE}git cat-file blob {self.tool} >../tool\n"
             done = subprocess.run(["/bin/bash", "-c", script], cwd=work, capture_output=True, text=True,
                                   env={"PATH": os.environ["PATH"], "HOME": where, "input": str(given), "head": self.head})
             files = {str(p.relative_to(work)): p.read_bytes() for p in work.rglob("*") if p.is_file() and ".git" not in p.parts}
@@ -87,6 +89,26 @@ class Delta(unittest.TestCase):
         self.assertNotEqual(self.unpack(small)[0].returncode, 0)
         other = delta.pack(self.repo, [self.tool])
         self.assertNotEqual(self.unpack(small, other)[0].returncode, 0)
+
+    def test_damaged_or_cut_pack_is_refused(self):
+        base = delta.whole(self.repo, self.base, [self.tool])
+        small = delta.difference(self.repo, self.head, self.base, [self.tool], [self.tool])
+        self.assertEqual(self.unpack(small, base)[0].returncode, 0)
+        for name, tree, shared in (("tree", small, base), ("base", small, base)):
+            for cut in (True, False):
+                bad = bytearray(tree if name == "tree" else shared)
+                if cut:
+                    del bad[len(bad) // 2:]
+                else:
+                    bad[len(bad) // 2] ^= 1
+                done, _ = self.unpack(bytes(bad), base) if name == "tree" else self.unpack(small, bytes(bad))
+                self.assertNotEqual(done.returncode, 0, (name, cut))
+
+    def test_snapshot_without_one_of_its_files_is_refused(self):
+        blob = delta.git(self.repo, "rev-parse", f"{self.head}:video.bin").decode().strip()
+        objects = delta.listed(self.repo, self.head)
+        del objects[blob]
+        self.assertNotEqual(self.unpack(delta.pack(self.repo, [f"{o} {p}" for o, p in objects.items()]))[0].returncode, 0)
 
     def test_shared_snapshot_refuses_a_tag(self):
         delta.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-am", "x", "one-job")

@@ -147,10 +147,12 @@ insert into citrus.jobs(run,check_name,resource_class) values ('last-lane','misc
 insert into borrowed.admissions values ('test','misc.clippy','rust');
 insert into borrowed.packs values ('tree',0,'pack'),('pin',0,'executable'),('shared',0,'snapshot'),('foreign',0,'private');
 insert into borrowed.offers(run,check_name,pack,exe,base) values ('last-lane','misc.clippy','tree','pin','shared');
+insert into borrowed.base_versions values ('v');
 set local role citrus_borrowed;
 do $$
 declare j jsonb; t text;
 begin
+    assert borrowed.take_slot(13,4,3,false,'older') is null;  -- it could not join a difference
     j:=borrowed.take_slot(13,4,3,false,'v'); t:=j->>'ticket';
     assert j->>'base'='shared';
     assert borrowed.part(t,'shared',0)='snapshot'::bytea;

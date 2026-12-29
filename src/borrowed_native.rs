@@ -240,13 +240,20 @@ pub(super) fn blob(
             hash.update(&buf[..n]);
         }
         if hex::encode(hash.finalize()) == digest {
-            fs::hard_link(&slot, dest)?;
-            if shared {
-                old.set_modified(std::time::SystemTime::now())?;
+            match fs::hard_link(&slot, dest) {
+                Ok(()) => {
+                    if shared {
+                        old.set_modified(std::time::SystemTime::now())?;
+                    }
+                    return Ok(());
+                }
+                // Another lane dropped this shared snapshot meanwhile: fetch it again.
+                Err(e) if shared && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
-            return Ok(());
+        } else {
+            drop_shared(&slot)?;
         }
-        fs::remove_file(&slot)?;
     }
     let mut sha = Sha256::new();
     let mut f = fs::File::create_new(dest)?;
@@ -278,6 +285,10 @@ pub(super) fn blob(
     Ok(())
 }
 
+/// The most the shared snapshots take on the laptop: this many, and this many bytes.
+const BASES: usize = 3;
+const BASE_BYTES: u64 = 600 << 20;
+
 /// Keep the shared snapshots used last: Garvis, Citrus and the one just replaced.
 /// A running job holds its own link, so dropping the name takes nothing from it.
 fn prune_bases(cache: &Path) -> Result<()> {
@@ -285,17 +296,31 @@ fn prune_bases(cache: &Path) -> Result<()> {
     for entry in fs::read_dir(cache)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with("base.") {
-            bases.push((entry.metadata()?.modified()?, entry.path()));
+            // Another lane may have dropped it since the listing.
+            match entry.metadata() {
+                Ok(meta) => bases.push((meta.modified()?, meta.len(), entry.path())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     bases.sort();
-    for (_, old) in bases.iter().rev().skip(3) {
-        match fs::remove_file(old) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
+    let mut bytes = 0;
+    for (kept, (_, len, path)) in bases.iter().rev().enumerate() {
+        bytes += len;
+        if kept > 0 && (kept >= BASES || bytes > BASE_BYTES) {
+            drop_shared(path)?;
         }
     }
     Ok(())
+}
+
+/// Remove a cached input; another lane may have done it first.
+fn drop_shared(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => Ok(other?),
+    }
 }
 
 fn execute_native(
@@ -578,6 +603,38 @@ fn poll(url: &str, raw: i32, tools: &Path, lane: Slot) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_snapshots_stay_within_their_number_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+        let put = |name: &str, len: u64, age: u64| {
+            let file = fs::File::create(dir.path().join(name)).unwrap();
+            file.set_len(len).unwrap();
+            file.set_modified(old - std::time::Duration::from_secs(age))
+                .unwrap();
+        };
+        let left = || {
+            let mut names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|x| x.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        put("last-pack.0", 10, 9000);
+        for (age, name) in ["base.a", "base.b", "base.c", "base.d"].iter().enumerate() {
+            put(name, 10, age as u64);
+        }
+        prune_bases(dir.path()).unwrap();
+        assert_eq!(left(), ["base.a", "base.b", "base.c", "last-pack.0"]);
+        put("base.b", BASE_BYTES, 1);
+        prune_bases(dir.path()).unwrap();
+        assert_eq!(left(), ["base.a", "last-pack.0"]);
+        // The one a job has just fetched stays, whatever its size.
+        put("base.a", BASE_BYTES + 1, 0);
+        prune_bases(dir.path()).unwrap();
+        assert_eq!(left(), ["base.a", "last-pack.0"]);
+    }
     #[test]
     fn shares_fit_and_extra_slots_stop_on_a_drop() {
         let shares = |raw| {

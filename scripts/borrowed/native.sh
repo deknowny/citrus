@@ -64,6 +64,8 @@ echo "$head" >.git/shallow
 git update-ref --no-deref HEAD "$head"
 git read-tree -mu HEAD
 test "$(git rev-parse HEAD)" = "$head"
+# Git named every object by its content on the way in; the checkout must be that very tree, with nothing missing.
+test "$(git write-tree)" = "$(git rev-parse "$head^{tree}")"
 # Offline Cargo inputs Home stages beside a Garvis snapshot (stage-native.py, 16.12):
 # the hRust Git dependency of Cargo.lock and two registry crates newer than the
 # toolchain's cargo.tar. Each blob is bound to its checksum here; without them every
