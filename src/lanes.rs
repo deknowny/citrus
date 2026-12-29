@@ -2958,7 +2958,15 @@ fn run_at_priority(request: &Request, workload: Option<&[String]>) -> Result<i32
         }
         if first && mac && gate == crate::sched::Gate::Go {
             if !budgeted {
-                let class = if request.device { "sim" } else { command_class };
+                // Erasing a simulator starts none (29.12: an erase stood three minutes for
+                // swap, and the build that needed its space with it).
+                let class = if crate::devices::only_clears(workload) {
+                    ""
+                } else if request.device {
+                    "sim"
+                } else {
+                    command_class
+                };
                 view.memory_blocked = crate::admission::blocked_for(priority, class);
             }
             if gate_heavy && (!budgeted || heavy) {
