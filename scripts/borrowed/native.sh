@@ -79,6 +79,9 @@ if [ -d "$CARGO_HOME" ] && [ -f Cargo.lock ]; then
         8392dc311776ea435f080b1a0e1cc0aa48d99952)
             seed=055f60c6d0b926953f0fbb9167f8d0d73b77e55d
             sum=419e7c6b72da7b913102542a3d0cd7b45872304dfaeb24317025f430d230d48d ;;
+        d3c36d92fd1bde84e7652199b98dce219b3fea92)
+            seed=1d6267c5283175f0cf56c62b10e9b0d0e60bae6c
+            sum=9726f9837ef99e1e9439949cb979ef33646bc7222dbaaca72a83904c6ad8a40d ;;
         *) seed= ;;
     esac
     if [ -n "$seed" ] && git cat-file -e "$seed" 2>/dev/null; then
