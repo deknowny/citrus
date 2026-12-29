@@ -127,6 +127,8 @@ revoke all on function borrowed.prefer_native() from public,citrus_borrowed;
 -- an abandoned ticket alive. Legacy workers still use the one-lease API.
 alter table borrowed.inputs add column if not exists worker_slot int;
 alter table borrowed.inputs add column if not exists last_beat timestamptz;
+-- borrowed.report above reads it; runtime-offers.sql fills it.
+alter table borrowed.inputs add column if not exists vm boolean not null default false;
 
 create or replace function borrowed.expire_slots() returns void
 language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
