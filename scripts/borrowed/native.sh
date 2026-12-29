@@ -2,8 +2,6 @@
 # Called with an empty environment under native.sb. No pool URL, overlays or SSH.
 set -euo pipefail
 umask 077
-# launchd gives 256 open files; suites with many connections failed on it (29.12).
-ulimit -n 10240 2>/dev/null || true
 tools=$1 input=$2 work=$3 head=$4 pin=$5 target=$6 profile=$7
 export PATH="$input:$tools/bin:$tools/pnpm:$tools/rust/bin:$tools/pg/bin:$work/xc:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOME="$work" TMPDIR="$work/tmp" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
