@@ -392,8 +392,17 @@ pub fn clock(at: f64) -> String {
     format!("{:02}:{:02}", parts.tm_hour, parts.tm_min)
 }
 
+/// `HH:MM`, with the day in front when `at` is a day or more from `now`.
+pub fn day_clock(at: f64, now: f64) -> String {
+    if (at - now).abs() < 86_400.0 {
+        return clock(at);
+    }
+    let parts = local(at);
+    format!("{:02}.{:02} {}", parts.tm_mday, parts.tm_mon + 1, clock(at))
+}
+
 /// `+MINUTES`, or the next `HH:MM` on this machine's clock.
-fn moment(text: &str, at: f64) -> Result<f64> {
+pub fn moment(text: &str, at: f64) -> Result<f64> {
     let wrong = || format!("`{text}` is neither HH:MM nor +MINUTES");
     if let Some(minutes) = text.strip_prefix('+') {
         return Ok(at + f64::from(minutes.parse::<u16>().with_context(wrong)?) * 60.0);

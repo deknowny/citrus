@@ -411,6 +411,8 @@ fn migrate(client: &mut Client) -> Result<()> {
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
         alter table citrus.agents add column if not exists resources jsonb;
+        alter table citrus.agents add column if not exists drain_until timestamptz;
+        alter table citrus.agents add column if not exists drain_reason text not null default '';
         alter table citrus.jobs add column if not exists resource_class text;
         alter table citrus.jobs add column if not exists resource_jobs integer;
         alter table citrus.jobs add column if not exists budget_class text;
@@ -1241,6 +1243,45 @@ pub fn queue_times(days: u64) -> Result<Vec<crate::lanes::Times>> {
 
 // ---------------------------------------------------------------- overview
 
+/// What somebody said when draining an agent. The term only tells the others when to expect it
+/// back: at that moment a release or a measurement may run, so nothing opens by itself.
+#[derive(Debug, serde::Serialize)]
+pub struct Drain {
+    /// Unix seconds.
+    pub until: Option<f64>,
+    pub reason: String,
+    pub overdue: bool,
+}
+
+impl Drain {
+    fn new(until: Option<f64>, reason: String, now: f64) -> Drain {
+        Drain {
+            overdue: until.is_some_and(|until| until < now),
+            until,
+            reason,
+        }
+    }
+
+    /// Nothing when neither a term nor a reason was given.
+    pub fn note(&self, name: &str, now: f64) -> Option<String> {
+        let mut said = match self.until {
+            Some(until) if self.overdue => format!(
+                "drained until {}, {} min overdue: `citrus pool resume {name}` opens it",
+                crate::booking::day_clock(until, now),
+                ((now - until) / 60.0) as i64
+            ),
+            Some(until) => format!("drained until {}", crate::booking::day_clock(until, now)),
+            None if self.reason.is_empty() => return None,
+            None => "drained".to_owned(),
+        };
+        if !self.reason.is_empty() {
+            said.push_str(" · ");
+            said.push_str(&self.reason);
+        }
+        Some(said)
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct AgentRow {
     pub name: String,
@@ -1258,6 +1299,8 @@ pub struct AgentRow {
     pub resources: Option<crate::admission::Status>,
     pub version: String,
     pub seen_seconds: f64,
+    /// Set while the agent is drained.
+    pub drain: Option<Drain>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1413,7 +1456,9 @@ pub fn overview() -> Result<Overview> {
     let agents: Vec<AgentRow> = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
-                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
+                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources,
+                    extract(epoch from drain_until)::float8, drain_reason,
+                    extract(epoch from now())::float8
              from citrus.agents
              where state <> 'gone' or seen > now() - interval '1 day' order by name",
             &[],
@@ -1436,6 +1481,8 @@ pub fn overview() -> Result<Overview> {
             lock_status: row.get(13),
             resources: row.get::<_, Option<serde_json::Value>>(14)
                 .and_then(|v| serde_json::from_value(v).ok()),
+            drain: (row.get::<_, &str>(6) == "draining")
+                .then(|| Drain::new(row.get(15), row.get(16), row.get(17))),
         })
         .collect();
     let queued: i64 = client
@@ -1514,13 +1561,15 @@ pub fn lock_status() -> Vec<(String, String)> {
         .collect()
 }
 
-/// `citrus pool drain NAME` / `resume NAME`.
-pub fn set_agent_state(name: &str, state: &str) -> Result<()> {
+/// `citrus pool drain NAME [--until … --reason …]` / `resume NAME`: `until` in Unix seconds.
+/// Each call says all anew: a term given before does not outlive it.
+pub fn set_agent_state(name: &str, state: &str, until: Option<f64>, reason: &str) -> Result<()> {
     let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
     let mut client = connect(&url)?;
     let changed = client.execute(
-        "update citrus.agents set state = $2 where name = $1",
-        &[&name, &state],
+        "update citrus.agents set state = $2, drain_until = to_timestamp($3), drain_reason = $4
+         where name = $1",
+        &[&name, &state, &until, &reason],
     )?;
     if changed == 0 {
         bail!("no agent `{name}` in the pool (`citrus pool` lists them)");
@@ -6372,6 +6421,27 @@ Pages purgeable:                                 848.
         assert_eq!(closed(&[("home", "draining"), ("laptop", "ready")]), None);
         assert_eq!(closed(&[("home", "gone")]), None);
         assert_eq!(closed(&[]), None);
+    }
+
+    #[test]
+    fn a_drain_says_its_term_and_when_it_is_over() {
+        let now = 1_798_592_400.0;
+        let say = |until: Option<f64>, reason: &str| {
+            Drain::new(until, reason.to_owned(), now).note("laptop", now)
+        };
+        assert_eq!(say(None, ""), None);
+        assert_eq!(say(None, "a release").unwrap(), "drained · a release");
+        let clock = crate::booking::clock(now + 3600.0);
+        assert_eq!(
+            say(Some(now + 3600.0), "the night").unwrap(),
+            format!("drained until {clock} · the night")
+        );
+        let late = say(Some(now - 720.0), "").unwrap();
+        assert!(late.contains("12 min overdue"), "{late}");
+        assert!(late.contains("citrus pool resume laptop"), "{late}");
+        // Another day is named.
+        let far = say(Some(now + 172_800.0), "").unwrap();
+        assert_eq!(far.matches('.').count(), 1, "{far}");
     }
 
     /// The hours of a closed pool do not expire a run, those of an open one do.
