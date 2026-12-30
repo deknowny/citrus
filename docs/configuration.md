@@ -63,6 +63,13 @@ there is no runner, or when every check still needed passed within a minute
 in its last five passes here. A check that never passed is assumed heavy and
 goes to the runner. `--local` and `--remote` override this.
 
+A machine whose own pool agent is drained (`citrus pool drain`) is closed on
+purpose, and a check started there would undo that. So on that machine every
+`citrus run` waits for the pool, also with check names, and prints the term and
+the reason of the drain; `--local` still runs here. A check no agent can take
+would wait for nothing, so the command refuses it. Work a lane, an agent or a
+release already started is not held.
+
 ## Agents
 
 The agent of a run is taken from `CODEX_THREAD_ID`, `CLAUDECODE` or

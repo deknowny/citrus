@@ -1020,6 +1020,12 @@ check lint {{
 check peer {{
     run!("true")?;
 }}
+
+#[paths("nobody/**")]
+#[meta(requires = ["no-such-label"])]
+check nobody {{
+    run!("true")?;
+}}
 "#,
     );
     let project = project_with(work.path(), &configuration);
@@ -1088,6 +1094,64 @@ check peer {{
             .unwrap()
             .contains("admission-test")
     );
+
+    // On the drained machine itself a check waits too, also one named on the command line:
+    // it would undo the drain. `--local`, and work already started here, go on.
+    let host = Command::new("hostname").output().unwrap().stdout;
+    let host = String::from_utf8(host).unwrap();
+    let host = host.trim().split('.').next().unwrap().to_owned();
+    let place = |client: &mut postgres::Client, host: &str| {
+        client
+            .execute(
+                "update citrus.agents set seen = now(), drain_until = now() + interval '1 hour',
+                     drain_reason = 'a call', resources = jsonb_build_object('host', $1::text)
+                 where name = 'admission-fixture'",
+                &[&host],
+            )
+            .unwrap();
+    };
+    let mode = |client: &mut postgres::Client, args: &[&str], env: &[(&str, &str)]| {
+        client
+            .execute(
+                "update citrus.agents set seen = now() where name = 'admission-fixture'",
+                &[],
+            )
+            .unwrap();
+        let args = [&["run", "--detach", "--force", "--json"][..], args].concat();
+        let output = command(&args).envs(env.iter().copied()).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            // With `--json` the reason is on stdout.
+            let reason = String::from_utf8_lossy(&output.stdout).into_owned();
+            return ("refused".to_owned(), said + &reason);
+        }
+        let run = json(&output);
+        let id = run["run"]["id"].as_str().unwrap();
+        let _ = command(&["cancel", id]).output();
+        (run["run"]["mode"].as_str().unwrap().to_owned(), said)
+    };
+    place(&mut client, "another-machine");
+    assert_eq!(mode(&mut client, &["lint"], &[]).0, "local");
+    place(&mut client, &host);
+    for args in [&["lint"][..], &[]] {
+        let (mode, said) = mode(&mut client, args, &[]);
+        assert_eq!(mode, "remote", "{said}");
+        assert!(said.contains("closed for checks (drained until"), "{said}");
+        assert!(
+            said.contains("a call): the run waits for the pool"),
+            "{said}"
+        );
+    }
+    assert_eq!(mode(&mut client, &["lint", "--local"], &[]).0, "local");
+    let inside = mode(&mut client, &["lint"], &[("CITRUS_LANE", "heavy")]);
+    assert_eq!(inside.0, "local", "{}", inside.1);
+    let (refused, said) = mode(&mut client, &["lint", "nobody"], &[]);
+    assert_eq!(refused, "refused", "{said}");
+    assert!(
+        said.contains("no agent in the pool can take nobody:"),
+        "{said}"
+    );
+    place(&mut client, "another-machine");
 
     // The merge queue's own checks wait for the drained machine instead.
     let queue = command(&["run", "--detach", "--force", "--json"])

@@ -308,6 +308,19 @@ pub(crate) fn host() -> String {
     name.split('.').next().unwrap_or_default().to_owned()
 }
 
+/// Whether this process is part of work that a lane, a pool agent, a local check or a release
+/// already started: what it runs belongs to that work and does not wait on its own.
+pub fn inside_started_work() -> bool {
+    [
+        "CITRUS_LANE",
+        "CITRUS_POOL_RUN",
+        "CITRUS_LOCAL_CHECK",
+        "CITRUS_RELEASE_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
 /// SIGTERM to a process group, SIGKILL if it is still there after 5 s.
 fn stop_group(leader: i64) {
     if leader <= 1 {
