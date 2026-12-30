@@ -403,6 +403,10 @@ fn migrate(client: &mut Client) -> Result<()> {
         alter table citrus.runs add column if not exists prepare text[] not null default '{}';
         alter table citrus.runs add column if not exists build_locks text[] not null default '{}';
         alter table citrus.runs add column if not exists expires timestamptz;
+        -- How long no agent could take some queued check of the run, counted up to `shut_at`
+        -- (null: at the last look some agent could take each of them).
+        alter table citrus.runs add column if not exists shut_seconds double precision not null default 0;
+        alter table citrus.runs add column if not exists shut_at timestamptz;
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
@@ -6025,25 +6029,32 @@ fn trim_caches(machine: &Machine) {
 }
 
 /// A run open for 12 hours closes; its checks still queued end as `expired` with a
-/// line in its log, not silently queued in a closed run. Hours in which no agent could
-/// take them do not count: the run keeps two hours from the last such moment, two days
-/// at most (27.12: 25 checks expired behind a drained pool, their owners were not told).
+/// line in its log, not silently queued in a closed run. Time in which no agent could
+/// take them does not count, two days at most (27.12: 25 checks expired behind a drained
+/// pool, their owners were not told; 29.12: runs of the afternoon had two hours left after
+/// a night of ten). `expires` holds a run open until a moment somebody set by hand.
 fn expire_waiting(client: &mut Client) -> Result<()> {
     client.execute(
-        "update citrus.runs r set expires = now() + interval '2 hours'
-         where r.state = 'open' and r.created < now() - interval '10 hours'
-           and exists (select 1 from citrus.jobs j where j.run = r.id and j.state = 'queued'
-             and not exists (select 1 from citrus.agents a
-               where a.state = 'ready' and a.seen > now() - interval '90 seconds'
-                 and (j.requires <@ a.labels
-                   or (a.container <> '{}' and j.requires <@ a.container))))",
+        "with looked as (
+             select r.id, exists (select 1 from citrus.jobs j where j.run = r.id and j.state = 'queued'
+               and not exists (select 1 from citrus.agents a
+                 where a.state = 'ready' and a.seen > now() - interval '90 seconds'
+                   and (j.requires <@ a.labels
+                     or (a.container <> '{}' and j.requires <@ a.container)))) as shut
+             from citrus.runs r where r.state = 'open')
+         update citrus.runs r set
+             shut_seconds = r.shut_seconds
+               + coalesce(greatest(extract(epoch from now() - r.shut_at), 0), 0),
+             shut_at = case when looked.shut then greatest(now(), r.shut_at) end
+         from looked where looked.id = r.id and (looked.shut or r.shut_at is not null)",
         &[],
     )?;
     client.execute(
         "with closing as (
              update citrus.runs set state = 'closed', closed = now()
              where state = 'open' and (created < now() - interval '2 days'
-               or (created < now() - interval '12 hours' and coalesce(expires < now(), true)))
+               or (created + make_interval(secs => shut_seconds) < now() - interval '12 hours'
+                 and coalesce(expires < now(), true)))
              returning id),
          expired as (
              update citrus.jobs j set state = 'done', result = 'expired', finished = now()
@@ -6408,11 +6419,55 @@ Pages purgeable:                                 848.
             .map(|(id, state)| (id.to_owned(), state.to_owned()))
             .to_vec()
         };
+        let shut = |client: &mut Client| -> (f64, bool) {
+            let row = client
+                .query_one(
+                    "select shut_seconds, shut_at is not null from citrus.runs where id = 'expiry-shut'",
+                    &[],
+                )
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        // The clock of one transaction stands still: the last look is moved back instead.
+        let looked = |client: &mut Client, ago: &str| {
+            client
+                .batch_execute(&format!(
+                    "update citrus.runs set shut_at = now() - interval '{ago}' where id = 'expiry-shut'"
+                ))
+                .unwrap();
+        };
+        let agent = |client: &mut Client, state: &str| {
+            client
+                .batch_execute(&format!(
+                    "update citrus.agents set state = '{state}' where name = 'expiry-shut'"
+                ))
+                .unwrap();
+        };
+        // The last look at a closed pool was ten hours ago: three hours of thirteen count.
+        looked(&mut client, "10 hours");
         expire_waiting(&mut client).unwrap();
         assert_eq!(states(&mut client), is("closed", "closed", "open"));
-        // Opened again: two hours to be taken, then it ends like any other.
+        assert_eq!(shut(&mut client), (36_000.0, true));
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(
+            shut(&mut client),
+            (36_000.0, true),
+            "a second look adds nothing"
+        );
+        // Opened again: the time up to now counts as closed, then no more.
+        looked(&mut client, "1 minute");
+        agent(&mut client, "ready");
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(shut(&mut client), (36_060.0, false));
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(shut(&mut client), (36_060.0, false));
+        assert_eq!(states(&mut client), is("closed", "closed", "open"));
+        // 12 hours in an open pool end it, unless somebody asked to keep it.
         client
-            .batch_execute("update citrus.agents set state = 'ready' where name = 'expiry-shut'")
+            .batch_execute(
+                "update citrus.runs set created = now() - interval '23 hours',
+                   expires = now() + interval '1 hour' where id = 'expiry-shut'",
+            )
             .unwrap();
         expire_waiting(&mut client).unwrap();
         assert_eq!(states(&mut client), is("closed", "closed", "open"));
