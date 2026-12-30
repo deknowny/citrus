@@ -1143,6 +1143,42 @@ check peer {{
     );
     assert!(paused("draining").is_some());
 
+    // A drain names its term and reason; the next word about the agent replaces them.
+    let said = |args: &[&str]| {
+        let done = command(&[&["pool"][..], args].concat()).output().unwrap();
+        assert!(
+            done.status.success(),
+            "{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        let shown = json(&command(&["pool", "--json"]).output().unwrap());
+        shown["pool"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["name"] == "admission-fixture")
+            .unwrap()["drain"]
+            .clone()
+    };
+    let term = said(&[
+        "drain",
+        "admission-fixture",
+        "--until",
+        "+90",
+        "--reason",
+        "night",
+    ]);
+    assert_eq!(term["reason"], "night", "{term}");
+    assert_eq!(term["overdue"], false, "{term}");
+    assert!(term["until"].as_f64().unwrap() > 1.7e9, "{term}");
+    assert_eq!(
+        said(&["resume", "admission-fixture"]),
+        serde_json::Value::Null
+    );
+    let plain = said(&["drain", "admission-fixture"]);
+    assert_eq!(plain["until"], serde_json::Value::Null, "{plain}");
+    assert_eq!(plain["reason"], "", "{plain}");
+
     let explicit = delivery(&["run", "--remote", "--detach", "--force", "--json"]);
     let run = json(&explicit);
     assert_eq!(run["run"]["mode"], "remote", "{run}");

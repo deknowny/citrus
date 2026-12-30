@@ -123,6 +123,8 @@ jobs:
           target/debug/citrus postgres -- bash -e -c '
             export CITRUS_TEST_POOL="$CITRUS_POSTGRES_URL"
             cargo test --locked --test pool -- --test-threads 1
+            # The tests of src/pool.rs that need the database pass without it by skipping.
+            cargo test --locked --bin citrus pool::tests:: -- --test-threads 1
           '
 
   attest-cas:

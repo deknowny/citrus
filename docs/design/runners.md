@@ -195,6 +195,8 @@ citrus pool                     # agents, their load, queued and running checks
 citrus pool drain NAME          # finish current checks, take no more
                                 # the last one drained also holds the merge queue until
                                 # `resume NAME`; waiting checks do not expire meanwhile
+             [--until 09:00] [--reason TEXT]  # shown to the others, with the delay once it
+                                # is over; nothing opens by itself
 citrus lane run LANE --perf -- CMD  # a measurement: the agent on this Mac starts no
                                 # new checks while CMD runs (at most 30 min); no
                                 # drain/resume by hand

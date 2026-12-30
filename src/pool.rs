@@ -403,10 +403,16 @@ fn migrate(client: &mut Client) -> Result<()> {
         alter table citrus.runs add column if not exists prepare text[] not null default '{}';
         alter table citrus.runs add column if not exists build_locks text[] not null default '{}';
         alter table citrus.runs add column if not exists expires timestamptz;
+        -- How long no agent could take some queued check of the run, counted up to `shut_at`
+        -- (null: at the last look some agent could take each of them).
+        alter table citrus.runs add column if not exists shut_seconds double precision not null default 0;
+        alter table citrus.runs add column if not exists shut_at timestamptz;
         -- What the agent's governor lets the pool use now (CPUs) and why it is below the share.
         alter table citrus.agents add column if not exists budget real not null default 0;
         alter table citrus.agents add column if not exists throttle text not null default '';
         alter table citrus.agents add column if not exists resources jsonb;
+        alter table citrus.agents add column if not exists drain_until timestamptz;
+        alter table citrus.agents add column if not exists drain_reason text not null default '';
         alter table citrus.jobs add column if not exists resource_class text;
         alter table citrus.jobs add column if not exists resource_jobs integer;
         alter table citrus.jobs add column if not exists budget_class text;
@@ -1237,6 +1243,45 @@ pub fn queue_times(days: u64) -> Result<Vec<crate::lanes::Times>> {
 
 // ---------------------------------------------------------------- overview
 
+/// What somebody said when draining an agent. The term only tells the others when to expect it
+/// back: at that moment a release or a measurement may run, so nothing opens by itself.
+#[derive(Debug, serde::Serialize)]
+pub struct Drain {
+    /// Unix seconds.
+    pub until: Option<f64>,
+    pub reason: String,
+    pub overdue: bool,
+}
+
+impl Drain {
+    fn new(until: Option<f64>, reason: String, now: f64) -> Drain {
+        Drain {
+            overdue: until.is_some_and(|until| until < now),
+            until,
+            reason,
+        }
+    }
+
+    /// Nothing when neither a term nor a reason was given.
+    pub fn note(&self, name: &str, now: f64) -> Option<String> {
+        let mut said = match self.until {
+            Some(until) if self.overdue => format!(
+                "drained until {}, {} min overdue: `citrus pool resume {name}` opens it",
+                crate::booking::day_clock(until, now),
+                ((now - until) / 60.0) as i64
+            ),
+            Some(until) => format!("drained until {}", crate::booking::day_clock(until, now)),
+            None if self.reason.is_empty() => return None,
+            None => "drained".to_owned(),
+        };
+        if !self.reason.is_empty() {
+            said.push_str(" · ");
+            said.push_str(&self.reason);
+        }
+        Some(said)
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct AgentRow {
     pub name: String,
@@ -1254,6 +1299,8 @@ pub struct AgentRow {
     pub resources: Option<crate::admission::Status>,
     pub version: String,
     pub seen_seconds: f64,
+    /// Set while the agent is drained.
+    pub drain: Option<Drain>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1409,7 +1456,9 @@ pub fn overview() -> Result<Overview> {
     let agents: Vec<AgentRow> = client
         .query(
             "select name, labels, container, cpus, share, slots, state, running, load, version,
-                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources
+                    extract(epoch from now() - seen)::float8, budget, throttle, lock_status, resources,
+                    extract(epoch from drain_until)::float8, drain_reason,
+                    extract(epoch from now())::float8
              from citrus.agents
              where state <> 'gone' or seen > now() - interval '1 day' order by name",
             &[],
@@ -1432,6 +1481,8 @@ pub fn overview() -> Result<Overview> {
             lock_status: row.get(13),
             resources: row.get::<_, Option<serde_json::Value>>(14)
                 .and_then(|v| serde_json::from_value(v).ok()),
+            drain: (row.get::<_, &str>(6) == "draining")
+                .then(|| Drain::new(row.get(15), row.get(16), row.get(17))),
         })
         .collect();
     let queued: i64 = client
@@ -1510,13 +1561,15 @@ pub fn lock_status() -> Vec<(String, String)> {
         .collect()
 }
 
-/// `citrus pool drain NAME` / `resume NAME`.
-pub fn set_agent_state(name: &str, state: &str) -> Result<()> {
+/// `citrus pool drain NAME [--until … --reason …]` / `resume NAME`: `until` in Unix seconds.
+/// Each call says all anew: a term given before does not outlive it.
+pub fn set_agent_state(name: &str, state: &str, until: Option<f64>, reason: &str) -> Result<()> {
     let url = url().context("no pool: set CITRUS_POOL or ~/.config/citrus/pool")?;
     let mut client = connect(&url)?;
     let changed = client.execute(
-        "update citrus.agents set state = $2 where name = $1",
-        &[&name, &state],
+        "update citrus.agents set state = $2, drain_until = to_timestamp($3), drain_reason = $4
+         where name = $1",
+        &[&name, &state, &until, &reason],
     )?;
     if changed == 0 {
         bail!("no agent `{name}` in the pool (`citrus pool` lists them)");
@@ -6025,25 +6078,32 @@ fn trim_caches(machine: &Machine) {
 }
 
 /// A run open for 12 hours closes; its checks still queued end as `expired` with a
-/// line in its log, not silently queued in a closed run. Hours in which no agent could
-/// take them do not count: the run keeps two hours from the last such moment, two days
-/// at most (27.12: 25 checks expired behind a drained pool, their owners were not told).
+/// line in its log, not silently queued in a closed run. Time in which no agent could
+/// take them does not count, two days at most (27.12: 25 checks expired behind a drained
+/// pool, their owners were not told; 29.12: runs of the afternoon had two hours left after
+/// a night of ten). `expires` holds a run open until a moment somebody set by hand.
 fn expire_waiting(client: &mut Client) -> Result<()> {
     client.execute(
-        "update citrus.runs r set expires = now() + interval '2 hours'
-         where r.state = 'open' and r.created < now() - interval '10 hours'
-           and exists (select 1 from citrus.jobs j where j.run = r.id and j.state = 'queued'
-             and not exists (select 1 from citrus.agents a
-               where a.state = 'ready' and a.seen > now() - interval '90 seconds'
-                 and (j.requires <@ a.labels
-                   or (a.container <> '{}' and j.requires <@ a.container))))",
+        "with looked as (
+             select r.id, exists (select 1 from citrus.jobs j where j.run = r.id and j.state = 'queued'
+               and not exists (select 1 from citrus.agents a
+                 where a.state = 'ready' and a.seen > now() - interval '90 seconds'
+                   and (j.requires <@ a.labels
+                     or (a.container <> '{}' and j.requires <@ a.container)))) as shut
+             from citrus.runs r where r.state = 'open')
+         update citrus.runs r set
+             shut_seconds = r.shut_seconds
+               + coalesce(greatest(extract(epoch from now() - r.shut_at), 0), 0),
+             shut_at = case when looked.shut then greatest(now(), r.shut_at) end
+         from looked where looked.id = r.id and (looked.shut or r.shut_at is not null)",
         &[],
     )?;
     client.execute(
         "with closing as (
              update citrus.runs set state = 'closed', closed = now()
              where state = 'open' and (created < now() - interval '2 days'
-               or (created < now() - interval '12 hours' and coalesce(expires < now(), true)))
+               or (created + make_interval(secs => shut_seconds) < now() - interval '12 hours'
+                 and coalesce(expires < now(), true)))
              returning id),
          expired as (
              update citrus.jobs j set state = 'done', result = 'expired', finished = now()
@@ -6363,6 +6423,27 @@ Pages purgeable:                                 848.
         assert_eq!(closed(&[]), None);
     }
 
+    #[test]
+    fn a_drain_says_its_term_and_when_it_is_over() {
+        let now = 1_798_592_400.0;
+        let say = |until: Option<f64>, reason: &str| {
+            Drain::new(until, reason.to_owned(), now).note("laptop", now)
+        };
+        assert_eq!(say(None, ""), None);
+        assert_eq!(say(None, "a release").unwrap(), "drained · a release");
+        let clock = crate::booking::clock(now + 3600.0);
+        assert_eq!(
+            say(Some(now + 3600.0), "the night").unwrap(),
+            format!("drained until {clock} · the night")
+        );
+        let late = say(Some(now - 720.0), "").unwrap();
+        assert!(late.contains("12 min overdue"), "{late}");
+        assert!(late.contains("citrus pool resume laptop"), "{late}");
+        // Another day is named.
+        let far = say(Some(now + 172_800.0), "").unwrap();
+        assert_eq!(far.matches('.').count(), 1, "{far}");
+    }
+
     /// The hours of a closed pool do not expire a run, those of an open one do.
     #[test]
     fn a_run_expires_only_when_an_agent_could_have_taken_it() {
@@ -6408,11 +6489,55 @@ Pages purgeable:                                 848.
             .map(|(id, state)| (id.to_owned(), state.to_owned()))
             .to_vec()
         };
+        let shut = |client: &mut Client| -> (f64, bool) {
+            let row = client
+                .query_one(
+                    "select shut_seconds, shut_at is not null from citrus.runs where id = 'expiry-shut'",
+                    &[],
+                )
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        // The clock of one transaction stands still: the last look is moved back instead.
+        let looked = |client: &mut Client, ago: &str| {
+            client
+                .batch_execute(&format!(
+                    "update citrus.runs set shut_at = now() - interval '{ago}' where id = 'expiry-shut'"
+                ))
+                .unwrap();
+        };
+        let agent = |client: &mut Client, state: &str| {
+            client
+                .batch_execute(&format!(
+                    "update citrus.agents set state = '{state}' where name = 'expiry-shut'"
+                ))
+                .unwrap();
+        };
+        // The last look at a closed pool was ten hours ago: three hours of thirteen count.
+        looked(&mut client, "10 hours");
         expire_waiting(&mut client).unwrap();
         assert_eq!(states(&mut client), is("closed", "closed", "open"));
-        // Opened again: two hours to be taken, then it ends like any other.
+        assert_eq!(shut(&mut client), (36_000.0, true));
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(
+            shut(&mut client),
+            (36_000.0, true),
+            "a second look adds nothing"
+        );
+        // Opened again: the time up to now counts as closed, then no more.
+        looked(&mut client, "1 minute");
+        agent(&mut client, "ready");
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(shut(&mut client), (36_060.0, false));
+        expire_waiting(&mut client).unwrap();
+        assert_eq!(shut(&mut client), (36_060.0, false));
+        assert_eq!(states(&mut client), is("closed", "closed", "open"));
+        // 12 hours in an open pool end it, unless somebody asked to keep it.
         client
-            .batch_execute("update citrus.agents set state = 'ready' where name = 'expiry-shut'")
+            .batch_execute(
+                "update citrus.runs set created = now() - interval '23 hours',
+                   expires = now() + interval '1 hour' where id = 'expiry-shut'",
+            )
             .unwrap();
         expire_waiting(&mut client).unwrap();
         assert_eq!(states(&mut client), is("closed", "closed", "open"));

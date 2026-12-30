@@ -1483,7 +1483,16 @@ enum PoolAction {
     /// Prometheus textfile format for node_exporter.
     Metrics,
     /// Let an agent finish its checks and take no more (it stays connected).
-    Drain { name: String },
+    Drain {
+        name: String,
+        /// When it is expected back: `HH:MM` or `+MINUTES`. `citrus pool` shows it, with the
+        /// delay once it is over; nothing opens by itself.
+        #[arg(long)]
+        until: Option<String>,
+        /// What the others see.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
     /// Let a drained agent take checks again (when it runs).
     Resume { name: String },
     /// Keep matching checks back for a while: agents take none of them, or
@@ -2164,8 +2173,16 @@ fn metrics(pool: &pool::Overview) {
 
 fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
     match action {
-        Some(PoolAction::Drain { name }) => {
-            pool::set_agent_state(name, "draining")?;
+        Some(PoolAction::Drain {
+            name,
+            until,
+            reason,
+        }) => {
+            let until = match until {
+                Some(until) => Some(booking::moment(until, lanes::now())?),
+                None => None,
+            };
+            pool::set_agent_state(name, "draining", until, reason)?;
             println!("agent {name} drains: it finishes its checks and takes no more");
             let (running, waiting) = pool::left_by(name)?;
             if !running.is_empty() {
@@ -2179,7 +2196,7 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             return Ok(0);
         }
         Some(PoolAction::Resume { name }) => {
-            pool::set_agent_state(name, "ready")?;
+            pool::set_agent_state(name, "ready", None, "")?;
             println!("agent {name} takes checks again");
             return Ok(0);
         }
@@ -2303,6 +2320,13 @@ fn pool_command(action: Option<&PoolAction>, json: bool) -> Result<i32> {
             },
             agent.labels.join(",")
         );
+        if let Some(note) = agent
+            .drain
+            .as_ref()
+            .and_then(|drain| drain.note(&agent.name, lanes::now()))
+        {
+            println!("    {note}");
+        }
         if agent.seen_seconds < 60.0
             && let Some(resources) = &agent.resources
         {
