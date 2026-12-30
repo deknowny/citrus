@@ -39,6 +39,7 @@ mod manifest;
 mod migrate;
 mod model;
 mod observe;
+mod own_output;
 mod pin;
 mod plan;
 mod pool;
