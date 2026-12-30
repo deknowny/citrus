@@ -451,7 +451,13 @@ impl Context {
         (self.repo.config.receipts.snapshot_max_age_hours * 3600) as i64
     }
 
-    fn pool_run_mode(&self, pending: &[&RunTarget], mode: Mode) -> &'static str {
+    /// `closed`: why this machine takes no checks now (`pool::closed_here`).
+    fn pool_run_mode(
+        &self,
+        pending: &[&RunTarget],
+        mode: Mode,
+        closed: Option<&str>,
+    ) -> Result<&'static str> {
         let services: &[crate::model::Service] = self
             .project
             .as_ref()
@@ -473,7 +479,7 @@ impl Context {
         let admission = admission.unwrap_or_default();
         let blocked = crate::pool::unservable(&checks, &admission.accepting);
         if blocked.is_empty() {
-            return "remote";
+            return Ok("remote");
         }
         let without_draining = crate::pool::unservable(&checks, &admission.draining);
         let draining_can_take_all = blocked.iter().all(|name| !without_draining.contains(name));
@@ -490,11 +496,11 @@ impl Context {
         let waits = std::env::var("CITRUS_WAIT_DRAINED").as_deref() == Ok("1");
         if mode != Mode::Remote && waits && draining_can_take_all && !unavailable {
             eprintln!("{reason}: the merge queue waits for them");
-            return "remote";
+            return Ok("remote");
         }
         if mode == Mode::Remote && draining_can_take_all {
             eprintln!("{reason}: waiting for the explicitly requested remote run");
-            return "remote";
+            return Ok("remote");
         }
         if mode != Mode::Remote
             && let Some((check, platform)) = checks.iter().find_map(|(name, needs)| {
@@ -505,10 +511,27 @@ impl Context {
             })
         {
             eprintln!("{reason}: waiting for the pool because {check} needs {platform}");
-            return "remote";
+            return Ok("remote");
+        }
+        if let Some(closed) = closed {
+            if draining_can_take_all && !unavailable {
+                eprintln!(
+                    "{closed}: the run waits for the pool, `citrus run --local` runs it here"
+                );
+                return Ok("remote");
+            }
+            // It would wait for an agent that does not exist.
+            let nobody: Vec<&str> = blocked
+                .into_iter()
+                .filter(|name| without_draining.contains(name))
+                .collect();
+            bail!(
+                "{closed}, and no agent in the pool can take {}: name the other checks, or run these here with `citrus run --local`",
+                nobody.join(", ")
+            );
         }
         eprintln!("{reason}: running here");
-        "local"
+        Ok("local")
     }
 
     /// Every check passed before within a minute: not worth a pool's queue.
@@ -701,10 +724,19 @@ impl Context {
         if batch_hint && let Err(error) = crate::batch::run_hint(self, request, &pending) {
             eprintln!("citrus: batch hint unavailable: {error:#}");
         }
+        // Named and quick checks run here without asking the pool, but not on a machine
+        // that was closed on purpose.
+        let closed = (request.mode == Mode::Auto
+            && self.uses_pool()
+            && !pending.is_empty()
+            && !crate::lanes::inside_started_work())
+        .then(crate::pool::closed_here)
+        .flatten();
         let mut mode = match request.mode {
             Mode::Local => "local",
             Mode::Remote | Mode::Pool => "remote",
             Mode::PreferPool if self.uses_pool() => "remote",
+            Mode::Auto if closed.is_some() => "remote",
             Mode::Auto | Mode::PreferPool
                 if explicit || !remote_available || self.all_quick(&pending)? =>
             {
@@ -714,7 +746,7 @@ impl Context {
         };
         if mode == "remote" && request.mode != Mode::Pool && self.uses_pool() && !pending.is_empty()
         {
-            mode = self.pool_run_mode(&pending, request.mode);
+            mode = self.pool_run_mode(&pending, request.mode, closed.as_deref())?;
         }
         let nothing_pending = pending.is_empty();
         if !sparse.is_empty() && !(mode == "remote" && self.uses_pool()) {

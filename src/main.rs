@@ -1601,14 +1601,7 @@ fn lane_pool_check(command: &[String], json: bool) -> Result<Option<i32>> {
     let Some(tool) = pool::native_check_tool(command) else {
         return Ok(None);
     };
-    if [
-        "CITRUS_LANE",
-        "CITRUS_POOL_RUN",
-        "CITRUS_LOCAL_CHECK",
-        "CITRUS_RELEASE_ID",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    if lanes::inside_started_work()
         || std::env::var("CITRUS_RUN_PRIORITY").is_ok_and(|value| value != "0")
     {
         return Ok(None);

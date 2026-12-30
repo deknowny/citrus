@@ -131,6 +131,29 @@ fn closed_by(agents: &[ReleaseAgent]) -> Option<String> {
     })
 }
 
+/// Why this machine takes no checks now: its own agent was drained on purpose. A check started
+/// here undoes that (30.12: two named checks took the cores from a call the machine was kept
+/// quiet for). An agent that stopped answering closes nothing.
+pub fn closed_here() -> Option<String> {
+    let mut client = connect(&url()?).ok()?;
+    let row = client
+        .query_opt(
+            "select name, extract(epoch from drain_until)::float8, drain_reason,
+                    extract(epoch from now())::float8
+             from citrus.agents
+             where state = 'draining' and seen > now() - interval '90 seconds'
+               and resources->>'host' = $1
+             order by name limit 1",
+            &[&crate::lanes::host()],
+        )
+        .ok()??;
+    let (name, now): (String, f64) = (row.get(0), row.get(3));
+    let why = Drain::new(row.get(1), row.get(2), now)
+        .note(&name, now)
+        .unwrap_or_else(|| format!("`citrus pool resume {name}` opens it"));
+    Some(format!("this machine is closed for checks ({why})"))
+}
+
 /// What `drain` leaves behind: the checks the agent still finishes and how many wait.
 pub fn left_by(name: &str) -> Result<(Vec<String>, i64)> {
     let mut client = connect(&url().context("no pool configured")?)?;
