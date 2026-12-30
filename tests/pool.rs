@@ -1121,7 +1121,9 @@ check nobody {{
         let output = command(&args).envs(env.iter().copied()).output().unwrap();
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() {
-            return ("refused".to_owned(), said);
+            // With `--json` the reason is on stdout.
+            let reason = String::from_utf8_lossy(&output.stdout).into_owned();
+            return ("refused".to_owned(), said + &reason);
         }
         let run = json(&output);
         let id = run["run"]["id"].as_str().unwrap();
