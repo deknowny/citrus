@@ -3723,7 +3723,7 @@ pub fn heavy(command: &str) -> Option<String> {
 
 /// The command line without here-document bodies: they are a program's
 /// input (a Python script, a file), not commands of this shell.
-fn without_heredocs(command: &str) -> String {
+pub(crate) fn without_heredocs(command: &str) -> String {
     without_heredocs_if(command, &|_| true)
 }
 
@@ -4046,14 +4046,10 @@ pub fn hook(input: &str) -> (i32, String) {
     let command = value["tool_input"]["command"].as_str().unwrap_or_default();
     if let Some(what) = crate::devices::unmanaged(command) {
         record_violation(&what, command);
-        let output = serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": crate::devices::refusal(&what),
-            }
-        });
-        return (0, output.to_string());
+        return deny(&crate::devices::refusal(&what));
+    }
+    if crate::own_output::unbounded(command) {
+        return deny(crate::own_output::REFUSAL);
     }
     let cwd = PathBuf::from(value["cwd"].as_str().unwrap_or("/"));
     let window = crate::browser::unmanaged(command, &cwd);
@@ -4081,6 +4077,11 @@ pub fn hook(input: &str) -> (i32, String) {
     if window.is_none() {
         record_violation(&what, command);
     }
+    deny(&reason)
+}
+
+/// The hook's answer that keeps the command from running and tells the agent why.
+fn deny(reason: &str) -> (i32, String) {
     let output = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -6169,6 +6170,13 @@ pub(crate) mod tests {
         );
         let (_, output) = hook(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#);
         assert!(output.is_empty());
+        let (_, output) = hook(
+            r#"{"tool_name":"Bash","tool_input":{"command":"cat tasks/*.output | grep GiB"}}"#,
+        );
+        assert!(
+            output.contains("deny") && output.contains("tail -n 100"),
+            "{output}"
+        );
         assert!(!violations(0.0).is_empty());
     }
 
