@@ -622,6 +622,13 @@ fn acquire(
         {
             candidates.sort_by_key(|device| !has_android_state(device, state));
         }
+        // An app of a saved state opens only on the phone the state was saved on.
+        let home = state
+            .filter(|_| kind.platform == Platform::Ios)
+            .and_then(|state| state_home(&ios_state_dir(&kind.name, state)));
+        if let Some(home) = &home {
+            candidates.sort_by_key(|device| device != home);
+        }
         // One chooser per platform at a time: two lanes leasing at once stay within `max`.
         let _choosing = platform_lock(&kind.platform);
         let room = max.saturating_sub(held_count(config, &kind.platform));
@@ -645,6 +652,15 @@ fn acquire(
             }
             if taken.len() == count {
                 shadow_device(&kind.name, &offered, &taken[0].0);
+                if let (Some(state), Some(home)) = (state, &home) {
+                    // `None`: the phone is not in the pool any more.
+                    let busy = offered
+                        .contains(home)
+                        .then(|| holder(home).map(|holder| holder.label).unwrap_or_default());
+                    for (device, _) in taken.iter().filter(|(device, _)| device != home) {
+                        eprintln!("{}", away_from_home(state, home, device, busy.as_deref()));
+                    }
+                }
                 return Ok(taken);
             }
         }
@@ -803,6 +819,27 @@ fn save_ios(sim: &Sim, kind: &Kind, state: &str) -> Result<u64> {
     std::fs::rename(&temporary, &target)?;
     touch_state(&target);
     Ok(crate::hygiene::size(&target))
+}
+
+/// The phone a saved simulator state came from; an old one does not say.
+fn state_home(state: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(state.join("meta.json")).ok()?;
+    let meta: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(meta["from"].as_str()?.to_owned())
+}
+
+/// 29.12: a state restored on another phone opened no app: iOS looks for it at the container
+/// path of the phone the state came from.
+fn away_from_home(state: &str, home: &str, device: &str, busy: Option<&str>) -> String {
+    let (why, wait) = match busy {
+        Some("") => ("busy".to_owned(), format!(", or wait for {home}")),
+        Some(label) => (format!("busy ({label})"), format!(", or wait for {home}")),
+        None => ("not in the pool any more".to_owned(), String::new()),
+    };
+    format!(
+        "citrus device: state {state} was saved on {home}, which is {why}; it starts on {device}. \
+         An installed app may not open there: install the same build again{wait}"
+    )
 }
 
 fn touch_state(dir: &Path) {
@@ -1803,6 +1840,44 @@ pub fn unmanaged(command: &str) -> Option<String> {
     None
 }
 
+/// A command that only shuts down, erases or deletes simulators: it starts none and needs next
+/// to no memory. Anything else in it, or anything the shell expands, and it is not one.
+pub fn only_clears(argv: &[String]) -> bool {
+    let line = match argv {
+        [shell, flag, script]
+            if matches!(
+                shell.rsplit('/').next(),
+                Some("sh" | "bash" | "zsh" | "dash")
+            ) && matches!(flag.as_str(), "-c" | "-lc") =>
+        {
+            script.clone()
+        }
+        _ => argv.join(" "),
+    };
+    if line.contains(['`', '$', '(', '<']) {
+        return false;
+    }
+    let line = line.replace("2>&1", " ");
+    let mut clears = false;
+    for segment in line.split([';', '|', '&', '\n']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let words = match words[..] {
+            [first, ref rest @ ..] if first.rsplit('/').next() == Some("xcrun") => rest,
+            ref all => all,
+        };
+        match words {
+            [] | ["true" | "echo" | "sleep", ..] => {}
+            [tool, "shutdown" | "erase" | "delete", ..]
+                if tool.rsplit('/').next() == Some("simctl") =>
+            {
+                clears = true;
+            }
+            _ => return false,
+        }
+    }
+    clears
+}
+
 /// The command line without the quoted arguments of `grep` and `pgrep`: a
 /// pattern starts nothing (24-25.12: three searches for a boot were refused).
 /// One the shell expands first (`"$(…)"`) stays, and so does one of several
@@ -1945,6 +2020,70 @@ mod tests {
             None
         );
         assert_eq!(unmanaged("adb -s emulator-5580 shell getprop"), None);
+    }
+
+    #[test]
+    fn a_command_that_only_clears_simulators_is_told_apart() {
+        let clears = |words: &[&str]| {
+            only_clears(
+                &words
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for words in [
+            &["xcrun", "simctl", "erase", "A-B"][..],
+            &["/usr/bin/xcrun", "simctl", "delete", "unavailable"],
+            &[
+                "sh",
+                "-c",
+                "xcrun simctl shutdown A 2>&1 || true; xcrun simctl erase A && echo done",
+            ],
+            &[
+                "/bin/zsh",
+                "-lc",
+                "xcrun simctl shutdown A\nsleep 2\nxcrun simctl erase A",
+            ],
+        ] {
+            assert!(clears(words), "{words:?}");
+        }
+        for words in [
+            &["xcrun", "simctl", "boot", "A"][..],
+            &["sh", "-c", "xcrun simctl erase A; xcrun simctl boot A"],
+            &["sh", "-c", "xcrun simctl erase A && ./gate.sh"],
+            &["sh", "-c", "xcrun simctl erase $(./gate.sh)"],
+            &["sh", "-c", "xcrun simctl erase A > /tmp/log; swift test"],
+            &["python3", "erase.py", "simctl", "erase"],
+            &["sh", "-c", "echo simctl erase"],
+            &["true"],
+            &[],
+        ] {
+            assert!(!clears(words), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_state_knows_its_phone_and_says_when_it_starts_on_another() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(state_home(dir.path()), None, "no meta.json");
+        std::fs::write(dir.path().join("meta.json"), r#"{"kind":"iphone"}"#).unwrap();
+        assert_eq!(state_home(dir.path()), None, "an old state");
+        std::fs::write(
+            dir.path().join("meta.json"),
+            r#"{"kind":"iphone","from":"citrus-iphone-2"}"#,
+        )
+        .unwrap();
+        assert_eq!(state_home(dir.path()).as_deref(), Some("citrus-iphone-2"));
+        let said = away_from_home("signed-in", "phone-2", "phone-1", Some("calls gate"));
+        assert!(
+            said.contains("phone-2, which is busy (calls gate)"),
+            "{said}"
+        );
+        assert!(said.ends_with("again, or wait for phone-2"), "{said}");
+        let gone = away_from_home("signed-in", "phone-9", "phone-1", None);
+        assert!(gone.contains("not in the pool"), "{gone}");
+        assert!(gone.ends_with("install the same build again"), "{gone}");
     }
 
     #[test]
